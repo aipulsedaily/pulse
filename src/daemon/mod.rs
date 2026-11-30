@@ -999,6 +999,12 @@ impl Core {
     /// Runs AFTER ingest returned (journal lock released); takes only the
     /// leaf blocks lock, then notifies attached clients lock-free of it.
     pub fn on_block_event(&self, id: Uuid, abs_off: u64, ev: blocks::BlockEvent) {
+        // J2: a markless reattach's re-delivered past rebuilds records in
+        // its own scratch and has NO live effect (completion, checkpoint,
+        // cwd, waiters, CLI blocks, liveness, retirement, typing).
+        if self.persist_history_apply(id, abs_off, &ev) {
+            return;
+        }
         self.on_block_event_inner(id, abs_off, ev);
         // remote-persistence (G3): a hook can change the held shells'
         // identity — a nested shell retiring (depth shrinks), the nested

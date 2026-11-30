@@ -920,6 +920,9 @@ pub(super) struct PersistRt {
     /// prompt would retire the live nested shells. They are history only:
     /// not processed (their blocks are in the tab already).
     history_hooks_off: bool,
+    /// J2: the history's record scratch, and how many records the splice
+    /// removed (that many are rebuilt from its tail when the window ends).
+    history: Option<(blocks::BlockStore, usize)>,
     /// Input typed while the connection is still coming up (before the
     /// holder's `hattach`) is held too: the attach client reads its tty for
     /// the secret line in that window, so type-ahead would otherwise be
@@ -1055,6 +1058,7 @@ impl PersistRt {
             inst: String::new(),
             replaying: None,
             history_hooks_off: false,
+            history: None,
             // Input is held from `hauth` on (the window the secret line
             // needs), not from the spawn: a passphrase, a host-key question
             // or 2FA in front of it must get its answer.
@@ -1365,6 +1369,54 @@ impl Core {
     /// `PersistRt::history_hooks_off`) — not processed.
     pub(super) fn persist_history_hook(&self, id: Uuid) -> bool {
         self.persist.lock().get(&id).is_some_and(|r| r.replaying.is_some() && r.history_hooks_off)
+    }
+
+    /// J2: a hook of a markless reattach's re-delivered past. It only ever
+    /// rebuilds RECORDS, in the history scratch — no live effect of any
+    /// kind (no completion state, no checkpoint write, no cwd, no waiter,
+    /// no CLI block, no token retirement, no liveness, nothing typed).
+    /// True = it was history and has been handled.
+    pub(super) fn persist_history_apply(&self, id: Uuid, abs_off: u64, ev: &blocks::BlockEvent) -> bool {
+        if !self.persist_history_hook(id) {
+            return false;
+        }
+        let tokened = !matches!(ev.verb, blocks::HookVerb::PromptStart);
+        if tokened && self.blocks.lock().get(&id).and_then(|s| s.scope_of(&ev.token)).is_none() {
+            return true; // not the session's own shells: dropped
+        }
+        let now = super::now_ms();
+        let mut map = self.persist.lock();
+        let Some((scratch, _)) = map.get_mut(&id).and_then(|r| r.history.as_mut()) else { return true };
+        match &ev.verb {
+            blocks::HookVerb::Exec { cmd } => {
+                scratch.open_block(cmd.clone(), abs_off, now);
+            }
+            blocks::HookVerb::Pre { exit, n, cwd, .. } => {
+                scratch.on_pre(*exit, *n, cwd.clone(), abs_off, now);
+            }
+            blocks::HookVerb::PromptStart => {
+                scratch.on_prompt_start(abs_off, now);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// J2: the history window ended: the records the splice removed are
+    /// rebuilt from the history's tail (the most recent commands), into the
+    /// live store — never anything already in it.
+    fn persist_history_adopt(&self, id: Uuid, scratch: Option<(blocks::BlockStore, usize)>) {
+        let Some((mut scratch, n)) = scratch else { return };
+        scratch.flush_pending_close();
+        let snap = {
+            let mut map = self.blocks.lock();
+            map.get_mut(&id).and_then(|s| s.adopt_history(&scratch, n).then(|| s.clone()))
+        };
+        if let Some(s) = snap {
+            s.save(id);
+            log::info!("terminal {id}: {} command record(s) the splice removed were rebuilt from the session's past", n.min(scratch.recs.len()));
+            self.notify_blocks(id, s.epoch, true, s.recs.clone());
+        }
     }
 
     /// A shell token-checked hook is about to be processed. If it carries
@@ -1919,6 +1971,9 @@ impl Core {
     /// Journal splice + preface rebuild + block fixup + client resync. See
     /// `Journal::splice` and `pulse_hold::engine` for the rule.
     fn persist_splice(&self, id: Uuid, cut: u64, from: u64, cut_alt: bool, typed: bool) -> i64 {
+        // A markless reattach's hooks are history (J2): the records the
+        // splice removes are rebuilt from the history's tail, nothing else.
+        let history = self.persist.lock().get(&id).is_some_and(|r| r.history_hooks_off);
         let rows = self
             .sessions
             .lock()
@@ -1955,10 +2010,22 @@ impl Core {
         let delta = new_from as i64 - from as i64;
         // Records after the cut re-open/re-arrive through the re-delivered
         // hooks; records before it (claude's still-open block) are kept.
-        let snap = {
+        let (snap, scratch) = {
             let mut map = self.blocks.lock();
-            map.get_mut(&id).and_then(|s| s.splice_at(cut).then(|| s.clone()))
+            match map.get_mut(&id) {
+                Some(s) if history => {
+                    let removed = s.splice_history(cut);
+                    (Some(s.clone()), Some((s.history_scratch(), removed)))
+                }
+                Some(s) => (s.splice_at(cut).then(|| s.clone()), None),
+                None => (None, None),
+            }
         };
+        if let Some(sc) = scratch {
+            if let Some(rt) = self.persist.lock().get_mut(&id) {
+                rt.history = Some(sc);
+            }
+        }
         if let Some(s) = snap {
             s.save(id);
         }
@@ -2024,16 +2091,18 @@ impl Core {
     pub(super) fn persist_release_input(&self, id: Uuid, why: &str) {
         let writer = self.sessions.lock().get(&id).map(|s| s.writer.clone());
         let Some(writer) = writer else {
-            if let Some(rt) = self.persist.lock().get_mut(&id) {
+            let scratch = self.persist.lock().get_mut(&id).and_then(|rt| {
                 rt.replaying = None;
                 rt.history_hooks_off = false;
                 rt.connecting = None;
                 rt.held.clear();
-            }
+                rt.history.take()
+            });
+            self.persist_history_adopt(id, scratch);
             return;
         };
         let mut w = writer.lock();
-        let held = {
+        let (held, scratch) = {
             let mut map = self.persist.lock();
             let Some(rt) = map.get_mut(&id) else { return };
             if rt.replaying.is_none() && rt.connecting.is_none() {
@@ -2042,7 +2111,7 @@ impl Core {
             rt.replaying = None;
             rt.history_hooks_off = false;
             rt.connecting = None;
-            std::mem::take(&mut rt.held)
+            (std::mem::take(&mut rt.held), rt.history.take())
         };
         log::debug!("terminal {id}: held-session input released ({why})");
         if !held.is_empty() {
@@ -2054,6 +2123,8 @@ impl Core {
             let _ = w.flush();
             log::info!("terminal {id}: {} byte(s) of input typed while (re)attaching delivered ({why})", held.len());
         }
+        drop(w);
+        self.persist_history_adopt(id, scratch);
     }
 
     /// Input arriving while the connection comes up or inside the
@@ -3947,6 +4018,14 @@ impl std::ops::DerefMut for UploadsGuard {
 }
 
 /// TEST ONLY: an attached held runtime for `id` (spawn `gen`).
+/// TEST ONLY: where terminal `id`'s held spawn started in its journal.
+#[cfg(test)]
+pub(super) fn test_set_launch_off(core: &super::Core, id: Uuid, off: u64) {
+    if let Some(rt) = core.persist.lock().get_mut(&id) {
+        rt.launch_off = off;
+    }
+}
+
 #[cfg(test)]
 pub(super) fn test_install_held(core: &super::Core, id: Uuid, gen: u64) {
     let plan = PersistPlan {

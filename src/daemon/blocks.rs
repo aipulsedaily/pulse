@@ -649,19 +649,82 @@ impl BlockStore {
     /// prompt of every terminal), and a nested token can never collide with
     /// it (both are freshly minted 64-bit randoms).
     pub fn classify_token(&mut self, token: &str) -> Option<HookScope> {
+        let scope = self.scope_of(token)?;
+        self.hooks_live = true;
+        Some(scope)
+    }
+
+    /// Which registered shell `token` names — WITHOUT marking anything live
+    /// (a re-delivered past is checked with this: it proves nothing about
+    /// the shells now).
+    pub fn scope_of(&self, token: &str) -> Option<HookScope> {
         // G2: an empty token names no shell (a store whose token is unknown
         // must not accept a hook that carries none).
         if token.is_empty() {
             return None;
         }
-        let scope = if token == self.token {
-            HookScope::Outer
+        if token == self.token {
+            Some(HookScope::Outer)
         } else {
             let depth = self.nested_tokens.iter().position(|t| t == token)? + 1;
-            HookScope::Nested { depth }
-        };
-        self.hooks_live = true;
-        Some(scope)
+            Some(HookScope::Nested { depth })
+        }
+    }
+
+    /// J2: an empty record store of the same spawn for a markless
+    /// reattach's re-delivered PAST — its hooks rebuild records HERE, never
+    /// in the live store (where they would close a live open block,
+    /// duplicate retained records and pretend to be the shells' present).
+    pub fn history_scratch(&self) -> BlockStore {
+        let mut s = self.clone();
+        s.recs.clear();
+        s.open = None;
+        s.pending_close = None;
+        s.synthetic_open = false;
+        s.last_cwd = None;
+        s
+    }
+
+    /// J2: the splice of a markless reattach (its hooks are history). The
+    /// records that started after the cut are gone with their bytes — how
+    /// many is returned: exactly that many are rebuilt from the history's
+    /// tail (`adopt_history`). Everything before the cut is kept AS IS: a
+    /// restored open block stays open; a record whose close fell after the
+    /// cut ends at the cut (its tail bytes are gone; it is not re-opened —
+    /// no live shell will close it again).
+    pub fn splice_history(&mut self, cut: u64) -> usize {
+        let before = self.recs.len();
+        self.recs.retain(|r| r.start_off < cut);
+        for r in &mut self.recs {
+            if r.end_off.is_some_and(|e| e > cut) {
+                r.end_off = Some(cut);
+            }
+        }
+        if self.pending_close.as_ref().is_some_and(|p| p.pre_off > cut) {
+            self.pending_close = None;
+        }
+        self.open = self.recs.iter().rposition(|r| r.end_off.is_none());
+        before - self.recs.len()
+    }
+
+    /// J2: the history ended — the last `n` records it rebuilt are the ones
+    /// the splice removed (the most recent commands of the session) and join
+    /// the live store; nothing else from the past does. Returns whether
+    /// anything was added.
+    pub fn adopt_history(&mut self, scratch: &BlockStore, n: usize) -> bool {
+        let take = n.min(scratch.recs.len());
+        if take == 0 {
+            return false;
+        }
+        for r in &scratch.recs[scratch.recs.len() - take..] {
+            let mut r = r.clone();
+            r.epoch = self.epoch;
+            self.recs.push(r);
+        }
+        if self.open.is_none() {
+            self.open = self.recs.iter().rposition(|r| r.end_off.is_none());
+        }
+        true
     }
 
     /// Register a freshly minted token for a nested shell about to be

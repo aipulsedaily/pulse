@@ -1100,41 +1100,131 @@ fn an_allow_never_promotes_an_episode_other_than_the_one_asked_about() {
 }
 
 
-/// G14: a markless reattach's re-delivered past REBUILDS the command
-/// records (opened and closed) while having no lifecycle effect: the live
-/// nested shell restored from the checkpoint is not retired by an old
-/// outer prompt.
-#[test]
-fn a_markless_replay_rebuilds_blocks_without_lifecycle_effects() {
-    let core = test_core();
-    let id = Uuid::new_v4();
-    add_ssh_terminal(&core, id);
-    add_session(&core, id, 6);
-    add_journal(&core, id);
-    persist::test_install_held(&core, id, 6);
-    persist::test_edit_file(&core, id, |f| {
+/// A terminal with a held spawn whose journal holds 40 bytes, launched at
+/// offset 10, its checkpoint naming instance i1 with no mark (a markless
+/// reattach), its shells TOKOLD / NESTOLD, completion known at depths 0 and
+/// 1. Its live store holds `seed` (cmd, start, end) records.
+fn markless_held(core: &Core, id: Uuid, seed: &[(&str, u64, Option<u64>)]) {
+    add_ssh_terminal(core, id);
+    add_session(core, id, 6);
+    let j = add_journal(core, id);
+    let _ = j.lock().append(&[b'x'; 33]);
+    persist::test_install_held(core, id, 6);
+    persist::test_set_launch_off(core, id, 10);
+    persist::test_edit_file(core, id, |f| {
         f.inst = "i1".into();
         f.mark = None;
         f.outer_token = "TOKOLD".into();
         f.nested_tokens = vec!["NESTOLD".into()];
+        f.comp_shells = vec![(0, "bash".into(), true), (1, "bash".into(), true)];
     });
-    persist::test_expect_reattach(&core, id);
+    persist::test_expect_reattach(core, id);
+    let mut store = blocks::BlockStore::load(id);
+    for (cmd, start, end) in seed {
+        store.open_block((*cmd).to_string(), *start, 1);
+        if let Some(e) = end {
+            store.on_pre(Some(0), 1, "/".into(), *e, 1);
+            store.on_prompt_start(*e, 1);
+        }
+    }
+    core.blocks.lock().insert(id, store);
+}
+
+fn markless_attach(core: &Core, id: Uuid) {
     let json = br#"{"v":2,"created":false,"pid":1,"inst":"i1","since_found":false,"since_bytes":0,"hooks":3,"gap":false,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":true}"#;
-    core.on_holder_event(id, 6, persist::HolderAt { abs: 0, alt: false }, &blocks::BlockEvent {
-        token: persist::test_htok(&core, id),
+    core.on_holder_event(id, 6, persist::HolderAt { abs: 40, alt: false }, &blocks::BlockEvent {
+        token: persist::test_htok(core, id),
         verb: blocks::HookVerb::Holder { verb: "hattach".into(), json: json.to_vec() },
         offset_in_chunk: 0,
     });
     assert!(core.persist_history_hook(id), "premise: a markless history replay is in progress");
-    let hook = |verb| blocks::BlockEvent { token: "TOKOLD".into(), verb, offset_in_chunk: 0 };
-    core.on_block_event(id, 20, hook(blocks::HookVerb::Exec { cmd: "echo hi".into() }));
-    core.on_block_event(id, 40, hook(blocks::HookVerb::Pre { exit: Some(0), n: 1, cwd: "/".into(), native: None }));
-    // The next prompt flushes the armed close (as the 133;A would).
-    core.on_block_event(id, 60, hook(blocks::HookVerb::Pre { exit: Some(0), n: 2, cwd: "/".into(), native: None }));
-    let (recs, nested) = core.blocks.lock().get(&id).map(|s| (s.recs.clone(), s.tokens().1)).expect("store");
-    let rec = recs.iter().find(|r| r.cmd == "echo hi");
-    assert!(rec.is_some_and(|r| r.end_off.is_some()), "the replayed command is rebuilt and closed: {recs:?}");
+}
+
+fn replay(core: &Core, id: Uuid, at: u64, verb: blocks::HookVerb) {
+    let token = if matches!(verb, blocks::HookVerb::PromptStart) { String::new() } else { "TOKOLD".into() };
+    core.on_block_event(id, at, blocks::BlockEvent { token, verb, offset_in_chunk: 0 });
+}
+
+fn pre(cwd: &str) -> blocks::HookVerb {
+    blocks::HookVerb::Pre { exit: Some(0), n: 1, cwd: cwd.into(), native: None }
+}
+
+fn exec(cmd: &str) -> blocks::HookVerb {
+    blocks::HookVerb::Exec { cmd: cmd.into() }
+}
+
+/// J2: a markless reattach's re-delivered past has NO live effect. Seeded:
+/// completion at depths 0 and 1, `live_cwd`, the CLI block, claude's OPEN
+/// block and an older command — all before the splice point. The history
+/// (an old outer prompt in another directory, the old commands again) must
+/// leave every one of them as it was, in memory and on disk, and add no
+/// record (the splice removed none).
+#[test]
+fn a_markless_replay_has_no_live_effects() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    markless_held(&core, id, &[("ls", 2, Some(5)), ("claude", 6, None)]);
+    let epoch = core.blocks.lock().get(&id).map(|s| s.epoch).expect("store");
+    core.cli_blocks.lock().insert(id, (epoch, 6));
+    persist::test_edit_file(&core, id, move |f| f.cli_block = Some((epoch, 6)));
+    if let Some(t) = core.state.lock().terminal_mut(id) {
+        t.live_cwd = Some("/srv/app".into());
+    }
+    markless_attach(&core, id);
+    let before = core.blocks.lock().get(&id).map(|s| s.recs.clone()).expect("store");
+    assert_eq!(before.len(), 2, "premise: nothing past the splice point was removed");
+    assert_eq!(core.comp_snapshot(id).len(), 2, "premise: completion restored at depths 0 and 1");
+    // The past: an old prompt (depth 0, another directory), the old
+    // commands again.
+    replay(&core, id, 50, pre("/old"));
+    replay(&core, id, 51, blocks::HookVerb::PromptStart);
+    replay(&core, id, 60, exec("ls"));
+    replay(&core, id, 70, pre("/old"));
+    replay(&core, id, 71, blocks::HookVerb::PromptStart);
+    replay(&core, id, 80, exec("claude"));
+    core.persist_end_replay(id, "complete");
+    let (recs, open, nested) = core.blocks.lock().get(&id).map(|s| (s.recs.clone(), s.open, s.tokens().1)).expect("store");
+    assert_eq!(recs, before, "no record duplicated, none closed or added by the past");
+    assert_eq!(open, Some(1), "claude's restored open block stays open");
     assert_eq!(nested, vec!["NESTOLD".to_string()], "the live nested shell is not retired by the past");
+    assert_eq!(core.cli_blocks.lock().get(&id).copied(), Some((epoch, 6)), "the CLI block survives");
+    let comp = core.comp_snapshot(id);
+    assert!(comp.iter().any(|c| c.0 == 1), "depth-1 completion survives in memory: {comp:?}");
+    let f = persist::PersistFile::load(id);
+    assert!(f.comp_shells.iter().any(|c| c.0 == 1), "and on disk: {:?}", f.comp_shells);
+    assert_eq!(f.cli_block, Some((epoch, 6)), "the checkpoint's CLI block survives");
+    let cwd = core.state.lock().terminal(id).and_then(|t| t.live_cwd.clone());
+    assert_eq!(cwd.as_deref(), Some(std::path::Path::new("/srv/app")), "live_cwd is the present, not the past");
+    persist::PersistFile::delete(id);
+}
+
+/// J2: the records the markless splice REMOVED (started after the splice
+/// point) are rebuilt from the history's tail — exactly those, at their new
+/// offsets; the record before the splice point is never duplicated.
+#[test]
+fn a_markless_replay_rebuilds_only_what_the_splice_removed() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    markless_held(&core, id, &[("ls", 2, Some(5)), ("build", 7, Some(12)), ("make", 13, Some(15))]);
+    markless_attach(&core, id);
+    let kept: Vec<String> = core.blocks.lock().get(&id).map(|s| s.recs.iter().map(|r| r.cmd.clone()).collect()).expect("store");
+    assert_eq!(kept, vec!["ls".to_string(), "build".to_string()], "premise: the splice removed the record past its point");
+    replay(&core, id, 50, exec("ls"));
+    replay(&core, id, 55, pre("/"));
+    replay(&core, id, 56, blocks::HookVerb::PromptStart);
+    replay(&core, id, 57, exec("build"));
+    replay(&core, id, 58, pre("/"));
+    replay(&core, id, 59, blocks::HookVerb::PromptStart);
+    replay(&core, id, 60, exec("make"));
+    replay(&core, id, 65, pre("/"));
+    replay(&core, id, 66, blocks::HookVerb::PromptStart);
+    core.persist_end_replay(id, "complete");
+    let recs = core.blocks.lock().get(&id).map(|s| s.recs.clone()).expect("store");
+    let cmds: Vec<&str> = recs.iter().map(|r| r.cmd.as_str()).collect();
+    assert_eq!(cmds, vec!["ls", "build", "make"], "the removed record is rebuilt, nothing duplicated");
+    assert_eq!(recs[1].end_off, Some(10), "a record whose close was cut away ends at the cut (no live shell will close it)");
+    assert_eq!((recs[2].start_off, recs[2].end_off), (60, Some(66)), "at the image's offsets, closed");
+    persist::PersistFile::delete(id);
 }
 
 
