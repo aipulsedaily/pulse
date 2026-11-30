@@ -479,6 +479,8 @@ struct NestedLife {
 ///
 ///  1. `Session.writer` — the terminal's PTY writer (every byte typed into a
 ///     terminal, by the user or by Pulse, is serialized on it)
+///  1a. `persist::RETIRE` (shared by an upload write from its verdict to
+///      its bytes; exclusive by a shell retirement, which holds no writer)
 ///  2. `Session.master`
 ///  3. `snapshot_order`
 ///  4. `state`
