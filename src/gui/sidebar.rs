@@ -849,13 +849,13 @@ impl App {
                 "Pulse can keep your ssh session on {} running while this PC is off - right-click to choose",
                 p.ask_host
             )),
+            Some(p) if !p.note.is_empty() => resp.on_hover_text(&p.note),
             Some(p) if p.orphans > 0 => resp.on_hover_text(format!(
                 "{} earlier session{} of this PC still running on this host with no terminal - right-click > Sessions on this host to attach or end {}",
                 p.orphans,
                 if p.orphans == 1 { "" } else { "s" },
                 if p.orphans == 1 { "it" } else { "them" }
             )),
-            Some(p) if !p.note.is_empty() => resp.on_hover_text(&p.note),
             _ => resp,
         };
 

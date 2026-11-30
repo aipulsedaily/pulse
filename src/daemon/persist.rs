@@ -266,6 +266,8 @@ fn clear_typed_status(s: &mut crate::state::PersistStatus) {
     s.elsewhere = false;
     s.retry = false;
     s.ask_host.clear();
+    s.ask_nonce = 0;
+    s.orphans = 0;
     s.note.clear();
 }
 
@@ -778,7 +780,9 @@ pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) 
     }
     let text = String::from_utf8_lossy(&out.stdout);
     if text.lines().any(|l| l.trim() == "NOHOLD") {
-        return Ok(Vec::new());
+        // No known holder build answered: that says nothing about which
+        // sessions run there (G9) — an error, never an empty list.
+        return Err("no holder build Pulse knows is installed on the host".into());
     }
     Ok(text
         .lines()
@@ -1622,7 +1626,6 @@ impl Core {
     }
 
     fn persist_on_attach(&self, id: Uuid, abs: u64, info: verbs::AttachInfo) -> i64 {
-        self.persist_orphan_scan(id);
         self.resolve_reconnect(id);
         self.probe_rt.clear_auth_dead(id);
         let mut killed_on_logout = false;
@@ -1715,6 +1718,9 @@ impl Core {
         if let Some(j) = deferred {
             j.run();
         }
+        // E3: look for this PC's orphans once the attach recorded the build
+        // the host runs (the listing goes through it).
+        self.persist_orphan_scan(id);
         if info.persist == "scope-failed" {
             // Linger is on, but the server's systemd user manager could not
             // be reached (no user bus), so the holder runs outside a scope.
@@ -3026,26 +3032,19 @@ impl Core {
         let host = crate::state::ssh_destination(&args).unwrap_or("").to_string();
         // Every session id Pulse owns → the terminal owning it (typed
         // sessions are keyed by their own id, not the tab's).
-        let local: HashMap<Uuid, Uuid> = {
-            let state = self.state.lock();
-            let mut m: HashMap<Uuid, Uuid> = HashMap::new();
-            for t in &state.terminals {
-                m.insert(PersistFile::load(t.id).hold_id_or(t.id), t.id);
-                for (sid, f) in PersistFile::typed_of(t.id) {
-                    m.insert(f.hold_id_or(sid), t.id);
-                }
-            }
-            m
-        };
+        let local = self.local_sessions();
         let entry = host_get(&host_key(&program, &args));
         let (hashes, _) = Self::usable_hashes(entry.as_ref(), &file);
         let lines = remote_ls(&program, &args, &hashes).map_err(|e| ("remote", e))?;
         let key = host_key(&program, &args);
         let queued = pending_ids();
         let list = classify_sessions(&lines, &local, |sid| !queued.contains(&sid) && vault_secret(sid, &key).is_some());
-        // Secrets of sessions the host no longer has are dropped.
+        // Secrets of sessions the host AUTHORITATIVELY no longer has are
+        // dropped — never young ones (a launch in flight) nor ones a local
+        // checkpoint names.
         let listed: HashSet<Uuid> = list.iter().filter_map(|s| Uuid::parse_str(&s.session).ok()).collect();
-        vault_prune(&key, &listed, now_ms());
+        let named: HashSet<Uuid> = local.keys().copied().collect();
+        vault_prune(&key, &listed, &named, now_ms());
         Ok((host, list))
     }
 
@@ -3071,12 +3070,18 @@ impl Core {
     pub(super) fn persist_orphan_scan(&self, id: Uuid) {
         let Ok(Transport { program, args, .. }) = self.remote_transport(id) else { return };
         let key = host_key(&program, &args);
-        if !ORPHAN_SCANNED.lock().get_or_insert_with(HashSet::new).insert(key) {
+        if !ORPHAN_SCANNED.lock().get_or_insert_with(HashSet::new).insert(key.clone()) {
             return;
         }
         let _ = std::thread::Builder::new().name(format!("holder-orphans-{id}")).spawn(move || {
             let Some(core) = SHUTDOWN_CORE.get() else { return };
-            let Ok((host, list)) = core.persist_remote_sessions(id) else { return };
+            let Ok((host, list)) = core.persist_remote_sessions(id) else {
+                // Transient: the next attach to this host looks again.
+                if let Some(s) = ORPHAN_SCANNED.lock().as_mut() {
+                    s.remove(&key);
+                }
+                return;
+            };
             let fresh = vault_note(list.iter().filter(|s| s.adoptable).filter_map(|s| Uuid::parse_str(&s.session).ok()));
             if fresh > 0 {
                 log::info!("terminal {id}: {fresh} earlier session(s) of this PC still run on {host} with no terminal — surfaced once");
@@ -3444,7 +3449,9 @@ struct Vault {
     noted: Vec<Uuid>,
 }
 static VAULT: Mutex<Option<Vault>> = Mutex::new(None);
-const VAULT_MAX_AGE_MS: u64 = 365 * 24 * 3600 * 1000;
+/// A kept secret younger than this is never pruned (its launch may still be
+/// creating the session the listing has not seen yet).
+const VAULT_GRACE_MS: u64 = 10 * 60 * 1000;
 
 fn vault_path() -> std::path::PathBuf {
     crate::state::data_dir().join("holder-secrets.json")
@@ -3484,9 +3491,16 @@ pub(crate) fn vault_secret(hold: Uuid, key: &str) -> Option<String> {
     vault_with(false, |v| v.sessions.get(&hold).filter(|e| e.key == key).map(|e| e.secret.clone()))
 }
 
-fn vault_prune(key: &str, listed: &HashSet<Uuid>, now: u64) {
+/// Which kept secrets an AUTHORITATIVE listing of `key`'s host lets go
+/// (pure, G9): only of that host, not listed, not young (a launch may be
+/// creating it right now), not named by a local checkpoint. Never by age.
+pub(crate) fn vault_keeps(id: &Uuid, e_key: &str, at_ms: u64, key: &str, listed: &HashSet<Uuid>, named: &HashSet<Uuid>, now: u64) -> bool {
+    e_key != key || listed.contains(id) || named.contains(id) || now.saturating_sub(at_ms) < VAULT_GRACE_MS
+}
+
+fn vault_prune(key: &str, listed: &HashSet<Uuid>, named: &HashSet<Uuid>, now: u64) {
     vault_with(true, |v| {
-        v.sessions.retain(|id, e| (e.key != key || listed.contains(id)) && now.saturating_sub(e.at_ms) < VAULT_MAX_AGE_MS);
+        v.sessions.retain(|id, e| vault_keeps(id, &e.key, e.at_ms, key, listed, named, now));
         let live: HashSet<Uuid> = v.sessions.keys().copied().collect();
         v.noted.retain(|id| live.contains(id));
     });
@@ -5494,6 +5508,26 @@ mod tests {
         assert_eq!(kill_ack_target(&format!("killed {}", v[1].id), &ids), None, "not one it carried");
         assert_eq!(kill_ack_target(&format!("failed {}", ids[0]), &ids), None, "a failure is no acknowledgement");
         assert_eq!(kill_ack_target("killed", &ids), None);
+    }
+
+    /// Round 5 (G9): a kept recovery secret is let go only on an
+    /// AUTHORITATIVE listing of its host that lacks it — never a young one,
+    /// never one a local checkpoint names, never by age; and a typed
+    /// episode's end clears everything it showed (question, orphans).
+    #[test]
+    fn recovery_secrets_and_typed_status_lifecycle() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let now = 10 * VAULT_GRACE_MS;
+        let listed: HashSet<Uuid> = HashSet::new();
+        let named: HashSet<Uuid> = [b].into_iter().collect();
+        assert!(!vault_keeps(&a, "k", 0, "k", &listed, &named, now), "authoritatively gone: let go");
+        assert!(vault_keeps(&a, "k", now - 1000, "k", &listed, &named, now), "young: kept");
+        assert!(vault_keeps(&b, "k", 0, "k", &listed, &named, now), "named by a local checkpoint: kept");
+        assert!(vault_keeps(&a, "other", 0, "k", &listed, &named, now), "another host's: kept");
+        assert!(vault_keeps(&a, "k", 0, "k", &[a].into_iter().collect(), &named, u64::MAX), "listed: kept, whatever its age");
+        let mut st = crate::state::PersistStatus { ask_host: "h".into(), ask_nonce: 7, orphans: 2, note: "n".into(), ..Default::default() };
+        clear_typed_status(&mut st);
+        assert_eq!(st, crate::state::PersistStatus::default());
     }
 
     /// Round 3 (D9): one in-band kill phase carries at most

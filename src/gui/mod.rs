@@ -2100,10 +2100,11 @@ impl App {
     /// whose typed ssh is in front / was persistent.
     fn reaches_ssh_host(&self, t: &crate::state::TerminalMeta) -> bool {
         matches!(crate::state::shell_family(&t.kind, &t.program, &t.args), crate::state::ShellFamily::Ssh { .. })
-            || t.nested_chain.as_ref().and_then(|c| c.cmds.first()).is_some_and(|o| {
-                let w = o.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                w == "ssh" || w == "ssh.exe" || w.ends_with("\\ssh.exe") || w.ends_with("/ssh")
-            })
+            || t
+                .nested_chain
+                .as_ref()
+                .and_then(|c| c.cmds.first())
+                .is_some_and(|o| crate::daemon::tracker::typed_ssh_argv(o).is_some())
     }
 
     /// Dead-relaunch fix b: the connected daemon understands proto-13

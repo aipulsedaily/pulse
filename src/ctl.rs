@@ -1485,7 +1485,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
                                 serde_json::json!({
                                     "session": s.session, "owner": s.owner, "orphan": s.orphan,
                                     "attached": s.attached, "detached_s": s.detached_s,
-                                    "idle_prompt": s.idle_prompt,
+                                    "idle_prompt": s.idle_prompt, "adoptable": s.adoptable,
                                 })
                             })
                             .collect();
