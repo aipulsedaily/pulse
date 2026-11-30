@@ -925,7 +925,7 @@ __pdok() { [ -n \"$(find \"$1\" -prune -user 0 2>/dev/null)$(find \"$1\" -prune 
 __panc() { __pa_=\"$1\"; while :; do __pdok \"$__pa_\" || return 1; [ \"$__pa_\" = / ] && return 0; \
 __pa_=\"${__pa_%/*}\"; [ -n \"$__pa_\" ] || __pa_=/; done; }; \
 __phome() { __PH=; case \"$HOME\" in /*) ;; *) return 1;; esac; __ph_=$(cd \"$HOME/\" 2>/dev/null && pwd -P) || return 1; \
-case \"$__ph_\" in /*) ;; *) return 1;; esac; __panc \"$__ph_\" || return 1; __PH=\"$__ph_\"; }; \
+case \"$__ph_\" in /*) ;; *) return 1;; esac; __panc \"$__ph_\" || return 1; __PH=\"$__ph_\"; export PULSE_HOME=\"$__PH\"; }; \
 hok() { [ -n \"$__PH\" ] || return 1; case \"$1\" in \"$__PH\"/*) ;; *) return 1;; esac; \
 pt \"$__PH/.pulse\" && pt \"$__PH/.pulse/rt\" && pt \"${1%/*}\" && pt \"$1\"; }; __phome; ";
 
@@ -973,7 +973,7 @@ pub fn ssh_bootstrap_body_held(rc: &[u8], held: &HeldSpawn) -> String {
             "if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then {SH_TRUST}\
              for h in {}; do if [ -x \"$h\" ] && hok \"$h\" && {runs}; then export TC_RC=\"$f\" PULSE_HTOK={htok}; \
              exec \"$h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
-             unset PULSE_HTOK; ",
+             unset PULSE_HTOK PULSE_HOME; ",
             hashes.join(" "),
             held.id,
             held.reap_days
@@ -1093,7 +1093,7 @@ pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtra
          cat > \"$__pr\" <<'__PULSE_RC_EOF__'\n{rc}__PULSE_RC_EOF__\n\
          for __h in {}; do if [ -x \"$__h\" ] && hok \"$__h\" && {runs}; then export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
          exec \"$__h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
-         rm -f -- \"$__pr\"\nfi\nunset __pr __h\n",
+         rm -f -- \"$__pr\"\nfi\nunset __pr __h PULSE_HOME\n",
         hashes.join(" "),
         held.id,
         held.reap_days
@@ -1131,7 +1131,7 @@ pub fn typed_kill_script(hashes: &[String], kills: &[Uuid], ack: &str, login_roo
     let runs = runs_check("$__h");
     format!(
         "{SH_TRUST}if [ -z \"$PULSE_HOLD_ID\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }}; then\n\
-         for __h in {}; do if [ -x \"$__h\" ] && hok \"$__h\" && {runs}; then {each}break; fi; done\nfi\n{}\nunset __h __r\n",
+         for __h in {}; do if [ -x \"$__h\" ] && hok \"$__h\" && {runs}; then {each}break; fi; done\nfi\n{}\nunset __h __r PULSE_HOME\n",
         bins.join(" "),
         inband_note(ack, "kill", "done")
     )
@@ -1181,7 +1181,7 @@ pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
          [ \"$(sha \"$__pt\")\" = \"{sha}\" ] && chmod 700 \"$__pt\" 2>/dev/null && \"$__pt\" self-check {sha} >/dev/null 2>&1 && mv -f \"$__pt\" \"$__pd/pulse-hold\" && __pr=1\n\
          rm -f \"$__pt\"\nfi\n\
          if [ \"$__pr\" = 1 ]; then {ok}; else {fail}; fi\n\
-         unset __pd __pt __pr\n",
+         unset __pd __pt __pr PULSE_HOME\n",
         ready = inband_note(utok, "ready", ""),
         end = INBAND_END,
         ackhex = pulse_hold::hex(br#"{"kind":"ack","text":""}"#),

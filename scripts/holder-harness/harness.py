@@ -1219,6 +1219,32 @@ def s30_log_only_after_bind():
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
 
 
+def s31_physical_home_survives_an_alias_swap():
+    """Round 5 (G6): the REAL holder runs every operation on the physical
+    runtime root Pulse validated (PULSE_HOME) — not on the logical $HOME,
+    whose alias may be re-pointed. A session created through an alias is
+    still found (ls, screen, kill) after the alias moves elsewhere."""
+    sid = "a0000000-0000-0000-0000-000000000031"
+    rsh("rm -rf /tmp/s31; mkdir -p /tmp/s31/p/home /tmp/s31/q/home; ln -s /tmp/s31/p /tmp/s31/alias; chmod 700 /tmp/s31/p/home /tmp/s31/q/home")
+    env = "HOME=/tmp/s31/alias/home PULSE_HOME=/tmp/s31/p/home "
+    L = Local(sid)
+    L.env = env
+    L.connect()
+    L.wait_text("$ ")
+    # The alias is re-pointed (as its owner could at any time).
+    rsh("ln -sfn /tmp/s31/q /tmp/s31/alias")
+    ls = rsh(f"{env}{BIN} ls")
+    check(sid in ls, f"S31 the session is found on the physical root after the alias moved: {ls.strip()[:200]!r}")
+    stray = rsh("ls -A /tmp/s31/q/home 2>/dev/null; echo end")
+    check(stray.strip() == "end", f"S31 nothing was created through the re-pointed alias: {stray.strip()!r}")
+    bad = rsh(f"HOME=/tmp/s31/alias/home PULSE_HOME=/tmp/s31/alias/home {BIN} ls; echo rc=$?")
+    check(sid not in bad, f"S31 a PULSE_HOME that is not physical is refused: {bad.strip()[:160]!r}")
+    out = rsh(f"{env}{BIN} kill --id {sid}")
+    check(f"killed {sid}" in out, f"S31 kill reaches it through the physical root: {out.strip()!r}")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+    rsh("rm -rf /tmp/s31")
+
+
 SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5b": s5b_one_responder, "s10": s10_halfopen_query, "s11": s11_agent_socket, "s6": s6_security,
         "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "s12": s12_stale_sidecar, "s13": s13_osc_flood, "s14": s14_query_then_disconnect, "s15": s15_faults,
         "s16": s16_machines_and_ctl, "s17": s17_query_matching, "s18": s18_idle_mark_after_reattach,
@@ -1226,6 +1252,7 @@ SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5
         "s22": s22_exit_behind_backlog, "s23": s23_gc_races, "s24": s24_pipe_lane, "s25": s25_fresh_flag_ignored,
         "s26": s26_attach_inside_a_long_string, "s27": s27_first_attach_inside_an_open_string,
         "s28": s28_peer_label_is_bounded, "s29": s29_screen_needs_a_live_session, "s30": s30_log_only_after_bind,
+        "s31": s31_physical_home_survives_an_alias_swap,
         "exit": exit_kill}
 
 if __name__ == "__main__":

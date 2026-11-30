@@ -11,7 +11,21 @@ pub fn errno() -> io::Error {
     io::Error::last_os_error()
 }
 
+/// The runtime root (`~/.pulse` lives under it). G6: Pulse's wrapper
+/// resolves `$HOME` ONCE to its physical path, validates it, and passes it
+/// as `PULSE_HOME` — every holder operation (attach, ls, kill, screen, gc,
+/// re-exec) uses that, never the logical `$HOME`, whose symlinks someone
+/// may re-point meanwhile. It must be physical: absolute and its own
+/// canonical path. (No `PULSE_HOME`: an older wrapper — `$HOME`.)
 pub fn home() -> io::Result<PathBuf> {
+    if let Some(p) = std::env::var_os("PULSE_HOME").filter(|h| !h.is_empty()) {
+        let p = PathBuf::from(p);
+        let canon = std::fs::canonicalize(&p)?;
+        if !p.is_absolute() || canon != p {
+            return Err(io::Error::other(format!("PULSE_HOME {} is not a physical path", p.display())));
+        }
+        return Ok(p);
+    }
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
