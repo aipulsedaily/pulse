@@ -962,11 +962,11 @@ impl Core {
         self.persist_before_hook(id, &ev.token);
         // remote-persistence: a reattach that asked for no mark gets the
         // session's WHOLE hook past re-delivered; the shells' current
-        // identity came from the checkpoint — the past is not replayed
-        // into it (an old outer prompt would retire the live root shell).
-        if self.persist_history_hook(id) {
-            return;
-        }
+        // identity came from the checkpoint. G14: that past still REBUILDS
+        // the command records (a typed splice dropped them) — but it has no
+        // lifecycle effect: no shell is retired, no nested world ended,
+        // nothing typed (an old outer prompt would retire the live root).
+        let history = self.persist_history_hook(id);
         // remote-persistence: inside a reattach's re-delivery window the
         // hooks describe what ran while Pulse was away — they update blocks
         // and cwd, but nothing may TYPE into the reattached session.
@@ -1077,10 +1077,10 @@ impl Core {
             // A shell speaking proves every world INSIDE it is gone: drop
             // the deeper nested tokens so a dead shell's token can never
             // accept a hook again (`exit` out of `su - deploy`).
-            if scope.is_outer() && !store.tokens().1.is_empty() {
+            if !history && scope.is_outer() && !store.tokens().1.is_empty() {
                 retiring = Some(store.tokens());
             }
-            let dropped = store.pop_nested_below(scope.depth());
+            let dropped = if history { 0 } else { store.pop_nested_below(scope.depth()) };
             if dropped > 0 {
                 log::debug!(
                     "terminal {id}: {dropped} nested hook token(s) retired (depth {} spoke)",
@@ -1263,8 +1263,9 @@ impl Core {
             if replaying {
                 // The nested world ended while Pulse was away (a re-delivered
                 // OUTER pre): retire the breadcrumb honestly — never replay
-                // an opener into a session nobody is watching.
-                if scope.is_outer() {
+                // an opener into a session nobody is watching. (A markless
+                // history replay predates the live shells: no retirement.)
+                if scope.is_outer() && !history {
                     self.clear_nested_chain(id, "hooked prompt returned while detached");
                 }
             } else if scope.is_outer() {

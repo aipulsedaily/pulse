@@ -1080,3 +1080,41 @@ fn an_allow_never_promotes_an_episode_other_than_the_one_asked_about() {
     assert!(core.persist_set_host_consent(id, true, Some("u@localhost"), None).is_ok(), "premise: the answer itself is valid");
     assert!(!persist::test_kill_phase_state(id).1, "no promotion of an episode the question was not about");
 }
+
+
+/// G14: a markless reattach's re-delivered past REBUILDS the command
+/// records (opened and closed) while having no lifecycle effect: the live
+/// nested shell restored from the checkpoint is not retired by an old
+/// outer prompt.
+#[test]
+fn a_markless_replay_rebuilds_blocks_without_lifecycle_effects() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 6);
+    add_journal(&core, id);
+    persist::test_install_held(&core, id, 6);
+    persist::test_edit_file(&core, id, |f| {
+        f.inst = "i1".into();
+        f.mark = None;
+        f.outer_token = "TOKOLD".into();
+        f.nested_tokens = vec!["NESTOLD".into()];
+    });
+    persist::test_expect_reattach(&core, id);
+    let json = br#"{"v":2,"created":false,"pid":1,"inst":"i1","since_found":false,"since_bytes":0,"hooks":3,"gap":false,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":true}"#;
+    core.on_holder_event(id, 6, persist::HolderAt { abs: 0, alt: false }, &blocks::BlockEvent {
+        token: persist::test_htok(&core, id),
+        verb: blocks::HookVerb::Holder { verb: "hattach".into(), json: json.to_vec() },
+        offset_in_chunk: 0,
+    });
+    assert!(core.persist_history_hook(id), "premise: a markless history replay is in progress");
+    let hook = |verb| blocks::BlockEvent { token: "TOKOLD".into(), verb, offset_in_chunk: 0 };
+    core.on_block_event(id, 20, hook(blocks::HookVerb::Exec { cmd: "echo hi".into() }));
+    core.on_block_event(id, 40, hook(blocks::HookVerb::Pre { exit: Some(0), n: 1, cwd: "/".into(), native: None }));
+    // The next prompt flushes the armed close (as the 133;A would).
+    core.on_block_event(id, 60, hook(blocks::HookVerb::Pre { exit: Some(0), n: 2, cwd: "/".into(), native: None }));
+    let (recs, nested) = core.blocks.lock().get(&id).map(|s| (s.recs.clone(), s.tokens().1)).expect("store");
+    let rec = recs.iter().find(|r| r.cmd == "echo hi");
+    assert!(rec.is_some_and(|r| r.end_off.is_some()), "the replayed command is rebuilt and closed: {recs:?}");
+    assert_eq!(nested, vec!["NESTOLD".to_string()], "the live nested shell is not retired by the past");
+}
