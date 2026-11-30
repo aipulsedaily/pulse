@@ -1830,10 +1830,12 @@ impl Core {
                     // F1, the real duplication bound: with no splice (local
                     // commands ran since, no usable checkpoint, no proven
                     // left-off point) NOTHING already in the tab is
-                    // replaced — the holder's image is appended after it,
-                    // so everything since the last checkpoint (with none:
-                    // the whole retained history, up to the holder's 10 000
-                    // lines) can appear twice. Nothing is ever lost.
+                    // replaced — the holder's image is appended after it.
+                    // Per refused reattach that is everything since the last
+                    // checkpoint (with none: the retained history, up to the
+                    // holder's 10 000 lines) plus the screen; repeated refused
+                    // reattaches can add further copies. None of the tab's
+                    // existing local bytes is lost.
                     self.typed_keep_screen(id);
                     0
                 }

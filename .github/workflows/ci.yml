@@ -51,14 +51,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - name: Rust toolchain (stable + clippy)
+      - name: Rust toolchain (stable + clippy + the holder targets)
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
           components: clippy
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
       - name: Cargo cache
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+
+      - name: Build the holders (embedded; required below)
+        # The test build embeds both holders like a release: the tests that
+        # check the embedded builds and the bundled-holder paths run for real.
+        run: ./scripts/build-holder.ps1
 
       - name: Install cargo-nextest
         # Prebuilt binary (no compile). nextest runs each test in its own
@@ -79,6 +85,8 @@ jobs:
         # so CI green means the shipped profile is green. The `ci` nextest
         # profile adds one retry for runner-timing flakiness and the per-test
         # hang guard. The crate has no doc tests, so no `--doc` step is needed.
+        env:
+          PULSE_REQUIRE_HOLDERS: "1"
         run: cargo nextest run --release --profile ci --workspace
 
   # The remote session holder (pulse-hold): a static musl Linux binary that

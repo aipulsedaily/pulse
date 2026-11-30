@@ -1346,8 +1346,10 @@ mod tests {
             b"\x1b[2;8r\x1b[?5r",
             b"\x1b[2;8r\x1b[3;4;5r",
             b"\x1b[?1049h\x1b[1;10rTUI\x1b[?1049l",
-            // Round 3 (Neon-1 R3-4): an off-screen bottom is clamped to the
-            // screen BEFORE the region is judged — then ignored.
+            // Round 3 (Neon-1 R3-4): alacritty judges the RAW bottom (top <
+            // bottom on the values as sent) and only then clamps it to the
+            // screen — so `12;20r` on 15 rows is a valid 12..15 region and
+            // `15;20r` a valid one-line one; the image must agree.
             b"\x1b[2;8r\x1b[15;20r",
             b"\x1b[2;8r\x1b[12;20r",
         ] {
