@@ -1583,6 +1583,8 @@ pub struct App {
     /// Inline scrollback search state for the selected terminal (V4).
     search: Option<SearchState>,
     modal: Option<Modal>,
+    /// Sandbox verification: the session list was opened (see `apply_snapshot`).
+    sandbox_sessions_opened: bool,
     /// The launcher palette (selector §4) — overlay when opened from the +
     /// chevron, or the §6.1 empty-state embed (`embedded` flag). None ⇒ zero
     /// cost, no candidate index.
@@ -1920,6 +1922,7 @@ impl App {
             },
             search: None,
             modal: None,
+            sandbox_sessions_opened: false,
             launcher: None,
             launcher_btn_rect: None,
             pending_create: None,
@@ -3257,6 +3260,18 @@ impl App {
     fn apply_snapshot(&mut self, state: SharedState) {
         self.state = state;
         self.state_gen += 1;
+        // Sandbox verification only (an isolated TC_DATA_DIR): open the
+        // session list of terminal TC_GUI_OPEN_SESSIONS once, so the dialog
+        // can be screenshot-checked without driving the mouse.
+        if crate::state::data_dir_overridden() && self.modal.is_none() && self.persist_answer_supported() {
+            if let Some(id) = std::env::var("TC_GUI_OPEN_SESSIONS").ok().and_then(|v| Uuid::parse_str(&v).ok()) {
+                if self.state.terminal(id).is_some() && !self.sandbox_sessions_opened {
+                    self.sandbox_sessions_opened = true;
+                    self.modal = Some(Modal::RemoteSessions { id, host: String::new(), list: None, error: String::new(), confirm_end: None });
+                    self.send(C2D::RemoteSessions { id });
+                }
+            }
+        }
         let ids: HashSet<Uuid> = self.state.terminals.iter().map(|t| t.id).collect();
 
         // Attach anything new, announcing our grid size so the daemon brings
@@ -3413,9 +3428,19 @@ impl App {
                 .filter(|t| t.retry_attempt != 0 || t.retry_next_s != 0)
                 .map(|t| (t.id, (t.retry_attempt, t.retry_next_s)))
                 .collect();
+            let held_retry: HashMap<Uuid, composer::HeldRetry> = self
+                .state
+                .terminals
+                .iter()
+                .filter_map(|t| {
+                    let p = t.persist.as_ref().filter(|p| p.retry)?;
+                    Some((t.id, if p.elsewhere { composer::HeldRetry::Elsewhere } else { composer::HeldRetry::Unconfirmed }))
+                })
+                .collect();
             for (id, st) in self.composers.iter_mut() {
                 st.asleep = asleep_ids.contains(id);
                 st.reconnecting = reconnecting_ids.contains(id);
+                st.held_retry = held_retry.get(id).copied();
                 let (a, s) = retry_progress.get(id).copied().unwrap_or((0, 0));
                 st.retry_attempt = a;
                 st.retry_next_s = s;

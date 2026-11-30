@@ -863,6 +863,11 @@ pub struct ComposerState {
     /// the next attempt (0 = in flight). Feed `retry_lane_label`.
     pub retry_attempt: u32,
     pub retry_next_s: u32,
+    /// E1: the held session's end is not this tab's to retry blindly —
+    /// another device holds it (`elsewhere`) or its end was not confirmed.
+    /// The dead lane then says so and offers ONE restart here (Enter / the
+    /// strip), never the unlimited reconnect ladder. Stamped per Snapshot.
+    pub held_retry: Option<HeldRetry>,
     /// What a Restore re-runs, humanized (dead-relaunch fix a): program and
     /// destination for a program terminal — `ssh 192.168.50.239` — or None
     /// for a plain shell. Feeds `relaunch_label`'s SessionEnded lane text
@@ -1035,6 +1040,7 @@ impl Default for ComposerState {
             reconnecting: false,
             retry_attempt: 0,
             retry_next_s: 0,
+            held_retry: None,
             relaunch_cmd: None,
             term_focused: false,
             at_prompt_since: None,
@@ -3393,6 +3399,22 @@ pub(crate) fn dead_enter_restores(
 /// Dead-relaunch fix a — the SessionEnded lane text: name the gesture AND
 /// what it re-runs. Program terminals get the command (`Press Enter to
 /// relaunch — ssh 192.168.50.239`); plain shells the bare gesture.
+/// E1: why a held tab's dead lane offers a single restart instead of the
+/// reconnect ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldRetry {
+    Elsewhere,
+    Unconfirmed,
+}
+
+/// E1: the dead lane's honest copy for a held tab (pure).
+pub(crate) fn held_retry_label(r: HeldRetry) -> &'static str {
+    match r {
+        HeldRetry::Elsewhere => "attached on another device \u{2014} Enter takes it back here",
+        HeldRetry::Unconfirmed => "the remote session's end was not confirmed \u{2014} Enter reattaches if it is still there",
+    }
+}
+
 pub(crate) fn relaunch_label(cmd: Option<&str>) -> String {
     match cmd {
         Some(c) => format!("Press Enter to relaunch \u{2014} {c}"),
@@ -3946,7 +3968,9 @@ pub fn show(
     // never two occupants: the dead lane presents no Compose affordance).
     // Rect computed here so the click hit-test below and the cluster paint
     // agree pixel-for-pixel.
-    let retry_rect = (dead_lane && state.is_ssh).then(|| {
+    // (Not for a held session another device holds or whose end was not
+    // confirmed: there the strip's single restart is the only verb — E1.)
+    let retry_rect = (dead_lane && state.is_ssh && state.held_retry.is_none()).then(|| {
         let g = painter.layout_no_wrap(
             "Retry \u{25b8}".to_string(),
             FontId::proportional(12.0),
@@ -4984,7 +5008,10 @@ pub fn show(
                     painter.text(
                         Pos2::new(lane_x, strip_rect.center().y),
                         Align2::LEFT_CENTER,
-                        relaunch_label(state.relaunch_cmd.as_deref()),
+                        match state.held_retry {
+                            Some(r) => held_retry_label(r).to_string(),
+                            None => relaunch_label(state.relaunch_cmd.as_deref()),
+                        },
                         FontId::proportional(12.0),
                         super::TEXT_SECONDARY,
                     );

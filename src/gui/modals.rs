@@ -129,69 +129,73 @@ impl App {
                         None => {
                             ui.label(RichText::new("Asking the host\u{2026}").size(13.0).color(TEXT_MUTED));
                         }
-                        Some(v) if v.is_empty() => {
+                        Some(v) if v.is_empty() && error.is_empty() => {
                             ui.label(RichText::new("No sessions are running there.").size(13.0).color(TEXT_SECONDARY));
                         }
+                        Some(v) if v.is_empty() => {}
                         Some(v) => {
-                            for s in v {
-                                // One quiet line per session: who it belongs
-                                // to, its state; the actions show on hover.
-                                let who = match s.owner {
-                                    Some(o) if o == tab => "this terminal".to_string(),
-                                    Some(o) => self.state.terminal(o).map(|t| t.name.clone()).unwrap_or_else(|| "a terminal here".into()),
-                                    None if s.adoptable => "from this PC \u{b7} no terminal".to_string(),
-                                    None => "from another PC".to_string(),
-                                };
-                                let state = match (s.attached, s.detached_s) {
-                                    (true, _) => "attached".to_string(),
-                                    (false, Some(d)) => format!("detached {}", ago(d)),
-                                    (false, None) => "detached".to_string(),
-                                };
-                                let busy = if s.idle_prompt { "at a prompt" } else { "running something" };
-                                let row = ui.horizontal(|ui| {
-                                    ui.set_min_height(28.0);
-                                    ui.label(RichText::new(&who).size(13.0).color(TEXT));
-                                    ui.label(RichText::new(format!("{state} \u{b7} {busy}")).size(12.0).color(TEXT_MUTED));
-                                });
-                                let hovered = ui.rect_contains_pointer(row.response.rect.expand(2.0));
-                                let sure = confirm_end.as_deref() == Some(s.session.as_str());
-                                if hovered || sure {
-                                    let at = row.response.rect;
-                                    let mut actions_ui = ui.new_child(
-                                        egui::UiBuilder::new()
-                                            .max_rect(egui::Rect::from_min_max(egui::pos2(at.max.x - 200.0, at.min.y), at.max))
-                                            .layout(Layout::right_to_left(Align::Center)),
-                                    );
-                                    let end_label = if sure { "End it" } else { "End" };
-                                    let end_col = if sure { DANGER_HOVER } else { TEXT_MUTED };
-                                    if ghost_button_auto(&mut actions_ui, end_label, end_col).clicked() {
-                                        if sure {
-                                            actions.push(C2D::RemoteEnd { id: tab, session: s.session.clone() });
-                                            *confirm_end = None;
-                                        } else {
-                                            *confirm_end = Some(s.session.clone());
-                                        }
-                                    }
-                                    match s.owner {
-                                        Some(o) if o != tab => {
-                                            if ghost_button_auto(&mut actions_ui, "Open", TEXT_SECONDARY).clicked() {
-                                                select = Some(o);
+                            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+                                for s in v {
+                                    // One quiet line per session, the full width
+                                    // of the dialog: who it belongs to, its
+                                    // state; the actions show on hover in the
+                                    // row's right end — never over its text.
+                                    let who = match s.owner {
+                                        Some(o) if o == tab => "this terminal".to_string(),
+                                        Some(o) => self.state.terminal(o).map(|t| t.name.clone()).unwrap_or_else(|| "a terminal here".into()),
+                                        None if s.adoptable => "from this PC \u{b7} no terminal".to_string(),
+                                        None => "from another PC".to_string(),
+                                    };
+                                    let state = match (s.attached, s.detached_s) {
+                                        (true, _) => "attached".to_string(),
+                                        (false, Some(d)) => format!("detached {}", ago(d)),
+                                        (false, None) => "detached".to_string(),
+                                    };
+                                    let busy = if s.idle_prompt { "at a prompt" } else { "running something" };
+                                    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::hover());
+                                    let hovered = ui.rect_contains_pointer(row);
+                                    let sure = confirm_end.as_deref() == Some(s.session.as_str());
+                                    let actions_w = if hovered || sure { 150.0 } else { 0.0 };
+                                    let text_rect = egui::Rect::from_min_max(row.min, egui::pos2(row.max.x - actions_w, row.max.y));
+                                    let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::left_to_right(Align::Center)));
+                                    text_ui.set_clip_rect(text_rect);
+                                    text_ui.label(RichText::new(&who).size(13.0).color(TEXT));
+                                    text_ui.label(RichText::new(format!("{state} \u{b7} {busy}")).size(12.0).color(TEXT_MUTED));
+                                    if hovered || sure {
+                                        let act_rect = egui::Rect::from_min_max(egui::pos2(row.max.x - actions_w, row.min.y), row.max);
+                                        let mut actions_ui = ui.new_child(egui::UiBuilder::new().max_rect(act_rect).layout(Layout::right_to_left(Align::Center)));
+                                        let end_label = if sure { "End it" } else { "End" };
+                                        let end_col = if sure { DANGER_HOVER } else { TEXT_MUTED };
+                                        if ghost_button_auto(&mut actions_ui, end_label, end_col).clicked() {
+                                            if sure {
+                                                actions.push(C2D::RemoteEnd { id: tab, session: s.session.clone() });
+                                                *confirm_end = None;
+                                            } else {
+                                                *confirm_end = Some(s.session.clone());
                                             }
                                         }
-                                        None if s.adoptable => {
-                                            if ghost_button_auto(&mut actions_ui, "Attach", ACCENT).clicked() {
-                                                actions.push(C2D::RemoteAdopt { id: tab, session: s.session.clone() });
+                                        match s.owner {
+                                            Some(o) if o != tab => {
+                                                if ghost_button_auto(&mut actions_ui, "Open", TEXT_SECONDARY).clicked() {
+                                                    select = Some(o);
+                                                }
                                             }
+                                            None if s.adoptable => {
+                                                if ghost_button_auto(&mut actions_ui, "Attach", ACCENT).clicked() {
+                                                    actions.push(C2D::RemoteAdopt { id: tab, session: s.session.clone() });
+                                                }
+                                            }
+                                            _ => {}
                                         }
-                                        _ => {}
                                     }
                                 }
-                            }
+                            });
                         }
                     }
                     if !error.is_empty() {
+                        // Honest: what failed, not an empty list.
                         ui.add_space(8.0);
-                        ui.label(RichText::new(error.as_str()).size(12.0).color(TEXT_MUTED));
+                        ui.label(RichText::new(format!("Could not read the host's sessions: {error}")).size(12.0).color(TEXT_SECONDARY));
                     }
                     ui.add_space(16.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

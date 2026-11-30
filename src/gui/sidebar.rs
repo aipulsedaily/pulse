@@ -1064,7 +1064,7 @@ impl App {
                 FontId::proportional(11.0),
                 TEXT_MUTED,
             );
-            if retry_here && hover_t > 0.02 && !dragging {
+            if retry_here && hover_t > 0.02 && !dragging && sub_rect.max.x + 8.0 + 60.0 <= cluster_left - 4.0 {
                 let r = painter.text(
                     Pos2::new(sub_rect.max.x + 8.0, line2_y),
                     Align2::LEFT_CENTER,
@@ -1140,7 +1140,7 @@ impl App {
             && resp.double_clicked()
             && resp
                 .interact_pointer_pos()
-                .is_some_and(|p| p.x >= x0 && p.x < cluster_left)
+                .is_some_and(|p| p.x >= x0 && p.x < cluster_left && !retry_rect.is_some_and(|r| r.contains(p)))
         {
             self.start_rename(RenameTarget::Term(t.id), t.name.clone(), RenameHost::Row);
         }
