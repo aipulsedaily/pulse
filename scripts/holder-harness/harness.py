@@ -748,7 +748,11 @@ def s9_skew():
     # A NEWER unreferenced build too (an old directory, a new binary): gc
     # keeps the newest "other" build anyway, so without it the live build's
     # survival would prove nothing.
+    # The live build dated old too: gc spares any directory touched in the
+    # last minutes (an upload may be setting it up), which would protect a
+    # just-uploaded build whatever gc thought of it.
     gc = rsh(f"d=$HOME/.pulse/rt/222222222222; mkdir -p $d && cp {BIN} $d/pulse-hold && touch -d '2021-01-01' $d && "
+             f"touch -d '2020-06-01' $HOME/.pulse/rt/{H12}/pulse-hold $HOME/.pulse/rt/{H12} && "
              f"{nbin} gc; ls $HOME/.pulse/rt/; rm -rf $d")
     check(H12 in gc, f"S9 gc by the next build keeps the live holder's binary: {gc.strip()!r}")
     L.send("exit\r")
@@ -953,6 +957,7 @@ def s20_typeahead_before_secret():
     """Round 2 (B2): keys typed into the terminal before the attach client
     even asked for the secret reach the session — once, in order."""
     L = Local("a0000000-0000-0000-0000-000000000024")
+    rsh(f"{BIN} kill --id {L.sid}")  # a session an earlier failed run left behind
     L.typeahead = b"echo TA$((2+3))X\recho TB$((3+4))Y\r"
     L.connect()
     L.wait_text("TB7Y", 20)
@@ -1117,12 +1122,32 @@ def s25_fresh_flag_ignored():
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
 
 
+def s26_attach_inside_a_long_string():
+    """Round 2 (N6/Opus-B N2): a client attaches while a long string is
+    still arriving (the attach gives up waiting for ground): the rest of
+    that string reaches it as a string — never as text — and its screen is
+    the holder's."""
+    L = Local("a0000000-0000-0000-0000-00000000002a")
+    L.connect()
+    L.wait_text("$ ")
+    L.send("printf '\\033]0;'; sleep 3; head -c 2000000 /dev/zero | tr '\\0' x; printf '\\007'; echo; echo IN$((5+5))SIDE\r")
+    time.sleep(1.0)  # the string is open; its body has not started
+    L.kill()
+    L.connect()
+    L.wait_text("IN10SIDE", 40)
+    time.sleep(0.5)
+    check("xxxx" not in render(L.journal(), 120, 35), "S26 the rest of an open string never renders as text after an attach")
+    check(render(L.journal(), 120, 35, True).rstrip() == L.screen().rstrip(), "S26 local screen == holder mirror")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
 SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5b": s5b_one_responder, "s10": s10_halfopen_query, "s11": s11_agent_socket, "s6": s6_security,
         "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "s12": s12_stale_sidecar, "s13": s13_osc_flood, "s14": s14_query_then_disconnect, "s15": s15_faults,
         "s16": s16_machines_and_ctl, "s17": s17_query_matching, "s18": s18_idle_mark_after_reattach,
         "s19": s19_long_string_attached, "s20": s20_typeahead_before_secret, "s21": s21_reopened_tty,
         "s22": s22_exit_behind_backlog, "s23": s23_gc_races, "s24": s24_pipe_lane, "s25": s25_fresh_flag_ignored,
-        "exit": exit_kill}
+        "s26": s26_attach_inside_a_long_string, "exit": exit_kill}
 
 if __name__ == "__main__":
     upload()
