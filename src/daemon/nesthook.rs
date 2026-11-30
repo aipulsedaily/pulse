@@ -759,6 +759,11 @@ impl Core {
             if let Some(s) = self.blocks.lock().get_mut(&id) {
                 s.pop_nested_below(depth - 1);
             }
+            // K3: the checkpoint's desired identity is rolled back too (it
+            // took the withdrawn token before the write failed): re-synced
+            // from the store without it — whether or not THIS write lands,
+            // no later save or capture records a token never typed.
+            self.persist_sync_held(id);
             log::warn!("terminal {id}: nested hook injection skipped — the held session's checkpoint could not be written");
             return;
         }

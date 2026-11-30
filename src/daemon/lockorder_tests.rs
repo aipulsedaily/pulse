@@ -941,6 +941,9 @@ fn a_nested_token_is_never_typed_unless_its_checkpoint_carries_it() {
         let (_, nested) = core.blocks.lock().get(&id).map(|s| s.tokens()).expect("store");
         let armed = core.nesthooks.lock().contains_key(&id);
         assert_eq!((armed, nested.len()), if fail { (false, 0) } else { (true, 1) }, "typed only with the token on disk (write failed: {fail})");
+        // K3: a withdrawn token leaves the checkpoint's identity as well —
+        // no later save or capture records a token that was never typed.
+        assert_eq!(persist::test_file(&core, id).nested_tokens, nested, "the runtime's checkpoint matches the store (write failed: {fail})");
         if !fail {
             assert_eq!(persist::PersistFile::load(id).nested_tokens, nested, "premise of the control: the token is on disk");
         }
@@ -1114,6 +1117,90 @@ fn a_certification_never_overwrites_a_newer_held_identity() {
     persist::PersistFile::delete(id);
 }
 
+
+/// K3: an identity acknowledgement means ON DISK. A sync whose write fails
+/// is not acknowledged — and the NEXT sync writes it, although memory
+/// already matches (the R6 short-circuit returned true forever).
+#[test]
+fn a_failed_identity_write_is_retried_by_the_next_sync() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 4);
+    add_journal(&core, id);
+    persist::test_install_held(&core, id, 4);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUTER".into(), vec!["ROOT".into()], true);
+    let path = persist::test_checkpoint_path(id);
+    privfile::test_fail_writes(&path, true);
+    assert!(!core.persist_sync_held(id), "a failed write is not acknowledged");
+    privfile::test_fail_writes(&path, false);
+    assert_eq!(persist::test_file(&core, id).nested_tokens, vec!["ROOT".to_string()], "premise: memory already matches");
+    assert!(!path.exists(), "premise: nothing on disk");
+    assert!(core.persist_sync_held(id), "the retry is acknowledged");
+    assert_eq!(persist::PersistFile::load(id).nested_tokens, vec!["ROOT".to_string()], "…because it reached the disk");
+    persist::PersistFile::delete(id);
+}
+
+/// K4: a CERTIFICATION is a competing identity writer like any other. A
+/// sync's snapshot (LOGIN only) is held at its contested point; a nested
+/// shell (ROOT) registers and a certification commits it; the stale
+/// snapshot never commits over it — in memory or on disk.
+#[test]
+fn a_stale_identity_snapshot_never_overwrites_a_certified_one() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 4);
+    let j = add_journal(&core, id);
+    persist::test_install_held(&core, id, 4);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUTER".into(), vec![], true);
+    let (at, go) = testpoint::pause_for("sync-snapshot", id);
+    let c2 = core.clone();
+    let stale = std::thread::spawn(move || c2.persist_sync_held(id));
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: the sync took its (LOGIN-only) snapshot");
+    // ROOT registers; a certification (not a sync) commits it.
+    core.blocks.lock().get_mut(&id).map(|s| s.push_nested_token("ROOT".into()));
+    let len = j.lock().absolute_len();
+    persist::test_set_mark(&core, id, 5, len);
+    let _ = j.lock().append(b"more\r\n");
+    core.persist_certify(id);
+    assert_eq!(persist::PersistFile::load(id).nested_tokens, vec!["ROOT".to_string()], "premise: the certification wrote ROOT");
+    go.send(()).expect("release");
+    join_within(stale, 10, "the stale sync");
+    assert_eq!(persist::test_file(&core, id).nested_tokens, vec!["ROOT".to_string()], "the stale snapshot never committed over ROOT");
+    assert_eq!(persist::PersistFile::load(id).nested_tokens, vec!["ROOT".to_string()], "nor on disk");
+    persist::PersistFile::delete(id);
+}
+
+/// K4: a snapshot is bound to the RUNTIME it was read from, not only its
+/// generation (every runtime starts at 0). Read from runtime A, A is
+/// replaced by B (generation 0 too) whose shells carry NEW: the snapshot
+/// never commits into B — the sync re-reads B's own shells.
+#[test]
+fn a_snapshot_of_a_replaced_runtime_never_commits_into_its_successor() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 4);
+    add_journal(&core, id);
+    persist::test_install_held(&core, id, 4);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OLD".into(), vec![], true);
+    let (at, go) = testpoint::pause_for("sync-snapshot", id);
+    let c2 = core.clone();
+    let stale = std::thread::spawn(move || c2.persist_sync_held(id));
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: the sync read runtime A's shells (OLD)");
+    // A is replaced by B; B's shells carry NEW; B's generation is A's.
+    let gen_a = persist::test_shells_gen(&core, id);
+    persist::test_install_held(&core, id, 5);
+    assert_eq!(persist::test_shells_gen(&core, id), gen_a, "premise: the successor's generation equals the stale one");
+    if let Some(s) = core.blocks.lock().get_mut(&id) {
+        s.restore_tokens("NEW".into(), vec![], true);
+    }
+    go.send(()).expect("release");
+    join_within(stale, 10, "the stale sync");
+    assert_eq!(persist::test_file(&core, id).outer_token, "NEW", "the successor records its own shells, never the predecessor's snapshot");
+    persist::PersistFile::delete(id);
+}
 
 /// G3: when a nested shell retires (its outer prompt returns — depth
 /// shrinks), the checkpoint stops naming it at once, mark or no mark: a
