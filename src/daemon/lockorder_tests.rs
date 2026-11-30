@@ -17,20 +17,23 @@ use std::thread::JoinHandle;
 use crate::protocol::{CtlBody, CtlRequest};
 
 /// Every test here runs against a throwaway data dir — never the user's.
-pub(crate) fn test_data_dir() {
+pub(crate) fn test_data_dir() -> std::path::PathBuf {
     static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let d = std::env::temp_dir().join(format!("pulse-lockorder-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&d);
         std::env::set_var("TC_DATA_DIR", &d);
         d
-    });
+    })
+    .clone()
 }
 
 fn test_core() -> Arc<Core> {
-    test_data_dir();
+    let dir = test_data_dir();
     Arc::new(Core {
         state: Mutex::new(SharedState::default()),
+        // K8: each test core saves to its own file (keyed test hooks).
+        state_file: dir.join(format!("state-{}.json", Uuid::new_v4())),
         sessions: Mutex::new(HashMap::new()),
         journals: Mutex::new(HashMap::new()),
         clients: Mutex::new(Vec::new()),
@@ -1869,97 +1872,135 @@ fn a_markless_replay_rebuilds_only_what_the_splice_removed() {
 }
 
 
-/// G11: `state.json` is never written (nor fsynced) under the `state` lock:
-/// a save requested with the lock held returns while the disk write is
-/// still pending (the writer is held at its contested point), the lock is
-/// free meanwhile, and the queued snapshot lands once the writer runs.
-#[test]
-fn a_state_save_never_writes_under_the_state_lock() {
-    let core = test_core();
-    let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
-    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-    *crate::state::state_writer::TEST_BEFORE_WRITE.lock() = Some(Box::new(move || {
-        let _ = paused_tx.send(());
-        let _ = go_rx.recv();
-    }));
-    let c2 = core.clone();
-    let saver = std::thread::spawn(move || c2.state.lock().save().is_ok());
-    paused_rx.recv_timeout(Duration::from_secs(10)).expect("premise: the write is held at its contested point");
-    assert!(join_within(saver, 5, "the save never returned while its write was pending"));
-    assert!(core.state.try_lock().is_some(), "the state lock is free while the file is written");
-    go_tx.send(()).expect("release");
-    assert_eq!(crate::state::state_writer::flush_saves(Duration::from_secs(10)), Ok(()), "the queued snapshot reached the disk");
+fn state_on_disk(core: &Core) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(&core.state_file).expect("state file")).expect("state json")
 }
 
-
-/// J12: what `flush_saves` reports is what is on disk. A snapshot whose
-/// write fails is reported as failed (never as flushed), stays queued and
-/// lands once the disk works again — checked in the FILE's contents; a
-/// newer snapshot supersedes it.
+/// K8: `state.json` is never written (nor fsynced) under the `state` lock,
+/// through the production savers of each shape — a closure mutation
+/// (`mutate`, every C2D edit), a matched change (`do_resize`) and a
+/// change-gated block (`set_reconnecting_flag`). Each is paused INSIDE its
+/// own file write (keyed to this core's file): the state lock is free
+/// meanwhile, and the file then holds the change.
 #[test]
-fn the_state_writer_reports_and_retries_a_failed_write() {
-    use crate::state::state_writer::{enqueue_to, flush_saves_to, TEST_FAIL};
-    test_data_dir();
-    let path = std::env::temp_dir().join(format!("pulse-j12-{}.json", Uuid::new_v4()));
+fn a_state_save_never_writes_under_the_state_lock() {
+    use crate::state::state_file::TEST_IN_WRITE;
+    type Saver = Box<dyn FnOnce(&Core) + Send>;
+    type Check = Box<dyn Fn(&serde_json::Value) -> bool>;
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    let savers: Vec<(&str, Saver, Check)> = vec![
+        ("mutate", Box::new(|c: &Core| c.mutate(|s| s.next_order = 4242)), Box::new(|v| v["next_order"] == 4242)),
+        ("resize", Box::new(move |c: &Core| c.do_resize(id, 101, 33)), Box::new(|v| v["terminals"][0]["last_cols"] == 101)),
+        ("reconnecting flag", Box::new(move |c: &Core| c.set_reconnecting_flag(id, true)), Box::new(|v| v["terminals"][0]["reconnecting"] == true)),
+    ];
+    for (what, save, check) in savers {
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        TEST_IN_WRITE.lock().get_or_insert_with(Default::default).insert(
+            core.state_file.clone(),
+            Box::new(move || {
+                let _ = paused_tx.send(());
+                let _ = go_rx.recv();
+            }),
+        );
+        let c2 = core.clone();
+        let saver = std::thread::spawn(move || save(&c2));
+        paused_rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("premise: {what}'s write is held inside the file write"));
+        assert!(core.state.try_lock().is_some(), "{what}: the state lock is free while the file is written");
+        go_tx.send(()).expect("release");
+        join_within(saver, 10, what);
+        assert!(check(&state_on_disk(&core)), "{what}: the file holds the change");
+    }
+    let _ = std::fs::remove_file(&core.state_file);
+}
+
+/// K8: a failed write is reported (to the caller, and by the production
+/// saver to the user), never counted as persisted, leaves no temp copy —
+/// and the next save writes the state.
+#[test]
+fn a_failed_state_write_is_reported_and_the_next_save_writes() {
+    use crate::state::state_file::{persisted, TEST_FAIL};
+    let core = test_core();
+    let path = core.state_file.clone();
     TEST_FAIL.lock().get_or_insert_with(Default::default).insert(path.clone());
-    enqueue_to(path.clone(), b"snapshot-1".to_vec());
-    let r = flush_saves_to(&path, Duration::from_secs(1));
-    assert!(r.as_ref().is_err_and(|e| e.contains("injected")), "a failed write is reported as failed, never as flushed: {r:?}");
-    assert!(SharedState::default().save_to(path.clone()).is_err(), "the next save() is told of the failure");
-    enqueue_to(path.clone(), b"snapshot-1".to_vec());
+    let r = {
+        let mut s = core.state.lock();
+        s.next_order = 7;
+        core.state_snapshot(&s)
+    }
+    .write();
+    assert!(r.as_ref().is_err_and(|e| e.to_string().contains("injected")), "the failure is returned: {r:?}");
     assert!(!path.exists(), "premise: nothing reached the disk");
+    assert_eq!(persisted(&path), 0, "a failed write is never counted as persisted");
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&name) && n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "a failed write leaves no temp copy: {leftovers:?}");
+    // The production saver reports it to the user.
+    assert_eq!(core.last_error_ms.load(Ordering::SeqCst), 0, "premise: nothing reported yet");
+    core.mutate(|s| s.next_order = 8);
+    assert_ne!(core.last_error_ms.load(Ordering::SeqCst), 0, "mutate reported the failed save");
+    assert!(!path.exists());
+    // The disk works again: the next save writes the state as it is now.
     TEST_FAIL.lock().get_or_insert_with(Default::default).remove(&path);
-    assert_eq!(flush_saves_to(&path, Duration::from_secs(10)), Ok(()), "the failed snapshot is retried and lands");
-    assert_eq!(std::fs::read(&path).unwrap(), b"snapshot-1", "the file holds it");
-    enqueue_to(path.clone(), b"snapshot-2".to_vec());
-    assert_eq!(flush_saves_to(&path, Duration::from_secs(10)), Ok(()));
-    assert_eq!(std::fs::read(&path).unwrap(), b"snapshot-2", "a newer snapshot supersedes");
+    core.mutate(|s| s.next_order = 9);
+    assert_eq!(state_on_disk(&core)["next_order"], 9, "the next save writes");
+    assert!(persisted(&path) > 0);
     let _ = std::fs::remove_file(&path);
 }
 
-/// J12: snapshots enqueued concurrently are ordered by their sequence — the
-/// file ends with the one holding the HIGHEST sequence, and the flush
-/// completes (no lost newest snapshot, no hang).
+/// K8: an older snapshot never overwrites a newer one on disk (it answers
+/// Ok: a newer snapshot of the same state is there), and saves racing from
+/// many threads end with the file equal to the state in memory.
 #[test]
-fn concurrent_state_saves_keep_the_newest() {
-    use crate::state::state_writer::{enqueue_to, flush_saves_to};
-    test_data_dir();
-    let path = std::env::temp_dir().join(format!("pulse-j12c-{}.json", Uuid::new_v4()));
+fn an_older_state_snapshot_never_overwrites_a_newer_one() {
+    let core = test_core();
+    let older = {
+        let mut s = core.state.lock();
+        s.next_order = 1;
+        core.state_snapshot(&s)
+    };
+    let newer = {
+        let mut s = core.state.lock();
+        s.next_order = 2;
+        core.state_snapshot(&s)
+    };
+    assert!(older.seq() < newer.seq(), "sequences follow the order the state changed in");
+    newer.write().expect("newer");
+    older.write().expect("Ok: a newer snapshot of the same state is on disk");
+    assert_eq!(state_on_disk(&core)["next_order"], 2, "the older snapshot did not overwrite it");
     let gate = Arc::new(std::sync::Barrier::new(8));
     let jobs: Vec<_> = (0..8)
-        .map(|t| {
-            let (p, g) = (path.clone(), gate.clone());
+        .map(|_| {
+            let (c, g) = (core.clone(), gate.clone());
             std::thread::spawn(move || {
                 g.wait();
-                (0..25).map(|k| {
-                    let data = format!("t{t}-k{k}").into_bytes();
-                    (enqueue_to(p.clone(), data.clone()).0, data)
-                }).collect::<Vec<_>>()
+                for _ in 0..20 {
+                    c.mutate(|s| s.next_order += 1);
+                }
             })
         })
         .collect();
-    let all: Vec<(u64, Vec<u8>)> = jobs.into_iter().flat_map(|j| j.join().expect("saver")).collect();
-    let newest = all.iter().max_by_key(|(s, _)| *s).expect("saves").1.clone();
-    assert_eq!(flush_saves_to(&path, Duration::from_secs(10)), Ok(()), "the flush completes");
-    assert_eq!(std::fs::read(&path).unwrap(), newest, "the file holds the newest snapshot");
-    let _ = std::fs::remove_file(&path);
+    for j in jobs {
+        join_within(j, 30, "saver");
+    }
+    let mem = core.state.lock().next_order;
+    assert_eq!(mem, 2 + 8 * 20);
+    assert_eq!(state_on_disk(&core)["next_order"], mem, "the file holds the newest state");
+    let _ = std::fs::remove_file(&core.state_file);
 }
 
-/// J12: a writer thread that cannot start never stops saving: the snapshot
-/// is written synchronously.
+/// K8: a crashed write's temp copy has the shape the startup sweep removes.
 #[test]
-fn a_state_writer_that_cannot_start_writes_synchronously() {
-    use crate::state::state_writer::{enqueue_to, flush_saves_to, TEST_NO_THREAD};
-    test_data_dir();
-    let path = std::env::temp_dir().join(format!("pulse-j12s-{}.json", Uuid::new_v4()));
-    // Premise: no writer thread is running (the process's one is stopped).
-    crate::state::state_writer::test_stop_writer();
-    TEST_NO_THREAD.store(true, Ordering::SeqCst);
-    enqueue_to(path.clone(), b"sync".to_vec());
-    assert_eq!(flush_saves_to(&path, Duration::from_secs(10)), Ok(()), "written although no writer thread could start");
-    assert_eq!(std::fs::read(&path).unwrap(), b"sync");
-    TEST_NO_THREAD.store(false, Ordering::SeqCst);
-    let _ = std::fs::remove_file(&path);
+fn a_state_temp_copy_is_swept_after_a_crash() {
+    let name = crate::state::state_file::test_temp_name(&crate::state::state_path());
+    assert_eq!(privfile::temp_writer_pid(&name), Some(std::process::id()), "{name}");
 }
 
 /// G11: an exit's capture of the held shells (persist, completion and a

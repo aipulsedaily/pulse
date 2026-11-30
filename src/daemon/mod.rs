@@ -468,10 +468,11 @@ const STATE_SAVE_COALESCE: Duration = Duration::from_secs(2);
 /// flips cwd/children constantly — measured 242 full serialize+fsync
 /// rewrites/hour under ONE active claude, each under the state mutex on the
 /// ingest/tracker threads (r1-F6's lock-tail shape). Sites mark dirty here
-/// instead; the 250ms flush tick performs one coalesced save, serialize AND
-/// write still under the state mutex, so saves stay totally ordered with
-/// the immediate identity-save sites (no save-generation guard needed — the
-/// guard becomes mandatory only if the write ever moves outside the mutex).
+/// instead; the 250ms flush tick performs one coalesced save. K8: every
+/// save — this one and the immediate identity-save sites — serializes under
+/// the state mutex, which hands it its sequence, and is written after the
+/// mutex is released; the per-file save mutex writes only a snapshot newer
+/// than the one on disk, so saves stay ordered.
 /// The deadline anchors at the FIRST unsaved change: later marks never
 /// extend it, so the power-loss staleness bound is hard. Identity classes
 /// (claude pins, inner_cli set/explicit/beacon, nested chain open/append/
@@ -550,8 +551,9 @@ struct NestedLife {
 /// 12. module statics: persist's `UPLOADS`, `KILL_PHASE`, `TYPED_DOWN`,
 ///     `ASKED`, the promotion maps, the small per-host stores `HOSTS` /
 ///     `CONSENT` / `VAULT`, `SAVED_SEQ` (one checkpoint file's write),
-///     `PENDING_LOCK` (the kill queue file), the state writer's queue, a
-///     spawn's publication gates.
+///     `PENDING_LOCK` (the kill queue file), a spawn's publication gates,
+///     and state.json's per-file save mutex (`state::state_file`; its path
+///     map is held only for the lookup).
 ///
 /// Blocking calls and the locks held across them (the complete list):
 /// - a PTY write: that session's `Session.writer` only;
@@ -560,6 +562,9 @@ struct NestedLife {
 /// - small local file writes: `HOSTS` / `CONSENT` / `VAULT` / `SAVED_SEQ` /
 ///   `PENDING_LOCK` — nothing is acquired under them, and none is taken
 ///   while `persist` or `state` is held;
+/// - `state.json` (K8): that file's save mutex only, taken after `state` is
+///   released (the snapshot is serialized under `state`, written after it);
+///   nothing is acquired under it;
 /// - the journal's OWN serialization: a terminal's `Journal` is held across
 ///   its own rewrites' syncs (the transactional splice's `sync_all` and
 ///   rename, compaction's `sync_all` and rename) and, when a handle cannot be
@@ -567,7 +572,7 @@ struct NestedLife {
 ///   own paths (its ingest, attaches, certifiers) ever wait on it;
 /// - everything else runs with no lock held: the certify fsync (on a ticket's
 ///   duplicated handle), checkpoint files (`persist::SaveJob`, after the
-///   persist lock), `state.json` (the state writer), block sidecar reads
+///   persist lock), block sidecar reads
 ///   (`block_store_preload`) and writes (after `blocks`), process snapshots
 ///   (Toolhelp), ssh subprocesses and network I/O.
 ///
@@ -578,6 +583,8 @@ struct NestedLife {
 /// aids — lexical heuristics, not proof.
 pub struct Core {
     state: Mutex<SharedState>,
+    /// K8: where `state` is saved (state.json; a per-core file in tests).
+    state_file: std::path::PathBuf,
     sessions: Mutex<HashMap<Uuid, Session>>,
     journals: Mutex<HashMap<Uuid, Arc<Mutex<Journal>>>>,
     clients: Mutex<Vec<Arc<ClientConn>>>,
@@ -771,6 +778,20 @@ impl Drop for LaunchGuard<'_> {
 }
 
 impl Core {
+    /// K8: the state as it is now, serialized under the caller's state lock
+    /// (pass the guard's content). Write it with the lock RELEASED.
+    fn state_snapshot(&self, state: &SharedState) -> crate::state::state_file::StateSave {
+        state.snapshot_to(&self.state_file)
+    }
+
+    /// K8: write a snapshot taken under the state lock, now released (a
+    /// failure is logged).
+    fn write_state(&self, save: Option<crate::state::state_file::StateSave>, what: &str) {
+        if let Some(save) = save {
+            save.write_logged(what);
+        }
+    }
+
     fn journal(&self, id: Uuid) -> anyhow::Result<Arc<Mutex<Journal>>> {
         if let Some(j) = self.journals.lock().get(&id) {
             return Ok(j.clone());
@@ -1578,17 +1599,18 @@ impl Core {
             .lock()
             .entry(id)
             .and_modify(|w| w.1 = Some(now_ms()));
-        {
+        let save = {
             let mut state = self.state.lock();
             if let Some(t) = state.terminal_mut(id) {
                 t.status = TermStatus::Dead;
             } else {
                 return; // deleted terminal
             }
-            if let Err(e) = state.save() {
-                drop(state);
-                self.report_error(&format!("failed to save state on exit: {e}"));
-            }
+            self.state_snapshot(&state)
+        };
+        // K8: written with the state lock released.
+        if let Err(e) = save.write() {
+            self.report_error(&format!("failed to save state on exit: {e}"));
         }
         // remote-persistence: a held session's shells outlive this process —
         // capture what they carry before the local teardown below (the
@@ -1822,7 +1844,9 @@ impl Core {
                     let mut state = self.state.lock();
                     if let Some(t) = state.terminal_mut(id) {
                         t.kind = meta.kind.clone();
-                        state.save_logged("claude session re-pin");
+                        let save = self.state_snapshot(&state);
+                        drop(state);
+                        save.write_logged("claude session re-pin");
                     }
                 }
             }
@@ -2303,9 +2327,10 @@ impl Core {
                 // if so, kill what we just started instead of resurrecting it.
                 #[cfg(test)]
         testpoint::hit_for("launch-spawned", id);
-        let early_exit = {
+        let (early_exit, save) = {
                 let mut state = self.state.lock();
                 let early_exit;
+                let save;
                 match state.terminal_mut(id) {
                     Some(t) => {
                         t.status = TermStatus::Running;
@@ -2339,10 +2364,9 @@ impl Core {
                         // is applied to the fresh PTY+Term right after the
                         // session is published (`apply_state_size`, J15:
                         // never a ConPTY call under the global state lock).
-                        if let Err(e) = state.save() {
-                            drop(state);
-                            self.report_error(&format!("failed to save state: {e}"));
-                        }
+                        // K8: serialized here, written once the state
+                        // lock is released (below).
+                        save = self.state_snapshot(&state);
                         // Fresh spawn window (claude re-pin evidence base).
                         self.spawn_times.lock().insert(id, (now_ms(), None));
                         // F1: the runtime nested-episode marker belongs to
@@ -2358,12 +2382,6 @@ impl Core {
                         // finalized right below (state released first).
                         early_exit = session::resolve_gate(&exit_gate, session::Publication::Published);
                         gate_guard.gates.retain(|g| !Arc::ptr_eq(g, &exit_gate));
-                        // SLEEP freeze-frame: waking IS launching — the frame
-                        // sidecar dies in the SAME success path that clears
-                        // the asleep flag (a failed spawn keeps both, so the
-                        // view stays honest). The successor TUI repaints from
-                        // scratch; v1 accepts the brief blank.
-                        frame::remove(id);
                     }
                     None => {
                         drop(state);
@@ -2373,8 +2391,18 @@ impl Core {
                         return;
                     }
                 }
-                early_exit
+                (early_exit, save)
                 };
+                // SLEEP freeze-frame: waking IS launching — the frame
+                // sidecar dies in the SAME success path that clears the
+                // asleep flag (a failed spawn keeps both, so the view stays
+                // honest). The successor TUI repaints from scratch; v1
+                // accepts the brief blank. K14: a file removal, so after the
+                // state lock is released.
+                frame::remove(id);
+                if let Err(e) = save.write() {
+                    self.report_error(&format!("failed to save state: {e}"));
+                }
                 // J15: the size state holds (a Resize may have landed while
                 // the process spawned) — applied with no global lock held.
                 self.apply_state_size(id, (cols, rows));
@@ -2659,7 +2687,9 @@ impl Core {
                         session_id: sid,
                         extra_args: extra_args.clone(),
                     };
-                    state.save_logged("claude pin follows live registry");
+                    let save = self.state_snapshot(&state);
+                    drop(state);
+                    save.write_logged("claude pin follows live registry");
                     return true;
                 }
             }
@@ -2763,6 +2793,7 @@ impl Core {
     /// Snapshot (the stale-label class). A CLI opens/closes once per run;
     /// this can never storm.
     fn set_inner_cli(&self, id: Uuid, inner: Option<crate::state::InnerCli>) {
+        let mut save = None;
         let changed = {
             let mut state = self.state.lock();
             let Some(t) = state.terminal_mut(id) else { return };
@@ -2771,12 +2802,13 @@ impl Core {
             }
             if t.inner_cli != inner {
                 t.inner_cli = inner;
-                state.save_logged("inner_cli set");
+                save = Some(self.state_snapshot(&state));
                 true
             } else {
                 false
             }
         };
+        self.write_state(save, "inner_cli set");
         if changed {
             self.broadcast_snapshot();
         }
@@ -2811,6 +2843,7 @@ impl Core {
                 established: false,
             },
         );
+        let mut save = None;
         let changed = {
             let mut state = self.state.lock();
             let Some(t) = state.terminal_mut(id) else { return };
@@ -2819,10 +2852,11 @@ impl Core {
             let changed = prior.as_ref() != Some(&chain);
             t.nested_chain = Some(chain);
             if changed {
-                state.save_logged("nested chain open");
+                save = Some(self.state_snapshot(&state));
             }
             changed
         };
+        self.write_state(save, "nested chain open");
         if changed {
             self.broadcast_snapshot();
         }
@@ -2848,17 +2882,19 @@ impl Core {
         if !tracker::nested_shell_cmd(cmd) {
             return;
         }
+        let mut save = None;
         let changed = {
             let mut state = self.state.lock();
             let Some(t) = state.terminal_mut(id) else { return };
             let Some(chain) = t.nested_chain.as_mut() else { return };
             if tracker::append_nested_cmd(&mut chain.cmds, cmd) {
-                state.save_logged("nested chain append");
+                save = Some(self.state_snapshot(&state));
                 true
             } else {
                 false
             }
         };
+        self.write_state(save, "nested chain append");
         if changed {
             self.broadcast_snapshot();
         }
@@ -2974,7 +3010,9 @@ impl Core {
             if let Some(t) = state.terminal_mut(id) {
                 if t.inner_cli.as_ref().is_some_and(|c| c.nested) {
                     t.inner_cli = None;
-                    state.save_logged("nested cli cleared (link died)");
+                    let save = self.state_snapshot(&state);
+                    drop(state);
+                    save.write_logged("nested cli cleared (link died)");
                 }
             }
         }
@@ -3051,6 +3089,7 @@ impl Core {
         // bookkeeping is too (the tokens themselves were already retired by
         // `pop_nested_below` when the outer shell spoke).
         self.remove_nesthook(id, None);
+        let mut save = None;
         let changed = {
             let mut state = self.state.lock();
             let Some(t) = state.terminal_mut(id) else { return };
@@ -3060,10 +3099,11 @@ impl Core {
                 changed = true;
             }
             if changed {
-                state.save_logged("nested chain clear");
+                save = Some(self.state_snapshot(&state));
             }
             changed
         };
+        self.write_state(save, "nested chain clear");
         if changed {
             log::info!("terminal {id}: nested-shell breadcrumb retired ({why})");
             self.broadcast_snapshot();
@@ -3145,7 +3185,9 @@ impl Core {
                 t.inner_cli = Some(cli);
             }
         }
-        state.save_logged("explicit inner_cli (report/beacon)");
+        let save = self.state_snapshot(&state);
+        drop(state);
+        save.write_logged("explicit inner_cli (report/beacon)");
         true
     }
 
@@ -3272,6 +3314,7 @@ impl Core {
         // apply_cli_session (harmless for ssh; load-bearing for a WSL
         // terminal's \\wsl$ scan throttle).
         self.claude_reports.lock().insert(id, (sid, now_ms()));
+        let mut save = None;
         let changed = {
             let mut state = self.state.lock();
             let Some(t) = state.terminal_mut(id) else { return };
@@ -3316,12 +3359,13 @@ impl Core {
             };
             if t.inner_cli.as_ref() != Some(&cli) {
                 t.inner_cli = Some(cli);
-                state.save_logged("nested inner_cli (tcbeacon)");
+                save = Some(self.state_snapshot(&state));
                 true
             } else {
                 false
             }
         };
+        self.write_state(save, "nested inner_cli (tcbeacon)");
         if changed {
             log::info!(
                 "terminal {id}: tcbeacon {adapter} session {sid} tagged nested (source={source}) — attribution only, never auto-resumed"
@@ -3334,6 +3378,7 @@ impl Core {
     /// retire ONLY a nested same-adapter identity; the breadcrumb chain
     /// stays (re-establishing the shell hops is still worth a preface).
     fn end_nested_cli_session(&self, id: Uuid, adapter: &str) {
+        let mut save = None;
         let changed = {
             let mut state = self.state.lock();
             let Some(t) = state.terminal_mut(id) else { return };
@@ -3342,12 +3387,13 @@ impl Core {
                 .is_some_and(|c| c.nested && c.adapter == adapter)
             {
                 t.inner_cli = None;
-                state.save_logged("nested inner_cli end (tcbeacon)");
+                save = Some(self.state_snapshot(&state));
                 true
             } else {
                 false
             }
         };
+        self.write_state(save, "nested inner_cli end (tcbeacon)");
         if changed {
             log::info!("terminal {id}: nested {adapter} session ended (beacon)");
             self.broadcast_snapshot();
@@ -3613,6 +3659,7 @@ impl Core {
     fn record_nested_cli(&self, id: Uuid, inner: crate::state::InnerCli, cmd: &str) {
         let mut cli = inner;
         cli.nested = true;
+        let mut save = None;
         let changed = {
             let mut state = self.state.lock();
             let Some(t) = state.terminal_mut(id) else { return };
@@ -3663,10 +3710,11 @@ impl Core {
                 changed = true;
             }
             if changed {
-                state.save_logged("nested inner_cli (exec hook)");
+                save = Some(self.state_snapshot(&state));
             }
             changed
         };
+        self.write_state(save, "nested inner_cli (exec hook)");
         if changed {
             log::info!(
                 "terminal {id}: nested {} attributed from the injected shell's exec hook (session {:?}, cwd {:?})",
@@ -3719,8 +3767,9 @@ impl Core {
             retry_next_s: 0,
             persist: None,
             });
-            if let Err(e) = state.save() {
-                drop(state);
+            let save = self.state_snapshot(&state);
+            drop(state);
+            if let Err(e) = save.write() {
                 self.report_error(&format!("failed to save state: {e}"));
             }
         }
@@ -4491,10 +4540,10 @@ impl Core {
                 // The LAST write before the process dies: a failure here
                 // (disk full, AV lock) is invisible until the user reboots
                 // into wrong terminals — log it, always (C1).
-                self.state.lock().save_logged("shutdown final save");
-                if let Err(e) = crate::state::state_writer::flush_saves(Duration::from_secs(5)) {
+                let save = self.state_snapshot(&self.state.lock());
+                if let Err(e) = save.write() {
                     // The last write before the process dies did not land.
-                    log::error!("shutdown: {e}");
+                    log::error!("shutdown final save: {e}");
                 }
                 std::process::exit(0);
             }
@@ -4809,17 +4858,21 @@ impl Core {
         let rows = rows.clamp(2, 1000);
         let perf_t0 = perf::on().then(Instant::now);
         let mut save_us = 0u64;
-        {
+        let save = {
             let mut state = self.state.lock();
-            if let Some(t) = state.terminal_mut(id) {
-                if (t.last_cols, t.last_rows) != (cols, rows) {
+            match state.terminal_mut(id) {
+                Some(t) if (t.last_cols, t.last_rows) != (cols, rows) => {
                     t.last_cols = cols;
                     t.last_rows = rows;
-                    let t0 = perf_t0.map(|_| Instant::now());
-                    state.save_logged("last_cols/rows");
-                    save_us = t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+                    Some(self.state_snapshot(&state))
                 }
+                _ => None,
             }
+        };
+        if save.is_some() {
+            let t0 = perf_t0.map(|_| Instant::now());
+            self.write_state(save, "last_cols/rows");
+            save_us = t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
         }
         // Clone the per-session handles out and resize OUTSIDE the global
         // sessions mutex: ResizePseudoConsole is a synchronous cross-process
@@ -4874,13 +4927,13 @@ impl Core {
     }
 
     fn mutate(&self, f: impl FnOnce(&mut SharedState)) {
-        {
+        let save = {
             let mut state = self.state.lock();
             f(&mut state);
-            if let Err(e) = state.save() {
-                drop(state);
-                self.report_error(&format!("failed to save state: {e}"));
-            }
+            self.state_snapshot(&state)
+        };
+        if let Err(e) = save.write() {
+            self.report_error(&format!("failed to save state: {e}"));
         }
         self.broadcast_snapshot();
     }
@@ -5246,9 +5299,9 @@ impl Core {
         self.drain_output_tail(Duration::from_millis(1000));
         self.flush_all();
         // Final write before Windows kills us — log a failure (C1).
-        self.state.lock().save_logged("WM_ENDSESSION final save");
-        if let Err(e) = crate::state::state_writer::flush_saves(Duration::from_secs(5)) {
-            log::error!("WM_ENDSESSION: {e}");
+        let save = self.state_snapshot(&self.state.lock());
+        if let Err(e) = save.write() {
+            log::error!("WM_ENDSESSION final save: {e}");
         }
     }
 }
@@ -5692,6 +5745,7 @@ pub fn run() -> anyhow::Result<()> {
     }
     let core = Arc::new(Core {
         state: Mutex::new(loaded_state),
+        state_file: crate::state::state_path(),
         sessions: Mutex::new(HashMap::new()),
         journals: Mutex::new(HashMap::new()),
         clients: Mutex::new(Vec::new()),
@@ -5856,13 +5910,13 @@ pub fn run() -> anyhow::Result<()> {
             flush_core.pump_completion();
             flush_core.pump_persist();
                 // pw5-F3: coalesced state.json save for relabel-class
-                // changes (live_cwd folds, tracker verdicts). Serialize AND
-                // write stay under the state mutex — totally ordered with
-                // the inline identity saves, no generation guard needed —
-                // and the fsync latency tail moves off the ingest/tracker
-                // threads onto this one. Idle cost: one lock probe.
+                // changes (live_cwd folds, tracker verdicts), off the
+                // ingest/tracker threads. K8: serialized under the state
+                // mutex (ordered with every other save by its sequence),
+                // written after it is released. Idle cost: one lock probe.
                 if flush_core.state_save.take_due() {
-                    flush_core.state.lock().save_logged("coalesced relabel (cwd/track)");
+                    let save = flush_core.state_snapshot(&flush_core.state.lock());
+                    save.write_logged("coalesced relabel (cwd/track)");
                 }
                 perf::dump_if_active();
             }));
@@ -6077,7 +6131,7 @@ mod state_save_debounce_tests {
     /// FIRST unsaved change (later marks never extend the power-loss
     /// staleness bound), and the coalescer goes clean after a flush until
     /// the next mark. Identity saves are unaffected by construction — they
-    /// call `state.save_logged` inline at their sites and never touch this
+    /// save inline (snapshot under the lock, written after it) at their sites and never touch this
     /// struct (the daemon-restart durability window for pins / inner_cli /
     /// nested chains / create is byte-identical to before).
     #[test]

@@ -597,6 +597,7 @@ impl Core {
     /// progress fields — the SINGLE clear point for every supervision exit
     /// (success, cancel, give-up, auth-wall stop, sleep, delete).
     pub(super) fn set_reconnecting_flag(&self, id: Uuid, on: bool) {
+        let mut save = None;
         let changed = {
             let mut state = self.state.lock();
             match state.terminal_mut(id) {
@@ -609,12 +610,13 @@ impl Core {
                         t.retry_attempt = 0;
                         t.retry_next_s = 0;
                     }
-                    state.save_logged("reconnecting flag");
+                    save = Some(self.state_snapshot(&state));
                     true
                 }
                 _ => false,
             }
         };
+        self.write_state(save, "reconnecting flag");
         if changed {
             self.broadcast_snapshot();
         }
@@ -624,18 +626,20 @@ impl Core {
     /// attempt N · next in Ss`). Change-gated like the flag; only the manual
     /// path calls it, so the auto lane keeps its plain "reconnecting…".
     pub(super) fn set_retry_progress(&self, id: Uuid, attempt: u32, next_s: u32) {
+        let mut save = None;
         let changed = {
             let mut state = self.state.lock();
             match state.terminal_mut(id) {
                 Some(t) if t.retry_attempt != attempt || t.retry_next_s != next_s => {
                     t.retry_attempt = attempt;
                     t.retry_next_s = next_s;
-                    state.save_logged("retry progress");
+                    save = Some(self.state_snapshot(&state));
                     true
                 }
                 _ => false,
             }
         };
+        self.write_state(save, "retry progress");
         if changed {
             self.broadcast_snapshot();
         }
