@@ -13321,6 +13321,14 @@ fn case_held_restart() -> anyhow::Result<()> {
     let got = shot.iter().find_map(|l| l.strip_prefix("ROOTQ=")).unwrap_or("").trim().to_string();
     anyhow::ensure!(got == root, "the recovered terminal is not the orphan's root shell (pid {got}, orphan's {root})");
     anyhow::ensure!(hold_id_of(nid) == old_hold, "the recovered terminal does not hold the orphan's id");
+    // Its shells' identity is unknown (G2): no automation — `run` is refused
+    // with the hooks-unverified gate, nothing typed.
+    rid += 1;
+    let refused = ctl.ctl(rid, CtlRequest::Run { id: nid, cmd: "echo SHOULD-NOT-RUN".into(), force: false, force_self: false, wait: None }, 20)?;
+    anyhow::ensure!(
+        matches!(&refused, CtlBody::Err { code, .. } if code == "hooks_unverified"),
+        "an adopted orphan accepted automation: {refused:?}"
+    );
     // Deleting it ends the orphan on its own id.
     delete_terminal(&mut c, nid);
     let gone = Instant::now() + Duration::from_secs(40);
@@ -13435,7 +13443,9 @@ fn case_typed_nockpt_history() -> anyhow::Result<()> {
         let log2 = daemon_log_len();
         anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
         await_log(log2, 120, "REATTACHED the typed ssh session")?;
-        std::thread::sleep(Duration::from_secs(4));
+        // The splice and the image are done once the re-delivery ended —
+        // observed, not slept for.
+        await_log(log2, 60, &format!("terminal {id}: the reattach's re-delivery is complete"))?;
         let text = String::from_utf8_lossy(&std::fs::read(&journal)?).into_owned();
         anyhow::ensure!(text.contains("FIRST-D1-42"), "the reattach dropped the episode's history (its first line is gone)");
         anyhow::ensure!(text.contains("DONE-D1-2"), "the episode's last line is gone");
@@ -13696,43 +13706,77 @@ fn case_inband_ssh_death() -> anyhow::Result<()> {
         other => anyhow::bail!("PersistHost returned {other:?}"),
     }
     await_log(log0, 150, "streaming the session holder through the ssh session")?;
-    std::thread::sleep(Duration::from_secs(3));
+    // Premise, observed (not slept for): the host's reader is STOPPED
+    // (process state T) …
+    let t0 = Instant::now();
+    let st = loop {
+        let st = rig_ssh(&rig, "for p in $(pgrep -u pwuser -f pulse-up-end); do ps -o stat= -p $p; done")?;
+        if st.contains('T') || t0.elapsed() > Duration::from_secs(60) {
+            break st;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    anyhow::ensure!(st.contains('T'), "premise: the host's reader is not stopped ({})", st.trim());
+    // … and the stream is held at its window (the daemon says so when it
+    // first waits for the host's acknowledgements): it never finished
+    // writing, and nothing was installed.
+    await_log(log0, 60, &format!("terminal {id}: the holder stream waits at its window"))?;
+    let so_far = log_since(log0);
     anyhow::ensure!(
-        !log_since(log0).contains("installed through the ssh session"),
+        !so_far.contains("installed through the ssh session"),
         "premise: the upload finished before the ssh could die (the remote reader was not frozen)"
     );
+    anyhow::ensure!(!so_far.contains("the holder stream is written"), "premise: the stream was not held at its window");
     // The link dies under the stream: pwsh is in front again.
     let log1 = daemon_log_len();
     anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+    // A dropped link: the nested-death reinstate replays the opener — never
+    // raced (the probe types nothing until it did). What ssh had not read
+    // yet when it died is still queued in the console's input ahead of it:
+    // pwsh works through those comment lines first, then the replayed ssh
+    // asks for the password, and Ctrl-C hands the tab back to pwsh.
+    await_log(log1, 30, "nested chain re-establish — typing step 1/1")?;
+    await_screen(&mut ctl, &mut rid, id, 120, "the replayed opener's password prompt", |l| {
+        last_nonblank(l).to_lowercase().contains("password")
+    })?;
+    ctl_send(&mut ctl, &mut rid, id, b"\x03")?;
     await_screen(&mut ctl, &mut rid, id, 30, "the local prompt", |l| last_nonblank(l).trim_end().ends_with('>'))?;
-    // Typed at once: the user's keys stand the nested-death reinstate down
-    // (a dropped link would otherwise replay the opener here).
     ctl_send(&mut ctl, &mut rid, id, b"Write-Output ('LOCAL' + 'OK=' + (6*7))\r")?;
-    // What ssh had not read yet when it died is still queued in the
-    // console's input: pwsh receives it first (comment lines) — allow it
-    // to work through them.
-    await_screen(&mut ctl, &mut rid, id, 120, "LOCALOK=42", |l| l.iter().any(|x| x.contains("LOCALOK=42")))?;
+    await_screen(&mut ctl, &mut rid, id, 60, "LOCALOK=42", |l| l.iter().any(|x| x.contains("LOCALOK=42")))?;
     let screen = screen_lines(&mut ctl, &mut rid, id)?.join("\n");
     let mut c2 = Conn::open()?;
     let _ = c2.first_snapshot()?;
     let replay = strip_ansi(&String::from_utf8_lossy(&c2.replay(id)?));
     let leaked = replay.matches("> #").count();
-    println!("[probe]   {leaked} streamed comment line(s) reached the local pwsh after the ssh died; none ran");
-    anyhow::ensure!(
-        leaked <= crate::daemon::persist::INBAND_WINDOW + 4,
-        "more than the flow-control window reached the local shell ({leaked} lines)"
+    // A line ssh had half-read when it died reaches pwsh without its `#`:
+    // its tail makes it a syntax error — rejected before anything runs.
+    let rejected = replay.matches("Unexpected token ')'").count();
+    println!(
+        "[probe]   {leaked} streamed comment line(s) and {rejected} half-read remainder(s) reached the local pwsh after the ssh died; none ran"
     );
-    for bad in ["is not recognized", "CommandNotFoundException", "ParserError"] {
-        anyhow::ensure!(!replay.contains(bad), "a streamed line RAN in the local shell ({bad})");
+    anyhow::ensure!(
+        leaked + rejected <= crate::daemon::persist::INBAND_WINDOW + 4,
+        "more than the flow-control window reached the local shell ({leaked} + {rejected} lines)"
+    );
+    // A word that RAN is looked up as a command: never.
+    for bad in ["is not recognized", "CommandNotFoundException"] {
+        if let Some(at) = replay.find(bad) {
+            let from = replay.floor_char_boundary(at.saturating_sub(1200));
+            anyhow::bail!("a streamed line RAN in the local shell ({bad}):\n{}", &replay[from..]);
+        }
     }
     let after = log_since(log1);
     let _ = rig_script(&rig, "pkill -KILL -u pwuser\n", true);
-    for bad in ["is not recognized", "CommandNotFoundException", "ParserError"] {
+    for bad in ["is not recognized", "CommandNotFoundException"] {
         anyhow::ensure!(!screen.contains(bad), "a streamed line RAN in the local shell ({bad}):\n{screen}");
     }
     anyhow::ensure!(
         !after.contains("the holder stream is written"),
         "the stream kept writing after its ssh died:\n{after}"
+    );
+    anyhow::ensure!(
+        after.contains("in-band holder install stopped") || after.contains("ended with its session"),
+        "the upload did not end with its ssh:\n{after}"
     );
     ensure_no_new_panics(log0)?;
     delete_terminal(&mut c, id);
@@ -14297,6 +14341,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("persist_trust_hostile", case_persist_trust_hostile),
         ("inband_restart_isolated", case_inband_restart_isolated),
         ("typed_consent_binding", case_typed_consent_binding),
+        ("wsl_inband_upload", case_wsl_inband_upload),
     ];
 
     let selected: Vec<_> = match case {
@@ -14580,6 +14625,75 @@ fn pw_login(c: &mut Conn, ctl: &mut Conn, rid: &mut u64, id: Uuid, opener: &str)
     // unhooked-shell shape a password host gets).
     std::thread::sleep(Duration::from_millis(2500));
     c.send(&C2D::Input { id, bytes: b"rig-pass-7731\r".to_vec() })?;
+    Ok(())
+}
+
+/// Round 5 (G5 field run): the WSL-FAMILY in-band upload. A WSL tab (the
+/// disposable `pulse-probe-*` distro) types an ssh to the rig's PASSWORD
+/// account — no ssh.exe exists for the daemon to capture, so the upload is
+/// judged by the shell token alone. Persistence allowed: the holder is
+/// streamed through the typed session, verified, installed and a held
+/// session starts; the promoted prompt works; nothing streamed ran in a
+/// shell (no "command not found").
+fn case_wsl_inband_upload() -> anyhow::Result<()> {
+    let Some(distro) = wsl_probe_distro() else {
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
+    };
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (a disposable rig with the pwuser password account)".into()));
+    };
+    // The rig's sshd listens on the WSL VM's loopback: the probe distro
+    // (WSL2, same VM) reaches it at 127.0.0.1. Port from the rig args.
+    let port = rig.windows(2).find(|w| w[0] == "-p").map(|w| w[1].clone()).unwrap_or_else(|| "22".into());
+    // A clean slate on the rig's password account: no holder installed yet,
+    // so the upload must really run.
+    rig_script(&rig, "pkill -KILL -u pwuser; rm -rf /home/pwuser/.pulse\n", true)?;
+    let opener = format!(
+        "ssh -p {port} -o PubkeyAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+         -o ServerAliveCountMax=9 pwuser@127.0.0.1"
+    );
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_wsl_terminal(&mut c, "__probe_wsl_inband__", &distro)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 16100u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    pw_login(&mut c, &mut ctl, &mut rid, id, &opener)?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the remote prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_secs(3));
+    rid += 1;
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: Some("pwuser@127.0.0.1".into()) }, 20)? {
+        CtlBody::Done => {}
+        other => anyhow::bail!("PersistHost returned {other:?}"),
+    }
+    await_log(log0, 150, "streaming the session holder through the ssh session")?;
+    await_log(log0, 300, "the session holder was installed through the ssh session")?;
+    await_log(log0, 120, "new held session")?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the promoted prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_millis(800));
+    c.send(&C2D::Input { id, bytes: b"echo UP$((40+2))\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 20, "UP42", |l| l.iter().any(|x| x.starts_with("UP42")))?;
+    // The holder runs on the host, as the password account.
+    let held = rig_script(&rig, "pgrep -u pwuser -f pulse-hold | head -3\n", true)?;
+    anyhow::ensure!(!held.trim().is_empty(), "no holder process for pwuser on the host");
+    let mut c2 = Conn::open()?;
+    let _ = c2.first_snapshot()?;
+    let replay = strip_ansi(&String::from_utf8_lossy(&c2.replay(id)?));
+    for bad in ["command not found", "syntax error", "No such file or directory"] {
+        anyhow::ensure!(!replay.contains(bad), "a streamed line RAN in a shell ({bad})");
+    }
+    let log = log_since(log0);
+    println!(
+        "[probe]   WSL-family upload: {} log line(s) about the stream; installed + held",
+        log.lines().filter(|l| l.contains("holder stream") || l.contains("streaming the session holder")).count()
+    );
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, id);
+    let _ = rig_script(&rig, "pkill -KILL -u pwuser\n", true);
     Ok(())
 }
 

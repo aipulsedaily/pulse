@@ -1140,6 +1140,14 @@ pub fn typed_kill_script(hashes: &[String], kills: &[Uuid], ack: &str, login_roo
 /// The end line of an in-band upload's base64 stream.
 pub const INBAND_END: &str = "#pulse-up-end";
 
+/// The tail of EVERY streamed line (the end line included). Should the ssh
+/// die with a line half-read, the rest of that line reaches the LOCAL shell
+/// — no longer behind its `#`. This tail makes any such remainder a syntax
+/// error in every shell it can reach (pwsh, Windows PowerShell, cmd, bash,
+/// sh, zsh): the line is rejected before anything in it runs. The host's
+/// reader strips it.
+pub const INBAND_TAIL: &str = " ) <";
+
 /// `printf` of one holder `hnote` under the upload token `utok`, its JSON
 /// hex-encoded here (a fixed note needs no `od` on the host).
 fn inband_note(utok: &str, kind: &str, text: &str) -> String {
@@ -1176,7 +1184,7 @@ pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
         "{SH_TRUST}{SH_SHA256}umask 077; __pd=; __pt=; __pr=0\n\
          if [ -n \"$__PH\" ] && __pd=\"$__PH/.pulse/rt/{h12}\" && mkdir -p \"$__pd\" 2>/dev/null && pt \"$__PH/.pulse\" && pt \"$__PH/.pulse/rt\" && pt \"$__pd\" && __pt=$(mktemp \"$__pd/.up.XXXXXX\" 2>/dev/null); then\n\
          stty -echo 2>/dev/null; {ready}\n\
-         awk -v t={utok} -v h={ackhex} '/^{end}$/ {{ exit }} {{ sub(/^#/, \"\"); print; if (NR % {every} == 0) {{ printf \"\\033]7717;%s;hnote;%s\\007\", t, h > \"/dev/tty\"; fflush(\"/dev/tty\") }} }}' | base64 -d 2>/dev/null | gzip -dc > \"$__pt\" 2>/dev/null\n\
+         awk -v t={utok} -v h={ackhex} '/^{end}/ {{ exit }} {{ sub(/^#/, \"\"); sub(/ [)] <$/, \"\"); print; if (NR % {every} == 0) {{ printf \"\\033]7717;%s;hnote;%s\\007\", t, h > \"/dev/tty\"; fflush(\"/dev/tty\") }} }}' | base64 -d 2>/dev/null | gzip -dc > \"$__pt\" 2>/dev/null\n\
          stty echo 2>/dev/null\n\
          [ \"$(sha \"$__pt\")\" = \"{sha}\" ] && chmod 700 \"$__pt\" 2>/dev/null && \"$__pt\" self-check {sha} >/dev/null 2>&1 && mv -f \"$__pt\" \"$__pd/pulse-hold\" && __pr=1\n\
          rm -f \"$__pt\"\nfi\n\

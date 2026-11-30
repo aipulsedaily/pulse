@@ -2014,6 +2014,7 @@ impl Core {
     /// Close the re-delivery window: deliver input held during it.
     pub(super) fn persist_end_replay(&self, id: Uuid, why: &str) {
         self.persist_release_input(id, why);
+        log::info!("terminal {id}: the reattach's re-delivery is complete ({why})");
     }
 
     /// Stop holding input (attach completed, re-delivery done, the plain
@@ -4321,7 +4322,8 @@ fn inband_hold(id: Uuid, gen: Option<u64>, bytes: &[u8]) -> bool {
 }
 
 /// The base64 lines of the gzip of `bin` (+ the end line), CR-terminated
-/// as typed.
+/// as typed: `#<base64>` + [`bootstrap::INBAND_TAIL`] — whole, a comment;
+/// any remainder of it, a syntax error (nothing in it runs).
 pub(crate) fn inband_lines(bytes: &[u8]) -> Vec<String> {
     use std::io::Write as _;
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
@@ -4331,9 +4333,9 @@ pub(crate) fn inband_lines(bytes: &[u8]) -> Vec<String> {
     let mut out: Vec<String> = b64
         .as_bytes()
         .chunks(INBAND_LINE)
-        .map(|c| format!("#{}\r", String::from_utf8_lossy(c)))
+        .map(|c| format!("#{}{}\r", String::from_utf8_lossy(c), bootstrap::INBAND_TAIL))
         .collect();
-    out.push(format!("{}\r", bootstrap::INBAND_END));
+    out.push(format!("{}{}\r", bootstrap::INBAND_END, bootstrap::INBAND_TAIL));
     out
 }
 
@@ -4511,6 +4513,7 @@ impl Core {
     /// write under the full ownership verdict. False = it stopped (the
     /// upload ended, or lost its shell — then it is ended here).
     pub(super) fn inband_stream_lines(&self, id: Uuid, gen: u64, tok: &str, lines: &[String]) -> bool {
+        let mut stalled_once = false;
         for (i, batch) in lines.chunks(INBAND_BATCH).enumerate() {
             let last = i * INBAND_BATCH + batch.len() - 1;
             let mut told = false;
@@ -4518,12 +4521,19 @@ impl Core {
                 match uploads().get(&id).filter(|u| u.tok == tok).map(|u| u.acked) {
                     None => return false,
                     Some(acked) if inband_window_open(last, acked) => break,
-                    Some(_) => {
+                    Some(acked) => {
                         #[cfg(test)]
                         if !told {
                             if let Some(tx) = TEST_WINDOW_WAIT.lock().as_ref() {
                                 let _ = tx.send(last);
                             }
+                        }
+                        if !stalled_once {
+                            stalled_once = true;
+                            log::info!(
+                                "terminal {id}: the holder stream waits at its window ({} line(s) sent, {acked} acknowledged)",
+                                last + 1 - batch.len()
+                            );
                         }
                         told = true;
                         std::thread::sleep(Duration::from_millis(15));
@@ -4653,7 +4663,7 @@ impl Core {
         }
         if let (Some(w), UpOwner::Owns) = (guard.as_mut(), owner) {
             if unblock && matches!(u.phase, UpPhase::Sending(_)) {
-                let _ = w.write_all(format!("\r{}\r", bootstrap::INBAND_END).as_bytes());
+                let _ = w.write_all(format!("\r{}{}\r", bootstrap::INBAND_END, bootstrap::INBAND_TAIL).as_bytes());
             }
             if !u.held.is_empty() && deliver {
                 let _ = w.write_all(&u.held);
@@ -5747,8 +5757,9 @@ mod tests {
         use std::io::Read as _;
         let bin: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         let lines = inband_lines(&bin);
-        assert_eq!(lines.last().map(String::as_str), Some("#pulse-up-end\r"));
-        assert!(lines.iter().all(|l| l.len() <= INBAND_LINE + 2 && l.ends_with('\r')));
+        assert_eq!(lines.last().map(String::as_str), Some("#pulse-up-end ) <\r"));
+        let tail = format!("{}\r", bootstrap::INBAND_TAIL);
+        assert!(lines.iter().all(|l| l.len() <= INBAND_LINE + 2 + tail.len() && l.ends_with(&tail)));
         assert!(
             lines
                 .iter()
@@ -5756,7 +5767,13 @@ mod tests {
             "no tty control byte inside the stream"
         );
         assert!(lines.iter().all(|l| l.starts_with('#')), "every streamed line is a comment for any shell it may reach");
-        let b64: String = lines[..lines.len() - 1].iter().map(|l| l.trim_end_matches('\r').trim_start_matches('#')).collect();
+        // What the host's reader does (awk): drop the `#`, drop the tail.
+        let script = bootstrap::inband_upload_script("0123456789abcdef", "abababababab", &"ab".repeat(32));
+        assert!(script.contains("sub(/ [)] <$/,"), "the host's reader strips the tail");
+        let b64: String = lines[..lines.len() - 1]
+            .iter()
+            .map(|l| l.trim_end_matches('\r').trim_start_matches('#').trim_end_matches(bootstrap::INBAND_TAIL))
+            .collect();
         let packed = base64_decode_for_test(&b64);
         let mut out = Vec::new();
         flate2::read::GzDecoder::new(&packed[..]).read_to_end(&mut out).unwrap();
@@ -5771,6 +5788,26 @@ mod tests {
         assert!(bootstrap::inband_upload_script("0123456789abcdef", "abab; rm", &sha).is_empty());
         assert!(bootstrap::inband_arch_script("x'y").is_empty());
         assert!(bootstrap::inband_arch_script("0123456789abcdef").contains("uname -sm"));
+    }
+
+    /// Round 5 (found by the upload-death probe): when the ssh dies with a
+    /// streamed line half-read, the rest of the line reaches the local shell
+    /// with no `#` in front. Every proper remainder of every line that holds
+    /// any word still ends in the syntax-error tail — so no remainder can run.
+    #[test]
+    fn no_remainder_of_a_streamed_line_can_run_in_a_local_shell() {
+        let bin: Vec<u8> = (0..20_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+        let tail = format!("{}\r", bootstrap::INBAND_TAIL);
+        for l in inband_lines(&bin) {
+            for cut in 1..l.len() {
+                let rest = &l[cut..];
+                let words = rest.trim_end_matches('\r').trim();
+                if words.is_empty() || words.starts_with(')') || words.starts_with('<') {
+                    continue; // only the tail itself: a syntax error on its own
+                }
+                assert!(rest.ends_with(&tail), "a remainder without the tail: {rest:?}");
+            }
+        }
     }
 
     fn base64_decode_for_test(s: &str) -> Vec<u8> {
