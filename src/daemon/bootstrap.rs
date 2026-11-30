@@ -1051,11 +1051,6 @@ pub fn ssh_remote_command_held(rc: &[u8], held: &HeldSpawn) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct TypedExtras {
     pub login_root: bool,
-    pub kills: Vec<Uuid>,
-    /// One-shot token the in-band kills acknowledge under (`hnote` kind
-    /// `kill`, "killed <id>" / "absent <id>"): a queued kill is retired by
-    /// that acknowledgement only, never by having been handed over.
-    pub ack_tok: String,
 }
 
 pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtras) -> String {
@@ -1085,11 +1080,39 @@ pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtra
     // in a shell that BECAME root (sudo -i / su in front of the prompt): the
     // holder runs as the login user only.
     let root_ok = if extras.login_root { "1" } else { "" };
-    let ack = if safe(&extras.ack_tok) { extras.ack_tok.as_str() } else { "" };
-    let kills: String = extras
-        .kills
+    let runs = runs_check("$__h");
+    format!(
+        "{SH_TRUST}__pr=$(mktemp 2>/dev/null)\n\
+         if [ -n \"$__pr\" ] && [ -z \"$PULSE_HOLD_ID\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }}; then\n\
+         cat > \"$__pr\" <<'__PULSE_RC_EOF__'\n{rc}__PULSE_RC_EOF__\n\
+         for __h in {}; do if [ -x \"$__h\" ] && hok \"$__h\" && {runs}; then export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
+         exec \"$__h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
+         rm -f -- \"$__pr\"\nfi\nunset __pr __h\n",
+        hashes.join(" "),
+        held.id,
+        held.reap_days
+    )
+}
+
+/// Phase 2: the kills of a host's sessions that the side lane could not
+/// end (no key auth), carried out by an interactive connection BEFORE its
+/// promotion — a payload of its own (the promotion alone already fills the
+/// reader's line budget). Each kill is acknowledged under the one-shot
+/// `ack` token ("killed <id>" / "absent <id>" — nothing else retires a
+/// queued kill), and the payload ends with "done": the cue to promote.
+/// Empty when nothing is usable.
+pub fn typed_kill_script(hashes: &[String], kills: &[Uuid], ack: &str, login_root: bool) -> String {
+    let safe = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-');
+    let bins: Vec<String> = hashes
         .iter()
-        .filter(|_| !ack.is_empty())
+        .filter(|h| safe(h))
+        .map(|h| format!("\"$HOME/.pulse/rt/{h}/pulse-hold\""))
+        .collect();
+    if bins.is_empty() || kills.is_empty() || !safe(ack) {
+        return String::new();
+    }
+    let each: String = kills
+        .iter()
         .map(|k| {
             format!(
                 "__r=$(\"$__h\" kill --id {k} 2>/dev/null); case \"$__r\" in *\"killed {k}\"*) {};; *\"absent {k}\"*) {};; esac; ",
@@ -1098,17 +1121,13 @@ pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtra
             )
         })
         .collect();
+    let root_ok = if login_root { "1" } else { "" };
     let runs = runs_check("$__h");
     format!(
-        "{SH_TRUST}__pr=$(mktemp 2>/dev/null)\n\
-         if [ -n \"$__pr\" ] && [ -z \"$PULSE_HOLD_ID\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }}; then\n\
-         cat > \"$__pr\" <<'__PULSE_RC_EOF__'\n{rc}__PULSE_RC_EOF__\n\
-         for __h in {}; do if [ -x \"$__h\" ] && hok \"$__h\" && {runs}; then {kills}export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
-         exec \"$__h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
-         rm -f -- \"$__pr\"\nfi\nunset __pr __h __r\n",
-        hashes.join(" "),
-        held.id,
-        held.reap_days
+        "{SH_TRUST}if [ -z \"$PULSE_HOLD_ID\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }}; then\n\
+         for __h in {}; do if [ -x \"$__h\" ] && hok \"$__h\" && {runs}; then {each}break; fi; done\nfi\n{}\nunset __h __r\n",
+        bins.join(" "),
+        inband_note(ack, "kill", "done")
     )
 }
 

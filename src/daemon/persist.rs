@@ -829,8 +829,6 @@ pub(super) struct PersistRt {
     /// Typed lane: the token the promoted shell was hooked with on THIS
     /// connection — the creation token if the holder starts a new session.
     typed_new_token: String,
-    /// In-band kills this connection carries: (ack token, remote ids).
-    kill_ack: Option<(String, Vec<Uuid>)>,
     /// The held shells' state (hook tokens, completion lane, nested marker,
     /// CLI block) captured at the moment the LOCAL side retires it — the
     /// outer prompt returning, or the ssh process exiting. The shells
@@ -860,6 +858,11 @@ pub(crate) fn certify_with<J>(journal: &Mutex<J>, sync: impl FnOnce(&mut J) -> O
     drop(g);
     upto
 }
+
+/// A typed connection's in-band kill phase, before its promotion: (ack
+/// token, the remote ids it carries, the episode to promote on "done").
+type KillPhase = (String, Vec<Uuid>, Episode);
+static KILL_PHASE: Mutex<Option<HashMap<Uuid, KillPhase>>> = Mutex::new(None);
 
 /// Terminals the user typed into while they had no session (the link was
 /// down, a reconnect pending), and when.
@@ -895,7 +898,6 @@ impl PersistRt {
         let PersistPlan { spawn, secret, file, program, args, expect_reattach, staged } = plan;
         PersistRt {
             typed_new_token: String::new(),
-            kill_ack: None,
             held_shells: None,
             // Typing while the link was down counts as typing ahead of this
             // connection (the chain must not type after it).
@@ -1386,18 +1388,23 @@ impl Core {
     /// connection actually carried.
     fn persist_kill_ack(&self, id: Uuid, token: &str, json: &[u8]) -> bool {
         let Some(Verb::Note(note)) = verbs::decode(verbs::HNOTE, json) else { return false };
-        let ids = {
-            let map = self.persist.lock();
-            match map.get(&id).and_then(|r| r.kill_ack.as_ref()) {
-                Some((tok, ids)) if !token.is_empty() && tok == token => ids.clone(),
-                _ => return false,
-            }
+        let ids = match KILL_PHASE.lock().as_ref().and_then(|m| m.get(&id)) {
+            Some((tok, ids, _)) if !token.is_empty() && tok == token => ids.clone(),
+            _ => return false,
         };
-        if note.kind == "kill" {
-            if let Some(k) = kill_ack_target(&note.text, &ids) {
-                if pending_ack(k) {
-                    log::info!("terminal {id}: queued remote session {k} acknowledged ended");
-                }
+        if note.kind != "kill" {
+            return true;
+        }
+        if note.text == "done" {
+            // The kills ran (each acknowledged or still queued): now the
+            // promotion this connection was going to do.
+            let ep = KILL_PHASE.lock().as_mut().and_then(|m| m.remove(&id)).map(|(_, _, ep)| ep);
+            if let Some(ep) = ep {
+                self.typed_arm(ep);
+            }
+        } else if let Some(k) = kill_ack_target(&note.text, &ids) {
+            if pending_ack(k) {
+                log::info!("terminal {id}: queued remote session {k} acknowledged ended");
             }
         }
         true
@@ -1460,7 +1467,11 @@ impl Core {
             }
             rt.inst = info.inst.clone();
             rt.last_mark = None;
-            let cut = if !info.created && info.since_found && same_inst {
+            // A found mark whose image has a GAP (more came while away than
+            // the image could carry) is no splice point: the journal still
+            // holds bytes after the mark that the image cannot give back —
+            // keep them (a bounded repeat) rather than lose them.
+            let cut = if !info.created && info.since_found && same_inst && !info.gap {
                 rt.file.mark_off.map(|o| (o, rt.file.mark_alt))
             } else {
                 None
@@ -2464,6 +2475,30 @@ impl Core {
             typed_promotion_done(id);
             return;
         }
+        let opener = self
+            .state
+            .lock()
+            .terminal(id)
+            .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()))
+            .unwrap_or_default();
+        // Kills that could not get through the side lane (password-only
+        // host) are carried out by this interactive connection FIRST, as a
+        // payload of their own; its "done" note promotes (re-entering here,
+        // with the kills then in flight and not handed again).
+        let kills = pending_hand_interactive(&ep.key);
+        if !kills.is_empty() {
+            let sid = typed_session_id(id, &ep.key);
+            let entry = host_get(&ep.key);
+            let (hashes, _) = Self::usable_hashes(entry.as_ref(), &PersistFile::load(sid));
+            let ack = bootstrap::mint_token();
+            let script = bootstrap::typed_kill_script(&hashes, &kills, &ack, ep.login_root);
+            if !script.is_empty() {
+                log::info!("terminal {id}: ending {} queued remote session(s) of this host in-band first", kills.len());
+                KILL_PHASE.lock().get_or_insert_with(HashMap::new).insert(id, (ack, kills, ep.clone()));
+                self.arm_nesthook_with(id, ep.depth, bootstrap::nested_injection_with(&script), &opener, Some(ep.token.clone()));
+                return;
+            }
+        }
         let Episode { gen, depth, token, program, args, key, login_root, .. } = ep;
         // One checkpoint file per (tab, host): switching hosts in a tab
         // never overwrites another host's live session.
@@ -2500,11 +2535,7 @@ impl Core {
             hashes,
             reap_days: REAP_DAYS,
         };
-        // Kills that could not get through the side lane (password-only
-        // host) are carried out by this interactive connection first.
-        let kills = pending_hand_interactive(&key);
-        let ack_tok = bootstrap::mint_token();
-        let extras = bootstrap::TypedExtras { login_root, kills: kills.clone(), ack_tok: ack_tok.clone() };
+        let extras = bootstrap::TypedExtras { login_root };
         // The promoted shell runs the hooks under the token it was hooked
         // with; a REATTACH finds a shell that still carries the creation
         // token (restored on hattach).
@@ -2531,16 +2562,7 @@ impl Core {
             rt.typed_new_token = token.clone();
             rt.staged = None;
             rt.file_id = sid;
-            if !kills.is_empty() {
-                rt.kill_ack = Some((ack_tok, kills));
-            }
         }
-        let opener = self
-            .state
-            .lock()
-            .terminal(id)
-            .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()))
-            .unwrap_or_default();
         self.arm_nesthook_with(id, depth, inj, &opener, Some(token));
     }
 
@@ -2550,6 +2572,11 @@ impl Core {
     /// came in before this prompt): the caller must not replay the ssh —
     /// whatever exit code ssh passed on (`exit 255` included).
     pub(super) fn persist_on_outer_pre(&self, id: Uuid) -> bool {
+        // An in-band kill phase whose shell is gone never promotes (its
+        // kills stay queued unless acknowledged).
+        if let Some(m) = KILL_PHASE.lock().as_mut() {
+            m.remove(&id);
+        }
         typed_rearm_reset(id);
         cred_standdown_clear(id);
         hooked_bash_clear(id);
@@ -2868,9 +2895,11 @@ pub(crate) fn episode_verdict(depth: usize, token: &str, nested: &[String], open
         return Err("a different shell".into());
     }
     // A block opened INSIDE the episode (claude, psql, a build) is running
-    // there: its prompt-shaped row is not a shell prompt.
+    // there: its prompt-shaped row is not a shell prompt. Pulse's OWN
+    // injected reader (an in-band step reporting back from inside it) is
+    // no user program: the next payload waits for its prompt anyway.
     if let Some(cmd) = open_cmd {
-        if cmd.trim() != opener.trim() {
+        if cmd.trim() != opener.trim() && !bootstrap::is_nested_reader(cmd) {
             return Err(format!("`{}` is running", cmd.chars().take(40).collect::<String>()));
         }
     }
@@ -3452,6 +3481,19 @@ impl Core {
                     return;
                 }
             }
+            // One more Enter behind the end line, under the same ownership
+            // check: the console input path holds a final carriage return
+            // back until more input follows (field-found: the host's reader
+            // never saw the end line until the 150 s timeout typed again).
+            // On the host it is an empty line for the shell after the reader
+            // quit — nothing runs.
+            if let Some(writer) = core.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| s.writer.clone()) {
+                let mut w = writer.lock();
+                let owns = uploads().get(&id).is_some_and(|u| u.tok == tok && u.ep.gen == gen && matches!(u.phase, UpPhase::Sending(_)));
+                if owns {
+                    let _ = w.write_all(b"\r").and_then(|_| w.flush());
+                }
+            }
             log::info!("terminal {id}: the holder stream is written ({} lines) — waiting for the host to verify it", lines.len());
         });
     }
@@ -4010,8 +4052,7 @@ mod tests {
             staged: Staged::default(),
         };
         let rt = PersistRt::from_plan(a, 1, plan, 0);
-        let killed = Uuid::new_v4();
-        let extras = bootstrap::TypedExtras { login_root: false, kills: vec![killed], ack_tok: "a1a2a3a4a5a6a7a8".into() };
+        let extras = bootstrap::TypedExtras { login_root: false };
         let script = bootstrap::typed_promotion_script("feedfacecafebeef", &held, &extras);
         assert!(script.contains("__TC_TOK='feedfacecafebeef'"), "the injected token survives promotion");
         assert!(script.contains(&format!("attach --id {a} --create")));
@@ -4019,20 +4060,34 @@ mod tests {
         assert!(!script.contains(&pulse_hold::hex(&rt.secret)), "the real secret is nowhere in the payload");
         assert!(!script.contains(&rt.htok), "nor the verb token");
         assert!(script.contains(r#"[ "$(id -u)" != 0 ] || [ -n "" ]"#), "a root shell is not promoted for a non-root login");
-        assert!(script.contains(&format!("kill --id {killed}")), "kills the side lane could not do run in-band first");
-        // Round 2 (A12): each in-band kill acknowledges under its own token
-        // ("killed"/"absent" only) — the queue keeps it until that arrives.
-        let ack = pulse_hold::hex(format!(r#"{{"kind":"kill","text":"killed {killed}"}}"#).as_bytes());
-        assert!(script.contains(&format!("7717;a1a2a3a4a5a6a7a8;hnote;{ack}")), "a kill is acknowledged under the ack token");
-        let none = bootstrap::TypedExtras { ack_tok: String::new(), ..extras.clone() };
-        assert!(!bootstrap::typed_promotion_script("feedfacecafebeef", &held, &none).contains("kill --id"), "no unacknowledgeable kills");
         assert!(script.find("hok \"$__h\"").unwrap() < script.find("exec \"$__h\"").unwrap());
         assert!(
             script.contains(r#"[ -z "$PULSE_HOLD_ID" ]"#),
             "a shell already inside a holder is never promoted again"
         );
         let inj = bootstrap::nested_injection_with(&script);
-        assert!(inj.within_line_limit(), "promotion must fit the reader's line limit");
+        assert!(
+            inj.within_line_limit(),
+            "promotion must fit the reader's line limit: {:?}",
+            inj.payload_lines().iter().map(|l| l.len()).collect::<Vec<_>>()
+        );
+        // Round 2 (A12): kills the side lane could not do run in-band in a
+        // payload of their OWN (the promotion fills the line budget), each
+        // acknowledged under its one-shot token ("killed"/"absent" only), and
+        // the payload ends with "done" — the cue to promote.
+        let killed: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+        let ks = bootstrap::typed_kill_script(&held.hashes, &killed, "a1a2a3a4a5a6a7a8", false);
+        for k in &killed {
+            assert!(ks.contains(&format!("kill --id {k}")));
+            let ack = pulse_hold::hex(format!(r#"{{"kind":"kill","text":"killed {k}"}}"#).as_bytes());
+            assert!(ks.contains(&format!("7717;a1a2a3a4a5a6a7a8;hnote;{ack}")), "a kill is acknowledged under the ack token");
+        }
+        let done = pulse_hold::hex(r#"{"kind":"kill","text":"done"}"#.as_bytes());
+        assert!(ks.contains(&format!("hnote;{done}")), "the kill phase says when it is done");
+        assert!(ks.find("hok \"$__h\"").unwrap() < ks.find("kill --id").unwrap(), "trusted before it runs");
+        assert!(bootstrap::nested_injection_with(&ks).within_line_limit(), "the kill phase fits the line budget");
+        assert!(bootstrap::typed_kill_script(&held.hashes, &killed, "", false).is_empty(), "no unacknowledgeable kills");
+        assert!(!script.contains("kill --id"), "the promotion itself carries no kills");
         // #25: the reader line is scrubbed from the history BEFORE anything
         // else runs (the promotion ends in exec).
         let body = String::from_utf8(base64_decode_for_test(&inj.bash_b64)).unwrap();
@@ -4151,6 +4206,10 @@ mod tests {
         assert!(episode_verdict(1, "T1", &t(&["T9"]), Some(opener), opener).is_err(), "another ssh episode");
         assert!(episode_verdict(1, "T1", &t(&["T1"]), Some("claude"), opener).is_err(), "a program runs there");
         assert!(episode_verdict(1, "T1", &t(&[]), None, opener).is_err(), "the episode ended");
+        // Pulse's own in-band step reporting from inside its reader line is
+        // not a user program (the promotion after an in-band install).
+        let reader = " stty -echo 2>/dev/null;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in";
+        assert!(episode_verdict(1, "T1", &t(&["T1"]), Some(reader), opener).is_ok(), "Pulse's own reader blocked the promotion");
     }
 
     /// Round 1 (#17): `hauth` — and only `hauth` — is accepted under the

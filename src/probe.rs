@@ -13260,10 +13260,10 @@ fn case_held_restart() -> anyhow::Result<()> {
     let new_hold = hold_id_of(id);
     anyhow::ensure!(new_hold != old_hold, "a lost checkpoint reused the old session id {old_hold}");
     std::thread::sleep(Duration::from_secs(2));
-    let alive = rig_ssh(&rig, &format!("pgrep -f 'pulse-hold.*{old_hold}' >/dev/null && echo OLDALIVE"))?;
+    let alive = rig_ssh(&rig, &format!("pgrep -f '[p]ulse-hold.*{old_hold}' >/dev/null && echo OLDALIVE"))?;
     anyhow::ensure!(alive.contains("OLDALIVE"), "the session whose checkpoint was lost was killed (old id {old_hold})");
     // Clean up the orphan on purpose (its own id).
-    let _ = rig_ssh(&rig, &format!("pkill -9 -f 'pulse-hold.*{old_hold}'"));
+    let _ = rig_ssh(&rig, &format!("pkill -9 -f '[p]ulse-hold.*{old_hold}'"));
     ensure_no_new_panics(0)?;
     delete_terminal(&mut c, id);
     Ok(())
@@ -13489,7 +13489,7 @@ fn case_held_kill_restart() -> anyhow::Result<()> {
         );
         ctl_send(&mut ctl, &mut rid, id, b"echo ALIVE=$((20+22))\r")?;
         await_screen(&mut ctl, &mut rid, id, 15, "ALIVE=42", |l| l.iter().any(|x| x.starts_with("ALIVE=42")))?;
-        let alive = rig_ssh(&rig, &format!("pgrep -f 'pulse-hold.*{second}' >/dev/null && echo NEWALIVE"))?;
+        let alive = rig_ssh(&rig, &format!("pgrep -f '[p]ulse-hold.*{second}' >/dev/null && echo NEWALIVE"))?;
         anyhow::ensure!(alive.contains("NEWALIVE"), "the replacement's holder is gone");
         delete_terminal(&mut c, id);
         Ok(())
@@ -13598,6 +13598,64 @@ fn case_typed_tui_detached_exit() -> anyhow::Result<()> {
     );
     ensure_no_new_panics(0)?;
     delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// Round 2 (A12, end to end): a held session on a PASSWORD-only host whose
+/// tab is killed cannot be ended over the side lane (no key auth) — the
+/// kill is queued, never retried on a timer. The next typed ssh to that host
+/// carries it in-band BEFORE promoting: the old session ends, the holder
+/// acknowledges it, and only then is the kill retired; the new connection
+/// is promoted as usual.
+fn case_typed_inband_kill() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (a disposable rig with the pwuser password account)".into()));
+    };
+    let opener = rig_pw_opener(&rig);
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 9990u64;
+    // 1. A held session on the password host.
+    let t1 = create_probe_terminal(&mut c, "__probe_inband_kill_1__")?;
+    c.send(&C2D::Attach { id: t1, cols: 120, rows: 30 })?;
+    await_hooked_prompt(&mut ctl, &mut rid, t1, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    pw_login(&mut c, &mut ctl, &mut rid, t1, &opener)?;
+    await_screen(&mut ctl, &mut rid, t1, 30, "the remote prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_secs(2));
+    rid += 1;
+    let _ = ctl.ctl(rid, CtlRequest::PersistHost { id: t1, allow: true, host: Some("pwuser@127.0.0.1".into()) }, 20)?;
+    await_log(log0, 180, "new held session")?;
+    let hold1 = hold_id_of(typed_sid_of(t1)?);
+    // 2. Kill the tab: the side lane is refused (password host) — queued.
+    let log1 = daemon_log_len();
+    c.send(&C2D::KillTerminal { id: t1 })?;
+    await_log(log1, 60, "the host needs a password")?;
+    let queued = std::fs::read_to_string(crate::state::data_dir().join("holder-pending-kills.json")).unwrap_or_default();
+    anyhow::ensure!(queued.contains(&hold1), "the refused kill was not queued");
+    let alive = rig_ssh(&rig, &format!("pgrep -f '[p]ulse-hold.*{hold1}' >/dev/null && echo H1ALIVE"))?;
+    anyhow::ensure!(alive.contains("H1ALIVE"), "the session ended without the kill (test premise)");
+    delete_terminal(&mut c, t1);
+    // 3. A new typed ssh to the same host: the kill runs in-band first.
+    let t2 = create_probe_terminal(&mut c, "__probe_inband_kill_2__")?;
+    c.send(&C2D::Attach { id: t2, cols: 120, rows: 30 })?;
+    await_hooked_prompt(&mut ctl, &mut rid, t2, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    let log2 = daemon_log_len();
+    pw_login(&mut c, &mut ctl, &mut rid, t2, &opener)?;
+    await_log(log2, 120, &format!("queued remote session {hold1} acknowledged ended"))?;
+    await_log(log2, 120, "new held session")?;
+    std::thread::sleep(Duration::from_secs(1));
+    let gone = rig_ssh(&rig, &format!("pgrep -f '[p]ulse-hold.*{hold1}' >/dev/null && echo H1ALIVE || echo H1GONE"))?;
+    anyhow::ensure!(gone.contains("H1GONE"), "the in-band kill did not end the old session");
+    let queued = std::fs::read_to_string(crate::state::data_dir().join("holder-pending-kills.json")).unwrap_or_default();
+    anyhow::ensure!(!queued.contains(&hold1), "an acknowledged kill stayed queued");
+    let _ = rig_script(&rig, "pkill -KILL -u pwuser\n", true);
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, t2);
     Ok(())
 }
 
@@ -13759,6 +13817,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("held_kill_restart", case_held_kill_restart),
         ("typed_aba", case_typed_aba),
         ("typed_tui_detached_exit", case_typed_tui_detached_exit),
+        ("typed_inband_kill", case_typed_inband_kill),
         ("persist_trust_hostile", case_persist_trust_hostile),
         ("inband_restart_isolated", case_inband_restart_isolated),
         ("typed_consent_binding", case_typed_consent_binding),

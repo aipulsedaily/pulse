@@ -4,3 +4,15 @@
 held_ssh
 typed_held_ssh
 nested_death_reinstate
+# Review round 2 — the invariants, end to end.
+held_restart
+typed_restart
+held_no_checkpoint
+typed_holder_replaced
+held_kill_restart
+typed_aba
+typed_tui_detached_exit
+typed_inband_kill
+persist_trust_hostile
+inband_restart_isolated
+typed_consent_binding
