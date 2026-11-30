@@ -1074,9 +1074,20 @@ impl SharedState {
     /// lock held; a newer snapshot supersedes an older one still queued,
     /// and `flush_saves` waits for everything queued to be on disk.
     pub fn save(&self) -> anyhow::Result<()> {
+        self.save_to(state_path())
+    }
+
+    /// `save` to `path` (the target is fixed now, never read later).
+    pub(crate) fn save_to(&self, path: PathBuf) -> anyhow::Result<()> {
         let data = serde_json::to_vec_pretty(self)?;
-        state_writer::enqueue(data);
-        Ok(())
+        // J12: queued (written with no lock held); a failure of the newest
+        // completed write is reported here — to the next saver — never
+        // swallowed (the failed snapshot itself is retried).
+        let (_, err) = state_writer::enqueue_to(path, data);
+        match err {
+            Some(e) => Err(anyhow::anyhow!("state.json could not be written: {e}")),
+            None => Ok(()),
+        }
     }
 
     /// `save()` with the failure LOGGED (C1 honesty doctrine): a silently
@@ -1621,81 +1632,232 @@ mod persistence_tests {
 }
 
 /// The ordered state.json writer (G11): the `state` lock is never held
-/// across the file write and its fsync.
+/// across the file write and its fsync. J12: honest about what reached the
+/// disk.
 pub mod state_writer {
+    // J12: Per target file: every snapshot gets its sequence number UNDER
+    // the queue lock (a newer one always supersedes an older one still
+    // queued — never the reverse); `persisted` advances only on a
+    // successful write; a failed snapshot stays queued and is retried
+    // (unless a newer one replaced it); a writer thread that cannot start
+    // (or dies) falls back to writing synchronously; `flush_saves` reports
+    // a failure or a timeout instead of claiming success. The target path
+    // is fixed when the snapshot is queued, never read later.
     use parking_lot::{Condvar, Mutex};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    struct Job {
+        seq: u64,
+        path: PathBuf,
+        data: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct FileQ {
+        /// The newest sequence handed out for this file.
+        seq: u64,
+        /// Its newest snapshot not yet written (or written and failed:
+        /// retried until a newer one replaces it).
+        pending: Option<Job>,
+        /// The newest sequence ATTEMPTED / successfully PERSISTED.
+        attempted: u64,
+        persisted: u64,
+        /// The failure of the newest attempt, if it failed.
+        last_error: Option<String>,
+    }
 
     struct Queue {
-        pending: Option<(u64, Vec<u8>)>,
-        written: u64,
+        files: Option<HashMap<PathBuf, FileQ>>,
+        /// A writer thread is running.
+        started: bool,
     }
-    static Q: Mutex<Queue> = Mutex::new(Queue { pending: None, written: 0 });
-    static CV: Condvar = Condvar::new();
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    static STARTED: AtomicBool = AtomicBool::new(false);
 
-    /// TEST ONLY: run by the writer before each file write.
+    impl Queue {
+        fn file(&mut self, path: &Path) -> &mut FileQ {
+            self.files.get_or_insert_with(HashMap::new).entry(path.to_path_buf()).or_default()
+        }
+
+        fn take_pending(&mut self) -> Option<Job> {
+            self.files.as_mut()?.values_mut().find_map(|f| f.pending.take())
+        }
+    }
+
+    static Q: Mutex<Queue> = Mutex::new(Queue { files: None, started: false });
+    static CV: Condvar = Condvar::new();
+
+    /// TEST ONLY: run (once) by the writer before a file write.
     #[cfg(test)]
     pub static TEST_BEFORE_WRITE: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+    /// TEST ONLY: writes to these paths fail (keyed: parallel tests never
+    /// fail each other's writes).
+    #[cfg(test)]
+    pub static TEST_FAIL: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
+    /// TEST ONLY: the next writer thread "cannot start".
+    #[cfg(test)]
+    pub static TEST_NO_THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// TEST ONLY: the running writer exits at its next wake.
+    #[cfg(test)]
+    static TEST_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    pub(crate) fn enqueue(data: Vec<u8>) {
-        let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-        Q.lock().pending = Some((seq, data));
-        if !STARTED.swap(true, Ordering::SeqCst) {
-            let _ = std::thread::Builder::new().name("state-writer".into()).spawn(run);
+    /// TEST ONLY: stop the running writer thread (if any) and wait until it
+    /// is gone — the next save must start one (or write synchronously).
+    #[cfg(test)]
+    pub fn test_stop_writer() {
+        TEST_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut q = Q.lock();
+        CV.notify_all();
+        while q.started {
+            CV.wait(&mut q);
+        }
+        TEST_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Queue `data` for the file at `path`. Returns the snapshot's sequence
+    /// and the failure of the newest completed attempt for that file (so a
+    /// disk failure is reported to the next saver, not swallowed).
+    pub(crate) fn enqueue_to(path: PathBuf, data: Vec<u8>) -> (u64, Option<String>) {
+        let mut q = Q.lock();
+        let f = q.file(&path);
+        f.seq += 1;
+        let seq = f.seq;
+        let err = f.last_error.clone();
+        f.pending = Some(Job { seq, path, data });
+        if !q.started {
+            #[cfg(test)]
+            let refuse = TEST_NO_THREAD.swap(false, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(not(test))]
+            let refuse = false;
+            let spawned = !refuse && std::thread::Builder::new().name("state-writer".into()).spawn(run).is_ok();
+            if spawned {
+                q.started = true;
+            } else {
+                // No writer thread: write it here, the queue lock released
+                // for the write.
+                log::warn!("state.json writer thread could not start — writing synchronously");
+                let job = q.take_pending();
+                drop(q);
+                if let Some(job) = job {
+                    let res = write(&job);
+                    record(job, res);
+                }
+                return (seq, err);
+            }
+        }
+        CV.notify_all();
+        (seq, err)
+    }
+
+    fn record(job: Job, res: std::io::Result<()>) {
+        let mut q = Q.lock();
+        let f = q.file(&job.path);
+        f.attempted = f.attempted.max(job.seq);
+        match res {
+            Ok(()) => {
+                f.persisted = f.persisted.max(job.seq);
+                if f.persisted >= f.attempted {
+                    f.last_error = None;
+                }
+            }
+            Err(e) => {
+                log::error!("state.json save failed: {e}");
+                f.last_error = Some(e.to_string());
+                // Retried unless a newer snapshot already replaced it.
+                if f.pending.is_none() {
+                    f.pending = Some(job);
+                }
+            }
         }
         CV.notify_all();
     }
 
     fn run() {
+        // A writer that dies hands the work back to the savers (the next
+        // enqueue starts another one, or writes synchronously).
+        struct Exit;
+        impl Drop for Exit {
+            fn drop(&mut self) {
+                Q.lock().started = false;
+                CV.notify_all();
+            }
+        }
+        let _exit = Exit;
         loop {
-            let (seq, data) = {
+            let job = {
                 let mut q = Q.lock();
                 loop {
-                    if let Some(p) = q.pending.take() {
-                        break p;
+                    #[cfg(test)]
+                    if TEST_STOP.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Some(j) = q.take_pending() {
+                        break j;
                     }
                     CV.wait(&mut q);
                 }
             };
-            if let Err(e) = write(&data) {
-                log::error!("state.json save failed: {e}");
+            let res = write(&job);
+            let failed = res.is_err();
+            record(job, res);
+            if failed {
+                // Back off before retrying a failing disk (a newer snapshot
+                // wakes it at once).
+                let mut q = Q.lock();
+                let _ = CV.wait_for(&mut q, std::time::Duration::from_millis(200));
             }
-            let mut q = Q.lock();
-            q.written = q.written.max(seq);
-            CV.notify_all();
         }
     }
 
-    fn write(data: &[u8]) -> std::io::Result<()> {
+    fn write(job: &Job) -> std::io::Result<()> {
         use std::io::Write;
         #[cfg(test)]
         if let Some(f) = TEST_BEFORE_WRITE.lock().take() {
             f();
         }
-        let dir = super::data_dir();
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join("state.json.tmp");
+        #[cfg(test)]
+        if TEST_FAIL.lock().as_ref().is_some_and(|s| s.contains(&job.path)) {
+            return Err(std::io::Error::other("test: injected state write failure"));
+        }
+        if let Some(dir) = job.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = job.path.with_extension("json.tmp");
         {
             let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(data)?;
+            f.write_all(&job.data)?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, super::state_path())
+        std::fs::rename(&tmp, &job.path)
     }
 
-    /// Wait (bounded) until every snapshot queued so far is on disk.
-    pub fn flush_saves(max: std::time::Duration) -> bool {
-        let target = SEQ.load(Ordering::SeqCst);
+    /// Wait (bounded) until every state.json snapshot queued so far is on
+    /// disk. Err: the newest attempt FAILED (the reason), or the wait timed
+    /// out — never a claim of success that did not happen.
+    pub fn flush_saves(max: std::time::Duration) -> Result<(), String> {
+        flush_saves_to(&super::state_path(), max)
+    }
+
+    pub fn flush_saves_to(path: &Path, max: std::time::Duration) -> Result<(), String> {
         let deadline = std::time::Instant::now() + max;
         let mut q = Q.lock();
-        while q.written < target {
+        let target = q.file(path).seq;
+        loop {
+            if q.file(path).persisted >= target {
+                return Ok(());
+            }
+            // A failed snapshot is retried meanwhile; at the deadline the
+            // newest failure (or the timeout) is the answer.
             if CV.wait_until(&mut q, deadline).timed_out() {
-                return q.written >= target;
+                let f = q.file(path);
+                return if f.persisted >= target {
+                    Ok(())
+                } else if let Some(e) = &f.last_error {
+                    Err(format!("state.json could not be written: {e}"))
+                } else {
+                    Err("state.json was not written in time".into())
+                };
             }
         }
-        true
     }
 }
 

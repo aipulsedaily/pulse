@@ -4482,7 +4482,10 @@ impl Core {
                 // (disk full, AV lock) is invisible until the user reboots
                 // into wrong terminals — log it, always (C1).
                 self.state.lock().save_logged("shutdown final save");
-                let _ = crate::state::state_writer::flush_saves(Duration::from_secs(5));
+                if let Err(e) = crate::state::state_writer::flush_saves(Duration::from_secs(5)) {
+                    // The last write before the process dies did not land.
+                    log::error!("shutdown: {e}");
+                }
                 std::process::exit(0);
             }
 
@@ -5199,7 +5202,9 @@ impl Core {
         self.flush_all();
         // Final write before Windows kills us — log a failure (C1).
         self.state.lock().save_logged("WM_ENDSESSION final save");
-        let _ = crate::state::state_writer::flush_saves(Duration::from_secs(5));
+        if let Err(e) = crate::state::state_writer::flush_saves(Duration::from_secs(5)) {
+            log::error!("WM_ENDSESSION: {e}");
+        }
     }
 }
 

@@ -1861,9 +1861,79 @@ fn a_state_save_never_writes_under_the_state_lock() {
     assert!(saver.join().expect("saver"));
     assert!(core.state.try_lock().is_some(), "the state lock is free while the file is written");
     go_tx.send(()).expect("release");
-    assert!(crate::state::state_writer::flush_saves(Duration::from_secs(10)), "the queued snapshot reached the disk");
+    assert_eq!(crate::state::state_writer::flush_saves(Duration::from_secs(10)), Ok(()), "the queued snapshot reached the disk");
 }
 
+
+/// J12: what `flush_saves` reports is what is on disk. A snapshot whose
+/// write fails is reported as failed (never as flushed), stays queued and
+/// lands once the disk works again — checked in the FILE's contents; a
+/// newer snapshot supersedes it.
+#[test]
+fn the_state_writer_reports_and_retries_a_failed_write() {
+    use crate::state::state_writer::{enqueue_to, flush_saves_to, TEST_FAIL};
+    test_data_dir();
+    let path = std::env::temp_dir().join(format!("pulse-j12-{}.json", Uuid::new_v4()));
+    TEST_FAIL.lock().get_or_insert_with(Default::default).insert(path.clone());
+    enqueue_to(path.clone(), b"snapshot-1".to_vec());
+    let r = flush_saves_to(&path, Duration::from_secs(1));
+    assert!(r.as_ref().is_err_and(|e| e.contains("injected")), "a failed write is reported as failed, never as flushed: {r:?}");
+    assert!(SharedState::default().save_to(path.clone()).is_err(), "the next save() is told of the failure");
+    enqueue_to(path.clone(), b"snapshot-1".to_vec());
+    assert!(!path.exists(), "premise: nothing reached the disk");
+    TEST_FAIL.lock().get_or_insert_with(Default::default).remove(&path);
+    assert_eq!(flush_saves_to(&path, Duration::from_secs(10)), Ok(()), "the failed snapshot is retried and lands");
+    assert_eq!(std::fs::read(&path).unwrap(), b"snapshot-1", "the file holds it");
+    enqueue_to(path.clone(), b"snapshot-2".to_vec());
+    assert_eq!(flush_saves_to(&path, Duration::from_secs(10)), Ok(()));
+    assert_eq!(std::fs::read(&path).unwrap(), b"snapshot-2", "a newer snapshot supersedes");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// J12: snapshots enqueued concurrently are ordered by their sequence — the
+/// file ends with the one holding the HIGHEST sequence, and the flush
+/// completes (no lost newest snapshot, no hang).
+#[test]
+fn concurrent_state_saves_keep_the_newest() {
+    use crate::state::state_writer::{enqueue_to, flush_saves_to};
+    test_data_dir();
+    let path = std::env::temp_dir().join(format!("pulse-j12c-{}.json", Uuid::new_v4()));
+    let gate = Arc::new(std::sync::Barrier::new(8));
+    let jobs: Vec<_> = (0..8)
+        .map(|t| {
+            let (p, g) = (path.clone(), gate.clone());
+            std::thread::spawn(move || {
+                g.wait();
+                (0..25).map(|k| {
+                    let data = format!("t{t}-k{k}").into_bytes();
+                    (enqueue_to(p.clone(), data.clone()).0, data)
+                }).collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let all: Vec<(u64, Vec<u8>)> = jobs.into_iter().flat_map(|j| j.join().expect("saver")).collect();
+    let newest = all.iter().max_by_key(|(s, _)| *s).expect("saves").1.clone();
+    assert_eq!(flush_saves_to(&path, Duration::from_secs(10)), Ok(()), "the flush completes");
+    assert_eq!(std::fs::read(&path).unwrap(), newest, "the file holds the newest snapshot");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// J12: a writer thread that cannot start never stops saving: the snapshot
+/// is written synchronously.
+#[test]
+fn a_state_writer_that_cannot_start_writes_synchronously() {
+    use crate::state::state_writer::{enqueue_to, flush_saves_to, TEST_NO_THREAD};
+    test_data_dir();
+    let path = std::env::temp_dir().join(format!("pulse-j12s-{}.json", Uuid::new_v4()));
+    // Premise: no writer thread is running (the process's one is stopped).
+    crate::state::state_writer::test_stop_writer();
+    TEST_NO_THREAD.store(true, Ordering::SeqCst);
+    enqueue_to(path.clone(), b"sync".to_vec());
+    assert_eq!(flush_saves_to(&path, Duration::from_secs(10)), Ok(()), "written although no writer thread could start");
+    assert_eq!(std::fs::read(&path).unwrap(), b"sync");
+    TEST_NO_THREAD.store(false, Ordering::SeqCst);
+    let _ = std::fs::remove_file(&path);
+}
 
 /// G11: an exit's capture of the held shells (persist, completion and a
 /// checkpoint write) never runs with `blocks` held — the production path is
