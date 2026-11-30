@@ -1073,8 +1073,10 @@ fn an_allow_never_promotes_an_episode_other_than_the_one_asked_about() {
     core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["T1".into()]);
     persist::test_ask_about_episode(&core, id, "u@localhost", &key);
     // Another shell is in front now (its own token), identified as bash.
-    core.blocks.lock().get_mut(&id).map(|s| s.restore_tokens("OUT".into(), vec!["T2".into()]));
+    if let Some(s) = core.blocks.lock().get_mut(&id) {
+        s.restore_tokens("OUT".into(), vec!["T2".into()]);
+    }
     persist::test_hooked_bash(id, "T2");
     assert!(core.persist_set_host_consent(id, true, Some("u@localhost"), None).is_ok(), "premise: the answer itself is valid");
-    assert_eq!(persist::test_kill_phase_state(id).1, false, "no promotion of an episode the question was not about");
+    assert!(!persist::test_kill_phase_state(id).1, "no promotion of an episode the question was not about");
 }
