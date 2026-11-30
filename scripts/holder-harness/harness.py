@@ -1144,24 +1144,33 @@ def s26_attach_inside_a_long_string():
 
 
 def s27_first_attach_inside_an_open_string():
-    """Round 3 (R3-2): the CREATING attach gets the raw stream — which
-    already ends inside a string the shell opened. The string must not be
-    opened a second time (the old unconditional reopen): its remainder is
-    still a string for the client, never text, and the screens agree."""
-    for i in range(3):
-        sid = f"a0000000-0000-0000-0000-00000000002{'bcd'[i]}"
-        L = Local(sid)
-        L.cmd = "sh -c \"printf '\\033]0;'; sleep 2; printf 'TI%sTLE\\007' x; echo; echo AFT$((3+4))ER; exec bash -l\""
-        L.connect()
-        L.wait_text("AFT7ER", 30)
-        j = L.journal()
-        check(j.count(b"\x1b]0;") == 1, f"S27 the open string was opened {j.count(bytes([27]) + b']0;')} times in the creator's stream")
-        check("TIxTLE" not in render(j, 120, 35), "S27 the rest of the open string never renders as text")
-        L.wait_text("$ ", 20)
-        time.sleep(0.5)
-        check(render(L.journal(), 120, 35, True).rstrip() == L.screen().rstrip(), "S27 local screen == holder mirror")
-        L.send("exit\r")
-        L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+    """Round 3/5 (R3-2): the CREATING attach gets the raw stream — which
+    already ends inside a string the shell opened. The premise is ENFORCED:
+    the test build holds the creator's attach request back 1.5 s, while the
+    shell opens the string at once and keeps it open 3 s — the snapshot is
+    taken inside it. The string is never opened a second time, its remainder
+    never renders as text, and the screens agree."""
+    if not HOLD_BIN_NEXT:
+        check(False, "S27 needs HOLD_BIN_NEXT (test-faults build)")
+        return
+    nsha, nbin = upload_bin(HOLD_BIN_NEXT)
+    sid = "a0000000-0000-0000-0000-00000000002b"
+    rsh(f"{BIN} kill --id {sid} >/dev/null 2>&1")
+    L = Local(sid)
+    L.env = "PULSE_HOLD_TEST_HELLO_DELAY_MS=1500 "
+    L.cmd = "sh -c \"printf '\\033]0;'; sleep 3; printf 'TI%sTLE\\007' x; echo; echo AFT$((3+4))ER; exec bash -l\""
+    L.connect(bin_=nbin)
+    L.wait_text("AFT7ER", 30)
+    j = L.journal()
+    first = j.find(b"\x1b]0;")
+    check(first >= 0 and first < j.find(b"TIxTLE"), "S27 premise: the creator's stream starts inside the open string")
+    check(j.count(b"\x1b]0;") == 1, f"S27 the open string was opened {j.count(bytes([27]) + b']0;')} times in the creator's stream")
+    check("TIxTLE" not in render(j, 120, 35), "S27 the rest of the open string never renders as text")
+    L.wait_text("$ ", 20)
+    time.sleep(0.5)
+    check(render(L.journal(), 120, 35, True).rstrip() == L.screen().rstrip(), "S27 local screen == holder mirror")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
 
 
 def s28_peer_label_is_bounded():
@@ -1187,34 +1196,62 @@ def s28_peer_label_is_bounded():
 
 
 def s29_screen_needs_a_live_session():
-    """Round 3 (F5): `screen` of a session whose sidecar outlived its holder
-    reports no session — never a screen from a stale sidecar's say-so."""
+    """Round 3/5 (F5): `screen` follows a session to ANOTHER build only when
+    that session's holder is live. A marker "build" (a script whose sha the
+    sidecar names, installed and hash-verified like a real one) records any
+    execution. Stale sidecar (no socket): never executed. Control: a LIVE
+    socket at the session's path — then it is (so the marker can see it)."""
     sid = "a0000000-0000-0000-0000-00000000002f"
-    rsh("nohup sleep 300 >/dev/null 2>&1 & echo $! > /tmp/s29.pid")
-    pid = rsh("cat /tmp/s29.pid").strip()
-    boot = rsh("cat /proc/sys/kernel/random/boot_id").strip()
+    marker = "/tmp/s29.marker"
+    script = "#!/bin/sh\necho ran > " + marker + "\nexit 7\n"
+    import hashlib
+    sha = hashlib.sha256(script.encode()).hexdigest()
     run = rsh("ls -d $HOME/.pulse/run/*/ | head -1").strip()
-    rsh(f"printf '%s' '{{\"pid\":{pid},\"proto\":2,\"build\":\"\",\"boot\":\"{boot}\"}}' > {run}{sid}.json")
-    out = rsh(f"echo 00 | {BIN} screen --id {sid}; echo rc=$?")
-    check("rc=0" not in out and "rc=" in out, f"S29 a stale sidecar's screen is refused: {out.strip()[:200]!r}")
-    rsh(f"kill {pid}; rm -f {run}{sid}.json")
+    boot = rsh("cat /proc/sys/kernel/random/boot_id").strip()
+    rsh(f"rm -f {marker}; d=$HOME/.pulse/rt/{sha[:12]}; mkdir -p $d && chmod 700 $d && cat > $d/pulse-hold && chmod 700 $d/pulse-hold", stdin=script.encode())
+    rsh("nohup sleep 120 >/dev/null 2>&1 & echo $! > /tmp/s29.pid")
+    pid = rsh("cat /tmp/s29.pid").strip()
+    rsh(f"rm -f {run}{sid}.sock; printf '%s' '{{\"pid\":{pid},\"proto\":2,\"build\":\"{sha}\",\"boot\":\"{boot}\"}}' > {run}{sid}.json")
+    out = rsh(f"echo 00 | {BIN} screen --id {sid}; echo rc=$?; ls {marker} 2>/dev/null || echo no-marker")
+    check("no-marker" in out, f"S29 a stale sidecar's build is never executed: {out.strip()[:200]!r}")
+    # Control: a live socket at the session's path (not a holder).
+    rsh(f"nohup python3 -c \"import socket,time;s=socket.socket(socket.AF_UNIX);s.bind('{run}{sid}.sock');s.listen(4);time.sleep(30)\" >/dev/null 2>&1 & sleep 1")
+    out = rsh(f"echo 00 | {BIN} screen --id {sid}; echo rc=$?; cat {marker} 2>/dev/null || echo no-marker")
+    check("ran" in out, f"S29 control: with a live socket the named build IS followed: {out.strip()[:200]!r}")
+    rsh(f"pkill -f 's29.sock' ; kill {pid}; rm -f {run}{sid}.json {run}{sid}.sock {marker}; rm -rf $HOME/.pulse/rt/{sha[:12]}")
 
 
 def s30_log_only_after_bind():
-    """Round 3 (F5): a session's log appears only once its socket answers
-    (a gc seeing the log must find a live session behind it)."""
+    """Round 3/5 (F5): a session's log appears only once its socket ANSWERS
+    (a gc seeing the log must find a live session behind it). A watcher on
+    the host connects to the socket at the very moment it first sees the
+    log: the connect must succeed (responsiveness), and it must never have
+    seen the log before the socket existed (ordering)."""
     sid = "a0000000-0000-0000-0000-000000000030"
+    rsh(f"{BIN} kill --id {sid} >/dev/null 2>&1")
     run = rsh("ls -d $HOME/.pulse/run/*/ | head -1").strip()
-    watch = (f"i=0; bad=0; seen=0; while [ $i -lt 400000 ]; do if [ -e {run}{sid}.log ] && [ ! -S {run}{sid}.sock ]; then bad=1; fi; "
-             f"if [ -S {run}{sid}.sock ]; then seen=1; break; fi; i=$((i+1)); done; echo watch=$bad sock=$seen")
-    p = subprocess.Popen(["ssh", "-o", "BatchMode=yes", *SSH_ARGS, "sh -c " + shlex.quote(watch)], stdout=subprocess.PIPE)
-    time.sleep(0.3)
+    watch = ("python3 - <<'EOF'\n"
+             "import os,socket,time\n"
+             f"log='{run}{sid}.log'; sock='{run}{sid}.sock'\n"
+             "t=time.time(); res='timeout'\n"
+             "while time.time()-t<30:\n"
+             "    if os.path.exists(log):\n"
+             "        if not os.path.exists(sock): res='log-before-socket'; break\n"
+             "        c=socket.socket(socket.AF_UNIX)\n"
+             "        try:\n"
+             "            c.connect(sock); res='answered'\n"
+             "        except OSError as e:\n"
+             "            res='no-answer:'+str(e)\n"
+             "        break\n"
+             "print('watch='+res)\n"
+             "EOF\n")
+    p = subprocess.Popen(["ssh", "-o", "BatchMode=yes", *SSH_ARGS, watch], stdout=subprocess.PIPE)
+    time.sleep(0.5)
     L = Local(sid)
     L.connect()
     L.wait_text("$ ")
-    out = p.communicate(timeout=30)[0].decode(errors="replace")
-    check("sock=1" in out, f"S30 premise: the watch saw the socket appear: {out.strip()!r}")
-    check("watch=0" in out, f"S30 the log appears only once the socket answers: {out.strip()!r}")
+    out = p.communicate(timeout=40)[0].decode(errors="replace")
+    check("watch=answered" in out, f"S30 at its log's first appearance the socket already answers: {out.strip()!r}")
     L.send("exit\r")
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
 

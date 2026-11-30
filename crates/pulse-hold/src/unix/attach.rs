@@ -539,6 +539,13 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
         let mut g = w.lock().unwrap_or_else(|e| e.into_inner());
         wire::write_frame(&mut *g, m).is_ok()
     };
+    // TEST ONLY (harness S27): the attach request is held back so the
+    // creator's snapshot is taken while the shell's output is already in
+    // the ring (inside a string it opened).
+    #[cfg(feature = "test-faults")]
+    if let Some(ms) = std::env::var("PULSE_HOLD_TEST_HELLO_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms.min(10_000)));
+    }
     if !send(&w, &C2H::Attach(req)) {
         return exec_fallback(tty, &a.cmd, "holder went away");
     }
