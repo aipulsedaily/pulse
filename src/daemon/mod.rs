@@ -2266,9 +2266,20 @@ impl Core {
                 let spawned_gen = s.gen;
                 let spawned_gate = s.publish_gate.clone();
                 let exit_gate = s.exit_gate.clone();
+                // J8: every path out of here resolves both gates — an early
+                // return or an unwind cancels them (finalizing any exit
+                // reported meanwhile).
+                let mut gate_guard = session::GateGuard {
+                    core: self,
+                    id,
+                    gen: spawned_gen,
+                    gates: std::iter::once(exit_gate.clone()).chain(spawned_gate.clone()).collect(),
+                };
                 // The terminal may have been deleted while the process spawned;
                 // if so, kill what we just started instead of resurrecting it.
+                let early_exit = {
                 let mut state = self.state.lock();
+                let early_exit;
                 match state.terminal_mut(id) {
                     Some(t) => {
                         t.status = TermStatus::Running;
@@ -2334,7 +2345,12 @@ impl Core {
                         // (it already fed the preface above).
                         self.nested_open.lock().remove(&id);
                         self.sessions.lock().insert(id, s);
-                        session::open_gate(&exit_gate);
+                        #[cfg(test)]
+                        testpoint::hit_for("publish", id);
+                        // Published: an exit reported before this is
+                        // finalized right below (state released first).
+                        early_exit = session::resolve_gate(&exit_gate, session::Publication::Published);
+                        gate_guard.gates.retain(|g| !Arc::ptr_eq(g, &exit_gate));
                         // SLEEP freeze-frame: waking IS launching — the frame
                         // sidecar dies in the SAME success path that clears
                         // the asleep flag (a failed spawn keeps both, so the
@@ -2346,9 +2362,21 @@ impl Core {
                         drop(state);
                         let mut s = s;
                         let _ = s.killer.kill();
-                        session::open_gate(&exit_gate);
+                        // (The guard cancels the gates as this returns.)
                         return;
                     }
+                }
+                early_exit
+                };
+                if let Some(code) = early_exit {
+                    // The spawn exited before it was published (J8): finalize
+                    // it now — nothing fresh is staged into a dead session.
+                    if let Some(g) = &spawned_gate {
+                        session::resolve_gate(g, session::Publication::Cancelled);
+                    }
+                    gate_guard.gates.clear();
+                    self.on_exit(id, spawned_gen, code);
+                    return;
                 }
                 // remote-persistence: a held spawn STAGES every fresh-shell
                 // side effect below — the re-establish notice, F2's chain
@@ -2395,8 +2423,11 @@ impl Core {
                         // effects are in place (a fast `hattach` must never
                         // find no session to splice or release input into).
                         if let Some(g) = &spawned_gate {
-                            session::open_gate(g);
+                            if let Some(code) = session::resolve_gate(g, session::Publication::Published) {
+                                self.on_exit(id, spawned_gen, code);
+                            }
                         }
+                        gate_guard.gates.clear();
                     }
                     false => {
                         if let Some(s) = self.sessions.lock().get(&id) {

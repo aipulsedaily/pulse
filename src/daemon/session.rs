@@ -220,25 +220,101 @@ pub fn wait_drain(d: &Drain, max: std::time::Duration) -> DrainState {
     *s
 }
 
-/// A one-shot "go" signal (see `Session::publish_gate`).
-pub type Gate = Arc<(Mutex<bool>, parking_lot::Condvar)>;
-
-pub fn open_gate(g: &Gate) {
-    *g.0.lock() = true;
-    g.1.notify_all();
+/// J8: a spawn's publication, explicit — never inferred from a timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Publication {
+    /// launch() has not decided yet.
+    Pending,
+    /// The session is in the map (and, for a held spawn, its staged effects
+    /// are in place).
+    Published,
+    /// launch() gave the spawn up (the terminal was deleted mid-spawn, the
+    /// launch failed or unwound): nothing will be published.
+    Cancelled,
 }
 
-/// Wait for `g` (bounded: a launch that never publishes — the terminal was
-/// deleted mid-spawn — must not wedge the reader forever). True = opened.
-pub fn wait_gate(g: &Gate, max: std::time::Duration) -> bool {
-    let deadline = Instant::now() + max;
-    let mut open = g.0.lock();
-    while !*open {
-        if g.1.wait_until(&mut open, deadline).timed_out() {
-            break;
+/// A spawn's publication state, and an exit reported while it was still
+/// pending (finalized by whoever resolves the state — never dropped, never
+/// finalized early).
+pub struct GateState {
+    pub_: Publication,
+    deferred: Option<Option<u32>>,
+}
+
+/// TEST ONLY: terminals whose next reader thread panics at once (a panic
+/// before the spawn is published).
+#[cfg(test)]
+pub static TEST_READER_PANIC: Mutex<Option<std::collections::HashSet<uuid::Uuid>>> = Mutex::new(None);
+
+/// A publication signal (see `Session::publish_gate` / `exit_gate`).
+pub type Gate = Arc<(Mutex<GateState>, parking_lot::Condvar)>;
+
+pub fn new_gate() -> Gate {
+    Arc::new((Mutex::new(GateState { pub_: Publication::Pending, deferred: None }), parking_lot::Condvar::new()))
+}
+
+/// Resolve `g` (first resolution wins). Returns an exit reported while it
+/// was pending — the resolver finalizes it.
+pub fn resolve_gate(g: &Gate, to: Publication) -> Option<Option<u32>> {
+    let mut s = g.0.lock();
+    if s.pub_ != Publication::Pending {
+        return None;
+    }
+    s.pub_ = to;
+    g.1.notify_all();
+    s.deferred.take()
+}
+
+/// Wait until `g` is resolved (no timeout: every launch path resolves it —
+/// `GateGuard` cancels on any early return or unwind).
+pub fn wait_gate(g: &Gate) -> Publication {
+    let mut s = g.0.lock();
+    while s.pub_ == Publication::Pending {
+        g.1.wait(&mut s);
+    }
+    s.pub_
+}
+
+/// An exit of generation `gen` was observed (the waiter, the reader's or
+/// the ingest's panic path). Finalized NOW when the spawn is resolved;
+/// while publication is pending it is recorded and finalized by the
+/// resolver (`launch`) — a reporter never finalizes an exit before the
+/// session is published, and never waits for it either.
+pub fn report_exit(g: &Gate, core: &Core, id: uuid::Uuid, gen: u64, code: Option<u32>) {
+    {
+        let mut s = g.0.lock();
+        if s.pub_ == Publication::Pending {
+            if s.deferred.is_none() {
+                s.deferred = Some(code);
+            }
+            log::info!("terminal {id}: exit of gen {gen} reported before the spawn was published — finalized at publication");
+            drop(s);
+            #[cfg(test)]
+            super::testpoint::hit_for("exit-deferred", id);
+            return;
         }
     }
-    *open
+    core.on_exit(id, gen, code);
+}
+
+/// Cancels its gates on drop unless they were resolved (an early return or
+/// an unwind in launch() can never leave a reporter or the ingest waiting
+/// forever), finalizing any exit reported meanwhile.
+pub struct GateGuard<'a> {
+    pub core: &'a Core,
+    pub id: uuid::Uuid,
+    pub gen: u64,
+    pub gates: Vec<Gate>,
+}
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        for g in &self.gates {
+            if let Some(code) = resolve_gate(g, Publication::Cancelled) {
+                self.core.on_exit(self.id, self.gen, code);
+            }
+        }
+    }
 }
 
 /// Claude-Code SESSION-LINEAGE markers that must never reach a spawned
@@ -685,6 +761,11 @@ pub fn spawn(
     // Reader: PTY → channel. Deliberately lean — its per-piece cost is the
     // one thing that cannot be amortized (reads happen at conhost's write
     // granularity no matter what).
+    // J8: the exit gate exists before any thread that can report an exit.
+    let exit_gate: Gate = new_gate();
+    let reader_exit_gate = exit_gate.clone();
+    #[cfg(test)]
+    let reader_test_panic = TEST_READER_PANIC.lock().as_mut().is_some_and(|s| s.remove(&id));
     let reader_panic_core = core.clone();
     // How this generation's output pipeline ended (see `on_exit`).
     let drained = new_drain();
@@ -694,6 +775,8 @@ pub fn spawn(
         .name(format!("pty-read-{id}"))
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(test)]
+                assert!(!reader_test_panic, "TEST: the reader panics before the spawn is published");
                 let mut buf = vec![0u8; 16 * 1024]; // conhost never delivers >4.3KB/read; 16KiB keeps a wide margin
                 loop {
                     match reader.read(&mut buf) {
@@ -723,7 +806,7 @@ pub fn spawn(
                 // goes NOW, not after on_exit (which waits on that drain).
                 drain_fail(&reader_drained);
                 drop(chunk_tx);
-                reader_panic_core.on_exit(id, gen, None);
+                report_exit(&reader_exit_gate, &reader_panic_core, id, gen, None);
             }
         })?;
 
@@ -732,8 +815,9 @@ pub fn spawn(
     let ingest_term = term.clone();
     let ingest_writer = writer.clone();
     let panic_core = core.clone();
-    let publish_gate: Option<Gate> = held_on.then(|| Arc::new((Mutex::new(false), parking_lot::Condvar::new())));
+    let publish_gate: Option<Gate> = held_on.then(new_gate);
     let ingest_gate = publish_gate.clone();
+    let ingest_exit_gate = exit_gate.clone();
     // Raised once THIS generation's ingest thread has consumed everything
     // the reader delivered (reader EOF, channel drained) — or died. on_exit
     // classifies an exit only after it (the drain barrier).
@@ -741,8 +825,11 @@ pub fn spawn(
     std::thread::Builder::new()
         .name(format!("pty-ingest-{id}"))
         .spawn(move || {
+            // J8: holder verbs act only on a PUBLISHED session; a cancelled
+            // spawn's output is still drained (its drain barrier), nothing
+            // more is decided on it.
             if let Some(g) = &ingest_gate {
-                let _ = wait_gate(g, std::time::Duration::from_secs(5));
+                let _ = wait_gate(g);
             }
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let mut parser = ImmediateProcessor::new();
@@ -975,12 +1062,13 @@ pub fn spawn(
             // it as an exit so the GUI shows Dead and restore is possible.
             if let Err(e) = result {
                 log::error!("pty-ingest-{id} panicked: {:?}", panic_payload(&e));
-                panic_core.on_exit(id, gen, None);
+                report_exit(&ingest_exit_gate, &panic_core, id, gen, None);
             }
         })?;
 
-    // Exit watcher: mark dead, notify clients — after the publication.
-    let exit_gate: Gate = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
+    // Exit watcher: mark dead, notify clients — finalized only once the
+    // spawn is resolved (J8: an exit reported before that is finalized by
+    // the resolver).
     let waiter_gate = exit_gate.clone();
     let exit_core = core;
     std::thread::Builder::new()
@@ -988,14 +1076,13 @@ pub fn spawn(
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let code = child.wait().ok().map(|s| s.exit_code());
-                let _ = wait_gate(&waiter_gate, std::time::Duration::from_secs(10));
                 let fast = spawned_at.elapsed().as_secs() < 3;
                 exit_core.note_fast_exit(id, fast);
-                exit_core.on_exit(id, gen, code);
+                report_exit(&waiter_gate, &exit_core, id, gen, code);
             }));
             if let Err(e) = result {
                 log::error!("pty-wait-{id} panicked: {:?}", panic_payload(&e));
-                exit_core.on_exit(id, gen, None);
+                report_exit(&waiter_gate, &exit_core, id, gen, None);
             }
         })?;
 

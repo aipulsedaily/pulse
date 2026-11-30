@@ -115,7 +115,11 @@ fn add_session(core: &Core, id: Uuid, gen: u64) -> Arc<Mutex<Box<dyn Write + Sen
         in_flight: Arc::new(AtomicU64::new(0)),
         mute_fanout: Arc::new(AtomicBool::new(false)),
         publish_gate: None,
-        exit_gate: Arc::new((Mutex::new(true), parking_lot::Condvar::new())),
+        exit_gate: {
+            let g = session::new_gate();
+            session::resolve_gate(&g, session::Publication::Published);
+            g
+        },
     };
     session::register_exit(id, gen, session::new_drain());
     core.sessions.lock().insert(id, s);
@@ -1120,6 +1124,57 @@ fn one_exit_is_finalized_once_whoever_reports_it() {
     assert!(st.retry, "the one finalizer offered Retry");
 }
 
+
+/// A Custom terminal running `cmd.exe /d /c exit 7` (it exits at once).
+fn quick_exit_terminal(core: &Core, id: Uuid) {
+    add_ssh_terminal(core, id);
+    if let Some(t) = core.state.lock().terminal_mut(id) {
+        t.kind = TermKind::Custom;
+        t.program = "cmd.exe".into();
+        t.args = vec!["/d".into(), "/c".into(), "exit 7".into()];
+        t.status = TermStatus::Dead;
+        t.cwd = std::env::temp_dir();
+    }
+}
+
+fn status_of(core: &Core, id: Uuid) -> Option<TermStatus> {
+    core.state.lock().terminal(id).map(|t| t.status)
+}
+
+/// J8: through the production spawn path (`launch` → `session::spawn`),
+/// publication held at its last step: the child exits (the waiter
+/// reports) BEFORE the session is published — the exit is NOT finalized
+/// early (nothing claims it), and once launch publishes, it is finalized:
+/// the terminal ends Dead, never a ghost Running tab. Second leg: the
+/// READER panics before publication — the same.
+#[test]
+fn an_exit_reported_before_publication_is_finalized_at_publication() {
+    for reader_panics in [false, true] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        quick_exit_terminal(&core, id);
+        if reader_panics {
+            session::TEST_READER_PANIC.lock().get_or_insert_with(Default::default).insert(id);
+        }
+        let (at, go) = testpoint::pause_for("publish", id);
+        let deferred = testpoint::arm_for("exit-deferred", id);
+        let c2 = core.clone();
+        let launcher = std::thread::spawn(move || c2.launch(id));
+        at.recv_timeout(Duration::from_secs(20)).expect("premise: launch reached its publication");
+        // The early report lands while publication is pending: the waiter
+        // (the child exits at once) — or the reader's panic path. An event,
+        // not a sleep.
+        deferred
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("premise: an exit was reported before the spawn was published (reader_panics={reader_panics})"));
+        assert!(session::exit_drain(id).is_some(), "nothing finalized the exit before publication (reader_panics={reader_panics})");
+        go.send(()).expect("publish");
+        launcher.join().expect("launch");
+        assert!(session::exit_drain(id).is_none(), "finalized at publication (reader_panics={reader_panics})");
+        assert_ne!(status_of(&core, id), Some(TermStatus::Running), "never a ghost Running tab (reader_panics={reader_panics})");
+        assert!(!core.sessions.lock().contains_key(&id), "the dead session is not left in the map (reader_panics={reader_panics})");
+    }
+}
 
 /// G2: an adopted orphan (its shells' tokens unknown) is attached as a raw
 /// terminal: after the reattach the hooks are NOT live, a hook carrying no
