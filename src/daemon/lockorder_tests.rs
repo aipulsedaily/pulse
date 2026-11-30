@@ -752,10 +752,7 @@ fn a_reused_unsettled_incarnation_keeps_its_creation_token() {
     add_ssh_terminal(&core, id);
     add_journal(&core, id);
     let meta = core.state.lock().terminal(id).cloned().expect("meta");
-    if !persist::test_host_ok("ssh", &meta.args) {
-        eprintln!("no embedded holder in this test build — skipped");
-        return;
-    }
+    require_embedded_holders(&meta.args);
     // Launch 1: a new incarnation, its token recorded before the spawn.
     let mut p1 = core.persist_plan(id, &meta).expect("held");
     assert!(!p1.expect_reattach && !p1.reused_pending);
@@ -787,7 +784,164 @@ fn a_reused_unsettled_incarnation_keeps_its_creation_token() {
     assert!(!core.reestablish.lock().contains_key(&id), "nothing of a fresh shell is typed into the live session");
     let f = persist::PersistFile::load(id);
     assert!(f.session_live && !f.pending && f.pending_token.is_empty(), "the attach settled it");
+    assert_eq!(f.outer_token, tok1, "J5: the creation token is the shell's recorded token (copied before it was cleared, one save)");
     persist::PersistFile::delete(id);
+}
+
+/// These tests drive `persist_plan`, which needs the holder binaries
+/// embedded in the test build (CI builds them first; locally:
+/// scripts/build-holder.ps1). A build without them FAILS here — never a
+/// silent pass.
+fn require_embedded_holders(args: &[String]) {
+    assert!(
+        persist::test_host_ok("ssh", args),
+        "no embedded holder in this test build: run scripts/build-holder.ps1 (CI builds them before cargo test)"
+    );
+}
+
+/// J5: a NEW session's attach records its creation token as the shells'
+/// token in the same save that clears the pending one — a power cut before
+/// the shell's first hook still finds the token on disk.
+#[test]
+fn a_created_attach_records_the_creation_token() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_journal(&core, id);
+    let meta = core.state.lock().terminal(id).cloned().expect("meta");
+    require_embedded_holders(&meta.args);
+    let mut p = core.persist_plan(id, &meta).expect("held");
+    let tok = p.rc_token.clone();
+    p.staged.rotation = Some((tok.clone(), 0));
+    add_session(&core, id, 1);
+    core.persist_install(id, 1, p, 0);
+    let json = br#"{"v":2,"created":true,"pid":1,"inst":"n1","since_found":false,"since_bytes":0,"hooks":0,"gap":false,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":true}"#;
+    core.on_holder_event(id, 1, persist::HolderAt { abs: 0, alt: false }, &blocks::BlockEvent {
+        token: persist::test_htok(&core, id),
+        verb: blocks::HookVerb::Holder { verb: "hattach".into(), json: json.to_vec() },
+        offset_in_chunk: 0,
+    });
+    // No hook ever arrived (the power-cut window): the disk alone must carry it.
+    let f = persist::PersistFile::load(id);
+    assert!(f.session_live && f.pending_token.is_empty(), "premise: settled");
+    assert_eq!(f.outer_token, tok, "the creation token is on disk before the shell's first hook");
+    persist::PersistFile::delete(id);
+}
+
+/// J5: reattaching a LIVE session never falls back to an unheld shell when
+/// the checkpoint cannot be rewritten (that would start a second shell
+/// beside the live one); a launch that records a NEW incarnation does
+/// require the save.
+#[test]
+fn a_failed_save_never_unholds_a_live_reattach() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    let meta = core.state.lock().terminal(id).cloned().expect("meta");
+    require_embedded_holders(&meta.args);
+    let live = Uuid::new_v4();
+    persist::PersistFile { v: 1, hold_id: Some(live), secret: "ab".repeat(32), session_live: true, outer_token: "T".into(), ..Default::default() }.save(id);
+    let path = persist::test_checkpoint_path(id);
+    privfile::test_fail_writes(&path, true);
+    let plan = core.persist_plan(id, &meta);
+    privfile::test_fail_writes(&path, false);
+    let plan = plan.expect("a live session stays held when its checkpoint cannot be rewritten");
+    assert!(plan.expect_reattach && plan.spawn.id == live, "it reattaches the live session");
+    // Control: a new incarnation's record is required.
+    persist::PersistFile::delete(id);
+    privfile::test_fail_writes(&path, true);
+    let fresh = core.persist_plan(id, &meta);
+    privfile::test_fail_writes(&path, false);
+    assert!(fresh.is_none(), "a new incarnation that could not be recorded is not held");
+    persist::PersistFile::delete(id);
+}
+
+/// J5: upgrade skew — an older checkpoint's unsettled incarnation recorded
+/// no creation token. It is still REUSED (its holder may exist) and never
+/// treated as fresh: nothing a fresh shell needs (the chain) is typed into
+/// it, and its unknown shell is not automated.
+#[test]
+fn an_old_unsettled_incarnation_without_a_token_is_never_treated_as_fresh() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_journal(&core, id);
+    let meta = core.state.lock().terminal(id).cloned().expect("meta");
+    require_embedded_holders(&meta.args);
+    let old = Uuid::new_v4();
+    persist::PersistFile { v: 1, hold_id: Some(old), secret: "cd".repeat(32), pending: true, ..Default::default() }.save(id);
+    let mut p = core.persist_plan(id, &meta).expect("held");
+    assert!(p.reused_pending && p.spawn.id == old && !p.expect_reattach, "the unsettled incarnation is reused");
+    p.staged.rotation = Some((p.rc_token.clone(), 0));
+    p.staged.f2 = Some((vec!["sudo su".into()], None));
+    add_session(&core, id, 2);
+    core.persist_install(id, 2, p, 0);
+    let json = br#"{"v":2,"created":false,"pid":1,"inst":"o1","since_found":false,"since_bytes":0,"hooks":0,"gap":false,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":true}"#;
+    core.on_holder_event(id, 2, persist::HolderAt { abs: 0, alt: false }, &blocks::BlockEvent {
+        token: persist::test_htok(&core, id),
+        verb: blocks::HookVerb::Holder { verb: "hattach".into(), json: json.to_vec() },
+        offset_in_chunk: 0,
+    });
+    assert!(!core.reestablish.lock().contains_key(&id), "nothing of a fresh shell is typed into the existing session");
+    assert!(matches!(ctl_run(&core, id), CtlBody::Err { ref code, .. } if code == "hooks_unverified"), "its unknown shell is not automated");
+    persist::PersistFile::delete(id);
+}
+
+/// J5: a nested shell's token is typed only once the held session's
+/// checkpoint carries it — a failed write withdraws it and the injection
+/// stands down (with the write succeeding, it arms).
+#[test]
+fn a_nested_token_is_never_typed_unless_its_checkpoint_carries_it() {
+    for fail in [true, false] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        add_ssh_terminal(&core, id);
+        add_session(&core, id, 4);
+        add_journal(&core, id);
+        persist::test_install_held(&core, id, 4);
+        core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUTER".into(), vec![], true);
+        let path = persist::test_checkpoint_path(id);
+        privfile::test_fail_writes(&path, fail);
+        core.arm_nesthook(id, "sudo su");
+        privfile::test_fail_writes(&path, false);
+        let (_, nested) = core.blocks.lock().get(&id).map(|s| s.tokens()).expect("store");
+        let armed = core.nesthooks.lock().contains_key(&id);
+        assert_eq!((armed, nested.len()), if fail { (false, 0) } else { (true, 1) }, "typed only with the token on disk (write failed: {fail})");
+        if !fail {
+            assert_eq!(persist::PersistFile::load(id).nested_tokens, nested, "premise of the control: the token is on disk");
+        }
+        persist::PersistFile::delete(id);
+    }
+}
+
+/// J5: a typed promotion whose creation record cannot be written creates
+/// nothing (no holder with an identity nobody recorded); with the record
+/// written, it arms.
+#[test]
+fn a_typed_promotion_needs_its_creation_record() {
+    for fail in [true, false] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        let port = 30000 + (id.as_u128() % 20000) as u32;
+        let opener = format!("ssh -p {port} u@localhost");
+        let args: Vec<String> = vec!["-p".into(), port.to_string(), "u@localhost".into()];
+        let key = persist::host_key("ssh", &args);
+        require_embedded_holders(&args);
+        add_typed_tab(&core, id, &opener);
+        add_session(&core, id, 5);
+        add_journal(&core, id);
+        core.nested_open.lock().insert(id);
+        core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["T1".into()], true);
+        persist::test_ask_about_episode(&core, id, "u@localhost", &key);
+        persist::test_hooked_bash(id, "T1");
+        let path = persist::test_checkpoint_path(persist::typed_session_id(id, &key));
+        privfile::test_fail_writes(&path, fail);
+        assert!(core.persist_set_host_consent(id, true, Some("u@localhost"), None).is_ok(), "premise: the answer is valid");
+        privfile::test_fail_writes(&path, false);
+        let armed = persist::test_is_typed(&core, id);
+        assert_eq!(armed, !fail, "promoted exactly when its creation was recorded (write failed: {fail})");
+        persist::PersistFile::delete(persist::typed_session_id(id, &key));
+    }
 }
 
 

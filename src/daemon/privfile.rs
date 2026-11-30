@@ -21,6 +21,22 @@ use std::path::Path;
 #[cfg(test)]
 pub(crate) static TEST_AFTER_CREATE: parking_lot::Mutex<Option<(std::path::PathBuf, CreateHook)>> = parking_lot::Mutex::new(None);
 
+/// TEST ONLY: writes to these paths fail (a full disk, a lost rename) —
+/// keyed by path so parallel tests never fail each other's writes.
+#[cfg(test)]
+pub(crate) static TEST_FAIL_WRITES: parking_lot::Mutex<Option<std::collections::HashSet<std::path::PathBuf>>> = parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn test_fail_writes(path: &Path, fail: bool) {
+    let mut g = TEST_FAIL_WRITES.lock();
+    let set = g.get_or_insert_with(Default::default);
+    if fail {
+        set.insert(path.to_path_buf());
+    } else {
+        set.remove(path);
+    }
+}
+
 /// TEST ONLY: what `TEST_AFTER_CREATE` runs on the just-created file.
 #[cfg(test)]
 pub(crate) type CreateHook = Box<dyn FnOnce(&std::fs::File) + Send>;
@@ -39,6 +55,10 @@ fn step(_s: &'static str) {
 
 /// Write `data` to `path` durably; `private` = owner-only (secrets).
 pub(crate) fn write_durable(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
+    #[cfg(test)]
+    if TEST_FAIL_WRITES.lock().as_ref().is_some_and(|s| s.contains(path)) {
+        return Err(std::io::Error::other("test: injected write failure"));
+    }
     // G7: a temp name of its own for every write (never a leftover, never
     // a concurrent writer's, never one pending deletion).
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -76,7 +96,11 @@ pub(crate) fn write_durable(path: &Path, data: &[u8], private: bool) -> std::io:
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path)?;
+    // A rename that fails leaves no copy behind (it may hold a secret).
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     step("rename");
     Ok(())
 }
@@ -250,6 +274,22 @@ mod tests {
     /// after the create and before any byte is written, is already the
     /// protected owner-only one (no window for another account's handle).
     #[cfg(windows)]
+    /// A write whose final rename fails leaves no temp copy behind (it may
+    /// hold a secret).
+    #[test]
+    fn a_failed_rename_leaves_no_temp_copy() {
+        let d = dir().join("rename-fails");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("dir");
+        // The target is a non-empty directory: the rename cannot replace it.
+        let p = d.join("store.json");
+        std::fs::create_dir_all(p.join("x")).expect("blocking dir");
+        assert!(write_durable(&p, b"secret", true).is_err(), "premise: the rename failed");
+        let left: Vec<_> = std::fs::read_dir(&d).expect("list").flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().ends_with(".tmp")).collect();
+        assert!(left.is_empty(), "temp copies left behind: {left:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_secret_file_is_private_from_its_creation() {
         let p = dir().join("born-private.json");

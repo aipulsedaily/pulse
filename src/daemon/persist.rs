@@ -1239,7 +1239,10 @@ impl Core {
         // An old incarnation that may still run (a Kill that did not get
         // through) keeps its own id and its queued kill — this launch can
         // never reach it, nor it this one.
-        let had_pending = file.pending && file.hold_id.is_some() && file.secret_bytes().is_some() && !file.pending_token.is_empty();
+        // J5: exactly the condition `next_incarnation` reuses on — an older
+        // checkpoint's unsettled incarnation recorded no creation token, but
+        // it IS reused (its holder may exist): never treated as fresh.
+        let had_pending = file.pending && file.hold_id.is_some() && file.secret_bytes().is_some();
         let (hold_id, expect_reattach) = file.next_incarnation(id);
         let reused_pending = had_pending && !expect_reattach;
         let secret = match file.secret_bytes() {
@@ -1253,7 +1256,12 @@ impl Core {
         // This launch's hook token: an unsettled incarnation's own (its
         // shell may exist and carry it); otherwise a fresh one — recorded
         // as that incarnation's token when it is a new one.
-        let rc_token = if reused_pending {
+        // (An unsettled incarnation with no recorded token — an older
+        // checkpoint — gets a new one recorded now: if its holder exists,
+        // its shell's token is unknown and its hooks stay unaccepted — a
+        // raw terminal, nothing typed into it; if it does not, the new
+        // shell carries this one.)
+        let rc_token = if reused_pending && !file.pending_token.is_empty() {
             file.pending_token.clone()
         } else {
             let t = bootstrap::mint_token();
@@ -1266,12 +1274,23 @@ impl Core {
         // Before the spawn: a crash after it still knows the id, the secret
         // and the creation token. Not durable = not held (an incarnation
         // that might be created with an identity nobody recorded).
+        //
+        // J5: the save is REQUIRED only when this launch records something
+        // new (a new or an unsettled incarnation and its creation token).
+        // Reattaching a live session records nothing new: a failed save is
+        // logged and the launch stays held — falling back to an unheld
+        // shell would start a SECOND shell beside the live one (the chain
+        // re-typed, claude resumed twice).
         if let Err(e) = file.save_checked(id) {
-            self.persist_status(id, |s| {
-                s.held = false;
-                s.note = format!("not persistent this time: the session could not be recorded ({e})");
-            });
-            return None;
+            if expect_reattach {
+                log::warn!("terminal {id}: the checkpoint could not be rewritten ({e}) — reattaching the live session anyway");
+            } else {
+                self.persist_status(id, |s| {
+                    s.held = false;
+                    s.note = format!("not persistent this time: the session could not be recorded ({e})");
+                });
+                return None;
+            }
         }
         // A copy of the secret outlives a lost checkpoint (orphan recovery).
         vault_put(hold_id, &file.secret, &host_key(&meta.program, &meta.args));
@@ -1774,6 +1793,18 @@ impl Core {
                     None
                 }
             });
+            // J5: the shell this attach settles carries the staged (creation)
+            // token — recorded as its outer token in the SAME save that clears
+            // the pending one (a power cut before its first hook must not
+            // leave a checkpoint naming no token at all).
+            if let Some((tok, _)) = staged.as_ref().and_then(|st| st.rotation.as_ref()) {
+                if typed.is_none() {
+                    rt.file.outer_token = tok.clone();
+                    rt.file.nested_tokens.clear();
+                    rt.file.hooks_verified = false;
+                    rt.shells_gen += 1;
+                }
+            }
             if !info.created {
                 rt.replaying = Some(Instant::now());
                 rt.connecting = None;
@@ -3072,7 +3103,13 @@ impl Core {
                 s
             }
         };
-        file.save(sid);
+        // J5: no typed holder is created with an identity nobody recorded.
+        if let Err(e) = file.save_checked(sid) {
+            log::warn!("terminal {id}: typed ssh not made persistent — its checkpoint could not be written ({e})");
+            typed_promotion_done(id);
+            self.persist_status(id, |s| s.note = format!("not persistent this time: the session could not be recorded ({e})"));
+            return;
+        }
         vault_put(hold_id, &file.secret, &key);
         let entry = host_get(&key);
         let (hashes, _) = Self::usable_hashes(entry.as_ref(), &file);
@@ -4149,6 +4186,18 @@ pub(super) fn test_edit_file(core: &super::Core, id: Uuid, f: impl FnOnce(&mut P
     if let Some(rt) = core.persist.lock().get_mut(&id) {
         f(&mut rt.file);
     }
+}
+
+/// TEST ONLY: terminal `id` has a typed held runtime (a promotion armed).
+#[cfg(test)]
+pub(super) fn test_is_typed(core: &super::Core, id: Uuid) -> bool {
+    core.persist.lock().get(&id).is_some_and(|r| r.typed.is_some())
+}
+
+/// TEST ONLY: where checkpoint `id` lives on disk.
+#[cfg(test)]
+pub(super) fn test_checkpoint_path(id: Uuid) -> std::path::PathBuf {
+    file_path(id)
 }
 
 /// TEST ONLY: terminal `id`'s checkpoint as the runtime holds it.
