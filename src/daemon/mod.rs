@@ -1354,6 +1354,9 @@ impl Core {
     /// panic handler from a PREVIOUS process must not tear down a successor
     /// session that a fast relaunch already put in the map under the same id.
     pub fn on_exit(&self, id: Uuid, gen: u64, code: Option<u32>) {
+        // An in-band upload belongs to its spawn: this spawn's teardown ends
+        // it (stale exits included).
+        self.inband_on_teardown(id, Some(gen));
         let removed;
         {
             let mut sessions = self.sessions.lock();
@@ -3528,6 +3531,7 @@ impl Core {
         self.reconnects.lock().remove(&id);
         self.reestablish.lock().remove(&id);
         self.nesthooks.lock().remove(&id);
+        self.inband_on_teardown(id, None);
         self.mutate(|s| s.terminals.retain(|t| t.id != id));
         // F1: every parked waiter for this id (ALL kinds — Exit included)
         // fails "deleted" NOW. on_exit early-returns for a deleted id, so
@@ -4309,8 +4313,8 @@ impl Core {
                     }
                 });
             }
-            C2D::PersistHostConsent { id, allow } => {
-                if let Err((_, msg)) = self.persist_set_host_consent(id, allow) {
+            C2D::PersistHostConsent { id, allow, host } => {
+                if let Err((_, msg)) = self.persist_set_host_consent(id, allow, Some(&host)) {
                     log::debug!("terminal {id}: persistence answer ignored ({msg})");
                 }
             }

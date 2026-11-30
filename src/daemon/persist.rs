@@ -402,17 +402,21 @@ pub(crate) fn sh_c(body: &str) -> String {
 /// option, so BatchMode can never be overridden into a password prompt and
 /// no tty can be forced onto the binary stream), the user's flags verbatim,
 /// `-T` after them (last tty flag wins), destination, command.
-/// The pipe lane's argv: BatchMode/no-tty FIRST (ours must win), the
-/// user's own flags next, our keepalives LAST (the user's win, exactly as
-/// on the tty lane's `synth_ssh_args`: ssh is first-occurrence-wins).
-pub(crate) fn pipe_args(meta_args: &[String], remote: &str) -> Vec<String> {
+/// The pipe lane's argv: the program's own prefix (`/c wrapper.cmd` for an
+/// ssh that resolves to a .cmd/.bat — exactly as the tty lane runs it),
+/// then BatchMode/no-tty (ours must win), the user's own flags, our
+/// keepalives LAST (the user's win, exactly as on the tty lane's
+/// `synth_ssh_args`: ssh is first-occurrence-wins).
+pub(crate) fn pipe_args(prefix: &[String], meta_args: &[String], remote: &str) -> Vec<String> {
     let Some((dest, flags)) = meta_args.split_last() else {
         return Vec::new();
     };
-    let mut out: Vec<String> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "RequestTTY=no"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let mut out: Vec<String> = prefix.to_vec();
+    out.extend(
+        ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "RequestTTY=no"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
     out.extend(flags.iter().cloned());
     for s in ["-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4", "-T"] {
         out.push(s.to_string());
@@ -1795,7 +1799,8 @@ impl Core {
     /// re-delivery window is held (called with the PTY writer held — the
     /// v0.1.22 single input path). True = held.
     pub(super) fn persist_hold_locked(&self, id: Uuid, bytes: &[u8]) -> bool {
-        if inband_hold(id, bytes) {
+        let gen = self.sessions.lock().get(&id).map(|s| s.gen);
+        if inband_hold(id, gen, bytes) {
             return true;
         }
         let mut map = self.persist.lock();
@@ -2192,6 +2197,36 @@ impl Core {
         self.typed_episode_current(id, ep.depth, &ep.token)
     }
 
+    /// The guard a late payload for the depth-`depth` shell (carrying
+    /// `token`) of terminal `id` is armed with: the episode as it is NOW
+    /// (callers have just validated it).
+    pub(super) fn payload_guard(&self, id: Uuid, depth: usize, token: String, opener: &str) -> Option<super::nesthook::PayloadGuard> {
+        let gen = self.sessions.lock().get(&id).map(|s| s.gen)?;
+        let (program, args) = tracker::typed_ssh_argv(opener)?;
+        Some(super::nesthook::PayloadGuard {
+            gen,
+            depth,
+            token,
+            opener: opener.trim().to_string(),
+            key: host_key(&program, &args),
+        })
+    }
+
+    /// The writer-lock-time check of a late payload: the WHOLE episode it
+    /// was armed for is still the one in front — same spawn, same opener,
+    /// persistence still allowed for that host, and the depth/token/running
+    /// program check of `typed_episode_current`.
+    pub(super) fn payload_guard_check(&self, id: Uuid, g: &super::nesthook::PayloadGuard) -> Result<(), String> {
+        let now_gen = self.sessions.lock().get(&id).map(|s| s.gen);
+        let now_opener = self
+            .state
+            .lock()
+            .terminal(id)
+            .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()));
+        guard_episode_verdict(g, now_gen, now_opener.as_deref(), consent_get(&g.key))?;
+        self.typed_episode_current(id, g.depth, &g.token)
+    }
+
     /// The writer-lock-time check a late payload's guard runs: the nested
     /// episode is still open, still exactly `depth` deep, the shell there
     /// still carries `token`, and nothing is running in it.
@@ -2224,6 +2259,10 @@ impl Core {
     /// at most `TYPED_REARMS` times per episode. A host never asked about
     /// gets the question instead (nothing is typed); a declined one, nothing.
     pub(super) fn typed_after_submit(&self, id: Uuid) {
+        // Any line submitted after the question was asked (about an
+        // unhooked shell) means the shell in front may no longer be the
+        // login shell: a later "Allow" must not type into it.
+        ask_window_close(id);
         if !bundled() || !self.nested_open.lock().contains(&id) || self.nesthooks.lock().contains_key(&id) {
             return;
         }
@@ -2232,6 +2271,11 @@ impl Core {
         if !cred_standdown_is_set(id) {
             return;
         }
+        // The credential window is exactly THIS submit (the answer to the
+        // password row the injection stood down at): any later line may
+        // already be `sudo su`, psql, claude — never re-armed into. (A
+        // second credential row stands the injection down again.)
+        cred_standdown_clear(id);
         if self.persist.lock().get(&id).is_some_and(|r| r.typed.is_some()) || uploads().contains_key(&id) {
             return;
         }
@@ -2262,13 +2306,16 @@ impl Core {
                     let host = crate::state::ssh_destination(&args).unwrap_or("").to_string();
                     log::info!("terminal {id}: typed ssh to {host} could be kept running while the PC is off — asking once");
                     self.persist_status(id, |s| s.ask_host = host.clone());
+                    // Right after the password answer, nothing else typed:
+                    // the shell in front is still the login shell. An
+                    // "Allow" may hook it until the next submitted line.
+                    ask_window_open(id);
                 }
             }
             Some(true) => {
                 if !typed_rearm_take(id) {
                     return;
                 }
-                cred_standdown_clear(id);
                 log::info!("terminal {id}: re-arming the hook injection after the password prompt (persistence allowed for this host)");
                 self.arm_nesthook_with(id, 1, bootstrap::nested_injection(&token), &opener, Some(token.clone()));
             }
@@ -2276,8 +2323,15 @@ impl Core {
     }
 
     /// The user answered the once-per-host question for the typed ssh in
-    /// terminal `id`. Allowing promotes the live episode right away.
-    pub(super) fn persist_set_host_consent(&self, id: Uuid, allow: bool) -> Result<(), (&'static str, String)> {
+    /// terminal `id`. `host` = the host the question named (None: the
+    /// question this tab is asking now). An answer about another host than
+    /// the one in front is rejected — never applied to the current one.
+    /// Allowing promotes the live episode right away when its shell was
+    /// identified (hooked bash); an unidentified shell is hooked first only
+    /// while the question is fresh (nothing submitted since it was asked);
+    /// otherwise the answer is recorded and takes effect on the next typed
+    /// ssh to that host — nothing is typed now.
+    pub(super) fn persist_set_host_consent(&self, id: Uuid, allow: bool, host: Option<&str>) -> Result<(), (&'static str, String)> {
         let Some(meta) = self.state.lock().terminal(id).cloned() else {
             return Err(("not_found", format!("no terminal {id}")));
         };
@@ -2288,6 +2342,12 @@ impl Core {
         let Some((program, args)) = tracker::typed_ssh_argv(&opener) else {
             return Err(("no_typed_ssh", "the running command is not a typed ssh login".into()));
         };
+        let current = crate::state::ssh_destination(&args).unwrap_or("").to_string();
+        let asked = meta.persist.as_ref().map(|p| p.ask_host.clone()).unwrap_or_default();
+        if let Err(why) = consent_answer_verdict(host, &asked, &current) {
+            log::info!("terminal {id}: persistence answer rejected — {why}");
+            return Err(("stale_answer", why));
+        }
         let key = host_key(&program, &args);
         consent_set(&key, allow);
         log::info!("terminal {id}: typed-ssh persistence {} for this host", if allow { "allowed" } else { "declined" });
@@ -2318,18 +2378,32 @@ impl Core {
             (nested.len() == 1).then(|| nested[0].clone())
         });
         let Some(token) = token else { return Ok(()) };
-        if hooked_bash_is(id, &token) {
-            // The depth-1 shell reported its hooks as bash: promote it.
-            if let Some(ep) = self.typed_episode(id, 1) {
-                typed_promotion_begin(id);
-                self.typed_promote(ep);
+        let window = ask_window_take(id);
+        // (Read into a local: a lock guard in the match scrutinee would live
+        // through the arms, and arming takes the same lock.)
+        let armed = self.nesthooks.lock().contains_key(&id);
+        match late_consent_action(hooked_bash_is(id, &token), window, armed) {
+            ConsentAct::Promote => {
+                // The depth-1 shell reported its hooks as bash: promote it.
+                if let Some(ep) = self.typed_episode(id, 1) {
+                    typed_promotion_begin(id);
+                    self.typed_promote(ep);
+                }
             }
-        } else if !self.nesthooks.lock().contains_key(&id) {
-            // Never promote a shell nobody has identified (it may be zsh, or
-            // a root shell `sudo su` made before any hook ran): inject the
-            // hooks first — their init decides, through the ordinary gate.
-            log::info!("terminal {id}: hooking the typed ssh first (its shell was never identified)");
-            self.arm_nesthook_with(id, 1, bootstrap::nested_injection(&token), &opener, Some(token.clone()));
+            ConsentAct::HookFirst => {
+                // Never promote a shell nobody has identified (it may be
+                // zsh): inject the hooks first — their init decides, through
+                // the ordinary gate. Only while the question is fresh: the
+                // shell in front is still the login shell then.
+                log::info!("terminal {id}: hooking the typed ssh first (its shell was never identified)");
+                self.arm_nesthook_with(id, 1, bootstrap::nested_injection(&token), &opener, Some(token.clone()));
+            }
+            ConsentAct::RecordOnly => {
+                log::info!(
+                    "terminal {id}: persistence allowed for {current} — it takes effect on the next typed ssh there \
+                     (the shell in front now was never identified; nothing is typed into it)"
+                );
+            }
         }
         Ok(())
     }
@@ -2826,6 +2900,59 @@ fn typed_promotion_expire() {
         m.retain(|_, t| t.elapsed() < INBAND_MAX + Duration::from_secs(60));
     }
 }
+/// Tabs whose persistence question (about an UNHOOKED typed ssh) is fresh:
+/// asked right after the password answer, nothing submitted since.
+static ASK_WINDOW: Mutex<Option<HashSet<Uuid>>> = Mutex::new(None);
+
+fn ask_window_open(id: Uuid) {
+    ASK_WINDOW.lock().get_or_insert_with(HashSet::new).insert(id);
+}
+fn ask_window_close(id: Uuid) {
+    if let Some(s) = ASK_WINDOW.lock().as_mut() {
+        s.remove(&id);
+    }
+}
+fn ask_window_take(id: Uuid) -> bool {
+    ASK_WINDOW.lock().as_mut().is_some_and(|s| s.remove(&id))
+}
+
+/// Does a persistence answer apply to the tab's current typed ssh (pure)?
+/// `answered` = the host the question named (None: "the question this tab
+/// is asking"), `asked` = the tab's pending question, `current` = the ssh
+/// destination in front now.
+pub(crate) fn consent_answer_verdict(answered: Option<&str>, asked: &str, current: &str) -> Result<(), String> {
+    match answered {
+        Some(h) if h == current => Ok(()),
+        Some(h) => Err(format!("the answer is about {h}, but this tab is on {current} now")),
+        None if !asked.is_empty() && asked == current => Ok(()),
+        None if asked.is_empty() => Err(format!("this tab is not asking about {current}")),
+        None => Err(format!("the question was about {asked}, but this tab is on {current} now")),
+    }
+}
+
+/// What an "Allow" does to the episode in front (pure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConsentAct {
+    /// Its shell reported its hooks as bash: promote it now.
+    Promote,
+    /// Unidentified, but the question is fresh (the login shell is still
+    /// in front): hook it first; its init decides.
+    HookFirst,
+    /// Record the consent only: nothing is typed into a shell Pulse cannot
+    /// identify (it may be a root shell, psql, claude by now).
+    RecordOnly,
+}
+
+pub(crate) fn late_consent_action(hooked_bash: bool, fresh_question: bool, injection_armed: bool) -> ConsentAct {
+    if hooked_bash {
+        ConsentAct::Promote
+    } else if fresh_question && !injection_armed {
+        ConsentAct::HookFirst
+    } else {
+        ConsentAct::RecordOnly
+    }
+}
+
 fn cred_standdown_set(id: Uuid) {
     CRED_STANDDOWN.lock().get_or_insert_with(HashSet::new).insert(id);
 }
@@ -2962,13 +3089,60 @@ impl Core {
                 }
                 Some(pc)
             }
-            Err(why) => {
+            Err(super::pipelane::PipeFail::Fallback { why, hello_sent }) => {
                 log::info!("terminal {id}: pipe lane unavailable ({why}) — using the tty lane");
-                // A session that simply ended is not a transport failure.
-                if !why.starts_with(super::pipelane::PIPE_SESSION_ENDED) {
-                    host_put(&key, |e| e.pipe_fail_ms = now_ms());
+                host_put(&key, |e| e.pipe_fail_ms = now_ms());
+                if hello_sent {
+                    // The holder had the HELLO: it may have started a NEW
+                    // session for it (the old one was gone) before the lane
+                    // broke. The tty attach then finds that session, not the
+                    // checkpointed one — and it runs this launch's rc and
+                    // token, so its staged rotation must be committed:
+                    // nothing here is a reattach the launch can count on.
+                    if let Some(rt) = self.persist.lock().get_mut(&id) {
+                        rt.expect_reattach = false;
+                    }
                 }
                 None
+            }
+            Err(super::pipelane::PipeFail::Ended { code }) => {
+                // The session ENDED as the pipe connected: honored. The tty
+                // lane would have created a fresh shell in its place.
+                log::info!("terminal {id}: the remote session ended (exit {code}) as the pipe lane connected — no reconnect");
+                self.mark_expected_exit(id);
+                {
+                    let mut map = self.persist.lock();
+                    if let Some(rt) = map.get_mut(&id) {
+                        rt.hexit = Some(code);
+                        rt.file.session_live = false;
+                        rt.file.mark = None;
+                        rt.file.mark_off = None;
+                        rt.file.inst.clear();
+                        let fid = rt.file_id;
+                        rt.file.save(fid);
+                    }
+                }
+                self.persist_status(id, |s| {
+                    s.held = false;
+                    s.note.clear();
+                });
+                Some(super::pipelane::finished(code.max(0) as u32, size))
+            }
+            Err(super::pipelane::PipeFail::Kicked { by }) => {
+                // Taken over before this client attached: "elsewhere" — not
+                // a transport failure, and never taken back by the tty lane.
+                let by = if by.is_empty() { "another device".to_string() } else { by };
+                log::info!("terminal {id}: the remote session was taken over by {by} as the pipe lane connected — not reconnecting");
+                self.mark_expected_exit(id);
+                if let Some(rt) = self.persist.lock().get_mut(&id) {
+                    rt.kicked = Some(by.clone());
+                }
+                self.persist_status(id, |s| {
+                    s.held = false;
+                    s.elsewhere = true;
+                    s.note = format!("attached elsewhere ({by}) — Retry reattaches here");
+                });
+                Some(super::pipelane::finished(4, size))
             }
         }
     }
@@ -3042,16 +3216,76 @@ const INBAND_LINE: usize = 1000;
 /// Lines per PTY write (the writer lock is released between them).
 const INBAND_BATCH: usize = 16;
 
+/// Who an upload may still write to (pure). An upload belongs to ONE spawn
+/// of the terminal (`ep_gen`) and, inside it, to ONE remote shell (the
+/// depth-`depth` shell carrying `token`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpOwner {
+    /// Its spawn is gone (the tab was killed, restarted, deleted): nothing
+    /// may be written for it, ever — not even into the same terminal id.
+    SpawnGone,
+    /// Same spawn, but its remote shell is not the one in front any more
+    /// (it ended, or another shell is on top): no terminator, no held input.
+    ShellGone,
+    /// Its shell is still the one in front.
+    Owns,
+}
+
+pub(crate) fn upload_owner(session_gen: Option<u64>, ep_gen: u64, nested_open: bool, nested: &[String], depth: usize, token: &str) -> UpOwner {
+    if session_gen != Some(ep_gen) {
+        return UpOwner::SpawnGone;
+    }
+    if !nested_open || depth == 0 || nested.len() != depth || nested.get(depth - 1).map(String::as_str) != Some(token) {
+        return UpOwner::ShellGone;
+    }
+    UpOwner::Owns
+}
+
+/// The episode half of a late payload's writer-time check (pure): the same
+/// spawn, the same opener, and persistence still allowed for its host.
+pub(super) fn guard_episode_verdict(
+    g: &super::nesthook::PayloadGuard,
+    now_gen: Option<u64>,
+    now_opener: Option<&str>,
+    consent: Option<bool>,
+) -> Result<(), String> {
+    if now_gen != Some(g.gen) {
+        return Err("the terminal restarted".into());
+    }
+    if now_opener.map(str::trim) != Some(g.opener.as_str()) {
+        return Err("another ssh episode".into());
+    }
+    if consent != Some(true) {
+        return Err("persistence is not allowed for this host any more".into());
+    }
+    Ok(())
+}
+
 /// While the stream owns the remote tty, keystrokes would land in it:
-/// hold them (called under the PTY writer lock).
-fn inband_hold(id: Uuid, bytes: &[u8]) -> bool {
+/// hold them (called under the PTY writer lock of the spawn `gen` the
+/// input is for). An upload of another spawn never holds this spawn's
+/// input — it is dropped as the orphan it is.
+fn inband_hold(id: Uuid, gen: Option<u64>, bytes: &[u8]) -> bool {
     let mut map = uploads();
-    match map.get_mut(&id) {
-        Some(u) if matches!(u.phase, UpPhase::Ready(_) | UpPhase::Sending(_)) => {
+    let Some(u) = map.get_mut(&id) else { return false };
+    if gen != Some(u.ep.gen) {
+        let u = map.remove(&id);
+        drop(map);
+        if let Some(u) = u {
+            log::info!(
+                "terminal {id}: a holder install of an earlier spawn was still registered — dropped ({} held byte(s) discarded)",
+                u.held.len()
+            );
+            typed_promotion_done(id);
+        }
+        return false;
+    }
+    match u.phase {
+        UpPhase::Ready(_) | UpPhase::Sending(_) => {
             u.held.extend_from_slice(bytes);
             true
         }
-        _ => false,
+        UpPhase::Arch => false,
     }
 }
 
@@ -3122,6 +3356,13 @@ impl Core {
     }
 
     fn inband_inject(&self, id: Uuid, depth: usize, script: &str, token: String) {
+        // Its spawn only (the full episode is re-checked under the writer
+        // lock right before the step is typed — see `PayloadGuard`).
+        let ep_gen = uploads().get(&id).map(|u| u.ep.gen);
+        if ep_gen.is_some() && ep_gen != self.sessions.lock().get(&id).map(|s| s.gen) {
+            self.inband_on_teardown(id, ep_gen);
+            return;
+        }
         let opener = self
             .state
             .lock()
@@ -3185,18 +3426,24 @@ impl Core {
     /// so a cancellation (which takes the writer too) can never be
     /// overtaken by a batch already past its check.
     fn inband_stream(&self, id: Uuid) {
-        let (arch, tok) = match uploads().get(&id).map(|u| (u.phase, u.tok.clone())) {
-            Some((UpPhase::Sending(a), t)) => (a, t),
+        let (arch, tok, gen) = match uploads().get(&id).map(|u| (u.phase, u.tok.clone(), u.ep.gen)) {
+            Some((UpPhase::Sending(a), t, g)) => (a, t, g),
             _ => return,
         };
         let Some(bin) = bins().into_iter().find(|b| b.arch == arch) else { return };
+        log::info!("terminal {id}: streaming the session holder through the ssh session (spawn {gen})");
         let _ = std::thread::Builder::new().name(format!("holder-inband-{id}")).spawn(move || {
             let lines = inband_lines(bin.bytes);
             let Some(core) = SHUTDOWN_CORE.get() else { return };
             for batch in lines.chunks(INBAND_BATCH) {
-                let Some(writer) = core.sessions.lock().get(&id).map(|s| s.writer.clone()) else { return };
+                // Only the writer of the spawn the upload belongs to: a
+                // restarted tab's new shell under the same id is never it.
+                let Some(writer) = core.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| s.writer.clone()) else {
+                    return;
+                };
                 let mut w = writer.lock();
-                let owns = uploads().get(&id).is_some_and(|u| u.tok == tok && matches!(u.phase, UpPhase::Sending(_)));
+                let owns = core.sessions.lock().get(&id).is_some_and(|s| s.gen == gen)
+                    && uploads().get(&id).is_some_and(|u| u.tok == tok && u.ep.gen == gen && matches!(u.phase, UpPhase::Sending(_)));
                 if !owns {
                     return; // cancelled — nothing more is written
                 }
@@ -3224,34 +3471,55 @@ impl Core {
         self.typed_arm(ep);
     }
 
-    /// End the upload. Under the writer lock, in this order: the upload is
-    /// removed (no batch can write after this), then — only if the remote
-    /// shell may still be reading the stream (`unblock`) — the end line
-    /// that releases its `sed`, then the user's held input — only when the
-    /// remote shell is still the one in front (`deliver`); otherwise it is
-    /// dropped, never typed into another shell.
+    /// The ownership verdict of terminal `id`'s upload — called with the
+    /// writer of the spawn it belongs to held (so nothing can change it
+    /// between this verdict and the write it gates).
+    fn inband_owner_locked(&self, id: Uuid, u: &Upload) -> UpOwner {
+        let session_gen = self.sessions.lock().get(&id).map(|s| s.gen);
+        let nested_open = self.nested_open.lock().contains(&id);
+        let nested = self.blocks.lock().get(&id).map(|s| s.tokens().1).unwrap_or_default();
+        upload_owner(session_gen, u.ep.gen, nested_open, &nested, u.ep.depth, &u.ep.token)
+    }
+
+    /// End the upload. Under the writer lock of the upload's OWN spawn, in
+    /// this order: the upload is removed (no batch can write after this),
+    /// then the end line that releases the remote `sed`, then the user's
+    /// held input. What may be written is decided by the ownership verdict
+    /// taken under that lock — never by the caller: nothing at all once the
+    /// spawn is gone (a restarted tab's new shell is never written to), no
+    /// terminator and no held input once its remote shell is not the one
+    /// in front. `unblock` / `deliver` only ever narrow that further (an
+    /// upload that verified or failed has no `sed` left to release).
     fn inband_finish(&self, id: Uuid, why: &str, unblock: bool, deliver: bool) {
-        let writer = self.sessions.lock().get(&id).map(|s| s.writer.clone());
+        let Some(gen) = uploads().get(&id).map(|u| u.ep.gen) else { return };
+        let writer = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| s.writer.clone());
         let mut guard = writer.as_ref().map(|w| w.lock());
         let Some(u) = uploads().remove(&id) else { return };
-        if let Some(w) = guard.as_mut() {
+        let owner = if guard.is_some() { self.inband_owner_locked(id, &u) } else { UpOwner::SpawnGone };
+        if let (Some(w), UpOwner::Owns) = (guard.as_mut(), owner) {
             if unblock && matches!(u.phase, UpPhase::Sending(_)) {
                 let _ = w.write_all(format!("\r{}\r", bootstrap::INBAND_END).as_bytes());
             }
-            if !u.held.is_empty() {
-                if deliver {
-                    let _ = w.write_all(&u.held);
-                    log::info!("terminal {id}: {} byte(s) typed during the holder install delivered", u.held.len());
-                } else {
-                    log::info!(
-                        "terminal {id}: {} byte(s) typed for the remote shell during the holder install dropped — that shell is gone",
-                        u.held.len()
-                    );
-                }
+            if !u.held.is_empty() && deliver {
+                let _ = w.write_all(&u.held);
+                log::info!("terminal {id}: {} byte(s) typed during the holder install delivered", u.held.len());
             }
             let _ = w.flush();
         }
+        let delivered = owner == UpOwner::Owns && deliver;
+        if !u.held.is_empty() && !delivered {
+            log::info!(
+                "terminal {id}: {} byte(s) typed for the remote shell during the holder install dropped — that shell is not in front ({owner:?})",
+                u.held.len()
+            );
+        }
         drop(guard);
+        if owner == UpOwner::SpawnGone {
+            // Its spawn is gone: the id's flags, status and injection (if
+            // any) are a successor's now — none of them is touched.
+            log::info!("terminal {id}: in-band holder install of an ended spawn dropped{}", if why.is_empty() { String::new() } else { format!(": {why}") });
+            return;
+        }
         if !why.is_empty() {
             log::info!("terminal {id}: in-band holder install stopped: {why}");
             typed_promotion_done(id);
@@ -3259,6 +3527,59 @@ impl Core {
             self.persist_status(id, |s| s.note = format!("not persistent: {why}"));
             self.remove_nesthook(id, None);
         }
+    }
+
+    /// The spawn `gen` of terminal `id` is being torn down (exit, kill,
+    /// restart, delete; `None` = the terminal itself is going): its upload,
+    /// in any phase, ends NOW — nothing more is written for it, its held
+    /// input is discarded (it was meant for a remote shell that is gone),
+    /// and its stream worker stops at its next batch.
+    pub(super) fn inband_on_teardown(&self, id: Uuid, gen: Option<u64>) {
+        let u = {
+            let mut map = uploads();
+            if map.get(&id).is_some_and(|u| gen.is_none_or(|g| u.ep.gen == g)) {
+                map.remove(&id)
+            } else {
+                None
+            }
+        };
+        let Some(u) = u else { return };
+        log::info!(
+            "terminal {id}: in-band holder install ended with its session ({} held byte(s) discarded)",
+            u.held.len()
+        );
+        // Only this spawn's flags: a successor already running under the id
+        // has its own.
+        if self.sessions.lock().get(&id).is_none_or(|s| s.gen == u.ep.gen) {
+            typed_promotion_done(id);
+            self.persist_status(id, |s| {
+                if s.note.starts_with("setting up") {
+                    s.note.clear();
+                }
+            });
+        }
+    }
+
+    /// The user typed at the prompt before an upload step's injection was
+    /// typed (the injection stood down for good, under the writer lock):
+    /// end the upload now instead of leaving its hold and its pending
+    /// promotion to the timeout. Never writes (the caller holds the writer).
+    pub(super) fn inband_abandoned_by_input(&self, id: Uuid) {
+        let u = {
+            let mut map = uploads();
+            if map.get(&id).is_some_and(|u| matches!(u.phase, UpPhase::Arch | UpPhase::Ready(_)) && u.held.is_empty()) {
+                map.remove(&id)
+            } else {
+                None
+            }
+        };
+        if u.is_some() {
+            log::info!("terminal {id}: in-band holder install stopped: you typed at the prompt before it started");
+            self.persist_status(id, |s| s.note = "not persistent: you typed at the prompt before the install started".into());
+        }
+        // A late payload (promotion, upload step, re-arm) stood down: no
+        // promotion is pending for this tab any more.
+        typed_promotion_done(id);
     }
 
     /// May the typed reattach splice the tab journal at `cut`? Only when
@@ -3770,6 +4091,56 @@ mod tests {
         assert!(!String::from_utf8_lossy(&p2.bytes).contains("LOCAL0"), "the ssh-lane prefix erases the screen");
     }
 
+    /// Round 2 (A7): an upload writes only into the spawn it was started in
+    /// — a restarted tab (same id, new gen) is never written to — and its
+    /// terminator / held input only while its own remote shell is in front.
+    #[test]
+    fn uploads_belong_to_their_spawn_and_shell() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(upload_owner(Some(4), 4, true, &t(&["T1"]), 1, "T1"), UpOwner::Owns);
+        assert_eq!(upload_owner(Some(5), 4, true, &t(&["T1"]), 1, "T1"), UpOwner::SpawnGone, "restarted tab");
+        assert_eq!(upload_owner(None, 4, true, &t(&["T1"]), 1, "T1"), UpOwner::SpawnGone, "deleted / exited tab");
+        assert_eq!(upload_owner(Some(4), 4, false, &t(&["T1"]), 1, "T1"), UpOwner::ShellGone, "the ssh ended");
+        assert_eq!(upload_owner(Some(4), 4, true, &t(&["T1", "R2"]), 1, "T1"), UpOwner::ShellGone, "sudo su on top");
+        assert_eq!(upload_owner(Some(4), 4, true, &t(&["T9"]), 1, "T1"), UpOwner::ShellGone, "another shell");
+    }
+
+    /// Round 2 (A10): a late payload's writer-time check covers the whole
+    /// episode — spawn, opener (host) and consent — not just depth/token.
+    #[test]
+    fn late_payload_guard_checks_the_whole_episode() {
+        let g = super::super::nesthook::PayloadGuard {
+            gen: 3,
+            depth: 1,
+            token: "T1".into(),
+            opener: "ssh u@a".into(),
+            key: "ssh\u{1f}u@a".into(),
+        };
+        assert!(guard_episode_verdict(&g, Some(3), Some("ssh u@a"), Some(true)).is_ok());
+        assert!(guard_episode_verdict(&g, Some(4), Some("ssh u@a"), Some(true)).is_err(), "restarted");
+        assert!(guard_episode_verdict(&g, Some(3), Some("ssh u@b"), Some(true)).is_err(), "another host");
+        assert!(guard_episode_verdict(&g, Some(3), None, Some(true)).is_err(), "the episode ended");
+        assert!(guard_episode_verdict(&g, Some(3), Some("ssh u@a"), Some(false)).is_err(), "consent withdrawn");
+        assert!(guard_episode_verdict(&g, Some(3), Some("ssh u@a"), None).is_err(), "consent unknown");
+    }
+
+    /// Round 2 (A10): an answer is applied only to the host its question
+    /// named; and a late "Allow" never arms an injection into a shell Pulse
+    /// never identified once anything was submitted after the question.
+    #[test]
+    fn consent_answers_bind_to_their_host_and_question() {
+        assert!(consent_answer_verdict(Some("a"), "a", "a").is_ok());
+        assert!(consent_answer_verdict(Some("a"), "", "b").is_err(), "late answer for A while B is in front");
+        assert!(consent_answer_verdict(Some("a"), "a", "b").is_err());
+        assert!(consent_answer_verdict(None, "a", "a").is_ok(), "the pending question");
+        assert!(consent_answer_verdict(None, "a", "b").is_err(), "pending question about another host");
+        assert!(consent_answer_verdict(None, "", "a").is_err(), "nothing asked");
+        assert_eq!(late_consent_action(true, false, false), ConsentAct::Promote);
+        assert_eq!(late_consent_action(false, true, false), ConsentAct::HookFirst);
+        assert_eq!(late_consent_action(false, false, false), ConsentAct::RecordOnly, "stale question: type nothing");
+        assert_eq!(late_consent_action(false, true, true), ConsentAct::RecordOnly);
+    }
+
     #[test]
     fn late_payloads_type_only_into_their_own_shell() {
         let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -3955,12 +4326,17 @@ mod tests {
     /// win), BatchMode/no-tty before them (ours win).
     #[test]
     fn pipe_args_let_user_keepalives_win() {
-        let a = pipe_args(&["-o".into(), "ServerAliveInterval=60".into(), "u@h".into()], "R");
+        let a = pipe_args(&[], &["-o".into(), "ServerAliveInterval=60".into(), "u@h".into()], "R");
         let pos = |x: &str| a.iter().position(|s| s == x).unwrap();
         assert!(pos("BatchMode=yes") < pos("ServerAliveInterval=60"));
         assert!(pos("ServerAliveInterval=60") < pos("ServerAliveInterval=30"));
         assert_eq!(a[a.len() - 2], "u@h");
         assert_eq!(a.last().unwrap(), "R");
+        // Round 2 (B6): a .cmd/.bat ssh keeps its `cmd.exe /c wrapper` prefix
+        // in front of everything, as on the tty lane.
+        let w = pipe_args(&["/c".into(), "C:\\bin\\ssh.cmd".into()], &["u@h".into()], "R");
+        assert_eq!(&w[..2], &["/c".to_string(), "C:\\bin\\ssh.cmd".to_string()]);
+        assert_eq!(w[2], "-o");
     }
 
     /// Round 1 (#11): every script that runs a holder trusts its path and,

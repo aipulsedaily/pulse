@@ -147,11 +147,26 @@ pub(super) struct NestHook {
     /// satisfied. Never dropped: every exit path delivers it.
     held: Vec<u8>,
     /// remote-persistence: a payload armed LATE (a typed promotion after a
-    /// slow delivery, an upload step) carries the episode it was made for —
-    /// the hook token at `depth`. Re-checked under the writer lock before
-    /// the reader is typed: if the depth, the token or the running program
-    /// changed, nothing is typed.
-    guard: Option<String>,
+    /// slow delivery, an upload step, a consented re-arm) carries the whole
+    /// episode it was made for. Re-checked under the writer lock right
+    /// before the reader is typed: the spawn, the opener (host), the
+    /// consent, the depth, the token and the running program must all
+    /// still be what they were — otherwise nothing is typed.
+    guard: Option<PayloadGuard>,
+}
+
+/// The immutable episode a late payload was armed for (see `NestHook`).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PayloadGuard {
+    /// The terminal's spawn generation at arm time.
+    pub gen: u64,
+    pub depth: usize,
+    /// The hook token of the depth-`depth` shell.
+    pub token: String,
+    /// The episode's opener (`ssh host`), verbatim.
+    pub opener: String,
+    /// The host key whose persistence consent the payload relies on.
+    pub key: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -766,6 +781,17 @@ impl Core {
             log::warn!("terminal {id}: promotion payload exceeds the line limit — not armed");
             return;
         }
+        // The whole episode, captured NOW (the caller has just validated it).
+        let guard = match guard {
+            Some(token) => match self.payload_guard(id, depth, token, opener) {
+                Some(g) => Some(g),
+                None => {
+                    log::info!("terminal {id}: late payload not armed — its episode is not identifiable");
+                    return;
+                }
+            },
+            None => None,
+        };
         let len = self.journal(id).map(|j| j.lock().absolute_len()).unwrap_or(0);
         self.remove_nesthook(id, None);
         let mut e = NestHook::new(depth, inj, opener.trim(), len, Instant::now());
@@ -917,6 +943,7 @@ impl Core {
         // Read before the map lock (the journal lock is its own leaf): the
         // length at the moment of a submit is what the answer must exceed.
         let len = self.journal_len(id);
+        let mut late_abandoned = false;
         let route = {
             let mut map = self.nesthooks.lock();
             let Some(e) = map.get_mut(&id) else {
@@ -926,7 +953,7 @@ impl Core {
             let route = e.route_input(bytes, submitted, len, now);
             match route {
                 InputRoute::DeliverAbandon => {
-                    map.remove(&id);
+                    late_abandoned = map.remove(&id).is_some_and(|e| e.guard.is_some());
                     log::info!(
                         "terminal {id}: nested hook injection stopped — the user is typing at the nested prompt"
                     );
@@ -939,6 +966,11 @@ impl Core {
             }
             route
         };
+        if late_abandoned {
+            // A late payload (promotion / upload step) will never be typed:
+            // its upload and pending promotion end now, not at a timeout.
+            self.inband_abandoned_by_input(id);
+        }
         match route {
             InputRoute::Hold => false,
             InputRoute::FlushThenDeliver => {
@@ -1358,9 +1390,9 @@ impl Core {
             let now = Instant::now();
             // A late payload's episode must still be the one on screen —
             // checked HERE, under the writer lock, right before typing.
-            let guard = self.nesthooks.lock().get(&id).and_then(|e| e.guard.clone().map(|g| (e.depth, g)));
-            if let Some((depth, token)) = guard {
-                if let Err(why) = self.typed_episode_current(id, depth, &token) {
+            let guard = self.nesthooks.lock().get(&id).and_then(|e| e.guard.clone());
+            if let Some(g) = guard {
+                if let Err(why) = self.payload_guard_check(id, &g) {
                     drop(w);
                     self.cancel_nesthook(id, &format!("the shell it was for is not in front any more ({why}) — nothing typed"));
                     return;

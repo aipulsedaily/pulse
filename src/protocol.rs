@@ -235,8 +235,11 @@ pub enum C2D {
     /// APPENDED at the enum's end (the C2D tail; proto 14 -> 15).
     SetRemotePersist { id: Uuid, on: bool },
     /// remote-persistence Phase 2 (proto 15): the user's once-per-host
-    /// answer for the typed `ssh host` in this tab. APPENDED.
-    PersistHostConsent { id: Uuid, allow: bool },
+    /// answer for the typed `ssh host` in this tab. APPENDED. `host` is the
+    /// host the QUESTION named (the status's `ask_host`): an answer that
+    /// arrives after the tab moved on to another host is rejected, never
+    /// applied to whatever host is in front now.
+    PersistHostConsent { id: Uuid, allow: bool, host: String },
 }
 
 /// remote-completion: one directory entry as the remote shell reported it.
@@ -598,6 +601,10 @@ pub enum CtlRequest {
     PersistHost {
         id: Uuid,
         allow: bool,
+        /// The host the answer is about (as `ask_host` / the ssh
+        /// destination names it). None = the question this tab is asking
+        /// right now — an error when it is asking none.
+        host: Option<String>,
     },
 }
 

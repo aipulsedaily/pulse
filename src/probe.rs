@@ -12910,7 +12910,7 @@ fn case_typed_held_ssh() -> anyhow::Result<()> {
     // allow — through the ctl verb the sidebar menu uses.
     std::thread::sleep(Duration::from_millis(800));
     rid += 1;
-    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true }, 20)? {
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: None }, 20)? {
         CtlBody::Done => {}
         other => anyhow::bail!("PersistHost returned {other:?}"),
     }
@@ -13170,7 +13170,7 @@ fn typed_root_episode(name: &str) -> anyhow::Result<(Uuid, Conn, Conn, u64, Stri
     await_log(log0, 60, "nested shell hooked (depth 1")?;
     std::thread::sleep(Duration::from_millis(800));
     rid += 1;
-    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true }, 20)? {
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: None }, 20)? {
         CtlBody::Done => {}
         other => anyhow::bail!("PersistHost returned {other:?}"),
     }
@@ -13760,6 +13760,8 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("typed_aba", case_typed_aba),
         ("typed_tui_detached_exit", case_typed_tui_detached_exit),
         ("persist_trust_hostile", case_persist_trust_hostile),
+        ("inband_restart_isolated", case_inband_restart_isolated),
+        ("typed_consent_binding", case_typed_consent_binding),
     ];
 
     let selected: Vec<_> = match case {
@@ -13947,5 +13949,226 @@ fn case_persist_trust_hostile() -> anyhow::Result<()> {
         "the trust predicate let a hostile layout through or refused a safe one:\n{}",
         bad.join("\n")
     );
+    Ok(())
+}
+
+/// The rig's PASSWORD-auth account (`pwuser`, no key) as a typed opener:
+/// the rig args minus the key and the destination.
+fn rig_pw_opener(rig: &[String]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut it = rig.iter().take(rig.len().saturating_sub(1));
+    while let Some(a) = it.next() {
+        if a == "-i" {
+            let _ = it.next();
+            continue;
+        }
+        out.push(a.clone());
+    }
+    format!("ssh {} -o PubkeyAuthentication=no pwuser@127.0.0.1", out.join(" "))
+}
+
+/// The longest run of base64 characters on any line.
+fn longest_b64_run(text: &str) -> usize {
+    text.lines()
+        .map(|l| {
+            l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '/'))
+                .map(str::len)
+                .max()
+                .unwrap_or(0)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Log in to the rig's password account from the pwsh tab `id`.
+fn pw_login(c: &mut Conn, ctl: &mut Conn, rid: &mut u64, id: Uuid, opener: &str) -> anyhow::Result<()> {
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    await_screen(ctl, rid, id, 30, "the password prompt", |l| last_nonblank(l).to_lowercase().contains("password"))?;
+    // Let the hook injection see the credential row and stand down (the
+    // unhooked-shell shape a password host gets).
+    std::thread::sleep(Duration::from_millis(2500));
+    c.send(&C2D::Input { id, bytes: b"rig-pass-7731\r".to_vec() })?;
+    Ok(())
+}
+
+/// REVIEW ROUND 2 — A7: an in-band holder upload belongs to the spawn it
+/// started in. Restarting the tab while the base64 stream is being typed
+/// must leave the NEW local shell untouched: no base64 line, no end line,
+/// no held input lands in it, and what the user types there is not held.
+fn case_inband_restart_isolated() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (a disposable rig with the pwuser password account)".into()));
+    };
+    let opener = rig_pw_opener(&rig);
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_probe_terminal(&mut c, "__probe_inband_restart__")?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 9700u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    pw_login(&mut c, &mut ctl, &mut rid, id, &opener)?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the remote prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_secs(3));
+    // Freeze the upload in its streaming phase (as a slow link would): the
+    // remote `sed` reading the stream is stopped the moment it starts, so
+    // the host never answers `up` and the upload stays registered.
+    rig_script(
+        &rig,
+        "nohup sh -c 'i=0; while [ $i -lt 4000 ]; do p=$(pgrep -u pwuser -f pulse-up-end); \
+         if [ -n \"$p\" ]; then kill -STOP $p; exit 0; fi; i=$((i+1)); sleep 0.02; done' >/dev/null 2>&1 &\n",
+        true,
+    )?;
+    rid += 1;
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: Some("pwuser@127.0.0.1".into()) }, 20)? {
+        CtlBody::Done => {}
+        other => anyhow::bail!("PersistHost returned {other:?}"),
+    }
+    await_log(log0, 150, "streaming the session holder through the ssh session")?;
+    std::thread::sleep(Duration::from_secs(3));
+    anyhow::ensure!(
+        !log_since(log0).contains("installed through the ssh session"),
+        "the upload finished before the tab could be restarted (the remote sed was not frozen)"
+    );
+    c.send(&C2D::KillTerminal { id })?;
+    c.snapshot_until(15, |s| s.terminal(id).is_some_and(|t| t.status == TermStatus::Dead))?;
+    let log1 = daemon_log_len();
+    c.send(&C2D::RestartTerminal { id })?;
+    c.snapshot_until(15, |s| s.terminal(id).is_some_and(|t| t.status == TermStatus::Running))?;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    // The relaunch may re-type the ssh (the nested chain): Ctrl-C it and
+    // come back to the local prompt — typed by the user, so it must arrive.
+    std::thread::sleep(Duration::from_secs(3));
+    ctl_send(&mut ctl, &mut rid, id, b"\x03")?;
+    std::thread::sleep(Duration::from_millis(800));
+    ctl_send(&mut ctl, &mut rid, id, b"\r")?;
+    std::thread::sleep(Duration::from_millis(800));
+    // The new shell gets what the user types — nothing holds it.
+    ctl_send(&mut ctl, &mut rid, id, b"Write-Output ('NEW' + 'SHELL=' + (6*7))\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "NEWSHELL=42 in the restarted tab", |l| l.iter().any(|x| x.contains("NEWSHELL=42")))?;
+    // A stream worker still writing would have typed many more batches by now.
+    std::thread::sleep(Duration::from_secs(8));
+    let screen = screen_lines(&mut ctl, &mut rid, id)?.join("\n");
+    let mut c2 = Conn::open()?;
+    let _ = c2.first_snapshot()?;
+    let replay = strip_ansi(&String::from_utf8_lossy(&c2.replay(id)?));
+    let after = log_since(log1);
+    // What the NEW spawn printed after the check line.
+    let new_part = replay.rsplit("NEWSHELL=42").next().unwrap_or("");
+    let _ = rig_script(&rig, "pkill -KILL -u pwuser\n", true);
+    anyhow::ensure!(
+        longest_b64_run(&screen) < 100 && !screen.contains(crate::daemon::bootstrap::INBAND_END),
+        "the old upload wrote into the restarted tab's new shell:\n{screen}"
+    );
+    anyhow::ensure!(
+        !new_part.contains(crate::daemon::bootstrap::INBAND_END) && !after.contains("the holder stream is written"),
+        "the upload kept writing after its spawn ended:\n{after}"
+    );
+    anyhow::ensure!(
+        !after.contains("typed during the holder install delivered"),
+        "held input of the old upload was delivered into the new shell:\n{after}"
+    );
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// REVIEW ROUND 2 — A10: consent is bound to the host its question named
+/// and to the episode in front, and nothing is ever typed into a shell
+/// Pulse did not identify:
+/// - a late answer to host A's question while host B is in front is
+///   rejected (no consent recorded for either, nothing armed);
+/// - a valid "Allow" for an UNHOOKED shell after a line was submitted
+///   there records the consent only (nothing typed now), and the
+///   credential re-arm window does not reopen on later lines;
+/// - consent withdrawn after a payload was armed stops it under the writer
+///   lock (the guard re-checks consent, not just depth/token).
+fn case_typed_consent_binding() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (a disposable rig with tester key auth and the pwuser password account)".into()));
+    };
+    let key_opener = format!("ssh {}", rig.join(" "));
+    // Its own host identity (an extra harmless option): no consent another
+    // case recorded applies to it.
+    let pw_opener = rig_pw_opener(&rig).replacen("ssh ", "ssh -o ConnectTimeout=21 ", 1);
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_probe_terminal(&mut c, "__probe_typed_consent__")?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 9800u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    // Host A (key auth, hooked): its question is asked.
+    c.send(&C2D::Input { id, bytes: format!("{key_opener}\r").into_bytes() })?;
+    await_log(log0, 60, "asking once")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "host A's prompt", |l| last_nonblank(l).ends_with('$'))?;
+    ctl_send(&mut ctl, &mut rid, id, b"exit\r")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the local prompt", |l| last_nonblank(l).trim_end().ends_with('>'))?;
+    std::thread::sleep(Duration::from_secs(1));
+    // Host B (password, unhooked) in front.
+    pw_login(&mut c, &mut ctl, &mut rid, id, &pw_opener)?;
+    await_screen(&mut ctl, &mut rid, id, 30, "host B's prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_secs(2));
+    let log1 = daemon_log_len();
+    let consent_path = crate::state::data_dir().join("holder-consent.json");
+    let consent_before = std::fs::read_to_string(&consent_path).unwrap_or_default();
+    rid += 1;
+    let stale = ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: Some("tester@127.0.0.1".into()) }, 20)?;
+    anyhow::ensure!(!matches!(stale, CtlBody::Done), "a late answer about host A was applied while host B is in front");
+    std::thread::sleep(Duration::from_secs(4));
+    let consent_after = std::fs::read_to_string(&consent_path).unwrap_or_default();
+    anyhow::ensure!(consent_before == consent_after, "the stale answer changed the consent store: {consent_before} -> {consent_after}");
+    let quiet = log_since(log1);
+    for forbidden in ["hooking the typed ssh first", "nested payload armed", "injecting Pulse hooks", "re-arming the hook injection"] {
+        anyhow::ensure!(!quiet.contains(forbidden), "after a rejected stale answer the daemon logged {forbidden:?}:\n{quiet}");
+    }
+    // A line submitted in B, then a VALID late "Allow" for B: recorded only.
+    ctl_send(&mut ctl, &mut rid, id, b"echo SUBMITTED=$((2+3))\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "SUBMITTED=5", |l| l.iter().any(|x| x.starts_with("SUBMITTED=5")))?;
+    let log2 = daemon_log_len();
+    rid += 1;
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: Some("pwuser@127.0.0.1".into()) }, 20)? {
+        CtlBody::Done => {}
+        other => anyhow::bail!("a valid answer for the host in front was refused: {other:?}"),
+    }
+    std::thread::sleep(Duration::from_secs(5));
+    ctl_send(&mut ctl, &mut rid, id, b"echo AFTER=$((1+1))\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "AFTER=2", |l| l.iter().any(|x| x.starts_with("AFTER=2")))?;
+    std::thread::sleep(Duration::from_secs(5));
+    let late = log_since(log2);
+    anyhow::ensure!(late.contains("takes effect on the next typed ssh"), "the late Allow was not recorded-only:\n{late}");
+    for forbidden in ["hooking the typed ssh first", "nested payload armed", "injecting Pulse hooks", "re-arming the hook injection"] {
+        anyhow::ensure!(!late.contains(forbidden), "a late Allow typed into an unidentified shell ({forbidden:?}):\n{late}");
+    }
+    // Consent withdrawn right after a payload was armed: the guard stops it.
+    ctl_send(&mut ctl, &mut rid, id, b"exit\r")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the local prompt", |l| last_nonblank(l).trim_end().ends_with('>'))?;
+    std::thread::sleep(Duration::from_secs(1));
+    let log3 = daemon_log_len();
+    pw_login(&mut c, &mut ctl, &mut rid, id, &pw_opener)?;
+    // The password answer re-arms the injection (consent is allowed now) …
+    await_log(log3, 20, "re-arming the hook injection")?;
+    // … and the user withdraws it before the pump got to type anything.
+    rid += 1;
+    let _ = ctl.ctl(rid, CtlRequest::PersistHost { id, allow: false, host: Some("pwuser@127.0.0.1".into()) }, 20)?;
+    await_screen(&mut ctl, &mut rid, id, 30, "host B's prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_secs(6));
+    let withdrawn = log_since(log3);
+    anyhow::ensure!(
+        !withdrawn.contains("injecting Pulse hooks"),
+        "a payload armed before consent was withdrawn was still typed:\n{withdrawn}"
+    );
+    let screen = screen_lines(&mut ctl, &mut rid, id)?.join("\n");
+    anyhow::ensure!(!screen.contains(" #pb:") && !screen.contains("__pulse_b"), "Pulse's payload reached the screen:\n{screen}");
+    ctl_send(&mut ctl, &mut rid, id, b"exit\r")?;
+    std::thread::sleep(Duration::from_secs(1));
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, id);
     Ok(())
 }

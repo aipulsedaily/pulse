@@ -1253,11 +1253,11 @@ impl App {
                 if self.persist_supported() {
                     if let Some(host) = t.persist.as_ref().map(|p| p.ask_host.clone()).filter(|h| !h.is_empty()) {
                         if ui.button(format!("Keep sessions on {host} running when this PC is off")).clicked() {
-                            self.send(C2D::PersistHostConsent { id: t.id, allow: true });
+                            self.send(C2D::PersistHostConsent { id: t.id, allow: true, host: host.clone() });
                             ui.close();
                         }
                         if ui.button(format!("Don't ask again for {host}")).clicked() {
-                            self.send(C2D::PersistHostConsent { id: t.id, allow: false });
+                            self.send(C2D::PersistHostConsent { id: t.id, allow: false, host: host.clone() });
                             ui.close();
                         }
                     }

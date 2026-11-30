@@ -307,6 +307,7 @@ pub enum Cmd {
     PersistHost {
         term: String,
         allow: bool,
+        host: Option<String>,
     },
     /// SLEEP: exactly one of `term`/`folder` is Some (parser-enforced).
     Sleep {
@@ -625,14 +626,15 @@ pub fn parse_args(args: &[String]) -> Result<Cmd, CliErr> {
             let term = rest
                 .first()
                 .filter(|a| !a.starts_with("--"))
-                .ok_or_else(|| usage("persist-host needs <term> allow|deny"))?
+                .ok_or_else(|| usage("persist-host needs <term> allow|deny [host]"))?
                 .to_string();
             let allow = match rest.get(1).copied() {
                 Some("allow") => true,
                 Some("deny") => false,
-                _ => return Err(usage("persist-host needs <term> allow|deny")),
+                _ => return Err(usage("persist-host needs <term> allow|deny [host]")),
             };
-            Ok(Cmd::PersistHost { term, allow })
+            let host = rest.get(2).map(|h| h.to_string());
+            Ok(Cmd::PersistHost { term, allow, host })
         }
         "remote" => {
             let term = rest
@@ -1453,10 +1455,10 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
                 body => Err(body_err(body)),
             }
         }
-        Cmd::PersistHost { term, allow } => {
+        Cmd::PersistHost { term, allow, host } => {
             let mut conn = connect()?;
             let id = resolve_term(&mut conn, &term)?;
-            match conn.call(CtlRequest::PersistHost { id, allow })? {
+            match conn.call(CtlRequest::PersistHost { id, allow, host })? {
                 CtlBody::Done => {
                     print_json(&serde_json::json!({"v":1,"ok":true}));
                     Ok(())

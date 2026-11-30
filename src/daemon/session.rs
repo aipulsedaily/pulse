@@ -338,6 +338,8 @@ pub fn spawn(
 
     let (program, args) = meta.launch_command();
     let (mut resolved, mut full_args) = resolve_program(&program);
+    // (`/c wrapper.cmd` for a .cmd/.bat program: every lane keeps it.)
+    let prefix_len = full_args.len();
     full_args.extend(args);
 
     // Per-family hook injection (argv/env/file only — never typed into the
@@ -437,7 +439,8 @@ pub fn spawn(
                     if core.pipe_lane_due(meta) {
                         let body = super::bootstrap::ssh_pipe_command_held(rc, h);
                         if !body.is_empty() {
-                            pipe_try = Some(super::persist::pipe_args(&meta.args, &core.pipe_lane_command(body)));
+                            let (prefix, user) = full_args.split_at(prefix_len.min(full_args.len()));
+                            pipe_try = Some(super::persist::pipe_args(prefix, user, &core.pipe_lane_command(body)));
                         }
                     }
                 }
