@@ -1089,6 +1089,11 @@ pub fn holder_main(args: HoldArgs) -> ! {
             for sig in [libc::SIGPIPE, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGCHLD] {
                 libc::signal(sig, libc::SIG_DFL);
             }
+            // J13: the validated home is the HOLDER's plumbing (it keeps
+            // it); the user's shell never inherits it (`su` without `-`
+            // would carry it into root's shell). The holder is
+            // single-threaded at this fork.
+            libc::unsetenv(c"PULSE_HOME".as_ptr());
             // Debuggability inside the session is the user's: dumpable is
             // reset by execve for non-setuid binaries anyway.
             libc::execvp(argp[0], argp.as_ptr());

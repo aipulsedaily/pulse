@@ -119,6 +119,9 @@ fn exec_fallback(tty: &RawTty, cmd: &[String], why: &str) -> i32 {
         return 5;
     }
     std::env::remove_var("PULSE_HTOK");
+    // J13: the fallback shell is the user's: none of our plumbing (the
+    // validated home — possibly the very value just refused).
+    std::env::remove_var("PULSE_HOME");
     let argv: Vec<std::ffi::CString> = cmd.iter().map(|a| sys::cstr(a)).collect();
     let mut argp: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
     argp.push(std::ptr::null());

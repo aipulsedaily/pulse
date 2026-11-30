@@ -1257,10 +1257,13 @@ def s30_log_only_after_bind():
 
 
 def s31_physical_home_survives_an_alias_swap():
-    """Round 5 (G6): the REAL holder runs every operation on the physical
-    runtime root Pulse validated (PULSE_HOME) — not on the logical $HOME,
-    whose alias may be re-pointed. A session created through an alias is
-    still found (ls, screen, kill) after the alias moves elsewhere."""
+    """Round 5/6 (G6, J13): the REAL holder runs every operation on the
+    physical runtime root Pulse validated (PULSE_HOME) — not on the logical
+    $HOME, whose alias may be re-pointed. A session created through an alias
+    is still found (ls, kill) after the alias moves elsewhere. A PULSE_HOME
+    that is not physical is REFUSED (rc 4, said so) — checked while the alias
+    still resolves to the real home, where skipping the check would succeed.
+    Neither the held shell nor the fallback shell inherits PULSE_HOME."""
     sid = "a0000000-0000-0000-0000-000000000031"
     rsh("rm -rf /tmp/s31; mkdir -p /tmp/s31/p/home /tmp/s31/q/home; ln -s /tmp/s31/p /tmp/s31/alias; chmod 700 /tmp/s31/p/home /tmp/s31/q/home")
     env = "HOME=/tmp/s31/alias/home PULSE_HOME=/tmp/s31/p/home "
@@ -1268,14 +1271,31 @@ def s31_physical_home_survives_an_alias_swap():
     L.env = env
     L.connect()
     L.wait_text("$ ")
+    # J13: the held shell never inherits the holder's plumbing.
+    L.send("echo PH=${PULSE_HOME:-none}\r")
+    L.wait_text("PH=none", 10)
+    check("PH=/" not in L.text(), "S31 the held shell has no PULSE_HOME")
+    # Premise of the refusal check: through the alias (still pointing at the
+    # real home) the session IS reachable — skipping the check would list it.
+    plain = rsh(f"HOME=/tmp/s31/alias/home PULSE_HOME=/tmp/s31/p/home {BIN} ls")
+    check(sid in plain, "S31 premise: the session is listed through the physical root")
+    bad = rsh(f"HOME=/tmp/s31/alias/home PULSE_HOME=/tmp/s31/alias/home {BIN} ls 2>&1; echo rc=$?")
+    check("rc=4" in bad and "not a physical path" in bad and sid not in bad,
+          f"S31 a PULSE_HOME that is not physical is refused (alias still resolving to the real home): {bad.strip()[:200]!r}")
+    # The fallback shell (the holder refused) gets no PULSE_HOME either.
+    F = Local("a0000000-0000-0000-0000-000000000032")
+    F.env = "HOME=/tmp/s31/alias/home PULSE_HOME=/tmp/s31/alias/home "
+    F.cmd = "sh -c 'echo FB=${PULSE_HOME:-none}; sleep 2'"
+    F.connect(expect=False)
+    F.wait_text("FB=", 20)
+    check("FB=none" in F.text(), f"S31 the fallback shell has no PULSE_HOME: {F.text()[-200:]!r}")
+    F.wait(lambda: F.proc.poll() is not None, 15, "fallback exit")
     # The alias is re-pointed (as its owner could at any time).
     rsh("ln -sfn /tmp/s31/q /tmp/s31/alias")
     ls = rsh(f"{env}{BIN} ls")
     check(sid in ls, f"S31 the session is found on the physical root after the alias moved: {ls.strip()[:200]!r}")
     stray = rsh("ls -A /tmp/s31/q/home 2>/dev/null; echo end")
     check(stray.strip() == "end", f"S31 nothing was created through the re-pointed alias: {stray.strip()!r}")
-    bad = rsh(f"HOME=/tmp/s31/alias/home PULSE_HOME=/tmp/s31/alias/home {BIN} ls; echo rc=$?")
-    check(sid not in bad, f"S31 a PULSE_HOME that is not physical is refused: {bad.strip()[:160]!r}")
     out = rsh(f"{env}{BIN} kill --id {sid}")
     check(f"killed {sid}" in out, f"S31 kill reaches it through the physical root: {out.strip()!r}")
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
