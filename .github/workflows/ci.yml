@@ -172,3 +172,75 @@ jobs:
           chmod +x "$b"
           "$b" version
           "$b" self-check "$(sha256sum "$b" | cut -c1-64)"
+
+  # The DAEMON-side remote-persistence invariants (reattach types nothing,
+  # tokens/completion survive, holder-gone fallback, deliberate exit, typed
+  # splice, ...) end to end: pulse.exe + an isolated daemon + the real ssh.exe
+  # against a REAL sshd running the real holder. The daemon and the probes are
+  # Windows-native (ConPTY), so this cannot be a Linux job; the sshd target is
+  # a disposable Alpine under WSL1 (hosted runners have no nested
+  # virtualization, so no WSL2). WSL1 shares the runner's loopback, so the
+  # target is 127.0.0.1:2313. The case list is scripts/persist-rig/cases.txt:
+  # every listed case must PASS - a FAIL or a SKIP fails the job.
+  persist-probes:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Rust toolchain (stable + musl targets)
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: persist-probes
+
+      - name: WSL1
+        # Only to enable WSL on the runner; the rig imports its own pinned,
+        # hash-checked Alpine minirootfs as a separate disposable distro.
+        uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Alpine-3.24
+          wsl-version: 1
+
+      - name: Build the holders and pulse
+        run: |
+          ./scripts/build-holder.ps1
+          cargo build --bin pulse
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+
+      - name: Persistence probes (disposable WSL1 Alpine sshd)
+        # One step: the rig's sshd launcher must stay alive for the probes.
+        run: |
+          ./scripts/persist-rig/rig.ps1 -Action up -Name pulse-ci-wsl1 -Port 2313 -Version 1 -WorkDir "$env:RUNNER_TEMP\persist-rig"
+          ./scripts/persist-rig/run-probes.ps1 -Exe target/debug/pulse.exe -RigEnv "$env:RUNNER_TEMP\persist-rig\rig.env" -DataDir "$env:RUNNER_TEMP\tc-persist-probe"
+
+      - name: Collect the rig's sshd log
+        if: failure()
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\tc-persist-probe" | Out-Null
+          wsl.exe -d pulse-ci-wsl1 -u root -- cat /var/log/sshd_rig.log | Set-Content "$env:RUNNER_TEMP\tc-persist-probe\sshd_rig.log"
+
+      - name: Upload probe logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: persist-probe-logs
+          path: |
+            ${{ runner.temp }}/tc-persist-probe/daemon.log*
+            ${{ runner.temp }}/tc-persist-probe/probe.out
+            ${{ runner.temp }}/tc-persist-probe/probe.err
+            ${{ runner.temp }}/tc-persist-probe/sshd_rig.log
+          if-no-files-found: warn
+
+      - name: Rig teardown
+        if: always()
+        run: ./scripts/persist-rig/rig.ps1 -Action down -Name pulse-ci-wsl1 -WorkDir "$env:RUNNER_TEMP\persist-rig"

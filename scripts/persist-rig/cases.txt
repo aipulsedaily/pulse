@@ -1,0 +1,6 @@
+# Remote-persistence probes CI runs against the disposable sshd rig
+# (scripts/persist-rig). One case per line; '#' starts a comment.
+# Every listed case must PASS: a FAIL or a SKIP fails the job.
+held_ssh
+typed_held_ssh
+nested_death_reinstate
