@@ -1173,7 +1173,12 @@ def s27_first_attach_inside_an_open_string():
     j = L.journal()
     first = j.find(b"\x1b]0;")
     check(first >= 0 and first < j.find(b"TIxTLE"), "S27 the creator's stream starts inside the open string")
-    check(j.count(b"\x1b]0;") == 1, f"S27 the open string was opened {j.count(bytes([27]) + b']0;')} times in the creator's stream")
+    # Every string opener before the remainder (the holder's own verbs
+    # aside): the shell's one — never a second (a reopen of a string the raw
+    # stream already carries is `ESC ]` alone).
+    head = j[:j.find(b"TIxTLE")]
+    openers = [m.start() for m in re.finditer(rb"\x1b\]", head) if not head[m.end():].startswith(b"7717;")]
+    check(len(openers) == 1, f"S27 the open string was opened {len(openers)} times in the creator's stream")
     check("TIxTLE" not in render(j, 120, 35), "S27 the rest of the open string never renders as text")
     L.wait_text("$ ", 20)
     L.wait(lambda: render(L.journal(), 120, 35, True).rstrip() == L.screen().rstrip(), 15, "S27 local screen == holder mirror")
