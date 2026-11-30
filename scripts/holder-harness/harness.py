@@ -1235,37 +1235,52 @@ def s30_log_only_after_bind():
     """Round 3/5/6 (F5): a session's log appears only once the session
     ANSWERS (a gc seeing the log must find a live session behind it). A
     watcher on the host — announced ready BEFORE the session is created, so
-    it sees the log's very first appearance — asks the holder itself at that
-    moment (`ls`, an application-level exchange over the socket): the
-    session must be listed live (not stale, not unreachable), and the log
-    must never have existed without its socket."""
+    it sees the log's very first appearance — connects to the socket at that
+    moment (it must accept; the log never exists without its socket), then
+    asks the holder itself (`ls`, an application-level exchange over the
+    socket, once the sidecar `ls` enumerates exists): the session must be
+    listed live — not stale, not unreachable, not unknown."""
     sid = "a0000000-0000-0000-0000-000000000030"
     rsh(f"{BIN} kill --id {sid} >/dev/null 2>&1")
     run = rsh("ls -d $HOME/.pulse/run/*/ | head -1").strip()
+    # An earlier run's log is not this session's first appearance.
+    rsh(f"rm -f {run}{sid}.log {run}{sid}.log.1")
     watch = ("python3 -u - <<'EOF'\n"
-             "import os,subprocess,json,time\n"
+             "import os,socket,subprocess,json,time\n"
              f"log='{run}{sid}.log'; sock='{run}{sid}.sock'\n"
              "print('watch-ready', flush=True)\n"
              "t=time.time(); res='timeout'\n"
              "while time.time()-t<30:\n"
              "    if os.path.exists(log):\n"
              "        if not os.path.exists(sock): res='log-before-socket'; break\n"
-             f"        out=subprocess.run(['{BIN}','ls'],capture_output=True,text=True).stdout\n"
+             "        c=socket.socket(socket.AF_UNIX)\n"
+             "        try:\n"
+             "            c.connect(sock); res='answered'\n"
+             "        except OSError as e:\n"
+             "            res='no-answer:'+str(e)\n"
+             "        break\n"
+             "app='none'\n"
+             "if res=='answered':\n"
+             "    t=time.time()\n"
+             "    while time.time()-t<10:\n"
+             f"        out=subprocess.run([os.path.expandvars('{BIN}'),'ls'],capture_output=True,text=True).stdout\n"
              "        rows=[json.loads(l) for l in out.splitlines() if l.startswith('{')]\n"
              f"        me=[r for r in rows if r.get('id')=='{sid}']\n"
-             "        live=bool(me) and not any(r.get(k) for r in me for k in ('stale','unreachable','unknown'))\n"
-             "        res='answered' if live else 'not-live:'+json.dumps(me)\n"
-             "        break\n"
-             "print('watch='+res, flush=True)\n"
+             "        if me:\n"
+             "            app='live' if not any(r.get(k) for r in me for k in ('stale','unreachable','unknown')) else 'not-live:'+json.dumps(me)\n"
+             "            break\n"
+             "print('watch='+res+' app='+app, flush=True)\n"
              "EOF\n")
-    p = subprocess.Popen(["ssh", "-o", "BatchMode=yes", *SSH_ARGS, watch], stdout=subprocess.PIPE)
+    p = subprocess.Popen(["ssh", "-o", "BatchMode=yes", *SSH_ARGS, watch], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     ready = p.stdout.readline().decode(errors="replace")
     check("watch-ready" in ready, f"S30 premise: the watcher runs before the session exists: {ready.strip()!r}")
     L = Local(sid)
     L.connect()
     L.wait_text("$ ")
-    out = p.communicate(timeout=40)[0].decode(errors="replace")
-    check("watch=answered" in out, f"S30 at its log's first appearance the holder answers for the session: {out.strip()!r}")
+    out = p.stdout.read().decode(errors="replace")
+    p.wait(timeout=40)
+    check("watch=answered" in out, f"S30 at its log's first appearance the socket accepts: {out.strip()!r}")
+    check("app=live" in out, f"S30 the holder answers for the session (ls lists it live, no stale/unreachable/unknown): {out.strip()!r}")
     L.send("exit\r")
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
 
@@ -1301,8 +1316,10 @@ def s31_physical_home_survives_an_alias_swap():
     F.env = "HOME=/tmp/s31/alias/home PULSE_HOME=/tmp/s31/alias/home "
     F.cmd = "sh -c 'echo FB=${PULSE_HOME:-none}; sleep 2'"
     F.connect(expect=False)
-    F.wait_text("FB=", 20)
-    check("FB=none" in F.text(), f"S31 the fallback shell has no PULSE_HOME: {F.text()[-200:]!r}")
+    # No hattach (the holder refused): the fallback's output is the raw stream.
+    F.wait(lambda: b"FB=" in F.stream, 20, "the fallback shell's output")
+    fb = bytes(F.stream).decode(errors="replace")
+    check("FB=none" in fb, f"S31 the fallback shell has no PULSE_HOME: {fb[-200:]!r}")
     F.wait(lambda: F.proc.poll() is not None, 15, "fallback exit")
     # The alias is re-pointed (as its owner could at any time).
     rsh("ln -sfn /tmp/s31/q /tmp/s31/alias")
