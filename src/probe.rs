@@ -12809,8 +12809,11 @@ fn case_held_ssh() -> anyhow::Result<()> {
     await_log(log2b, 30, "ssh reconnect attempt")?;
     let t2b = Instant::now();
     while t2b.elapsed() < Duration::from_secs(20) && !log_since(log2b).contains("the held session was gone") {
+        // Keys sent while the terminal is dead go nowhere; the connecting
+        // window (spawn → hattach) is a few hundred ms on a release build —
+        // keep typing densely enough to land in it.
         let _ = ctl_send(&mut ctl, &mut rid, id, b"x");
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(10));
     }
     await_log(log2b, 30, "the held session was gone")?;
     std::thread::sleep(Duration::from_secs(5));
