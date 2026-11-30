@@ -13647,6 +13647,86 @@ fn case_lockorder_soak() -> anyhow::Result<()> {
     Ok(())
 }
 
+
+/// Round 3 (D4, field): the typed ssh DIES while the in-band upload is
+/// streaming (its batches stalled behind a frozen remote reader, as on a
+/// slow link) — the tty belongs to the LOCAL pwsh again. Whatever was
+/// already handed to conhost reaches pwsh; nothing of it may RUN (every
+/// streamed line is a comment), nothing more is written, and the local
+/// shell works normally afterwards.
+fn case_inband_ssh_death() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (a disposable rig with the pwuser password account)".into()));
+    };
+    let opener = rig_pw_opener(&rig).replacen(" pwuser@", " -o ServerAliveCountMax=6 pwuser@", 1);
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_probe_terminal(&mut c, "__probe_inband_death__")?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 15900u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    pw_login(&mut c, &mut ctl, &mut rid, id, &opener)?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the remote prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_secs(3));
+    rig_script(
+        &rig,
+        "nohup sh -c 'i=0; while [ $i -lt 4000 ]; do p=$(pgrep -u pwuser -f pulse-up-end); \
+         if [ -n \"$p\" ]; then kill -STOP $p; exit 0; fi; i=$((i+1)); sleep 0.02; done' >/dev/null 2>&1 &\n",
+        true,
+    )?;
+    rid += 1;
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: Some("pwuser@127.0.0.1".into()) }, 20)? {
+        CtlBody::Done => {}
+        other => anyhow::bail!("PersistHost returned {other:?}"),
+    }
+    await_log(log0, 150, "streaming the session holder through the ssh session")?;
+    std::thread::sleep(Duration::from_secs(3));
+    anyhow::ensure!(
+        !log_since(log0).contains("installed through the ssh session"),
+        "premise: the upload finished before the ssh could die (the remote reader was not frozen)"
+    );
+    // The link dies under the stream: pwsh is in front again.
+    let log1 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+    await_screen(&mut ctl, &mut rid, id, 30, "the local prompt", |l| last_nonblank(l).trim_end().ends_with('>'))?;
+    // Typed at once: the user's keys stand the nested-death reinstate down
+    // (a dropped link would otherwise replay the opener here).
+    ctl_send(&mut ctl, &mut rid, id, b"Write-Output ('LOCAL' + 'OK=' + (6*7))\r")?;
+    // What ssh had not read yet when it died is still queued in the
+    // console's input: pwsh receives it first (comment lines) — allow it
+    // to work through them.
+    await_screen(&mut ctl, &mut rid, id, 120, "LOCALOK=42", |l| l.iter().any(|x| x.contains("LOCALOK=42")))?;
+    let screen = screen_lines(&mut ctl, &mut rid, id)?.join("\n");
+    let mut c2 = Conn::open()?;
+    let _ = c2.first_snapshot()?;
+    let replay = strip_ansi(&String::from_utf8_lossy(&c2.replay(id)?));
+    let leaked = replay.matches("> #").count();
+    println!("[probe]   {leaked} streamed comment line(s) reached the local pwsh after the ssh died; none ran");
+    anyhow::ensure!(
+        leaked <= crate::daemon::persist::INBAND_WINDOW + 4,
+        "more than the flow-control window reached the local shell ({leaked} lines)"
+    );
+    for bad in ["is not recognized", "CommandNotFoundException", "ParserError"] {
+        anyhow::ensure!(!replay.contains(bad), "a streamed line RAN in the local shell ({bad})");
+    }
+    let after = log_since(log1);
+    let _ = rig_script(&rig, "pkill -KILL -u pwuser\n", true);
+    for bad in ["is not recognized", "CommandNotFoundException", "ParserError"] {
+        anyhow::ensure!(!screen.contains(bad), "a streamed line RAN in the local shell ({bad}):\n{screen}");
+    }
+    anyhow::ensure!(
+        !after.contains("the holder stream is written"),
+        "the stream kept writing after its ssh died:\n{after}"
+    );
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
 /// Like `restart_isolated_daemon` (graceful), with `between` run while the
 /// daemon is down.
 fn restart_isolated_daemon_with(c: Conn, between: impl FnOnce()) -> anyhow::Result<Conn> {
@@ -14196,6 +14276,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("held_unconfirmed_retry", case_held_unconfirmed_retry),
         ("held_elsewhere_retry", case_held_elsewhere_retry),
         ("lockorder_soak", case_lockorder_soak),
+        ("inband_ssh_death", case_inband_ssh_death),
         ("typed_holder_replaced", case_typed_holder_replaced),
         ("held_kill_restart", case_held_kill_restart),
         ("typed_aba", case_typed_aba),

@@ -3735,6 +3735,23 @@ struct Upload {
     /// when the remote shell is gone, never: it was meant for it).
     held: Vec<u8>,
     started: Instant,
+    /// Stream lines the host's reader has acknowledged consuming (it sends
+    /// an `ack` note every `INBAND_ACK_EVERY` lines). The stream never runs
+    /// more than `INBAND_WINDOW` lines ahead of it: should the ssh die, at
+    /// most that much is still queued for the tty — and then reaches the
+    /// LOCAL shell (as comment lines: nothing runs).
+    acked: usize,
+}
+
+/// The host's reader acknowledges every this many stream lines.
+pub(crate) const INBAND_ACK_EVERY: usize = 8;
+/// Stream lines in flight beyond the last acknowledgement, at most.
+pub(crate) const INBAND_WINDOW: usize = 32;
+
+/// May stream line `next` be written, with `acked` lines acknowledged
+/// (pure)?
+pub(crate) fn inband_window_open(next: usize, acked: usize) -> bool {
+    next < acked + INBAND_WINDOW
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3799,7 +3816,7 @@ pub(super) fn test_start_upload(id: Uuid, gen: u64, token: &str) -> String {
         key: host_key("ssh", &["u@h".to_string()]),
         login_root: false,
     };
-    uploads().insert(id, Upload { tok: tok.clone(), ep, phase: UpPhase::Sending("x86_64"), held: Vec::new(), started: Instant::now() });
+    uploads().insert(id, Upload { tok: tok.clone(), ep, phase: UpPhase::Sending("x86_64"), held: Vec::new(), started: Instant::now(), acked: 0 });
     tok
 }
 
@@ -3848,6 +3865,12 @@ pub(super) fn test_plan(id: Uuid) -> PersistPlan {
 #[cfg(test)]
 pub(super) fn test_vault_note(ids: &[Uuid]) -> u32 {
     vault_note(ids.iter().copied())
+}
+
+/// TEST ONLY: stream lines the host acknowledged for terminal `id`.
+#[cfg(test)]
+pub(super) fn test_upload_acked(id: Uuid) -> Option<usize> {
+    uploads().get(&id).map(|u| u.acked)
 }
 
 /// TEST ONLY: is an upload of terminal `id` still in the table?
@@ -4070,7 +4093,7 @@ impl Core {
             }
             map.insert(
                 id,
-                Upload { tok: tok.clone(), ep, phase: UpPhase::Arch, held: Vec::new(), started: Instant::now() },
+                Upload { tok: tok.clone(), ep, phase: UpPhase::Arch, held: Vec::new(), started: Instant::now(), acked: 0 },
             );
         }
         log::info!("terminal {id}: this host has no key auth — installing the session holder through the ssh session (one-time)");
@@ -4131,6 +4154,10 @@ impl Core {
             if token.is_empty() || u.tok != token {
                 return false;
             }
+            if matches!(u.phase, UpPhase::Sending(_)) && note.kind == "ack" {
+                u.acked += INBAND_ACK_EVERY;
+                return true;
+            }
             match (u.phase, note.kind.as_str()) {
                 (UpPhase::Arch, "arch") => match inband_arch_verdict(&note.text, u.ep.login_root) {
                     Ok(bin) => {
@@ -4183,7 +4210,18 @@ impl Core {
             // back until more input follows (the host's reader otherwise
             // never sees the end line); on the host it is an empty line for
             // the shell after the reader quit — nothing runs.
-            for batch in lines.chunks(INBAND_BATCH) {
+            for (i, batch) in lines.chunks(INBAND_BATCH).enumerate() {
+                // Flow control: never more than INBAND_WINDOW lines beyond
+                // what the host's reader acknowledged (no lock held while
+                // waiting; an upload that ends stops the wait).
+                let last = i * INBAND_BATCH + batch.len() - 1;
+                loop {
+                    match uploads().get(&id).filter(|u| u.tok == tok).map(|u| u.acked) {
+                        None => return,
+                        Some(acked) if inband_window_open(last, acked) => break,
+                        Some(_) => std::thread::sleep(Duration::from_millis(15)),
+                    }
+                }
                 if !core.inband_write_owned(id, gen, &tok, batch.concat().as_bytes()) {
                     return; // cancelled, or no longer its shell — nothing more is written
                 }

@@ -21,3 +21,5 @@ held_cut_before_checkpoint
 typed_nockpt_history
 held_unconfirmed_retry
 held_elsewhere_retry
+lockorder_soak
+inband_ssh_death

@@ -665,3 +665,32 @@ fn a_markless_reattach_does_not_replay_the_past_into_the_live_shells() {
     let (outer, nested) = core.blocks.lock().get(&id).map(|s| s.tokens()).expect("store");
     assert_eq!((outer.as_str(), nested), ("TOKOLD", vec!["NESTOLD".to_string()]), "the live root shell is still registered");
 }
+
+
+/// D4 (field-found by inband_ssh_death): the stream is flow-controlled by
+/// the host reader's acknowledgements — at most INBAND_WINDOW lines in
+/// flight — so an ssh death leaves at most that much queued for the local
+/// shell. The acknowledgement path is the real holder-verb path (the
+/// upload's own token; a foreign token counts nothing).
+#[test]
+fn the_upload_stream_never_runs_ahead_of_the_hosts_acknowledgements() {
+    use persist::{inband_window_open, INBAND_ACK_EVERY, INBAND_WINDOW};
+    assert!(inband_window_open(INBAND_WINDOW - 1, 0) && !inband_window_open(INBAND_WINDOW, 0));
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_session(&core, id, 7);
+    let tok = persist::test_start_upload(id, 7, "T1");
+    let ack = |token: &str| blocks::BlockEvent {
+        token: token.into(),
+        verb: blocks::HookVerb::Holder { verb: "hnote".into(), json: br#"{"kind":"ack","text":""}"#.to_vec() },
+        offset_in_chunk: 0,
+    };
+    core.on_holder_event(id, 7, persist::HolderAt { abs: 0, alt: false }, &ack("0000000000000000"));
+    assert_eq!(persist::test_upload_acked(id), Some(0), "a foreign token acknowledges nothing");
+    core.on_holder_event(id, 7, persist::HolderAt { abs: 0, alt: false }, &ack(&tok));
+    assert_eq!(persist::test_upload_acked(id), Some(INBAND_ACK_EVERY));
+    assert!(inband_window_open(INBAND_ACK_EVERY + INBAND_WINDOW - 1, INBAND_ACK_EVERY));
+    let script = bootstrap::inband_upload_script("0123456789abcdef", "abababababab", &"ab".repeat(32));
+    assert!(script.contains("awk -v t=0123456789abcdef") && script.contains("NR % 8 == 0"), "the host's reader acknowledges");
+    persist::test_end_upload(id);
+}

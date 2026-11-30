@@ -1176,7 +1176,7 @@ pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
         "{SH_TRUST}{SH_SHA256}umask 077; __pd=; __pt=; __pr=0\n\
          if [ -n \"$__PH\" ] && __pd=\"$__PH/.pulse/rt/{h12}\" && mkdir -p \"$__pd\" 2>/dev/null && pt \"$__PH/.pulse\" && pt \"$__PH/.pulse/rt\" && pt \"$__pd\" && __pt=$(mktemp \"$__pd/.up.XXXXXX\" 2>/dev/null); then\n\
          stty -echo 2>/dev/null; {ready}\n\
-         sed -n '/^{end}$/q;s/^#//;p' | base64 -d 2>/dev/null | gzip -dc > \"$__pt\" 2>/dev/null\n\
+         awk -v t={utok} -v h={ackhex} '/^{end}$/ {{ exit }} {{ sub(/^#/, \"\"); print; if (NR % {every} == 0) {{ printf \"\\033]7717;%s;hnote;%s\\007\", t, h > \"/dev/tty\"; fflush(\"/dev/tty\") }} }}' | base64 -d 2>/dev/null | gzip -dc > \"$__pt\" 2>/dev/null\n\
          stty echo 2>/dev/null\n\
          [ \"$(sha \"$__pt\")\" = \"{sha}\" ] && chmod 700 \"$__pt\" 2>/dev/null && \"$__pt\" self-check {sha} >/dev/null 2>&1 && mv -f \"$__pt\" \"$__pd/pulse-hold\" && __pr=1\n\
          rm -f \"$__pt\"\nfi\n\
@@ -1184,6 +1184,8 @@ pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
          unset __pd __pt __pr\n",
         ready = inband_note(utok, "ready", ""),
         end = INBAND_END,
+        ackhex = pulse_hold::hex(br#"{"kind":"ack","text":""}"#),
+        every = crate::daemon::persist::INBAND_ACK_EVERY,
         ok = inband_note(utok, "up", "ok"),
         fail = inband_note(utok, "up", "fail"),
     )
