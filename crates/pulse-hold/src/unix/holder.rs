@@ -4,7 +4,9 @@
 //! output, marks, query answers and client hand-over happens in one place,
 //! in stream order, with no locks.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,8 +21,18 @@ use pulse_hold::PROTO;
 use super::sys;
 
 /// A client whose queue grows past this is dropped (it reattaches and gets
-/// an image); output is never dropped from a live client's stream.
-const OUT_CAP: usize = 8 << 20;
+/// an image); output is never dropped from a live client's stream. Well
+/// above the largest attach (image cap + hook cap), which is queued whole.
+const OUT_CAP: usize = 32 << 20;
+/// Connections still saying hello, at most.
+const PENDING_CAP: usize = 32;
+/// Unwritten input for the PTY beyond which the client is not read (the
+/// shell is not reading its terminal): backpressure, never a dropped key.
+const INQ_CAP: usize = 1 << 20;
+/// Bytes buffered from one client that are not yet a whole frame, at most.
+const RX_CAP: usize = wire::MAX_FRAME as usize + 4;
+/// How long a reply/kick connection may take to drain (non-blocking).
+const DRAIN_FOR: Duration = Duration::from_millis(500);
 /// A queue that made no progress for this long is "stalled": the holder
 /// answers terminal queries itself and hands the client off (Phase 4).
 const STALL: Duration = Duration::from_secs(2);
@@ -50,6 +62,9 @@ struct Conn {
     stream: UnixStream,
     rx: FrameBuf,
     out: Vec<u8>,
+    /// Unwritten bytes of each queued frame, in order (the front one may
+    /// be partly written).
+    frames: VecDeque<usize>,
     last_progress: Instant,
     peer: String,
 }
@@ -61,6 +76,7 @@ impl Conn {
             stream,
             rx: FrameBuf::default(),
             out: Vec::new(),
+            frames: VecDeque::new(),
             last_progress: Instant::now(),
             peer: String::new(),
         }
@@ -76,10 +92,30 @@ impl Conn {
                 if self.out.is_empty() {
                     self.last_progress = Instant::now();
                 }
+                self.frames.push_back(b.len());
                 self.out.extend(b);
                 self.out.len() <= OUT_CAP
             }
             Err(_) => false,
+        }
+    }
+
+    /// Queue output of any size as CHUNK-sized frames (an attach image is
+    /// never one frame the other side must refuse).
+    fn queue_output(&mut self, bytes: &[u8]) -> bool {
+        let mut ok = true;
+        for c in bytes.chunks(wire::CHUNK) {
+            ok &= self.queue(&H2C::Output(c.to_vec()));
+        }
+        ok
+    }
+
+    /// Forget every queued frame that has not started going out (a kicked
+    /// client gets its kick notice next, not after megabytes of backlog).
+    fn drop_unsent(&mut self) {
+        if let Some(&front) = self.frames.front() {
+            self.out.truncate(front);
+            self.frames.truncate(1);
         }
     }
 
@@ -90,6 +126,17 @@ impl Conn {
                 Ok(0) => return false,
                 Ok(n) => {
                     self.out.drain(..n);
+                    let mut left = n;
+                    while left > 0 {
+                        let Some(f) = self.frames.front_mut() else { break };
+                        if *f <= left {
+                            left -= *f;
+                            self.frames.pop_front();
+                        } else {
+                            *f -= left;
+                            left = 0;
+                        }
+                    }
                     self.last_progress = Instant::now();
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
@@ -117,18 +164,27 @@ impl Conn {
         !self.out.is_empty() && self.last_progress.elapsed() >= STALL
     }
 
-    /// Read what is available into the frame buffer. False = EOF/error.
+    /// Read what is available into the frame buffer — a bounded amount per
+    /// loop turn (a peer that never stops writing cannot starve the loop),
+    /// and never more than one whole frame's worth unparsed. False =
+    /// EOF/error/over the cap.
     fn fill(&mut self) -> bool {
         let mut buf = [0u8; 64 * 1024];
-        loop {
+        for _ in 0..8 {
             match self.stream.read(&mut buf) {
                 Ok(0) => return false,
-                Ok(n) => self.rx.push(&buf[..n]),
+                Ok(n) => {
+                    self.rx.push(&buf[..n]);
+                    if self.rx.len() > RX_CAP {
+                        return false;
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return false,
             }
         }
+        true
     }
 }
 
@@ -151,6 +207,14 @@ struct Holder {
     child: i32,
     listener: UnixListener,
     pending: Vec<(Conn, Instant)>,
+    /// Connections being closed after a reply or a kick: flushed without
+    /// blocking the loop, closed when empty or after DRAIN_FOR.
+    draining: Vec<(Conn, Instant)>,
+    /// The master hung up while the leader lives (it closed its terminal):
+    /// stop polling it instead of spinning on POLLHUP.
+    master_hup: bool,
+    /// When SIGKILL went to a leader that ignored the hangup.
+    sigkilled: Option<Instant>,
     waiting: Option<PendingAttach>,
     active: Option<Active>,
     inq: Vec<u8>,
@@ -166,6 +230,7 @@ struct Holder {
     unanswered: Option<(Instant, Vec<u8>)>,
     started: Instant,
     log: Option<std::fs::File>,
+    log_bytes: u64,
     build: String,
     last_reap_check: Instant,
 }
@@ -187,8 +252,15 @@ fn log_open(run: &Path, id: &str) -> Option<std::fs::File> {
 
 impl Holder {
     fn log(&mut self, msg: &str) {
+        if self.log_bytes > 1 << 20 {
+            // Bounded for the holder's whole life, not just at start.
+            self.log = log_open(&self.run, &self.args.id);
+            self.log_bytes = 0;
+        }
         if let Some(f) = &mut self.log {
-            let _ = writeln!(f, "[{}] {msg}", sys::now_s());
+            let line = format!("[{}] {msg}\n", sys::now_s());
+            self.log_bytes += line.len() as u64;
+            let _ = f.write_all(line.as_bytes());
         }
     }
 
@@ -197,14 +269,19 @@ impl Holder {
     }
 
     fn sidecar(&self) -> String {
-        format!(
-            "{{\"pid\":{},\"proto\":{PROTO},\"inst\":\"{}\",\"child\":{},\"started\":{},\"build\":\"{}\"}}",
-            std::process::id(),
-            self.engine.inst(),
-            self.child,
-            sys::now_s(),
-            self.build
-        )
+        // `build` (the sha of the binary this holder runs) and `boot` are
+        // what a skewed attach and gc rely on — `/proc/<pid>/exe` of a
+        // non-dumpable holder is unreadable to its own user.
+        serde_json::json!({
+            "pid": std::process::id(),
+            "proto": PROTO,
+            "inst": self.engine.inst(),
+            "child": self.child,
+            "started": sys::now_s(),
+            "build": self.build,
+            "boot": sys::boot_id(),
+        })
+        .to_string()
     }
 
     fn ls_json(&self) -> String {
@@ -214,23 +291,31 @@ impl Holder {
             (None, Some(t)) => t.elapsed().as_secs().to_string(),
             _ => "null".into(),
         };
-        format!(
-            "{{\"id\":\"{}\",\"holder\":{},\"child\":{},\"proto\":{PROTO},\"inst\":\"{}\",\"size\":\"{cols}x{rows}\",\"attached\":{},\"stalled\":{},\"alt\":{alt},\"head\":{head},\"ring\":{},\"marks\":{marks},\"keyframes\":{},\"attaches\":{},\"detached_s\":{detached_s},\"up_s\":{},\"fg_shell\":{fg_shell},\"persist\":\"{}\",\"build\":\"{}\",\"queries_answered_detached\":{},\"reap_days\":{}}}",
-            self.args.id,
-            std::process::id(),
-            self.child,
-            self.engine.inst(),
-            self.active.is_some(),
-            self.active.as_ref().is_some_and(|a| a.conn.stalled()),
-            self.engine.ring_len(),
-            self.engine.keyframes(),
-            self.attaches,
-            self.started.elapsed().as_secs(),
-            self.args.persist,
-            self.build,
-            self.queries_answered,
-            self.args.reap_days,
-        )
+        let detached_s: serde_json::Value = serde_json::from_str(&detached_s).unwrap_or(serde_json::Value::Null);
+        serde_json::json!({
+            "id": self.args.id,
+            "holder": std::process::id(),
+            "child": self.child,
+            "proto": PROTO,
+            "inst": self.engine.inst(),
+            "size": format!("{cols}x{rows}"),
+            "attached": self.active.is_some(),
+            "stalled": self.active.as_ref().is_some_and(|a| a.conn.stalled()),
+            "alt": alt,
+            "head": head,
+            "ring": self.engine.ring_len(),
+            "marks": marks,
+            "keyframes": self.engine.keyframes(),
+            "attaches": self.attaches,
+            "detached_s": detached_s,
+            "up_s": self.started.elapsed().as_secs(),
+            "fg_shell": fg_shell,
+            "persist": self.args.persist,
+            "build": self.build,
+            "queries_answered_detached": self.queries_answered,
+            "reap_days": self.args.reap_days,
+        })
+        .to_string()
     }
 
     fn send_active(&mut self, bytes: Vec<u8>) {
@@ -247,11 +332,25 @@ impl Holder {
     }
 
     fn drop_active(&mut self) {
-        self.unanswered = None;
+        // A client leaving with queries it never answered (an ordinary
+        // disconnect included): the holder is the responder now — answer
+        // every one of them, exactly once. The departed client is closed,
+        // so its late answer can never be a second one.
+        if let Some((_, r)) = self.unanswered.take() {
+            self.queries_answered += 1;
+            self.inq.extend_from_slice(&r);
+        }
         if let Some(a) = self.active.take() {
             let _ = a.conn.stream.shutdown(std::net::Shutdown::Both);
             self.detached_since = Some(Instant::now());
+            // The agent the link forwarded is gone with it.
+            let _ = std::fs::remove_file(self.agent_link());
         }
+    }
+
+    /// Close `conn` after its queue drains (bounded, without blocking).
+    fn retire(&mut self, conn: Conn) {
+        self.draining.push((conn, Instant::now()));
     }
 
     /// A mark is wanted by size or time (placement safety is separate).
@@ -284,7 +383,20 @@ impl Holder {
         self.last_out = Instant::now();
         let want = self.mark_wanted(false);
         let htok = self.active.as_ref().map(|a| a.htok.clone()).unwrap_or_default();
-        let (out, marked) = self.engine.ingest_with_mark(bytes, want, &htok);
+        let r = catch_unwind(AssertUnwindSafe(|| self.engine.ingest_with_mark(bytes, want, &htok)));
+        let (out, marked) = match r {
+            Ok(x) => x,
+            Err(_) => {
+                // A panic in the mirror/serializer must never end the
+                // session (the PTY and its programs are fine): start the
+                // engine over and keep relaying. Marks of the old instance
+                // are unknown to the new one, so the next reattach reports
+                // the gap honestly.
+                self.log("engine panic on output — engine restarted, session kept");
+                self.restart_engine();
+                (bytes.to_vec(), false)
+            }
+        };
         if marked {
             self.last_mark = Instant::now();
         }
@@ -313,9 +425,11 @@ impl Holder {
                 return;
             }
             // Attached: the client's terminal answers. Remember what we
-            // WOULD answer, in case it never does (Phase 4, below).
-            if self.unanswered.is_none() {
-                self.unanswered = Some((Instant::now(), replies));
+            // WOULD answer — every outstanding query, not just the first —
+            // in case it never does (Phase 4, below).
+            match &mut self.unanswered {
+                Some((_, r)) => r.extend_from_slice(&replies),
+                None => self.unanswered = Some((Instant::now(), replies)),
             }
         }
         // Phase 4: a client that sends nothing back within QUERY_WAIT of a
@@ -338,10 +452,20 @@ impl Holder {
         if cols < 2 || rows < 2 {
             return;
         }
+        let (cols, rows) = pulse_hold::engine::clamp_size(cols, rows);
         if self.master >= 0 {
             sys::set_winsize(self.master, cols, rows);
         }
         self.engine.resize(cols, rows);
+    }
+
+    fn restart_engine(&mut self) {
+        let (cols, rows) = self.engine.size();
+        let cfg = Config {
+            ring_cap: self.args.ring_mb.clamp(4, 1024) << 20,
+            ..Config::default()
+        };
+        self.engine = Engine::new(cols, rows, pulse_hold::hex(&sys::random_bytes::<6>()), cfg);
     }
 
     fn agent_link(&self) -> PathBuf {
@@ -374,7 +498,7 @@ impl Holder {
                         "protocol mismatch: holder {PROTO}, client {}",
                         req.proto
                     )));
-                    conn.flush_for(Duration::from_millis(200));
+                    self.retire(conn);
                     return;
                 }
                 if !sys::ct_eq(&req.secret, &self.args.secret) {
@@ -383,10 +507,10 @@ impl Holder {
                     // loop: the refusal is simply delayed by the client's own
                     // read timeout (we close right away).
                     let _ = conn.queue(&H2C::Refused("session secret mismatch".into()));
-                    conn.flush_for(Duration::from_millis(200));
+                    self.retire(conn);
                     return;
                 }
-                conn.peer = req.peer.clone();
+                conn.peer = req.peer.chars().take(128).collect();
                 self.waiting = Some(PendingAttach {
                     conn,
                     req,
@@ -397,7 +521,7 @@ impl Holder {
             C2H::Ls => {
                 let r = self.ls_json();
                 let _ = conn.queue(&H2C::Reply(r));
-                conn.flush_for(Duration::from_millis(500));
+                self.retire(conn);
             }
             C2H::Screen { secret } => {
                 let r = if sys::ct_eq(&secret, &self.args.secret) {
@@ -406,17 +530,18 @@ impl Holder {
                     H2C::Refused("session secret mismatch".into())
                 };
                 let _ = conn.queue(&r);
-                conn.flush_for(Duration::from_millis(500));
+                self.retire(conn);
             }
             C2H::Kill => {
                 self.log("kill requested: closing the PTY (hangs up every process on it)");
                 let _ = conn.queue(&H2C::Reply("ok".into()));
+                // The acknowledgement must reach the killer before we go.
                 conn.flush_for(Duration::from_millis(200));
                 self.begin_kill();
             }
             C2H::Handoff { .. } => {
                 let _ = conn.queue(&H2C::Refused("live upgrade is not supported by this holder".into()));
-                conn.flush_for(Duration::from_millis(200));
+                self.retire(conn);
             }
             C2H::Input(_) | C2H::Resize { .. } | C2H::Detach => {}
         }
@@ -443,21 +568,40 @@ impl Holder {
                 verbs::HKICK,
                 &serde_json::json!({ "by": by }).to_string(),
             );
+            // The kick goes out NEXT — not behind a backlog the old link
+            // may never drain (then it would only see EOF and reconnect).
+            old.conn.drop_unsent();
             let _ = old.conn.queue(&H2C::Output(kick));
             let _ = old.conn.queue(&H2C::Kicked(by));
-            old.conn.flush_for(Duration::from_millis(300));
-            let _ = old.conn.stream.shutdown(std::net::Shutdown::Both);
+            self.retire(old.conn);
         }
         self.resize(req.cols, req.rows);
         let created = self.attaches == 0;
         self.attaches += 1;
-        let (meta, body) = if created {
-            // The creator: hand over the raw output so far (the shell may
-            // already have printed; nothing local exists to splice against).
-            let raw = self.engine.raw_since(self.engine.ring_start());
-            (pulse_hold::engine::ImageMeta::default(), raw)
-        } else {
-            self.engine.image(req.since.as_ref())
+        let built = catch_unwind(AssertUnwindSafe(|| {
+            if created && self.queries_answered == 0 {
+                // The creator: hand over the raw output so far (the shell
+                // may already have printed; nothing local exists to splice
+                // against).
+                let raw = self.engine.raw_since(self.engine.ring_start());
+                (pulse_hold::engine::ImageMeta::default(), raw)
+            } else if created {
+                // ...unless the holder already ANSWERED a query in it (a
+                // prompt asked for the cursor before anyone attached): the
+                // raw bytes would make the client answer it a second time.
+                // The image carries the same screen and no queries.
+                self.engine.image(None)
+            } else {
+                self.engine.image(req.since.as_ref())
+            }
+        }));
+        let (meta, body) = match built {
+            Ok(x) => x,
+            Err(_) => {
+                self.log("engine panic building the image — engine restarted, client gets the live stream");
+                self.restart_engine();
+                (pulse_hold::engine::ImageMeta { gap: true, ..Default::default() }, b"\x1b[H\x1b[J".to_vec())
+            }
         };
         let (cols, rows) = self.engine.size();
         let info = AttachInfo {
@@ -485,7 +629,10 @@ impl Holder {
         ));
         let mut out = verbs::osc(&req.htok, verbs::HATTACH, &json);
         out.extend(body);
-        let _ = conn.queue(&H2C::Output(out));
+        if !conn.queue_output(&out) {
+            self.log("attach image over the queue cap — refused");
+            return;
+        }
         self.repoint_agent(req.agent_sock.as_deref());
         self.active = Some(Active { conn, htok: req.htok });
         // A query the replaced client never answered will not reach the new
@@ -497,19 +644,15 @@ impl Holder {
         self.detached_since = None;
         // A fresh mark right after the image, even when nothing new arrived
         // since the last one (an idle session): it ends Pulse's re-delivery
-        // window at once instead of by timeout, and the client's splice
-        // point for the NEXT reconnect is never older than this attach.
+        // window at once instead of by timeout. NOT an idle (checkpoint)
+        // mark: a re-rendering client may still be painting the image, so
+        // the checkpoint-grade mark waits for real quiet after it.
+        self.last_out = Instant::now();
         if self.engine.mark_safe() {
             let htok = self.active.as_ref().map(|a| a.htok.clone()).unwrap_or_default();
-            let m = if self.last_out.elapsed() >= MARK_IDLE {
-                self.engine.mark_idle(&htok)
-            } else {
-                self.engine.mark(&htok)
-            };
+            let m = self.engine.mark(&htok);
             self.last_mark = Instant::now();
             self.send_active(m);
-        } else {
-            self.maybe_mark(true);
         }
     }
 
@@ -545,7 +688,7 @@ impl Holder {
             return;
         }
         let Some(since) = self.detached_since else { return };
-        if since.elapsed() < Duration::from_secs(self.args.reap_days * 86_400) {
+        if since.elapsed() < Duration::from_secs(self.args.reap_days.saturating_mul(86_400)) {
             return;
         }
         // Only a session sitting at its bare prompt (the shell itself owns
@@ -568,8 +711,9 @@ impl Holder {
             // Session leader exit (checked every iteration; WNOHANG).
             if self.leader_exit.is_none() {
                 let mut st = 0;
-                let r = unsafe { libc::waitpid(self.child, &mut st, libc::WNOHANG) };
-                if r == self.child {
+                // Only OUR child (never -1: that would reap anything).
+                let r = if self.child > 0 { unsafe { libc::waitpid(self.child, &mut st, libc::WNOHANG) } } else { -1 };
+                if r > 0 && r == self.child {
                     let code = if libc::WIFEXITED(st) {
                         libc::WEXITSTATUS(st)
                     } else {
@@ -587,14 +731,27 @@ impl Holder {
                 }
             }
             if let Some(k) = self.killing {
-                if self.leader_exit.is_none() && k.elapsed() >= Duration::from_secs(5) {
-                    unsafe { libc::kill(self.child, libc::SIGKILL) };
+                if self.leader_exit.is_none() && k.elapsed() >= Duration::from_secs(5) && self.child > 0 {
+                    match self.sigkilled {
+                        None => {
+                            // Once. A leader we may not signal (it became
+                            // root via exec sudo) answers EPERM: the session
+                            // is hung up already; end the holder.
+                            let r = unsafe { libc::kill(self.child, libc::SIGKILL) };
+                            self.sigkilled = Some(Instant::now());
+                            if r != 0 {
+                                self.finish(137);
+                            }
+                        }
+                        Some(t) if t.elapsed() >= Duration::from_secs(5) => self.finish(137),
+                        Some(_) => {}
+                    }
                 }
             }
 
             let mut fds: Vec<libc::pollfd> = Vec::new();
             fds.push(libc::pollfd { fd: self.listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-            let master_ix = if self.master >= 0 {
+            let master_ix = if self.master >= 0 && !self.master_hup {
                 let mut ev = libc::POLLIN;
                 if !self.inq.is_empty() {
                     ev |= libc::POLLOUT;
@@ -605,11 +762,18 @@ impl Holder {
                 None
             };
             let pend_base = fds.len();
+            let pend_n = self.pending.len();
             for (c, _) in &self.pending {
                 fds.push(libc::pollfd { fd: c.fd(), events: libc::POLLIN, revents: 0 });
             }
+            // The fd polled for the active client, to tell whether the
+            // revents still belong to it after handshakes (a takeover
+            // replaces it within this turn).
+            let polled_active = self.active.as_ref().map(|a| a.conn.fd());
             let active_ix = self.active.as_ref().map(|a| {
-                let mut ev = libc::POLLIN;
+                // Not read while the shell is not taking input: the client
+                // waits (its socket fills) instead of the holder buffering.
+                let mut ev = if self.inq.len() < INQ_CAP { libc::POLLIN } else { 0 };
                 if !a.conn.out.is_empty() {
                     ev |= libc::POLLOUT;
                 }
@@ -621,7 +785,10 @@ impl Holder {
                 std::thread::sleep(Duration::from_millis(50));
             }
 
-            // New connections: same uid only.
+            // New connections: same uid only, and a bounded number saying
+            // hello. Kept apart from `pending` until the handshakes below
+            // are done, so `fds[pend_base + i]` always is pending[i].
+            let mut accepted: Vec<(Conn, Instant)> = Vec::new();
             if fds[0].revents & libc::POLLIN != 0 {
                 while let Ok((s, _)) = self.listener.accept() {
                     if sys::peer_uid(&s) != Some(sys::euid()) {
@@ -629,7 +796,10 @@ impl Holder {
                         self.log(&format!("REJECTED connection from uid {u:?}"));
                         continue;
                     }
-                    self.pending.push((Conn::new(s), Instant::now()));
+                    if pend_n + accepted.len() >= PENDING_CAP {
+                        continue; // dropped: too many half-open hellos
+                    }
+                    accepted.push((Conn::new(s), Instant::now()));
                 }
             }
 
@@ -651,12 +821,14 @@ impl Holder {
                         self.on_pty_output(&chunk);
                     } else if n == 0 || (n < 0 && sys::errno().raw_os_error() == Some(libc::EIO)) {
                         // Every slave fd closed: nothing more will come. The
-                        // leader's exit is reaped above.
+                        // leader's exit is reaped above; until then the
+                        // master is not polled (it would report POLLHUP on
+                        // every turn).
                         if self.leader_exit.is_some() {
                             unsafe { libc::close(self.master) };
                             self.master = -1;
                         } else {
-                            std::thread::sleep(Duration::from_millis(10));
+                            self.master_hup = true;
                         }
                     }
                 }
@@ -668,23 +840,25 @@ impl Holder {
             let pending = std::mem::take(&mut self.pending);
             for (i, (mut c, at)) in pending.into_iter().enumerate() {
                 let rev = fds.get(pend_base + i).map(|p| p.revents).unwrap_or(0);
-                if rev != 0 && !c.fill() && c.rx.pop::<C2H>().ok().flatten().is_none() {
-                    continue; // closed before saying anything
-                }
+                // A peer may send its one frame and close in the same turn:
+                // read, then pop ONCE — the frame counts even with EOF.
+                let eof = rev != 0 && !c.fill();
                 match c.rx.pop::<C2H>() {
                     Ok(Some(m)) => firsts.push((c, m)),
-                    Ok(None) if at.elapsed() < Duration::from_secs(10) => keep.push((c, at)),
+                    Ok(None) if !eof && at.elapsed() < Duration::from_secs(10) => keep.push((c, at)),
                     _ => {}
                 }
             }
+            keep.extend(accepted);
             self.pending = keep;
             for (c, m) in firsts {
                 self.handle_first_frame(c, m);
             }
             self.try_complete_attach();
 
-            // The active client.
-            if let Some(ix) = active_ix {
+            // The active client — only if it is still the one polled.
+            let same_active = self.active.as_ref().map(|a| a.conn.fd()) == polled_active;
+            if let Some(ix) = active_ix.filter(|_| same_active) {
                 let rev = fds.get(ix).map(|p| p.revents).unwrap_or(0);
                 let mut gone = false;
                 let mut msgs = Vec::new();
@@ -709,9 +883,13 @@ impl Holder {
                 for m in msgs {
                     match m {
                         C2H::Input(b) => {
-                            // Anything from the client proves it is alive
-                            // and answering (its terminal's reply rides here).
-                            self.unanswered = None;
+                            // A terminal's reply to a query is an escape
+                            // sequence: only input carrying one settles the
+                            // outstanding queries (a keystroke typed just
+                            // before a power cut proves nothing).
+                            if b.contains(&0x1b) {
+                                self.unanswered = None;
+                            }
                             self.inq.extend(b);
                         }
                         C2H::Resize { cols, rows } => self.resize(cols, rows),
@@ -728,6 +906,17 @@ impl Holder {
                         self.log("client write failed — detached");
                         self.drop_active();
                     }
+                }
+            }
+
+            // Replies and kicks on their way out.
+            let draining = std::mem::take(&mut self.draining);
+            for (mut c, at) in draining {
+                let alive = c.flush();
+                if alive && !c.out.is_empty() && at.elapsed() < DRAIN_FOR {
+                    self.draining.push((c, at));
+                } else {
+                    let _ = c.stream.shutdown(std::net::Shutdown::Both);
                 }
             }
 
@@ -762,7 +951,10 @@ pub fn holder_main(args: HoldArgs) -> ! {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
 
-    let (mut master, mut slave) = (0, 0);
+    let (mut args, (mut master, mut slave)) = (args, (0, 0));
+    let (cols, rows) = pulse_hold::engine::clamp_size(args.cols, args.rows);
+    args.cols = cols;
+    args.rows = rows;
     let ws = libc::winsize { ws_row: args.rows, ws_col: args.cols, ws_xpixel: 0, ws_ypixel: 0 };
     if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &ws) } != 0 {
         unsafe { libc::_exit(5) };
@@ -785,6 +977,16 @@ pub fn holder_main(args: HoldArgs) -> ! {
         std::env::set_var("SSH_AUTH_SOCK", run.join(format!("{}.agent", args.id)));
     }
     let child = unsafe { libc::fork() };
+    if child < 0 {
+        // No session could start (RLIMIT_NPROC, EAGAIN): end here — never
+        // carry on with pid -1, which signal/wait calls read as "every
+        // process of this user".
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+            libc::_exit(5);
+        }
+    }
     if child == 0 {
         unsafe {
             libc::setsid();
@@ -792,9 +994,9 @@ pub fn holder_main(args: HoldArgs) -> ! {
             libc::dup2(slave, 0);
             libc::dup2(slave, 1);
             libc::dup2(slave, 2);
-            for fd in 3..4096 {
-                libc::close(fd);
-            }
+        }
+        sys::close_fds_from(3, &[]);
+        unsafe {
             for sig in [libc::SIGPIPE, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGCHLD] {
                 libc::signal(sig, libc::SIG_DFL);
             }
@@ -816,7 +1018,9 @@ pub fn holder_main(args: HoldArgs) -> ! {
     let listener = match listener {
         Ok(l) => l,
         Err(_) => {
-            unsafe { libc::kill(child, libc::SIGHUP) };
+            if child > 0 {
+                unsafe { libc::kill(child, libc::SIGHUP) };
+            }
             unsafe { libc::_exit(6) };
         }
     };
@@ -837,19 +1041,25 @@ pub fn holder_main(args: HoldArgs) -> ! {
         child,
         listener,
         pending: Vec::new(),
+        draining: Vec::new(),
+        master_hup: false,
+        sigkilled: None,
         waiting: None,
         active: None,
         inq: Vec::new(),
         attaches: 0,
         last_out: Instant::now(),
         last_mark: Instant::now(),
-        detached_since: None,
+        // Counted from the start: a session whose creating link died
+        // before it ever attached is reapable like any other.
+        detached_since: Some(Instant::now()),
         leader_exit: None,
         killing: None,
         queries_answered: 0,
         unanswered: None,
         started: Instant::now(),
         log,
+        log_bytes: 0,
         build: sys::self_sha(),
         last_reap_check: Instant::now(),
         args,

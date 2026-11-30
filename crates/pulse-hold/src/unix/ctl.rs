@@ -14,6 +14,53 @@ use super::attach::{detach_stdio, read_secret_fd};
 use super::holder::{self, HoldArgs};
 use super::sys;
 
+/// A session's sidecar (`<id>.json`), as the holder wrote it.
+#[derive(Debug, Default, Clone, serde::Deserialize)]
+#[serde(default)]
+pub struct Sidecar {
+    pub pid: i64,
+    pub proto: u32,
+    pub build: String,
+    pub boot: String,
+    pub inst: String,
+}
+
+pub fn sidecar(run: &Path, id: &str) -> Option<Sidecar> {
+    let meta = std::fs::read_to_string(run.join(format!("{id}.json"))).ok()?;
+    serde_json::from_str(&meta).ok()
+}
+
+/// The sidecar describes a holder that is running NOW: same boot, and its
+/// socket accepts. (A pid alone proves nothing: after a reboot, or once
+/// the holder is gone, that pid can belong to any process of ours.)
+pub fn sidecar_live(run: &Path, id: &str, sc: &Sidecar) -> bool {
+    (sc.boot.is_empty() || sc.boot == sys::boot_id()) && UnixStream::connect(run.join(format!("{id}.sock"))).is_ok()
+}
+
+/// A session run by ANOTHER build (protocol or binary): the socket wire is
+/// only ever spoken between identical builds, so ask that build.
+fn skewed(sc: &Sidecar) -> bool {
+    sc.proto != PROTO || (!sc.build.is_empty() && sc.build != sys::self_sha())
+}
+
+/// Re-run this very command with the session's own build (verified by hash
+/// under `~/.pulse/rt`). Returns only when that is impossible.
+fn reexec_build(sc: &Sidecar) -> Option<String> {
+    if std::env::var_os("PULSE_HOLD_REEXEC").is_some() {
+        return Some("already re-executed".into());
+    }
+    let Some(bin) = sys::verified_build(&sc.build) else {
+        return Some(format!("build {} is not installed", &sc.build[..sc.build.len().min(12)]));
+    };
+    std::env::set_var("PULSE_HOLD_REEXEC", "1");
+    let exe = sys::cstr(&bin.to_string_lossy());
+    let all: Vec<std::ffi::CString> = std::env::args().map(|a| sys::cstr(&a)).collect();
+    let mut p: Vec<*const libc::c_char> = all.iter().map(|a| a.as_ptr()).collect();
+    p.push(std::ptr::null());
+    unsafe { libc::execv(exe.as_ptr(), p.as_ptr()) };
+    Some(format!("re-exec failed ({})", sys::errno()))
+}
+
 fn ctl(run: &Path, id: &str, msg: &C2H) -> Result<H2C, String> {
     let sock = run.join(format!("{id}.sock"));
     let mut s = UnixStream::connect(&sock).map_err(|e| format!("no session {id}: {e}"))?;
@@ -45,13 +92,28 @@ pub fn cmd_ls() -> i32 {
     ids.sort();
     let mut out = std::io::stdout().lock();
     for id in ids {
+        let sc = sidecar(&run, &id).unwrap_or_default();
+        if !sidecar_live(&run, &id, &sc) {
+            let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "stale": true }));
+            gc_session_if_dead(&run, &id);
+            continue;
+        }
+        if skewed(&sc) {
+            // Alive, but another build: report what the sidecar knows
+            // rather than a protocol error mistaken for "stale".
+            let _ = writeln!(
+                out,
+                "{}",
+                serde_json::json!({ "id": id, "holder": sc.pid, "proto": sc.proto, "build": sc.build, "inst": sc.inst, "skew": true })
+            );
+            continue;
+        }
         match ctl(&run, &id, &C2H::Ls) {
             Ok(H2C::Reply(r)) => {
                 let _ = writeln!(out, "{r}");
             }
             _ => {
-                let _ = writeln!(out, "{{\"id\":\"{id}\",\"stale\":true}}");
-                gc_session_if_dead(&run, &id);
+                let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unreachable": true }));
             }
         }
     }
@@ -70,27 +132,65 @@ pub fn cmd_kill(id: &str) -> i32 {
             return 4;
         }
     };
+    // Pulse counts a kill done only on one of two positive answers on
+    // stdout: "killed <id>" (the holder acknowledged) or "absent <id>" (no
+    // holder for it exists — verified, not assumed). Anything else exits
+    // non-zero and the kill stays queued.
+    let Some(sc) = sidecar(&run, id) else {
+        if UnixStream::connect(run.join(format!("{id}.sock"))).is_err() {
+            holder::cleanup(&run, id);
+            println!("absent {id}");
+            return 0;
+        }
+        println!("error {id}: a socket without a sidecar");
+        return 3;
+    };
+    if !sidecar_live(&run, id, &sc) {
+        let same_boot = sc.boot.is_empty() || sc.boot == sys::boot_id();
+        if !same_boot || !sys::alive(sc.pid as i32) {
+            gc_session_if_dead(&run, id);
+            println!("absent {id}");
+            return 0;
+        }
+        println!("error {id}: holder {} alive but not answering", sc.pid);
+        return 3;
+    }
+    if skewed(&sc) {
+        let why = reexec_build(&sc).unwrap_or_default();
+        println!("error {id}: the session runs another build ({why})");
+        return 3;
+    }
     match ctl(&run, id, &C2H::Kill) {
-        Ok(H2C::Reply(r)) => {
-            println!("{r}");
+        Ok(H2C::Reply(r)) if r == "ok" => {
+            println!("killed {id}");
             0
         }
-        Ok(_) => 1,
+        Ok(other) => {
+            println!("error {id}: {other:?}");
+            3
+        }
         Err(e) => {
-            // Already gone is success for a kill.
-            gc_session_if_dead(&run, id);
-            println!("gone ({e})");
-            0
+            println!("error {id}: {e}");
+            3
         }
     }
 }
 
 /// The holder's screen (secret on stdin as one hex line — harness/debug).
 pub fn cmd_screen(id: &str) -> i32 {
+    if !sys::valid_id(id) {
+        eprintln!("pulse-hold screen: bad id");
+        return 2;
+    }
     let run = match sys::run_dir() {
         Ok(r) => r,
         Err(_) => return 4,
     };
+    if let Some(sc) = sidecar(&run, id).filter(skewed) {
+        let why = reexec_build(&sc).unwrap_or_default();
+        eprintln!("pulse-hold screen: the session runs another build ({why})");
+        return 3;
+    }
     let mut line = String::new();
     let _ = std::io::stdin().lock().read_line(&mut line);
     let secret = pulse_hold::unhex(line.trim()).unwrap_or_default();
@@ -107,32 +207,35 @@ pub fn cmd_screen(id: &str) -> i32 {
     }
 }
 
-fn pid_of(run: &Path, id: &str) -> Option<i32> {
-    let meta = std::fs::read_to_string(run.join(format!("{id}.json"))).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&meta).ok()?;
-    v["pid"].as_i64().map(|p| p as i32)
-}
-
 fn gc_session_if_dead(run: &Path, id: &str) {
-    let dead = pid_of(run, id).is_none_or(|p| !sys::alive(p));
-    if dead && UnixStream::connect(run.join(format!("{id}.sock"))).is_err() {
+    // Dead = no socket answers (this machine's run dir only — another
+    // machine's sessions live in their own directory).
+    if UnixStream::connect(run.join(format!("{id}.sock"))).is_err() {
         holder::cleanup(run, id);
         let _ = std::fs::remove_file(run.join(format!("{id}.log")));
         let _ = std::fs::remove_file(run.join(format!("{id}.log.1")));
     }
 }
 
-/// Executables live holders run from (their `/proc/<pid>/exe` targets).
-fn live_exes(run: &Path) -> Vec<PathBuf> {
+/// The builds (12-hex dir names under `~/.pulse/rt`) any session's sidecar
+/// names — on EVERY machine sharing this home. A live holder's binary is
+/// never collected; a sidecar of another machine is trusted as live (its
+/// socket cannot be checked from here). Recorded by the holder itself: a
+/// non-dumpable holder's `/proc/<pid>/exe` is unreadable to its own user.
+fn live_builds(run_root: &Path) -> Vec<String> {
     let mut v = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(run) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if let Some(id) = n.strip_suffix(".json") {
-                if let Some(pid) = pid_of(run, id).filter(|&p| sys::alive(p)) {
-                    if let Ok(t) = std::fs::read_link(format!("/proc/{pid}/exe")) {
-                        let s = t.to_string_lossy();
-                        v.push(PathBuf::from(s.trim_end_matches(" (deleted)")));
+    let dirs: Vec<PathBuf> = std::fs::read_dir(run_root)
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
+        .unwrap_or_default();
+    for d in dirs {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if let Some(id) = n.strip_suffix(".json") {
+                    if let Some(sc) = sidecar(&d, id) {
+                        if sc.build.len() >= 12 {
+                            v.push(sc.build[..12].to_string());
+                        }
                     }
                 }
             }
@@ -157,19 +260,22 @@ pub fn cmd_gc() -> i32 {
 
 /// The collection itself (silent: every attach runs it in the background).
 pub fn gc() -> Option<usize> {
-    let (Ok(run), Ok(rt)) = (sys::run_dir(), sys::rt_dir()) else { return None };
+    let (Ok(root), Ok(run), Ok(rt)) = (sys::run_root(), sys::run_dir(), sys::rt_dir()) else { return None };
     if let Ok(rd) = std::fs::read_dir(&run) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            if let Some(id) = n.strip_suffix(".json").or_else(|| n.strip_suffix(".sock")) {
-                if sys::valid_id(id) {
-                    gc_session_if_dead(&run, id);
-                }
+            let id = n
+                .strip_suffix(".json")
+                .or_else(|| n.strip_suffix(".sock"))
+                .or_else(|| n.strip_suffix(".log"))
+                .or_else(|| n.strip_suffix(".log.1"));
+            if let Some(id) = id.filter(|id| sys::valid_id(id)) {
+                gc_session_if_dead(&run, id);
             }
         }
     }
     let me = std::env::current_exe().ok();
-    let live = live_exes(&run);
+    let live = live_builds(&root);
     let mut others: Vec<(u64, PathBuf)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&rt) {
         for e in rd.flatten() {
@@ -179,7 +285,8 @@ pub fn gc() -> Option<usize> {
                 continue;
             }
             let bin = p.join("pulse-hold");
-            let in_use = me.as_ref().is_some_and(|m| m.starts_with(&p)) || live.iter().any(|l| l.starts_with(&p));
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let in_use = me.as_ref().is_some_and(|m| m.starts_with(&p)) || live.contains(&name);
             if in_use {
                 continue;
             }
@@ -314,6 +421,6 @@ pub fn cmd_hold(args: &[String]) -> i32 {
 
 pub fn cmd_logind() -> i32 {
     let v = super::logind::verdict();
-    println!("{{\"persist\":\"{}\",\"scope\":{}}}", v.verdict, v.use_scope);
+    println!("{}", serde_json::json!({ "persist": v.verdict, "scope": v.use_scope }));
     0
 }

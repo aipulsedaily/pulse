@@ -29,6 +29,13 @@ enum St {
 /// strings are never an alt-screen switch).
 const PARAM_CAP: usize = 32;
 
+/// A sequence or control-string body longer than this is treated as
+/// aborted (as CAN would): one stray `ESC ]` / `ESC P` / `ESC _` in a log
+/// must not keep the stream off ground — and with it keyframes, marks and
+/// ring eviction — for as long as plain output follows. Real terminals
+/// bound these bodies too.
+pub const STR_CAP: usize = 64 << 10;
+
 #[derive(Debug, Default, Clone)]
 pub struct Ground {
     st: St,
@@ -39,6 +46,15 @@ pub struct Ground {
     /// Whether the stream so far leaves the terminal on the alternate
     /// screen (last alt-screen switch was an enter).
     alt: bool,
+    /// Bytes inside the current sequence/string body.
+    body: usize,
+    /// Indices (into the bytes of the last `feed`) where an over-long body
+    /// was aborted; the engine aborts its mirror there too (CAN).
+    aborts: Vec<usize>,
+    /// DECSTBM scroll margins (1-based top, bottom) when set to anything
+    /// but the full screen. The mirror keeps them privately; keyframes
+    /// re-assert them from here.
+    margins: Option<(u16, u16)>,
 }
 
 impl Ground {
@@ -59,11 +75,21 @@ impl Ground {
     /// renders onto the primary grid.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<usize> {
         let mut alts = Vec::new();
+        self.aborts.clear();
         for (i, &b) in bytes.iter().enumerate() {
             // CAN / SUB abort any sequence (vte "anywhere" transitions).
             if (b == 0x18 || b == 0x1a) && self.st != St::Ground {
                 self.st = St::Ground;
                 continue;
+            }
+            if self.st != St::Ground {
+                self.body += 1;
+                if self.body > STR_CAP {
+                    // Too long to be anything real: abort it here and read
+                    // this byte as ground.
+                    self.st = St::Ground;
+                    self.aborts.push(i);
+                }
             }
             match self.st {
                 St::Ground => self.ground_byte(b),
@@ -84,6 +110,9 @@ impl Ground {
                                 alts.push(i);
                             }
                             self.alt = b == b'h';
+                        }
+                        if b == b'r' {
+                            self.note_margins();
                         }
                         self.st = St::Ground;
                     } else if (0x20..=0x3f).contains(&b) {
@@ -123,6 +152,38 @@ impl Ground {
     fn enter_esc(&mut self) {
         self.st = St::Esc;
         self.utf8 = 0;
+        self.body = 0;
+    }
+
+    /// Where the last `feed` aborted over-long bodies (indices into it).
+    pub fn aborts(&self) -> &[usize] {
+        &self.aborts
+    }
+
+    /// The DECSTBM margins in effect, if not the full screen.
+    pub fn margins(&self) -> Option<(u16, u16)> {
+        self.margins
+    }
+
+    /// A resize (and RIS) resets the scroll region to the full screen.
+    pub fn reset_margins(&mut self) {
+        self.margins = None;
+    }
+
+    fn note_margins(&mut self) {
+        if self.params_overflow || self.params.first().is_some_and(|c| !c.is_ascii_digit() && *c != b';') {
+            return;
+        }
+        let mut it = self.params.split(|&c| c == b';');
+        let num = |p: Option<&[u8]>| {
+            p.and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| s.parse::<u16>().ok()).filter(|&v| v > 0)
+        };
+        let top = num(it.next());
+        let bottom = num(it.next());
+        self.margins = match (top, bottom) {
+            (None, None) => None,
+            (t, b) => Some((t.unwrap_or(1), b.unwrap_or(u16::MAX))),
+        };
     }
 
     fn ground_byte(&mut self, b: u8) {
@@ -158,6 +219,11 @@ impl Ground {
             // C0 control, which vte executes and stays in escape for; both
             // are rare enough that treating the latter as ground is safe for
             // MARK placement (a mark is an OSC, which also ends the escape).
+            b'c' => {
+                // RIS: full reset, margins included.
+                self.margins = None;
+                St::Ground
+            }
             0x30..=0x7e => St::Ground,
             _ => St::Esc,
         };
@@ -172,9 +238,11 @@ impl Ground {
         if self.params_overflow || self.params.first() != Some(&b'?') {
             return false;
         }
+        // Numeric, so `?01049h` is the same switch as `?1049h`.
         self.params[1..]
             .split(|&c| c == b';')
-            .any(|p| p == b"47" || p == b"1047" || p == b"1049")
+            .filter_map(|p| std::str::from_utf8(p).ok()?.parse::<u32>().ok())
+            .any(|n| n == 47 || n == 1047 || n == 1049)
     }
 }
 
@@ -222,6 +290,38 @@ mod tests {
             assert_eq!(alts, walts, "cut {cut}");
             assert_eq!(g.at_ground(), whole.at_ground());
         }
+    }
+
+    /// Round 1: a stray unterminated OSC/DCS/APC does not keep the stream
+    /// off ground forever; it is aborted after STR_CAP body bytes.
+    #[test]
+    fn overlong_strings_are_aborted() {
+        for opener in [&b"\x1b]0;t"[..], b"\x1bPq", b"\x1b_G"] {
+            let mut g = Ground::new();
+            g.feed(opener);
+            assert!(!g.at_ground());
+            let body = vec![b'a'; super::STR_CAP + 10];
+            g.feed(&body);
+            assert!(g.at_ground(), "{opener:?} must be aborted after STR_CAP bytes");
+            assert_eq!(g.aborts().len(), 1);
+        }
+        // A real (short) OSC is untouched.
+        let mut g = Ground::new();
+        g.feed(b"\x1b]0;title\x07plain");
+        assert!(g.aborts().is_empty() && g.at_ground());
+    }
+
+    #[test]
+    fn margins_and_numeric_alt_params() {
+        let mut g = Ground::new();
+        g.feed(b"\x1b[2;20r");
+        assert_eq!(g.margins(), Some((2, 20)));
+        g.feed(b"\x1b[r");
+        assert_eq!(g.margins(), None);
+        g.feed(b"\x1b[3;10r\x1bc");
+        assert_eq!(g.margins(), None, "RIS resets");
+        let alts = g.feed(b"\x1b[?01049h");
+        assert_eq!(alts.len(), 1, "leading zeros are the same mode");
     }
 
     #[test]

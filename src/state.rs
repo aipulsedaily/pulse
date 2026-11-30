@@ -997,6 +997,9 @@ impl SharedState {
                         t.reconnecting = false;
                         t.retry_attempt = 0;
                         t.retry_next_s = 0;
+                        // remote-persistence status is runtime truth: a
+                        // restarted daemon re-learns it on the next spawn.
+                        t.persist = None;
                     }
                     (s, true)
                 }

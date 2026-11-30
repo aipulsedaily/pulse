@@ -46,9 +46,41 @@ pub fn pulse_dir() -> io::Result<PathBuf> {
     Ok(p)
 }
 
-/// `~/.pulse/run`, validated: sockets, sidecars, logs, agent links.
-pub fn run_dir() -> io::Result<PathBuf> {
+/// This machine's identity (`/etc/machine-id`, else the D-Bus copy, else
+/// the hostname), 16 hex chars: the run directory is per MACHINE, so a home
+/// shared over NFS by several servers never mixes their sockets, pids and
+/// sidecars (host B's gc must not unlink host A's live sessions).
+pub fn machine_key() -> String {
+    for f in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Ok(s) = std::fs::read_to_string(f) {
+            let s = s.trim();
+            if s.len() >= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return s[..16].to_ascii_lowercase();
+            }
+        }
+    }
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    pulse_hold::sha256_hex(host.trim().as_bytes())[..16].to_string()
+}
+
+/// The current boot (a sidecar from an earlier boot names pids that may
+/// now belong to anything).
+pub fn boot_id() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// `~/.pulse/run`, validated: the parent of every machine's run dir.
+pub fn run_root() -> io::Result<PathBuf> {
     let p = pulse_dir()?.join("run");
+    private_dir(&p)?;
+    Ok(p)
+}
+
+/// `~/.pulse/run/<machine>`, validated: sockets, sidecars, logs, agent links.
+pub fn run_dir() -> io::Result<PathBuf> {
+    let p = run_root()?.join(machine_key());
     private_dir(&p)?;
     Ok(p)
 }
@@ -176,6 +208,46 @@ pub fn write_all_fd(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
         buf = &buf[r as usize..];
     }
     Ok(())
+}
+
+/// The installed binary of build `sha` (`~/.pulse/rt/<sha12>/pulse-hold`),
+/// returned only when every component is ours and private, it is a regular
+/// file nobody else can write, and its bytes hash to exactly `sha`. This is
+/// what a version-skewed attach re-execs (never `/proc/<pid>/exe`: a
+/// non-dumpable holder's exe link is unreadable to its own user).
+pub fn verified_build(sha: &str) -> Option<PathBuf> {
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let dir = rt_dir().ok()?.join(&sha[..12]);
+    let md = std::fs::symlink_metadata(&dir).ok()?;
+    if !md.file_type().is_dir() || md.uid() != euid() || md.mode() & 0o022 != 0 {
+        return None;
+    }
+    let bin = dir.join("pulse-hold");
+    let md = std::fs::symlink_metadata(&bin).ok()?;
+    if !md.file_type().is_file() || md.uid() != euid() || md.mode() & 0o022 != 0 {
+        return None;
+    }
+    let bytes = std::fs::read(&bin).ok()?;
+    (pulse_hold::sha256_hex(&bytes) == sha).then_some(bin)
+}
+
+/// Close every fd at or above `from` except `keep` (all of them — not just
+/// the first 4096: a host with a huge RLIMIT_NOFILE can hand us fds above
+/// that, and one left open pins sshd's pipe or pty).
+pub fn close_fds_from(from: i32, keep: &[i32]) {
+    let fds: Vec<i32> = match std::fs::read_dir("/proc/self/fd") {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .collect(),
+        Err(_) => (from..4096).collect(),
+    };
+    for fd in fds {
+        if fd >= from && !keep.contains(&fd) {
+            unsafe { libc::close(fd) };
+        }
+    }
 }
 
 /// The running executable's bytes (`/proc/self/exe`), for self-check and the

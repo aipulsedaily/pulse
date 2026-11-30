@@ -140,17 +140,38 @@ jobs:
           foreach ($a in 'x86_64', 'aarch64') {
             $f = "target\pulse-hold\$a\pulse-hold"
             if (-not (Test-Path $f)) { Write-Host "::error::missing $f"; exit 1 }
+            # A restored build cache must not out-date the artifacts:
+            # stamp them NOW so build.rs re-embeds them.
+            (Get-Item $f).LastWriteTime = Get-Date
             Write-Host "$a $((Get-FileHash $f -Algorithm SHA256).Hash.ToLower())"
           }
 
       - name: Build (release)
+        # build.rs fails the build when a holder is missing or not a static
+        # Linux ELF for its arch (never a silent empty one).
+        env:
+          PULSE_REQUIRE_HOLDERS: "1"
         run: cargo build --release
+
+      - name: Assert pulse.exe embeds exactly these holders
+        run: |
+          $m = (& target\release\pulse.exe --holders) | ConvertFrom-Json
+          foreach ($a in 'x86_64', 'aarch64') {
+            $want = (Get-FileHash "target\pulse-hold\$a\pulse-hold" -Algorithm SHA256).Hash.ToLower()
+            $e = $m | Where-Object { $_.arch -eq $a }
+            if (-not $e -or $e.len -le 0 -or $e.sha -ne $want -or $e.manifest -ne $want) {
+              Write-Host "::error::pulse.exe does not embed the $a holder that was built ($($e | ConvertTo-Json -Compress))"; exit 1
+            }
+            Write-Host "embedded $a $($e.sha) ($($e.len) bytes)"
+          }
 
       - name: Test (release, nextest)
         # A release built from untested code must not ship. This runs the
         # same suite the PR gate runs, via nextest's default profile (strict:
         # no retries, with the per-test hang guard); if it fails here, nothing
         # is packed.
+        env:
+          PULSE_REQUIRE_HOLDERS: "1"
         run: cargo nextest run --release --workspace
 
       - name: Install vpk

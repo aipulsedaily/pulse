@@ -15,7 +15,9 @@ Environment:
   AS_USER    command prefix that runs a shell command as another local user
              on the TARGET, with {user} substituted (optional; S6 skips
              without it), e.g. "docker exec -u {user} rig sh -c"
-Scenarios: python3 harness.py [s1 s2 s3 s5 s6 s7 s8 s9 exit] (default: all)
+  HOLD_BIN_NEXT  a build with the NEXT wire protocol (cargo feature
+             test-proto-next) for S9; required for S9
+Scenarios: python3 harness.py [s1 s2 s3 s5 s5b s10 s11 s6 s7 s8 s9 s12 s13 s14 exit]
 """
 import hashlib, json, os, re, secrets, shlex, socket, subprocess, sys, threading, time
 
@@ -25,8 +27,9 @@ AS_USER = os.environ.get("AS_USER", "")
 SHA = hashlib.sha256(open(HOLD_BIN, "rb").read()).hexdigest()
 H12 = SHA[:12]
 BIN = f"$HOME/.pulse/rt/{H12}/pulse-hold"
-TOK = "harnesstok01"
+TOK = "abcd"
 FAILS = []
+HOLD_BIN_NEXT = os.environ.get("HOLD_BIN_NEXT", "")
 
 
 def log(*a):
@@ -99,7 +102,10 @@ class Local:
         self.inst = None
         self.n = 0
         self.tok = TOK
+        self.nonce = ""
         self.answer_dsr = False
+        self.extra = ""
+        self.err = bytearray()
 
     def journal(self):
         with self.lock:
@@ -116,8 +122,11 @@ class Local:
     def connect(self, since=True, size="120x35", secret=None, bin_=BIN, expect=True):
         self.n += 1
         prev_tok = self.tok
-        self.tok = f"{TOK}{self.n:02d}"
-        args = f"--id {self.sid} --create --size {size}"
+        # The REAL token (hex) rides the secret line; the command line only
+        # carries a one-shot nonce — exactly as Pulse does.
+        self.tok = f"{TOK}{self.n:04x}{secrets.token_hex(4)}"
+        self.nonce = f"feed{self.n:04x}{secrets.token_hex(4)}"
+        args = f"--id {self.sid} --create --size {size}{self.extra}"
         mid = None
         if since and self.proc is not None and self.inst:
             j = self.journal()
@@ -141,18 +150,26 @@ class Local:
         self.info = None
         self.use_secret = secret or self.secret
         agent = f"SSH_AUTH_SOCK={self.agent} " if getattr(self, "agent", None) else ""
-        cmd = f"{agent}PULSE_HTOK={self.tok} TERM=xterm-256color exec {bin_} attach {args} -- bash -l"
+        cmd = f"{agent}PULSE_HTOK={self.nonce} TERM=xterm-256color exec {bin_} attach {args} -- bash -l"
         log(f"[{self.sid}] connect since={mid} size={size}")
         self.proc = subprocess.Popen(["ssh", "-tt", "-o", "BatchMode=yes", *SSH_ARGS, cmd],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, bufsize=0)
         self.t0 = time.time()
         threading.Thread(target=self._pump, args=(self.proc,), daemon=True).start()
+        threading.Thread(target=self._errpump, args=(self.proc,), daemon=True).start()
         if expect:
             self.wait(lambda: self.cut, 20, "hattach")
             log(f"[{self.sid}] hattach {self.info} after {time.time()-self.t0:.2f}s")
             self.inst = self.info.get("inst")
         return mid
+
+    def _errpump(self, proc):
+        while True:
+            b = proc.stderr.read1(4096) if hasattr(proc.stderr, "read1") else proc.stderr.read(4096)
+            if not b:
+                break
+            self.err += b
 
     def _pump(self, proc):
         fd = proc.stdout
@@ -167,7 +184,7 @@ class Local:
                 self.stream += b
                 if not answered and AUTH_RE.search(self.stream):
                     answered = True
-                    proc.stdin.write(b"PULSE-SECRET:" + self.use_secret.hex().encode() + b"\r")
+                    proc.stdin.write(b"PULSE-SECRET:" + self.use_secret.hex().encode() + b":" + self.tok.encode() + b"\r")
                     proc.stdin.flush()
                 if not self.cut:
                     m = att_re(self.tok).search(self.stream)
@@ -294,6 +311,8 @@ def s1_seam():
     L.send("echo ROOTPID=$$ ME=$(whoami)\r")
     L.wait_text("ME=root")
     rootpid = re.search(r"ROOTPID=(\d+) ME=root", L.text()).group(1)
+    argv = rsh("cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' '")
+    check(L.tok not in argv and L.nonce in argv, "S1 the verb token is on no argv (only the hauth nonce is)")
     N = 3000
     L.send(f"for i in $(seq 1 {N}); do echo \"line $i\"; sleep 0.004; done; echo LOOP; echo DONE\r")
     time.sleep(4)
@@ -351,10 +370,12 @@ def s2_tui_powerloss():
     time.sleep(20)
     f1 = int(rsh("cat /tmp/anim.frame").strip() or 0)
     check(f1 > f0 + 20, f"S2 TUI kept running while detached (frame {f0} -> {f1})")
+    # Freeze the TUI BEFORE reattaching: the comparison is then of the
+    # reattach IMAGE itself, not of live repaints that followed it.
+    rsh("sudo touch /tmp/anim.pause")
+    time.sleep(0.5)
     L.connect(size="100x30")
     time.sleep(1.5)
-    rsh("sudo touch /tmp/anim.pause")
-    time.sleep(1.0)
     local = render(L.journal(), 100, 30, True)
     check(local.rstrip() == L.screen().rstrip(), "S2 reattach at 100x30: local screen == holder mirror")
     rsh("sudo rm -f /tmp/anim.pause")
@@ -365,7 +386,7 @@ def s2_tui_powerloss():
     L.send("exit\r")
     L.wait(lambda: L.proc.poll() is not None, 15, "ssh exit")
     check(L.proc.returncode in (0, 130), f"S2 exit propagated (rc {L.proc.returncode})")
-    gone = rsh(f"ls $HOME/.pulse/run/ | grep {L.sid} | grep -c -E 'sock|json' || true").strip()
+    gone = rsh(f"find $HOME/.pulse/run -name '{L.sid}*' | grep -c -E 'sock|json' || true").strip()
     check(gone == "0", "S2 holder socket/sidecar removed after exit")
 
 
@@ -455,7 +476,8 @@ def s10_halfopen_query():
     out = rsh("cat /tmp/dsr3.txt").strip()
     check(re.match(r"DSR=\d+;\d+ rc=0", out) is not None, f"S10 query during a half-open link answered by the holder: {out!r}")
     ls = rsh(f"{BIN} ls")
-    check(f'"id":"{L.sid}"' in ls and '"attached":false' in ls.split(L.sid, 1)[1].split("}", 1)[0],
+    mine = [json.loads(x) for x in ls.splitlines() if x.startswith("{") and L.sid in x]
+    check(len(mine) == 1 and mine[0].get("attached") is False,
           "S10 the silent client was handed off")
     L.kill()
     rsh(f"{BIN} kill --id {L.sid}")
@@ -490,13 +512,45 @@ def s6_security():
     L.connect()
     L.wait_text("$ ")
     home = rsh("echo $HOME").strip()
-    perms = rsh("stat -c '%a %n' $HOME/.pulse $HOME/.pulse/run $HOME/.pulse/run/*.sock 2>&1 | head -5")
+    perms = rsh("stat -c '%a %n' $HOME/.pulse $HOME/.pulse/run $HOME/.pulse/run/* $HOME/.pulse/run/*/*.sock 2>&1 | head -8")
     check(all(int(l.split()[0], 8) & 0o077 == 0 for l in perms.strip().splitlines()), f"S6 perms: {perms.strip()!r}")
-    out = as_user("mallory", f"ls {home}/.pulse/run 2>&1; python3 -c \"import socket;s=socket.socket(socket.AF_UNIX);s.connect('{home}/.pulse/run/{L.sid}.sock')\" 2>&1 | tail -1")
+    sock = rsh(f"ls -d $HOME/.pulse/run/*/{L.sid}.sock").strip()
+    out = as_user("mallory", f"ls {home}/.pulse/run 2>&1; python3 -c \"import socket;s=socket.socket(socket.AF_UNIX);s.connect('{sock}')\" 2>&1 | tail -1")
     if out is None:
         log("SKIP S6 cross-user checks (AS_USER not set)")
     else:
         check(out.count("ermission denied") >= 2, f"S6 mallory denied: {out.strip()!r}")
+        # SO_PEERCRED ALONE: root passes every directory permission, so only
+        # the holder's peer-uid check can refuse it. An `Ls` frame must get
+        # no answer.
+        probe = ("import socket,struct;s=socket.socket(socket.AF_UNIX);s.settimeout(3);"
+                 f"s.connect('{sock}');s.sendall(struct.pack('<II',4,3))\n"
+                 "try:\n d=s.recv(4096)\nexcept Exception as e:\n d=b''\n"
+                 "print('ANSWERED' if d else 'REFUSED')")
+        r = as_user("root", f"python3 -c \"{probe}\"")
+        check(r is not None and "REFUSED" in r, f"S6 another uid (root) refused by SO_PEERCRED alone: {(r or '').strip()!r}")
+        mine = rsh(f"python3 -c \"{probe}\"")
+        check("ANSWERED" in mine, f"S6 positive control: the owner's own Ls is answered: {mine.strip()!r}")
+    # The secret is in no argv, no environment and no file on the host; the
+    # holder listens on no network socket.
+    hexs = L.secret.hex()
+    # The pattern is read from a file outside the scanned places, so the
+    # scanning processes' own argv never contains it.
+    as_user("root", f"umask 077; echo {hexs} > /root/s6.pat")
+    scan = as_user("root", f"grep -rlf /root/s6.pat /proc/[0-9]*/cmdline /proc/[0-9]*/environ {home}/.pulse /tmp 2>/dev/null | head -3; rm -f /root/s6.pat; echo SCANNED")
+    if scan is not None:
+        check(scan.strip() == "SCANNED", f"S6 the secret is on no argv/environ/disk: {scan.strip()!r}")
+        hpid = rsh(f"cat $HOME/.pulse/run/*/{L.sid}.json").split('"pid":')[1].split(",")[0]
+        lst = as_user("root", "python3 -c \"import os,re\n"
+                      f"fds=[os.readlink('/proc/{hpid}/fd/'+f) for f in os.listdir('/proc/{hpid}/fd')]\n"
+                      "inos={m.group(1) for f in fds for m in [re.match(r'socket:\\[(\\d+)\\]',f)] if m}\n"
+                      "ls=set()\n"
+                      "for t in ('tcp','tcp6','udp','udp6'):\n"
+                      "  for l in open('/proc/net/'+t).read().splitlines()[1:]:\n"
+                      "    p=l.split()\n"
+                      "    ls.add(p[9])\n"
+                      "print('NETSOCKS', len(inos & ls))\"")
+        check(lst is not None and "NETSOCKS 0" in lst, f"S6 the holder has no network socket: {(lst or '').strip()!r}")
     # Wrong secret from the right uid: refused (falls back to a plain shell,
     # never into the held session).
     M = Local(L.sid)
@@ -557,20 +611,37 @@ def s7_ink():
     F.wait(lambda: F.proc.poll() is not None, 15, "exit")
 
 
+def holder_stat(sid):
+    """(ring bytes, VmRSS kB) of the holder of `sid`."""
+    ls = rsh(f"{BIN} ls")
+    line = [l for l in ls.splitlines() if sid in l]
+    if not line:
+        return None, None
+    v = json.loads(line[0])
+    rss = rsh(f"awk '/VmRSS/{{print $2}}' /proc/{v['holder']}/status").strip()
+    return v.get("ring"), int(rss or 0)
+
+
 def s8_flood():
-    """A large detached flood: fast reattach, honest cap."""
+    """A detached flood far beyond a (4 MiB) ring: eviction really happens,
+    the image says some output was not kept, the tail is contiguous, the
+    reattach is fast and the holder's memory stays bounded."""
     L = Local("a0000000-0000-0000-0000-000000000008")
+    L.extra = " --ring-mb 4"
     L.connect()
     L.wait_text("$ ")
-    L.send("sleep 2; seq 1 1500000; echo FLOODDONE\r")
+    L.send("sleep 2; seq 1 1500000 | awk '{printf \"\\033[3%dmc%d\\033[0m\\n\", NR%7+1, $1}'; seq 1 1500000; echo FLOODDONE\r")
     time.sleep(1)
     L.kill()
-    time.sleep(10)
+    time.sleep(20)
+    ring, rss = holder_stat(L.sid)
+    check(ring is not None and ring <= 5 << 20 and rss < 64 * 1024, f"S8 ring {ring} B, holder RSS {rss} kB (4 MiB ring)")
     t0 = time.time()
     L.connect()
     dt = time.time() - t0
     L.wait_text("FLOODDONE", 30)
-    check(dt < 5, f"S8 reattach after ~10 MB detached took {dt:.2f}s (build {L.info.get('build_ms')} ms)")
+    check(dt < 5, f"S8 reattach after ~25 MB detached took {dt:.2f}s (build {L.info.get('build_ms')} ms)")
+    check(L.info.get("gap") is True, f"S8 the image reports the evicted output (gap={L.info.get('gap')})")
     txt = render(L.journal(), 120, 35)
     nums = [int(x) for x in re.findall(r"^(\d+)$", txt, re.M)]
     check(nums and nums[-1] == 1500000 and nums == list(range(nums[0], 1500001)), f"S8 contiguous tail kept ({len(nums)} lines)")
@@ -578,28 +649,121 @@ def s8_flood():
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
 
 
+def s13_osc_flood():
+    """A stray UNTERMINATED OSC (one `ESC ]` in a log) followed by plain
+    output while detached: the holder stays within its memory cap (it
+    used to grow without bound and get OOM-killed with the session)."""
+    L = Local("a0000000-0000-0000-0000-000000000013")
+    L.extra = " --ring-mb 4"
+    L.connect()
+    L.wait_text("$ ")
+    L.send("sleep 1; printf '\\033]0;stray never terminated '; yes 'plain log line with nothing special in it' | head -c 60000000; echo; echo OSCDONE\r")
+    time.sleep(0.3)
+    L.kill()
+    peak_ring, peak_rss = 0, 0
+    for _ in range(90):
+        time.sleep(1)
+        ring, rss = holder_stat(L.sid)
+        if ring is None:
+            break
+        peak_ring, peak_rss = max(peak_ring, ring), max(peak_rss, rss)
+        if "OSCDONE" in rsh(f"echo | {BIN} screen --id {L.sid} 2>/dev/null; true") or rsh("pgrep -f 'yes plain log' || echo none").strip() == "none":
+            break
+    ring, rss = holder_stat(L.sid)
+    check(ring is not None, "S13 the holder survived the flood")
+    check(peak_ring <= (5 << 20) and peak_rss < 96 * 1024, f"S13 peak ring {peak_ring} B, peak RSS {peak_rss} kB (4 MiB cap)")
+    L.connect()
+    L.send("echo AFTER=$((40+2))\r")
+    L.wait_text("AFTER=42", 20)
+    check(True, "S13 the session still answers after the flood")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def s14_query_then_disconnect():
+    """A query is pending (unanswered) when the client disconnects normally:
+    the holder answers it exactly once — never zero responders."""
+    L = Local("a0000000-0000-0000-0000-000000000014")
+    L.connect()
+    L.wait_text("$ ")
+    L.send("rm -f /tmp/dsr4.txt; sleep 1; printf '\\033[6n'; IFS= read -rs -d R -t 6 r1; IFS= read -rs -d R -t 2 r2; "
+           "echo \"R1=${r1#*[} R2=${r2#*[}\" > /tmp/dsr4.txt\r")
+    time.sleep(1.6)  # the query is out; this client never answers it
+    L.kill()       # an ordinary disconnect, well before QUERY_WAIT
+    time.sleep(9)
+    out = rsh("cat /tmp/dsr4.txt").strip()
+    check(re.match(r"R1=\d+;\d+ R2=$", out) is not None, f"S14 the pending query answered exactly once after the disconnect: {out!r}")
+    L.connect()
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def upload_bin(path):
+    data = open(path, "rb").read()
+    sha = hashlib.sha256(data).hexdigest()
+    rsh(f"umask 077; d=$HOME/.pulse/rt/{sha[:12]}; mkdir -p $d && cat > $d/pulse-hold && chmod 700 $d/pulse-hold", stdin=data)
+    return sha, f"$HOME/.pulse/rt/{sha[:12]}/pulse-hold"
+
+
 def s9_skew():
-    """Version skew: the old binary deleted, a different build attaches through
-    /proc/<pid>/exe, same shell."""
+    """Version skew with a GENUINELY incompatible build (the next wire
+    protocol): a session held by today's holder, attached by the next
+    version's client. That client must re-execute the holder's own binary
+    (found by hash, verified) — and say so — keep the same shell, and its
+    gc must not delete the live holder's binary."""
+    if not HOLD_BIN_NEXT:
+        check(False, "S9 needs HOLD_BIN_NEXT (cargo build --features test-proto-next)")
+        return
+    nsha, nbin = upload_bin(HOLD_BIN_NEXT)
+    check(nsha != SHA, "S9 the next build is a different binary")
     L = Local("a0000000-0000-0000-0000-000000000009")
     L.connect()
     L.wait_text("$ ")
     L.send("echo SKEW1=$$\r")
     L.wait_text("SKEW1=")
     p1 = re.search(r"SKEW1=(\d+)", L.text()).group(1)
-    # A "different build": the same binary with one trailing byte appended
-    # (a different sha256, so the sidecar says another build).
-    alt = f"$HOME/.pulse/rt/{H12}x/pulse-hold"
-    rsh(f"mkdir -p $HOME/.pulse/rt/{H12}x && cp {BIN} {alt} && printf x >> {alt} && chmod 700 {alt} && mv {BIN} {BIN}.moved")
     L.kill()
-    L.connect(bin_=alt)
+    L.err = bytearray()
+    L.connect(bin_=nbin)
     L.send("echo SKEW2=$$\r")
     L.wait_text("SKEW2=")
     p2 = re.search(r"SKEW2=(\d+)", L.text()).group(1)
-    check(p1 == p2, f"S9 re-exec through /proc/<pid>/exe, same shell ({p1} == {p2})")
-    rsh(f"mv {BIN}.moved {BIN}; rm -rf $HOME/.pulse/rt/{H12}x")
+    # ssh -tt: the client's stderr arrives on the pty (the stream).
+    err = (bytes(L.err) + bytes(L.stream)).decode(errors="replace")
+    check("attaching through its own binary" in err and "re-exec failed" not in err,
+          f"S9 the next-protocol client re-executed the holder's own build: {err.strip()[:200]!r}")
+    check(p1 == p2, f"S9 same shell after a protocol-skewed attach ({p1} == {p2})")
+    check(L.info.get("build") == SHA, "S9 the attach was handled by the live holder's build")
+    gc = rsh(f"{nbin} gc; ls $HOME/.pulse/rt/")
+    check(H12 in gc, f"S9 gc by the next build keeps the live holder's binary: {gc.strip()!r}")
     L.send("exit\r")
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+    rsh(f"rm -rf $HOME/.pulse/rt/{nsha[:12]}")
+
+
+def s12_stale_sidecar():
+    """A sidecar left behind (reboot, crash) whose pid is now some other
+    process of ours and whose build differs: the attach must NOT exec
+    anything on its say-so — it creates a fresh session."""
+    if not HOLD_BIN_NEXT:
+        check(False, "S12 needs HOLD_BIN_NEXT")
+        return
+    nsha, _ = upload_bin(HOLD_BIN_NEXT)
+    sid = "a0000000-0000-0000-0000-000000000012"
+    rsh("nohup sleep 300 >/dev/null 2>&1 & echo $! > /tmp/s12.pid")
+    pid = rsh("cat /tmp/s12.pid").strip()
+    boot = rsh("cat /proc/sys/kernel/random/boot_id").strip()
+    run = rsh("ls -d $HOME/.pulse/run/*/ | head -1").strip()
+    rsh(f"printf '%s' '{{\"pid\":{pid},\"proto\":2,\"build\":\"{nsha}\",\"boot\":\"{boot}\"}}' > {run}{sid}.json")
+    L = Local(sid)
+    L.connect()
+    # ssh -tt: the client's stderr arrives on the pty (the stream).
+    err = (bytes(L.err) + bytes(L.stream)).decode(errors="replace")
+    check(L.info.get("created") is True and "attaching through" not in err,
+          f"S12 a stale sidecar (live unrelated pid, other build) is not followed: created={L.info.get('created')} err={err.strip()[:160]!r}")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+    rsh(f"kill {pid}; rm -rf $HOME/.pulse/rt/{nsha[:12]}")
 
 
 def exit_kill():
@@ -614,12 +778,15 @@ def exit_kill():
     K.connect()
     K.wait_text("$ ")
     K.kill()
-    out = rsh(f"{BIN} kill --id {K.sid}; sleep 1; {BIN} ls")
-    check(K.sid not in out.split("ok", 1)[-1], f"KILL ends a detached session: {out.strip()[:200]!r}")
+    out = rsh(f"{BIN} kill --id {K.sid}; echo rc=$?; sleep 1; {BIN} ls")
+    check(f"killed {K.sid}" in out and "rc=0" in out, f"KILL acknowledged: {out.strip()[:120]!r}")
+    check(K.sid not in out.split("rc=0", 1)[-1], f"KILL ends a detached session: {out.strip()[:200]!r}")
+    again = rsh(f"{BIN} kill --id {K.sid}; echo rc=$?")
+    check(f"absent {K.sid}" in again and "rc=0" in again, f"KILL of a gone session is a verified absence: {again.strip()!r}")
 
 
 SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5b": s5b_one_responder, "s10": s10_halfopen_query, "s11": s11_agent_socket, "s6": s6_security,
-        "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "exit": exit_kill}
+        "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "s12": s12_stale_sidecar, "s13": s13_osc_flood, "s14": s14_query_then_disconnect, "exit": exit_kill}
 
 if __name__ == "__main__":
     upload()
@@ -630,6 +797,6 @@ if __name__ == "__main__":
             SCEN[n]()
         except Exception as e:  # noqa: BLE001
             check(False, f"{n} raised {type(e).__name__}: {e}")
-    log("remote state:\n" + rsh(f"{BIN} ls; ls -la $HOME/.pulse/run"))
+    log("remote state:\n" + rsh(f"{BIN} ls; ls -la $HOME/.pulse/run/*"))
     log(f"{len(FAILS)} failure(s)" + (": " + "; ".join(FAILS) if FAILS else ""))
     sys.exit(1 if FAILS else 0)

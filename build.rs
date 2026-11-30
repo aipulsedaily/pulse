@@ -23,6 +23,12 @@ use std::path::{Path, PathBuf};
 
 fn embed_holders() {
     println!("cargo:rerun-if-env-changed=PULSE_HOLD_DIR");
+    // A RELEASE build must carry both holders: set PULSE_REQUIRE_HOLDERS=1
+    // (release.yml and installer/publish.ps1 do) and a missing or unusable
+    // holder fails the build instead of shipping a pulse.exe that silently
+    // cannot keep any session.
+    println!("cargo:rerun-if-env-changed=PULSE_REQUIRE_HOLDERS");
+    let required = std::env::var("PULSE_REQUIRE_HOLDERS").is_ok_and(|v| v == "1");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let dir = std::env::var_os("PULSE_HOLD_DIR")
         .map(PathBuf::from)
@@ -34,14 +40,21 @@ fn embed_holders() {
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     for arch in ["x86_64", "aarch64"] {
         let src = dir.join(arch).join("pulse-hold");
+        // The files themselves, not just the directory: an artifact
+        // extracted with an old mtime must still re-run this script.
+        println!("cargo:rerun-if-changed={}", src.display());
         let bytes = std::fs::read(&src).unwrap_or_default();
         // Refuse anything that is not a static Linux ELF for this arch: an
-        // accidentally copied Windows build must never be uploaded.
+        // accidentally copied Windows build must never be uploaded. A file
+        // that IS there but is wrong is always an error — never a silent
+        // empty holder.
         let ok = elf_ok(&bytes, arch);
         if !bytes.is_empty() && !ok {
-            println!("cargo:warning=ignoring {}: not a static Linux ELF for {arch}", src.display());
+            panic!("{} is not a static Linux ELF for {arch}", src.display());
         }
-        let bytes = if ok { bytes } else { Vec::new() };
+        if required && bytes.is_empty() {
+            panic!("PULSE_REQUIRE_HOLDERS=1 but {} is missing (run scripts/build-holder.ps1)", src.display());
+        }
         std::fs::write(out.join(format!("pulse-hold-{arch}")), &bytes).expect("write embedded holder");
         let sha = if bytes.is_empty() { String::new() } else { sha256_hex(&bytes) };
         println!("cargo:rustc-env=PULSE_HOLD_SHA_{}={sha}", arch.to_ascii_uppercase());
@@ -62,9 +75,13 @@ fn elf_ok(b: &[u8], arch: &str) -> bool {
     }
     let phoff = u64::from_le_bytes(b[32..40].try_into().unwrap()) as usize;
     let (phentsize, phnum) = (u16_at(54) as usize, u16_at(56) as usize);
+    if phnum == 0 || phentsize < 4 {
+        return false; // an executable has program headers
+    }
     (0..phnum).all(|i| {
-        let o = phoff + i * phentsize;
-        o + 4 <= b.len() && u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) != 3
+        let o = i.checked_mul(phentsize).and_then(|x| x.checked_add(phoff));
+        o.and_then(|o| Some((o, o.checked_add(4)?)))
+            .is_some_and(|(o, e)| e <= b.len() && u32::from_le_bytes(b[o..e].try_into().unwrap()) != 3)
     })
 }
 

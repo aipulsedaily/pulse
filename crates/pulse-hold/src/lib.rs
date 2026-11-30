@@ -89,7 +89,11 @@ pub mod strip;
 /// the holder's own binary when a sidecar says the holder speaks another
 /// generation, so the two always agree; Pulse ⇄ holder talk only through the
 /// append-only in-band verbs (`verbs`) and the versioned pipe framing.
+#[cfg(not(feature = "test-proto-next"))]
 pub const PROTO: u32 = 1;
+/// The harness's "next version" build (see Cargo.toml `test-proto-next`).
+#[cfg(feature = "test-proto-next")]
+pub const PROTO: u32 = 2;
 
 /// Lowercase hex sha256 of `bytes` — the content address of a holder binary
 /// (`~/.pulse/rt/<sha256[..12]>/pulse-hold`) and its self-check.

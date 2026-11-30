@@ -146,6 +146,12 @@ pub(super) struct NestHook {
     /// the user's bytes reach the shell intact, in order, once the reads are
     /// satisfied. Never dropped: every exit path delivers it.
     held: Vec<u8>,
+    /// remote-persistence: a payload armed LATE (a typed promotion after a
+    /// slow delivery, an upload step) carries the episode it was made for —
+    /// the hook token at `depth`. Re-checked under the writer lock before
+    /// the reader is typed: if the depth, the token or the running program
+    /// changed, nothing is typed.
+    guard: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -439,6 +445,7 @@ impl NestHook {
             },
             opener: opener.to_string(),
             held: Vec::new(),
+            guard: None,
         }
     }
 
@@ -747,16 +754,23 @@ impl Core {
     /// pump (prompt-shaped row, echo wait, erase, held input, honest aborts).
     /// No token is minted: the promoted shell keeps the token the hooks
     /// were injected under, so the depth-`depth` registration stays valid.
-    pub(super) fn arm_nesthook_with(&self, id: Uuid, depth: usize, inj: bootstrap::NestedInjection, opener: &str) {
+    pub(super) fn arm_nesthook_with(
+        &self,
+        id: Uuid,
+        depth: usize,
+        inj: bootstrap::NestedInjection,
+        opener: &str,
+        guard: Option<String>,
+    ) {
         if !inj.within_line_limit() {
             log::warn!("terminal {id}: promotion payload exceeds the line limit — not armed");
             return;
         }
         let len = self.journal(id).map(|j| j.lock().absolute_len()).unwrap_or(0);
         self.remove_nesthook(id, None);
-        self.nesthooks
-            .lock()
-            .insert(id, NestHook::new(depth, inj, opener.trim(), len, Instant::now()));
+        let mut e = NestHook::new(depth, inj, opener.trim(), len, Instant::now());
+        e.guard = guard;
+        self.nesthooks.lock().insert(id, e);
         log::info!("terminal {id}: nested payload armed (depth {depth}) — waiting for the nested prompt to settle");
     }
 
@@ -776,6 +790,11 @@ impl Core {
     /// written before the lock is released, so input arriving meanwhile
     /// queues behind them instead of overtaking them.
     pub(super) fn remove_nesthook(&self, id: Uuid, why: Option<&str>) {
+        // An in-band upload step whose injection stood down will never
+        // answer: end it now (its input hold must not last to the timeout).
+        if why.is_some() {
+            self.inband_injection_stopped(id);
+        }
         let log_stop = |e: &NestHook| {
             if let Some(why) = why {
                 if !matches!(e.phase, Phase::Hooked) {
@@ -964,6 +983,13 @@ impl Core {
 
     /// What `reestablish` needs before typing the inner-CLI resume.
     pub(super) fn nesthook_state(&self, id: Uuid) -> NestState {
+        // remote-persistence: while a typed promotion is due or in flight,
+        // the nested shell is about to be REPLACED (exec into the holder's
+        // attach client): the chain re-establish must wait, never type its
+        // next step into it.
+        if self.typed_promotion_pending(id) {
+            return NestState::Pending;
+        }
         match self.nesthooks.lock().get(&id).map(|e| e.phase) {
             None => NestState::Absent,
             Some(Phase::Hooked) => NestState::Hooked,
@@ -1136,10 +1162,16 @@ impl Core {
                         answer_from.is_some(),
                     ) {
                         OpenAction::Wait | OpenAction::WaitForPrompt => {}
-                        OpenAction::AbortCredential => self.cancel_nesthook(
-                            id,
-                            "a credential prompt is pending (hooks are never typed into one)",
-                        ),
+                        OpenAction::AbortCredential => {
+                            // remote-persistence: the ONE stand-down a
+                            // consented typed ssh may re-arm after (once the
+                            // user has answered the prompt).
+                            self.typed_note_credential_standdown(id);
+                            self.cancel_nesthook(
+                                id,
+                                "a credential prompt is pending (hooks are never typed into one)",
+                            )
+                        }
                         OpenAction::AbortHostKey => self.cancel_nesthook(
                             id,
                             "the remote host's key is waiting to be confirmed — that answer is yours alone (nothing was typed)",
@@ -1320,6 +1352,16 @@ impl Core {
             // Measured BEFORE the write: every byte after this is the echo.
             let len = self.journal_len(id).unwrap_or(seen);
             let now = Instant::now();
+            // A late payload's episode must still be the one on screen —
+            // checked HERE, under the writer lock, right before typing.
+            let guard = self.nesthooks.lock().get(&id).and_then(|e| e.guard.clone().map(|g| (e.depth, g)));
+            if let Some((depth, token)) = guard {
+                if let Err(why) = self.typed_episode_current(id, depth, &token) {
+                    drop(w);
+                    self.cancel_nesthook(id, &format!("the shell it was for is not in front any more ({why}) — nothing typed"));
+                    return;
+                }
+            }
             let begun = self
                 .nesthooks
                 .lock()

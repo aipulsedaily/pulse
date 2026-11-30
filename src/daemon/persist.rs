@@ -74,6 +74,23 @@ pub(crate) fn bin_for_machine(m: &str) -> Option<HolderBin> {
     bins().into_iter().find(|b| b.arch == arch && !b.bytes.is_empty() && !b.sha.is_empty())
 }
 
+/// `pulse.exe --holders`: what this binary embeds, re-hashed from the
+/// embedded bytes (so a manifest that disagrees with them shows).
+pub(crate) fn holders_manifest_json() -> String {
+    let v: Vec<serde_json::Value> = bins()
+        .iter()
+        .map(|b| {
+            serde_json::json!({
+                "arch": b.arch,
+                "len": b.bytes.len(),
+                "sha": pulse_hold::sha256_hex(b.bytes),
+                "manifest": b.sha,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(v).to_string()
+}
+
 pub(crate) fn bundled() -> bool {
     bins().iter().any(|b| !b.bytes.is_empty())
 }
@@ -122,6 +139,12 @@ pub(crate) struct PersistFile {
     pub typed_args: Vec<String>,
     pub typed_depth: usize,
     pub typed_token: String,
+    /// A typed session's file is keyed by its SESSION id (one per tab and
+    /// host): the tab that owns it, so deleting the tab finds every one.
+    pub owner: Option<Uuid>,
+    /// The completion lane's per-depth knowledge (depth, shell, proved
+    /// `comp`): a reattached shell never re-sends `init`.
+    pub comp_shells: Vec<(usize, String, bool)>,
 }
 
 fn file_path(id: Uuid) -> std::path::PathBuf {
@@ -154,6 +177,19 @@ impl PersistFile {
 
     pub fn delete(id: Uuid) {
         let _ = std::fs::remove_file(file_path(id));
+    }
+
+    /// Every typed-session file a tab owns: (session id, file).
+    pub fn typed_of(owner: Uuid) -> Vec<(Uuid, PersistFile)> {
+        let Ok(rd) = std::fs::read_dir(crate::state::journals_dir()) else { return Vec::new() };
+        rd.flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                let sid = Uuid::parse_str(n.strip_suffix(".remote.json")?).ok()?;
+                let f = PersistFile::load(sid);
+                (f.owner == Some(owner) && !f.typed_host.is_empty()).then_some((sid, f))
+            })
+            .collect()
     }
 
     pub fn secret_bytes(&self) -> Option<[u8; 32]> {
@@ -268,6 +304,33 @@ pub(crate) fn sh_c(body: &str) -> String {
 /// option, so BatchMode can never be overridden into a password prompt and
 /// no tty can be forced onto the binary stream), the user's flags verbatim,
 /// `-T` after them (last tty flag wins), destination, command.
+/// The pipe lane's argv: BatchMode/no-tty FIRST (ours must win), the
+/// user's own flags next, our keepalives LAST (the user's win, exactly as
+/// on the tty lane's `synth_ssh_args`: ssh is first-occurrence-wins).
+pub(crate) fn pipe_args(meta_args: &[String], remote: &str) -> Vec<String> {
+    let Some((dest, flags)) = meta_args.split_last() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "RequestTTY=no"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    out.extend(flags.iter().cloned());
+    for s in ["-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4", "-T"] {
+        out.push(s.to_string());
+    }
+    out.push(dest.clone());
+    out.push(remote.to_string());
+    out
+}
+
+/// The flush tick's durability verdict (pure): bytes up to `upto` are on
+/// disk only if the fsync succeeded AND no splice/compaction rewrote the
+/// file in between (a rewrite starts its own durability story).
+pub(crate) fn durable_watermark(sync_ok: bool, rev_then: u64, rev_now: u64, upto: u64) -> Option<u64> {
+    (sync_ok && rev_then == rev_now).then_some(upto)
+}
+
 pub(crate) fn side_args(meta_args: &[String], remote: &str) -> Vec<String> {
     let Some((dest, flags)) = meta_args.split_last() else {
         return Vec::new();
@@ -333,13 +396,27 @@ fn classify_side_failure(out: &std::process::Output) -> DeliverErr {
 /// Probe + (if needed) upload. Ok = the arch and the full sha now verified
 /// on the host.
 pub(crate) fn deliver(program: &str, meta_args: &[String]) -> Result<HolderBin, DeliverErr> {
+    // "Present" means: the path is ours and private all the way down AND
+    // the bytes hash to the build — checked by the host's own sha256 tool,
+    // never by running the binary we are not sure of yet.
     let probe_body = {
         let checks: Vec<String> = bins()
             .iter()
             .filter(|b| !b.sha.is_empty())
-            .map(|b| format!("[ -x $HOME/.pulse/rt/{0}/pulse-hold ] && echo HAVE {0}", b.h12()))
+            .map(|b| {
+                format!(
+                    "h=\"$HOME/.pulse/rt/{0}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && [ \"$(sha \"$h\")\" = {1} ] && echo HAVE {0}",
+                    b.h12(),
+                    b.sha
+                )
+            })
             .collect();
-        format!("uname -sm; {}; true", checks.join("; "))
+        format!(
+            "{}{}uname -sm; {}; sha /dev/null | grep -q . && echo SHATOOL; true",
+            bootstrap::SH_TRUST,
+            bootstrap::SH_SHA256,
+            checks.join("; ")
+        )
     };
     let out = crate::ssh_transport::run_hidden(program, &side_args(meta_args, &sh_c(&probe_body)), None, Duration::from_secs(25))
         .map_err(|e| DeliverErr::Transient(format!("ssh: {e}")))?;
@@ -357,18 +434,32 @@ pub(crate) fn deliver(program: &str, meta_args: &[String]) -> Result<HolderBin, 
     let Some(bin) = bin_for_machine(machine) else {
         return Err(DeliverErr::Sticky(format!("{uname:?} is not supported yet (Linux x86_64/aarch64)")));
     };
+    if !text.lines().any(|l| l.trim() == "SHATOOL") {
+        return Err(DeliverErr::Sticky(
+            "the host has no sha256 tool (sha256sum, shasum or openssl) to verify the holder with".into(),
+        ));
+    }
     if text.lines().any(|l| l.trim() == format!("HAVE {}", bin.h12())) {
-        // Present — but present is not proven: self-check it.
-        let body = format!("$HOME/.pulse/rt/{}/pulse-hold self-check {}", bin.h12(), bin.sha);
+        // Present, private and hash-verified: now it may run, to prove the
+        // home is not noexec and ~/.pulse is usable.
+        let body = format!("\"$HOME/.pulse/rt/{}/pulse-hold\" self-check {}", bin.h12(), bin.sha);
         let out = crate::ssh_transport::run_hidden(program, &side_args(meta_args, &sh_c(&body)), None, Duration::from_secs(25))
             .map_err(|e| DeliverErr::Transient(format!("ssh: {e}")))?;
         if out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("ok ") {
             return Ok(bin);
         }
     }
+    // Upload into a directory verified ours and private, to a temp file
+    // created exclusively there; hash-check it with the host's own tool
+    // BEFORE it is ever executed; only then self-check and rename.
     let body = format!(
-        "umask 077; d=$HOME/.pulse/rt/{h}; mkdir -p $d || exit 9; t=$d/pulse-hold.tmp.$$; \
-         cat > $t && chmod 700 $t && $t self-check {sha} && mv -f $t $d/pulse-hold; r=$?; rm -f $t; exit $r",
+        "{trust}{sha_fn}umask 077; d=\"$HOME/.pulse/rt/{h}\"; mkdir -p \"$d\" || exit 9; \
+         pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"$d\" || {{ echo FAIL unsafe-dir; exit 9; }}; \
+         t=$(mktemp \"$d/.up.XXXXXX\") || exit 9; \
+         cat > \"$t\" && [ \"$(sha \"$t\")\" = {sha} ] || {{ rm -f \"$t\"; echo FAIL sha-mismatch; exit 8; }}; \
+         chmod 700 \"$t\" && \"$t\" self-check {sha} && mv -f \"$t\" \"$d/pulse-hold\"; r=$?; rm -f \"$t\"; exit $r",
+        trust = bootstrap::SH_TRUST,
+        sha_fn = bootstrap::SH_SHA256,
         h = bin.h12(),
         sha = bin.sha
     );
@@ -398,24 +489,68 @@ pub(crate) fn deliver(program: &str, meta_args: &[String]) -> Result<HolderBin, 
     Err(DeliverErr::Sticky(format!("the holder could not be installed in ~/.pulse ({why})")))
 }
 
+/// Why a remote kill did not (provably) end the session.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum KillErr {
+    /// The host refused BatchMode (password/2FA): never retried on a timer
+    /// (that is how fail2ban bans an IP) — it waits for the next real
+    /// interactive connection to that host.
+    NoKeyAuth,
+    /// No holder build is known for the host: nothing to run there.
+    NoHolder,
+    /// Anything else — unreachable, timed out, a non-zero exit, no
+    /// positive answer: the session may well be alive. Kept queued.
+    Failed(String),
+}
+
+impl KillErr {
+    fn text(&self) -> String {
+        match self {
+            KillErr::NoKeyAuth => "the host needs a password".into(),
+            KillErr::NoHolder => "no holder build known for the host".into(),
+            KillErr::Failed(s) => s.clone(),
+        }
+    }
+}
+
+/// The verdict of a kill run (pure): success needs exit 0 AND one of the
+/// holder's positive answers for exactly this id.
+pub(crate) fn kill_verdict(code: Option<i32>, stdout: &str, id: Uuid) -> Result<(), KillErr> {
+    let ok_line = stdout.lines().any(|l| {
+        let l = l.trim();
+        l == format!("killed {id}") || l == format!("absent {id}")
+    });
+    match code {
+        Some(0) if ok_line => Ok(()),
+        _ => {
+            let why = stdout.lines().find(|l| l.starts_with("error")).unwrap_or("no positive answer");
+            Err(KillErr::Failed(format!("exit {code:?}: {why}")))
+        }
+    }
+}
+
 /// End a session over the side lane (closes its PTY: everything on it is
-/// hung up, root processes included). Ok(true) = ended or already gone.
-pub(crate) fn remote_kill(program: &str, meta_args: &[String], id: Uuid, hashes: &[String]) -> Result<bool, String> {
+/// hung up, root processes included). Ok = the holder acknowledged, or its
+/// absence was verified on the host — nothing less.
+pub(crate) fn remote_kill(program: &str, meta_args: &[String], id: Uuid, hashes: &[String]) -> Result<(), KillErr> {
     let tries: Vec<String> = hashes
         .iter()
         .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(|h| format!("[ -x $HOME/.pulse/rt/{h}/pulse-hold ] && exec $HOME/.pulse/rt/{h}/pulse-hold kill --id {id}"))
+        .map(|h| format!("h=\"$HOME/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && exec \"$h\" kill --id {id}"))
         .collect();
     if tries.is_empty() {
-        return Err("no holder build known".into());
+        return Err(KillErr::NoHolder);
     }
-    let body = format!("{}; echo nohold", tries.join("; "));
+    let body = format!("{}{}; echo nohold; exit 7", bootstrap::SH_TRUST, tries.join("; "));
     let out = crate::ssh_transport::run_hidden(program, &side_args(meta_args, &sh_c(&body)), None, Duration::from_secs(25))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| KillErr::Failed(e.to_string()))?;
     if out.status.code() == Some(255) {
-        return Err(classify_side_failure(&out).text().to_string());
+        return Err(match classify_side_failure(&out) {
+            DeliverErr::NoKeyAuth(_) => KillErr::NoKeyAuth,
+            e => KillErr::Failed(e.text().to_string()),
+        });
     }
-    Ok(true)
+    kill_verdict(out.status.code(), &String::from_utf8_lossy(&out.stdout), id)
 }
 
 /// Phase 3: `pulse-hold ls` on the host — one JSON object per session.
@@ -423,16 +558,21 @@ pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) 
     let tries: Vec<String> = hashes
         .iter()
         .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(|h| format!("[ -x $HOME/.pulse/rt/{h}/pulse-hold ] && exec $HOME/.pulse/rt/{h}/pulse-hold ls"))
+        .map(|h| format!("h=\"$HOME/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && exec \"$h\" ls"))
         .collect();
     if tries.is_empty() {
         return Err("no holder build known for this host yet".into());
     }
-    let body = format!("{}; echo NOHOLD", tries.join("; "));
+    let body = format!("{}{}; echo NOHOLD", bootstrap::SH_TRUST, tries.join("; "));
     let out = crate::ssh_transport::run_hidden(program, &side_args(meta_args, &sh_c(&body)), None, Duration::from_secs(25))
         .map_err(|e| e.to_string())?;
     if out.status.code() == Some(255) {
         return Err(classify_side_failure(&out).text().to_string());
+    }
+    if !out.status.success() {
+        // A timeout (the watchdog's TerminateProcess) or any failure is an
+        // error, never an empty list.
+        return Err(format!("ls failed (exit {:?})", out.status.code()));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     if text.lines().any(|l| l.trim() == "NOHOLD") {
@@ -447,13 +587,19 @@ pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) 
 }
 
 /// Phase 3 (pure): classify `ls` lines against the local terminals.
-pub(crate) fn classify_sessions(lines: &[String], local: &HashSet<Uuid>) -> Vec<crate::protocol::CtlRemoteSession> {
+/// `local` maps every session id Pulse owns — a Pulse ssh terminal's own
+/// id, and each typed session's id — to the terminal that owns it. A
+/// `stale` line (a dead sidecar) is not a session.
+pub(crate) fn classify_sessions(lines: &[String], local: &HashMap<Uuid, Uuid>) -> Vec<crate::protocol::CtlRemoteSession> {
     lines
         .iter()
         .filter_map(|l| {
             let v: serde_json::Value = serde_json::from_str(l).ok()?;
+            if v["stale"].as_bool() == Some(true) {
+                return None;
+            }
             let session = v["id"].as_str()?.to_string();
-            let owner = Uuid::parse_str(&session).ok().filter(|u| local.contains(u));
+            let owner = Uuid::parse_str(&session).ok().and_then(|u| local.get(&u).copied());
             Some(crate::protocol::CtlRemoteSession {
                 orphan: owner.is_none(),
                 owner,
@@ -516,7 +662,20 @@ struct MarkRec {
 
 pub(super) struct PersistRt {
     gen: u64,
+    /// The token every holder verb of this connection is stamped with. It
+    /// never appears on the remote command line: the attach client learns
+    /// it from the secret line (tty lane) or HELLO (pipe lane).
     htok: String,
+    /// The one-shot value the remote command line carries (argv is world-
+    /// readable): it authenticates `hauth` — the request for the secret —
+    /// and nothing else.
+    nonce: String,
+    /// Where this runtime's checkpoint file lives: the terminal's id for a
+    /// Pulse ssh terminal, the session id for a typed session.
+    file_id: Uuid,
+    /// The user typed while the connection came up: a fresh shell's F2
+    /// chain must not type behind (or into) what they typed.
+    typed_ahead: bool,
     secret: [u8; 32],
     program: String,
     args: Vec<String>,
@@ -545,6 +704,62 @@ pub(super) struct PersistRt {
     /// Phase 2: this runtime is a typed-ssh promotion inside a pwsh/cmd
     /// tab (the tab's own session is NOT held): (nested depth, host key).
     typed: Option<(usize, String)>,
+}
+
+impl PersistRt {
+    fn from_plan(id: Uuid, gen: u64, plan: PersistPlan, launch_off: u64) -> Self {
+        let PersistPlan { spawn, secret, file, program, args, expect_reattach, staged } = plan;
+        PersistRt {
+            gen,
+            // The command line carries `spawn.htok` — so that is only the
+            // nonce; the real token is minted here and never leaves the
+            // encrypted link.
+            htok: bootstrap::mint_token(),
+            nonce: spawn.htok,
+            file_id: id,
+            typed_ahead: false,
+            secret,
+            program,
+            args,
+            launch_off,
+            expect_reattach,
+            staged: Some(staged),
+            attached: None,
+            inst: String::new(),
+            replaying: None,
+            // Input is held from `hauth` on (the window the secret line
+            // needs), not from the spawn: a passphrase, a host-key question
+            // or 2FA in front of it must get its answer.
+            connecting: None,
+            held: Vec::new(),
+            last_mark: None,
+            hexit: None,
+            kicked: None,
+            file,
+            auth_answered: false,
+            typed: None,
+        }
+    }
+}
+
+/// The ssh transport a terminal reaches a host with (see
+/// `Core::remote_transport`).
+struct Transport {
+    program: String,
+    args: Vec<String>,
+    /// The checkpoint that names the builds the host has.
+    file: PersistFile,
+}
+
+/// Which holder verbs a token may carry (pure): every verb under the
+/// connection's real token; `hauth` — and only `hauth` — under the nonce
+/// the command line exposes. A forged `hexit`/`hkick`/`hattach`/`hnote`
+/// built from a token seen in `ps` is inert.
+pub(crate) fn holder_token_ok(verb: &str, token: &str, htok: &str, nonce: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    token == htok || (verb == verbs::HAUTH && token == nonce)
 }
 
 /// What `on_exit` should do with a held terminal's exit.
@@ -688,6 +903,12 @@ impl Core {
             }
         };
         let expect_reattach = file.session_live;
+        // A session we do not believe alive may still be running remotely
+        // (a Kill that did not get through): the attach ends it rather than
+        // reattaching it — and the queued kill is then moot.
+        if !expect_reattach {
+            pending_kill_remove(id);
+        }
         Some(PersistPlan {
             spawn: bootstrap::HeldSpawn {
                 id,
@@ -695,6 +916,7 @@ impl Core {
                 since: file.since(),
                 hashes,
                 reap_days: REAP_DAYS,
+                fresh: !expect_reattach,
             },
             secret,
             file,
@@ -708,31 +930,7 @@ impl Core {
     /// The held spawn is live: install its runtime (keyed to the session's
     /// generation, so a stale exit can never consume a successor's state).
     pub(super) fn persist_install(&self, id: Uuid, gen: u64, plan: PersistPlan, launch_off: u64) {
-        let PersistPlan { spawn, secret, file, program, args, expect_reattach, staged } = plan;
-        self.persist.lock().insert(
-            id,
-            PersistRt {
-                gen,
-                htok: spawn.htok,
-                secret,
-                program,
-                args,
-                launch_off,
-                expect_reattach,
-                staged: Some(staged),
-                attached: None,
-                inst: String::new(),
-                replaying: None,
-                connecting: Some(Instant::now()),
-                held: Vec::new(),
-                last_mark: None,
-                hexit: None,
-                kicked: None,
-                file,
-                auth_answered: false,
-                typed: None,
-            },
-        );
+        self.persist.lock().insert(id, PersistRt::from_plan(id, gen, plan, launch_off));
         self.persist_status(id, |s| {
             s.held = false;
             s.elsewhere = false;
@@ -763,7 +961,9 @@ impl Core {
                     st.notices = notices;
                     None
                 }
-                (None, Some(true)) => Some(Staged { rotation: None, f2, notices }),
+                // The user already typed into the fresh shell: no chain
+                // may type behind (or into) that.
+                (None, Some(true)) => Some(Staged { rotation: None, f2: f2.filter(|_| !rt.typed_ahead), notices }),
                 (None, _) => None,
             }
         };
@@ -821,6 +1021,14 @@ impl Core {
                 );
                 let key = host_key(&rt.program, &rt.args);
                 host_put(&key, |e| e.ok_ms = 0);
+                // The journal from here on is a plain shell's: a later
+                // reattach of the old holder must never splice it away
+                // (nor restore that holder's tokens over this shell's).
+                rt.file.mark = None;
+                rt.file.mark_off = None;
+                rt.file.inst.clear();
+                let fid = rt.file_id;
+                rt.file.save(fid);
             }
             rt.staged.take()
         };
@@ -887,7 +1095,7 @@ impl Core {
             .persist
             .lock()
             .get(&id)
-            .is_some_and(|r| (r.gen == gen || r.gen == 0) && r.htok == token && !token.is_empty());
+            .is_some_and(|r| (r.gen == gen || r.gen == 0) && holder_token_ok(verb, token, &r.htok, &r.nonce));
         if !trusted {
             log::debug!("terminal {id}: holder verb {verb} with an unknown token ignored");
             return 0;
@@ -910,7 +1118,8 @@ impl Core {
                     // (A typed session's tab journal is never spliced, so
                     // there the newest mark of any kind is the best `since`:
                     // the fewest lines re-sent, and none can be lost.)
-                    if accept_as_checkpoint(&m) || rt.typed.is_some() {
+                    // (The typed lane splices too now — same rule.)
+                    if accept_as_checkpoint(&m) {
                         rt.last_mark = Some(MarkRec { inst: rt.inst.clone(), m: m.m, off: abs, alt });
                     }
                     rt.replaying.is_some()
@@ -936,7 +1145,8 @@ impl Core {
                         rt.file.mark = None;
                         rt.file.mark_off = None;
                         rt.file.inst.clear();
-                        rt.file.save(id);
+                        let fid = rt.file_id;
+                        rt.file.save(fid);
                     }
                 }
                 self.persist_status(id, |s| {
@@ -946,7 +1156,8 @@ impl Core {
                 0
             }
             Some(Verb::Kick(k)) => {
-                let by = if k.by.is_empty() { "another device".to_string() } else { k.by };
+                let by: String = k.by.chars().filter(|c| !c.is_control()).take(64).collect();
+                let by = if by.is_empty() { "another device".to_string() } else { by };
                 log::info!("terminal {id}: the remote session was taken over by {by} — not reconnecting");
                 if self.persist.lock().get(&id).is_none_or(|r| r.typed.is_none()) {
                     self.mark_expected_exit(id);
@@ -962,8 +1173,11 @@ impl Core {
                 0
             }
             Some(Verb::Note(n)) => {
-                if !n.text.is_empty() {
-                    self.persist_status(id, |s| s.note = n.text.clone());
+                // Server-supplied text: bounded, control characters out,
+                // and said to come from the server.
+                let text: String = n.text.chars().filter(|c| !c.is_control()).take(200).collect();
+                if !text.is_empty() {
+                    self.persist_status(id, |s| s.note = format!("server: {text}"));
                 }
                 0
             }
@@ -974,21 +1188,29 @@ impl Core {
     /// `hauth`: type the session secret line. Through the PTY writer lock —
     /// the single serialized input path — so no keystroke can split it.
     fn persist_answer_auth(&self, id: Uuid) {
-        let (secret, first) = {
-            let mut map = self.persist.lock();
-            let Some(rt) = map.get_mut(&id) else { return };
-            let first = !rt.auth_answered;
-            rt.auth_answered = true;
-            (rt.secret, first)
-        };
-        if !first {
-            return;
-        }
         let Some(writer) = self.sessions.lock().get(&id).map(|s| s.writer.clone()) else { return };
         let mut w = writer.lock();
-        let ok = nesthook::write_line(&mut **w, verbs::secret_line(&secret).trim_end_matches('\r'));
-        if !ok {
+        let (secret, htok) = {
+            let mut map = self.persist.lock();
+            let Some(rt) = map.get_mut(&id) else { return };
+            if rt.auth_answered {
+                return;
+            }
+            // From here until `hattach`, keystrokes wait: the client is
+            // reading its tty for this line.
+            rt.connecting = Some(Instant::now());
+            (rt.secret, rt.htok.clone())
+        };
+        let ok = nesthook::write_line(&mut **w, verbs::secret_line(&secret, &htok).trim_end_matches('\r'));
+        if ok {
+            if let Some(rt) = self.persist.lock().get_mut(&id) {
+                rt.auth_answered = true;
+            }
+        } else {
             log::warn!("terminal {id}: could not answer the session holder's auth request");
+            if let Some(rt) = self.persist.lock().get_mut(&id) {
+                rt.connecting = None;
+            }
         }
     }
 
@@ -1015,22 +1237,30 @@ impl Core {
             }
             rt.file.inst = info.inst.clone();
             rt.file.session_live = true;
-            if info.build.len() >= 12 {
-                rt.file.holder_build = info.build[..12].to_string();
+            // Server-supplied: only a hex build name is kept (and never
+            // sliced inside a multi-byte character).
+            if let Some(b) = info.build.get(..12).filter(|b| b.bytes().all(|c| c.is_ascii_hexdigit())) {
+                rt.file.holder_build = b.to_string();
             }
             if info.persist == "killed-on-logout" && !rt.file.linger_explained {
                 rt.file.linger_explained = true;
                 killed_on_logout = true;
             }
-            rt.file.save(id);
             // Reattach: everything a FRESH shell would have needed is
             // dropped — the shells are alive and already set up.
-            let staged = rt.staged.take().filter(|_| info.created);
+            // A session of ANOTHER holder instance that this launch did not
+            // expect to reattach is new to this terminal (the pipe lane
+            // created it a moment ago and fell back): its shell runs this
+            // launch's rc and token — commit the staging as for `created`.
+            let fresh_to_us = !same_inst && !rt.expect_reattach && rt.typed.is_none();
+            let staged = rt.staged.take().filter(|_| info.created || fresh_to_us);
             if !info.created {
                 rt.replaying = Some(Instant::now());
                 rt.connecting = None;
             }
-            (info.created, staged, cut, rt.file.clone(), rt.launch_off, typed)
+            let fid = rt.file_id;
+            rt.file.save(fid);
+            (info.created || fresh_to_us, staged, cut, rt.file.clone(), rt.launch_off, typed)
         };
         if info.persist == "scope-failed" {
             // Linger is on, but the server's systemd user manager could not
@@ -1047,6 +1277,9 @@ impl Core {
                           loginctl enable-linger $USER"
                     .into();
             });
+        }
+        if typed.is_some() {
+            typed_promotion_done(id);
         }
         if created {
             if file.mark.is_some() || self.persist.lock().get(&id).is_some_and(|r| r.expect_reattach) {
@@ -1067,22 +1300,31 @@ impl Core {
             return 0;
         }
         if let Some((depth, _)) = typed {
-            // Phase 2 typed reattach: the tab's own session (pwsh/cmd) never
-            // went away, so its journal and mirror are NOT spliced — the
-            // holder's in-band clear + image land after the reconnect's
-            // noise like any output. The shell inside the holder still
-            // carries its creation token: re-register it at its depth (the
-            // login shell that just exec'd away was hooked under a newer
-            // one), and the promotion's injection entry is done.
+            // Phase 2 typed reattach. The shells inside the holder still
+            // carry the tokens they were hooked with — the promoted login
+            // shell's AND every shell nested in it (`sudo su` …): restore
+            // the WHOLE subtree from the checkpoint (the tab's own hook
+            // lifecycle truncated it when the link died). Then splice the
+            // episode's part of the tab journal, as on the Pulse ssh lane.
             log::info!(
-                "terminal {id}: REATTACHED the typed ssh session (shell pid {}, {} B produced while away)",
+                "terminal {id}: REATTACHED the typed ssh session (shell pid {}, {} B produced while away, {} hook(s) re-delivered)",
                 info.pid,
-                info.since_bytes
+                info.since_bytes,
+                info.hooks
             );
-            if !file.typed_token.is_empty() {
-                if let Some(store) = self.blocks.lock().get_mut(&id) {
-                    store.replace_nested_token(depth, file.typed_token.clone());
-                }
+            let epoch = {
+                let mut map = self.blocks.lock();
+                let store = map.entry(id).or_insert_with(|| blocks::BlockStore::load(id));
+                let (outer, mut nested) = store.tokens();
+                nested.truncate(depth - 1);
+                let saved = typed_subtree(&file, depth);
+                nested.extend(saved);
+                store.restore_tokens(outer, nested);
+                store.epoch
+            };
+            if !file.comp_shells.is_empty() {
+                let inner = file.comp_shells.iter().map(|c| c.0).max().unwrap_or(depth);
+                self.comp_restore(id, epoch, inner, &file.comp_shells);
             }
             // INVARIANT 1, typed lane: the nested-death replay re-types the
             // chain (`ssh host`, then `sudo su`, …) and waits on this
@@ -1092,11 +1334,18 @@ impl Core {
             // continues exactly as today.)
             self.cancel_reestablish(id, "reattached to the held typed session — the rest of the chain is alive in it");
             self.nesthook_on_init(id, depth);
+            if file.nested_open {
+                self.nested_open.lock().insert(id);
+            }
+            let delta = match cut {
+                Some((c, c_alt)) if self.typed_splice_allowed(id, c, &file) => self.persist_splice(id, c, abs, c_alt),
+                _ => 0,
+            };
             self.persist_status(id, |s| {
                 s.held = true;
                 s.elsewhere = false;
             });
-            return 0;
+            return delta;
         }
         // REATTACH. Nothing is typed, nothing rotated, the open block stays
         // open: the shells inside the holder are the same processes.
@@ -1108,17 +1357,25 @@ impl Core {
             info.build_ms,
             if info.gap { ", some detached output was not kept" } else { "" }
         );
-        {
+        let same_inst_tokens = cut.is_some() && !file.outer_token.is_empty();
+        let epoch = {
             let mut map = self.blocks.lock();
             let store = map.entry(id).or_insert_with(|| blocks::BlockStore::load(id));
-            let (outer, _) = store.tokens();
-            if outer.is_empty() {
+            let (outer, nested) = store.tokens();
+            // The checkpoint's tokens are the reattached instance's own
+            // (`cut` exists only for the same holder instance): they win
+            // over whatever this daemon's store carries now.
+            if same_inst_tokens || outer.is_empty() {
                 store.restore_tokens(file.outer_token.clone(), file.nested_tokens.clone());
             } else {
-                let nested = store.tokens().1;
                 store.restore_tokens(outer, nested);
             }
             store.restore_open();
+            store.epoch
+        };
+        if !file.comp_shells.is_empty() {
+            let inner = file.comp_shells.iter().map(|c| c.0).max().unwrap_or(0);
+            self.comp_restore(id, epoch, inner, &file.comp_shells);
         }
         if file.nested_open {
             self.nested_open.lock().insert(id);
@@ -1240,6 +1497,10 @@ impl Core {
         };
         log::debug!("terminal {id}: held-session input released ({why})");
         if !held.is_empty() {
+            // The user typed while the connection came up: that is the user
+            // driving the shell — no chain re-establish may type after it
+            // (today's rule for input typed after a spawn).
+            self.cancel_reestablish(id, "input typed while connecting");
             let _ = w.write_all(&held);
             let _ = w.flush();
             log::info!("terminal {id}: {} byte(s) of input typed while (re)attaching delivered ({why})", held.len());
@@ -1259,6 +1520,7 @@ impl Core {
             return false;
         }
         rt.held.extend_from_slice(bytes);
+        rt.typed_ahead = true;
         true
     }
 
@@ -1274,6 +1536,7 @@ impl Core {
             checkpoint_candidate(rt.last_mark.as_ref(), upto, rt.file.mark)
         };
         let Some(m) = snapshot else { return };
+        let comp = self.comp_snapshot(id);
         let (tokens, nested_open, cli_block) = {
             let tokens = self.blocks.lock().get(&id).map(|s| s.tokens());
             (tokens, self.nested_open.lock().contains(&id), self.cli_blocks.lock().get(&id).copied())
@@ -1290,7 +1553,56 @@ impl Core {
         }
         rt.file.nested_open = nested_open;
         rt.file.cli_block = cli_block;
-        rt.file.save(id);
+        rt.file.comp_shells = comp;
+        let fid = rt.file_id;
+        rt.file.save(fid);
+    }
+
+    /// on_exit's first step for a held spawn that attached: let its final
+    /// output be ingested before anything is decided. ssh can exit while
+    /// `hexit`/`hkick` are still between the reader and the ingest thread;
+    /// deciding first is how a deliberate `exit 3` came back, and a kick
+    /// ping-ponged. Bounded (1.5 s). A kicked attach client exits 4: that
+    /// alone says "elsewhere".
+    pub(super) fn persist_exit_settle(&self, id: Uuid, gen: u64, code: Option<u32>) {
+        let held = self
+            .persist
+            .lock()
+            .get(&id)
+            .is_some_and(|r| (r.gen == gen || r.gen == 0) && r.attached.is_some() && r.typed.is_none());
+        if !held {
+            return;
+        }
+        let probe = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| (s.in_flight.clone(), s.last_output.clone()));
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(1500) {
+            let decided = self.persist.lock().get(&id).is_none_or(|r| r.hexit.is_some() || r.kicked.is_some());
+            if decided {
+                return;
+            }
+            let quiet = probe.as_ref().is_none_or(|(inflight, last)| {
+                inflight.load(Ordering::Relaxed) == 0
+                    && now_ms().saturating_sub(last.load(Ordering::Relaxed)) >= 300
+            });
+            if quiet && t0.elapsed() >= Duration::from_millis(300) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if code == Some(4) {
+            let mut map = self.persist.lock();
+            if let Some(rt) = map.get_mut(&id).filter(|r| r.hexit.is_none() && r.kicked.is_none()) {
+                rt.kicked = Some("another device".into());
+                drop(map);
+                log::info!("terminal {id}: the attach client was handed off (taken over elsewhere) — not reconnecting");
+                self.mark_expected_exit(id);
+                self.persist_status(id, |s| {
+                    s.held = false;
+                    s.elsewhere = true;
+                    s.note = "attached elsewhere — Retry reattaches here".into();
+                });
+            }
+        }
     }
 
     /// on_exit's question: what kind of exit was this? (`durable` = the
@@ -1327,40 +1639,60 @@ impl Core {
     /// up everything on it.
     pub(super) fn persist_end_remote(&self, id: Uuid, forget: bool) {
         let meta = self.state.lock().terminal(id).cloned();
-        let file = PersistFile::load(id);
-        if forget {
-            PersistFile::delete(id);
-        } else if file.session_live {
-            let mut f = file.clone();
-            f.session_live = false;
-            f.mark = None;
-            f.mark_off = None;
-            f.inst.clear();
-            f.save(id);
+        // The live runtime first: an on_exit checkpoint racing this must
+        // not write "alive" back over the Kill.
+        if let Some(rt) = self.persist.lock().get_mut(&id) {
+            rt.file.session_live = false;
+            rt.file.mark = None;
+            rt.file.mark_off = None;
+            rt.file.inst.clear();
+            rt.hexit = Some(0);
         }
-        let Some(meta) = meta else { return };
-        // A typed ssh's promoted session belongs to this tab too: it ends
-        // with it (its own host and session id, not the tab's).
-        let typed = !file.typed_host.is_empty() && !file.typed_program.is_empty();
-        if !file.session_live || !(typed || Self::persist_eligible(&meta)) {
-            return;
+        // This terminal's own held session, and every typed session it owns
+        // (one per host it promoted) — whatever the persistence toggle says
+        // NOW: a session that is live is ended with its terminal.
+        let mut targets: Vec<(Uuid, PersistFile, String, Vec<String>)> = Vec::new();
+        let own = PersistFile::load(id);
+        if let Some(meta) = &meta {
+            let is_ssh = matches!(
+                crate::state::shell_family(&meta.kind, &meta.program, &meta.args),
+                crate::state::ShellFamily::Ssh { .. }
+            );
+            if own.session_live && is_ssh {
+                targets.push((id, own.clone(), meta.program.clone(), meta.args.clone()));
+            }
         }
-        let (program, args, id) = if typed {
-            (file.typed_program.clone(), file.typed_args.clone(), typed_session_id(id, &file.typed_host))
-        } else {
-            (meta.program.clone(), meta.args.clone(), id)
+        for (sid, f) in PersistFile::typed_of(id) {
+            if f.session_live && !f.typed_program.is_empty() {
+                let (p, a) = (f.typed_program.clone(), f.typed_args.clone());
+                targets.push((sid, f, p, a));
+            }
+        }
+        // Record the end before anything else can read the files.
+        let clear = |fid: Uuid, mut f: PersistFile| {
+            if forget {
+                PersistFile::delete(fid);
+            } else {
+                f.session_live = false;
+                f.mark = None;
+                f.mark_off = None;
+                f.inst.clear();
+                f.save(fid);
+            }
         };
-        let entry = host_get(&host_key(&program, &args));
-        let (hashes, _) = Self::usable_hashes(entry.as_ref(), &file);
-        let _ = std::thread::Builder::new()
-            .name(format!("holder-kill-{id}"))
-            .spawn(move || match remote_kill(&program, &args, id, &hashes) {
-                Ok(_) => log::info!("terminal {id}: remote session ended"),
-                Err(e) => {
-                    log::info!("terminal {id}: could not end the remote session now ({e}) — queued for the next connection");
-                    pending_kill_add(&program, &args, id, &hashes);
-                }
-            });
+        clear(id, own);
+        for (sid, f, _, _) in &targets {
+            if *sid != id {
+                clear(*sid, f.clone());
+            }
+        }
+        for (sid, file, program, args) in targets {
+            let entry = host_get(&host_key(&program, &args));
+            let (hashes, _) = Self::usable_hashes(entry.as_ref(), &file);
+            let _ = std::thread::Builder::new()
+                .name(format!("holder-kill-{sid}"))
+                .spawn(move || end_remote_now(&program, &args, sid, &hashes));
+        }
     }
 
     /// Phase 2: a nested shell just reported its hooks. When it is the
@@ -1386,14 +1718,126 @@ impl Core {
         let Some((program, args)) = tracker::typed_ssh_argv(&opener) else { return };
         let key = host_key(&program, &args);
         let host = crate::state::ssh_destination(&args).unwrap_or("").to_string();
+        // This depth-1 shell is a hooked BASH login shell: the one shape a
+        // promotion may replace (a later consent answer checks for it).
+        if let Some(token) = self.blocks.lock().get(&id).and_then(|s| s.tokens().1.first().cloned()) {
+            hooked_bash_set(id, &token);
+        }
         match consent_get(&key) {
-            Some(false) => {}
+            Some(false) => typed_promotion_done(id),
             None => {
+                typed_promotion_done(id);
                 log::info!("terminal {id}: typed ssh to {host} could be kept running while the PC is off — asking once");
                 self.persist_status(id, |s| s.ask_host = host.clone());
             }
-            Some(true) => self.typed_promote(id, depth, program, args, key),
+            Some(true) => match self.typed_episode(id, depth) {
+                Some(ep) => self.typed_promote(ep),
+                None => typed_promotion_done(id),
+            },
         }
+    }
+
+    /// Called right BEFORE the injected shell's init flips the injection to
+    /// Hooked: if this init will start a promotion, flag it now (see
+    /// `nesthook_state`).
+    pub(super) fn typed_promotion_precheck(&self, id: Uuid, depth: usize, shell: &str) {
+        if depth != 1 || shell != "bash" || !bundled() {
+            return;
+        }
+        let Some(meta) = self.state.lock().terminal(id).cloned() else { return };
+        if !matches!(
+            crate::state::shell_family(&meta.kind, &meta.program, &meta.args),
+            crate::state::ShellFamily::Pwsh | crate::state::ShellFamily::Cmd | crate::state::ShellFamily::WslShell { .. }
+        ) {
+            return;
+        }
+        if self.persist.lock().get(&id).is_some_and(|r| r.typed.is_some()) {
+            return;
+        }
+        let Some(opener) = meta.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()) else { return };
+        let Some((program, args)) = tracker::typed_ssh_argv(&opener) else { return };
+        if consent_get(&host_key(&program, &args)) == Some(true) {
+            typed_promotion_begin(id);
+        }
+    }
+
+    /// A promotion is due or in flight for terminal `id`.
+    pub(super) fn typed_promotion_pending(&self, id: Uuid) -> bool {
+        typed_promotion_is_pending(id)
+    }
+
+    /// The nested injection stood down at a password prompt: the one
+    /// stand-down a consented typed ssh re-arms after (once answered).
+    pub(super) fn typed_note_credential_standdown(&self, id: Uuid) {
+        cred_standdown_set(id);
+    }
+
+    /// The episode a promotion is for, captured NOW: the session, the
+    /// depth, the hook token at that depth, the opener and the host.
+    fn typed_episode(&self, id: Uuid, depth: usize) -> Option<Episode> {
+        let gen = self.sessions.lock().get(&id).map(|s| s.gen)?;
+        let token = self.blocks.lock().get(&id).and_then(|s| s.tokens().1.get(depth.checked_sub(1)?).cloned())?;
+        let meta = self.state.lock().terminal(id).cloned()?;
+        let opener = meta.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned())?;
+        let (program, args) = tracker::typed_ssh_argv(&opener)?;
+        let key = host_key(&program, &args);
+        let login_root = crate::state::ssh_destination(&args)
+            .and_then(|d| d.split_once('@').map(|(u, _)| u == "root"))
+            .unwrap_or(false)
+            || args.windows(2).any(|w| w[0] == "-l" && w[1] == "root");
+        Some(Episode { id, gen, depth, token, opener, program, args, key, login_root })
+    }
+
+    /// Is `ep` still the episode in front of the user? (Everything the
+    /// promotion and the upload do re-checks this before acting.)
+    fn typed_episode_check(&self, id: Uuid, ep: &Episode) -> Result<(), String> {
+        if self.sessions.lock().get(&id).map(|s| s.gen) != Some(ep.gen) {
+            return Err("the terminal restarted".into());
+        }
+        if consent_get(&ep.key) != Some(true) {
+            return Err("persistence is not allowed for this host".into());
+        }
+        let opener = self
+            .state
+            .lock()
+            .terminal(id)
+            .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()));
+        if opener.as_deref() != Some(ep.opener.as_str()) {
+            return Err("another ssh episode".into());
+        }
+        self.typed_episode_current(id, ep.depth, &ep.token)
+    }
+
+    /// The writer-lock-time check a late payload's guard runs: the nested
+    /// episode is still open, still exactly `depth` deep, the shell there
+    /// still carries `token`, and nothing is running in it.
+    pub(super) fn typed_episode_current(&self, id: Uuid, depth: usize, token: &str) -> Result<(), String> {
+        if !self.nested_open.lock().contains(&id) {
+            return Err("the ssh episode ended".into());
+        }
+        let map = self.blocks.lock();
+        let Some(store) = map.get(&id) else { return Err("no hooks".into()) };
+        let (_, nested) = store.tokens();
+        if nested.len() != depth {
+            return Err(format!("now {} shell(s) deep, not {depth}", nested.len()));
+        }
+        if nested.get(depth - 1).map(String::as_str) != Some(token) {
+            return Err("a different shell".into());
+        }
+        // A block opened INSIDE the episode (claude, psql, a build) is
+        // running there: its prompt-shaped row is not a shell prompt.
+        let opener = self
+            .state
+            .lock()
+            .terminal(id)
+            .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()))
+            .unwrap_or_default();
+        if let Some(rec) = store.open.and_then(|i| store.recs.get(i)) {
+            if rec.cmd.trim() != opener.trim() {
+                return Err(format!("`{}` is running", rec.cmd.chars().take(40).collect::<String>()));
+            }
+        }
+        Ok(())
     }
 
     /// A line was submitted in terminal `id`. A typed ssh to a password
@@ -1406,6 +1850,11 @@ impl Core {
     /// gets the question instead (nothing is typed); a declined one, nothing.
     pub(super) fn typed_after_submit(&self, id: Uuid) {
         if !bundled() || !self.nested_open.lock().contains(&id) || self.nesthooks.lock().contains_key(&id) {
+            return;
+        }
+        // Only after the injection stood down at a PASSWORD prompt — never
+        // after the user simply started typing (that stand-down is final).
+        if !cred_standdown_is_set(id) {
             return;
         }
         if self.persist.lock().get(&id).is_some_and(|r| r.typed.is_some()) || uploads().contains_key(&id) {
@@ -1444,33 +1893,77 @@ impl Core {
                 if !typed_rearm_take(id) {
                     return;
                 }
+                cred_standdown_clear(id);
                 log::info!("terminal {id}: re-arming the hook injection after the password prompt (persistence allowed for this host)");
-                self.arm_nesthook_with(id, 1, bootstrap::nested_injection(&token), &opener);
+                self.arm_nesthook_with(id, 1, bootstrap::nested_injection(&token), &opener, Some(token.clone()));
             }
         }
     }
 
     /// The user answered the once-per-host question for the typed ssh in
     /// terminal `id`. Allowing promotes the live episode right away.
-    pub(super) fn persist_set_host_consent(&self, id: Uuid, allow: bool) {
-        let Some(meta) = self.state.lock().terminal(id).cloned() else { return };
+    pub(super) fn persist_set_host_consent(&self, id: Uuid, allow: bool) -> Result<(), (&'static str, String)> {
+        let Some(meta) = self.state.lock().terminal(id).cloned() else {
+            return Err(("not_found", format!("no terminal {id}")));
+        };
         let Some(opener) = meta.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()) else {
             self.persist_status(id, |s| s.ask_host.clear());
-            return;
+            return Err(("no_typed_ssh", "no typed ssh is running in this terminal".into()));
         };
-        let Some((program, args)) = tracker::typed_ssh_argv(&opener) else { return };
+        let Some((program, args)) = tracker::typed_ssh_argv(&opener) else {
+            return Err(("no_typed_ssh", "the running command is not a typed ssh login".into()));
+        };
         let key = host_key(&program, &args);
         consent_set(&key, allow);
         log::info!("terminal {id}: typed-ssh persistence {} for this host", if allow { "allowed" } else { "declined" });
-        self.persist_status(id, |s| s.ask_host.clear());
-        let depth = self.blocks.lock().get(&id).map(|s| s.nested_depth()).unwrap_or(0);
-        if allow && depth == 1 {
-            self.typed_promote(id, depth, program, args, key);
+        // The answer is per host: every tab asking about it has its answer.
+        let same_host: Vec<Uuid> = self
+            .state
+            .lock()
+            .terminals
+            .iter()
+            .filter(|t| {
+                t.nested_chain
+                    .as_ref()
+                    .and_then(|c| c.cmds.first())
+                    .and_then(|o| tracker::typed_ssh_argv(o))
+                    .is_some_and(|(p, a)| host_key(&p, &a) == key)
+            })
+            .map(|t| t.id)
+            .chain(std::iter::once(id))
+            .collect();
+        for t in same_host {
+            self.persist_status(t, |s| s.ask_host.clear());
         }
+        if !allow {
+            return Ok(());
+        }
+        let token = self.blocks.lock().get(&id).and_then(|s| {
+            let (_, nested) = s.tokens();
+            (nested.len() == 1).then(|| nested[0].clone())
+        });
+        let Some(token) = token else { return Ok(()) };
+        if hooked_bash_is(id, &token) {
+            // The depth-1 shell reported its hooks as bash: promote it.
+            if let Some(ep) = self.typed_episode(id, 1) {
+                typed_promotion_begin(id);
+                self.typed_promote(ep);
+            }
+        } else if !self.nesthooks.lock().contains_key(&id) {
+            // Never promote a shell nobody has identified (it may be zsh, or
+            // a root shell `sudo su` made before any hook ran): inject the
+            // hooks first — their init decides, through the ordinary gate.
+            log::info!("terminal {id}: hooking the typed ssh first (its shell was never identified)");
+            self.arm_nesthook_with(id, 1, bootstrap::nested_injection(&token), &opener, Some(token.clone()));
+        }
+        Ok(())
     }
 
-    /// Deliver (if needed, off-thread) and arm the promotion payload.
-    fn typed_promote(&self, id: Uuid, depth: usize, program: String, args: Vec<String>, key: String) {
+    /// Deliver (if needed, off-thread) and arm the promotion payload for
+    /// episode `ep` (re-validated before anything is typed).
+    fn typed_promote(&self, ep: Episode) {
+        let id = ep.id;
+        let key = ep.key.clone();
         let entry = host_get(&key);
         let current_ok = entry
             .as_ref()
@@ -1480,56 +1973,57 @@ impl Core {
                 if entry.as_ref().is_some_and(|e| e.no_key_auth) {
                     // The user is past the password prompt in this very
                     // session: install through it.
-                    self.inband_start(id, depth, program, args, key);
+                    self.inband_start(ep);
                     return;
                 }
                 let why = entry.map(|e| e.fail).unwrap_or_default();
+                typed_promotion_done(id);
                 self.persist_status(id, |s| s.note = format!("not persistent: {why}"));
                 return;
             }
             let _ = std::thread::Builder::new()
                 .name(format!("holder-deliver-typed-{id}"))
                 .spawn(move || {
-                    let res = deliver(&program, &args);
+                    let res = deliver(&ep.program, &ep.args);
                     let (ok, no_key) = (res.is_ok(), matches!(res, Err(DeliverErr::NoKeyAuth(_))));
-                    record_delivery(&key, res);
+                    record_delivery(&ep.key, res);
                     let Some(core) = SHUTDOWN_CORE.get() else { return };
                     if ok {
-                        core.typed_arm(id, depth, program, args, key);
+                        core.typed_arm(ep);
                     } else if no_key {
-                        core.inband_start(id, depth, program, args, key);
+                        core.inband_start(ep);
+                    } else {
+                        typed_promotion_done(ep.id);
                     }
                 });
             return;
         }
-        self.typed_arm(id, depth, program, args, key);
+        self.typed_arm(ep);
     }
 
-    fn typed_arm(&self, id: Uuid, depth: usize, program: String, args: Vec<String>, key: String) {
+    fn typed_arm(&self, ep: Episode) {
+        let id = ep.id;
         // Once per episode: a consent answer (or a late delivery) arriving
         // after the shell is already promoted must not promote it again.
         if self.persist.lock().get(&id).is_some_and(|r| r.typed.is_some()) {
             return;
         }
-        // Still the same episode, still hooked at that depth?
-        let token = {
-            let map = self.blocks.lock();
-            let Some(store) = map.get(&id) else { return };
-            match store.tokens().1.get(depth - 1) {
-                Some(t) => t.clone(),
-                None => return,
-            }
-        };
-        let gen = match self.sessions.lock().get(&id) {
-            Some(s) => s.gen,
-            None => return,
-        };
+        // Still THE episode this was started for (a slow delivery may come
+        // back to another host's ssh, or to a `sudo su` on top of it)?
+        if let Err(why) = self.typed_episode_check(id, &ep) {
+            log::info!("terminal {id}: typed-ssh promotion dropped — {why}");
+            typed_promotion_done(id);
+            return;
+        }
+        let Episode { gen, depth, token, program, args, key, login_root, .. } = ep;
+        // One checkpoint file per (tab, host): switching hosts in a tab
+        // never overwrites another host's live session.
         let sid = typed_session_id(id, &key);
-        let mut file = PersistFile::load(id);
+        let mut file = PersistFile::load(sid);
         if file.typed_host != key {
-            // A different host (or first time): a fresh session identity.
             file = PersistFile { v: 1, ..Default::default() };
         }
+        file.owner = Some(id);
         let secret = match file.secret_bytes() {
             Some(s) => s,
             None => {
@@ -1545,21 +2039,27 @@ impl Core {
         if !file.session_live {
             file.typed_token = token.clone();
         }
-        file.save(id);
+        file.save(sid);
         let entry = host_get(&key);
         let (hashes, _) = Self::usable_hashes(entry.as_ref(), &file);
+        let fresh = !file.session_live;
         let spawn = bootstrap::HeldSpawn {
             id: sid,
             htok: bootstrap::mint_token(),
             since: file.since(),
             hashes,
             reap_days: REAP_DAYS,
+            fresh,
         };
+        // Kills that could not get through the side lane (password-only
+        // host) are carried out by this interactive connection first.
+        let extras = bootstrap::TypedExtras { login_root, kills: pending_take_interactive(&key) };
         // The promoted shell runs the hooks under the token it was hooked
         // with; a REATTACH finds a shell that still carries the creation
         // token (restored on hattach).
-        let script = bootstrap::typed_promotion_script(&token, &spawn);
+        let script = bootstrap::typed_promotion_script(&token, &spawn, &extras);
         if script.is_empty() {
+            typed_promotion_done(id);
             return;
         }
         let inj = bootstrap::nested_injection_with(&script);
@@ -1578,9 +2078,7 @@ impl Core {
         if let Some(rt) = self.persist.lock().get_mut(&id) {
             rt.typed = Some((depth, key));
             rt.staged = None;
-            // The nested injection pump owns input while it types (its own
-            // hold); the tab must stay responsive otherwise.
-            rt.connecting = None;
+            rt.file_id = sid;
         }
         let opener = self
             .state
@@ -1588,22 +2086,53 @@ impl Core {
             .terminal(id)
             .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()))
             .unwrap_or_default();
-        self.arm_nesthook_with(id, depth, inj, &opener);
+        self.arm_nesthook_with(id, depth, inj, &opener, Some(token));
     }
 
     /// Phase 2: the OUTER shell's prompt returned — the typed episode (and
     /// its attach client) is over; the held session itself lives on.
-    pub(super) fn persist_on_outer_pre(&self, id: Uuid) {
+    /// Returns true when the held session ENDED on purpose (its `hexit`
+    /// came in before this prompt): the caller must not replay the ssh —
+    /// whatever exit code ssh passed on (`exit 255` included).
+    pub(super) fn persist_on_outer_pre(&self, id: Uuid) -> bool {
         typed_rearm_reset(id);
+        cred_standdown_clear(id);
+        hooked_bash_clear(id);
+        typed_promotion_done(id);
         if uploads().contains_key(&id) {
-            self.inband_finish(id, "the ssh session ended during the upload");
+            // The remote shell is gone: nothing may be written for it any
+            // more, and what the user typed for it never goes to this one.
+            self.inband_finish(id, "the ssh session ended during the upload", false, false);
         }
-        let mut map = self.persist.lock();
-        if map.get(&id).is_some_and(|r| r.typed.is_some()) {
+        if self.persist.lock().get(&id).is_none_or(|r| r.typed.is_none()) {
+            return false;
+        }
+        // The last durable mark becomes the checkpoint BEFORE the runtime
+        // goes (fewer lines repeated, and the splice point for next time).
+        let durable = self
+            .journal(id)
+            .ok()
+            .and_then(|j| {
+                let mut g = j.lock();
+                g.sync().then(|| g.absolute_len())
+            })
+            .unwrap_or(0);
+        self.persist_on_durable(id, durable);
+        let ended = {
+            let mut map = self.persist.lock();
+            let ended = map.get(&id).is_some_and(|r| r.hexit.is_some() || r.kicked.is_some());
             map.remove(&id);
-            drop(map);
-            self.persist_status(id, |s| s.held = false);
-        }
+            ended
+        };
+        self.persist_status(id, |s| {
+            s.held = false;
+            s.ask_host.clear();
+            if !ended {
+                s.elsewhere = false;
+                s.note.clear();
+            }
+        });
+        ended
     }
 
     /// Phase 3: the held sessions on the host terminal `id` connects to.
@@ -1612,24 +2141,54 @@ impl Core {
         &self,
         id: Uuid,
     ) -> Result<(String, Vec<crate::protocol::CtlRemoteSession>), (&'static str, String)> {
-        let (meta, local) = {
+        let Transport { program, args, file } = self.remote_transport(id)?;
+        let host = crate::state::ssh_destination(&args).unwrap_or("").to_string();
+        // Every session id Pulse owns → the terminal owning it (typed
+        // sessions are keyed by their own id, not the tab's).
+        let local: HashMap<Uuid, Uuid> = {
             let state = self.state.lock();
-            let meta = state
-                .terminal(id)
-                .cloned()
-                .ok_or(("not_found", format!("no terminal {id}")))?;
-            let local: HashSet<Uuid> = state.terminals.iter().map(|t| t.id).collect();
-            (meta, local)
+            let mut m: HashMap<Uuid, Uuid> = state.terminals.iter().map(|t| (t.id, t.id)).collect();
+            for t in &state.terminals {
+                for (sid, _) in PersistFile::typed_of(t.id) {
+                    m.insert(sid, t.id);
+                }
+            }
+            m
         };
-        let crate::state::ShellFamily::Ssh { host } =
-            crate::state::shell_family(&meta.kind, &meta.program, &meta.args)
-        else {
-            return Err(("not_ssh", "remote sessions are for ssh terminals".into()));
-        };
-        let entry = host_get(&host_key(&meta.program, &meta.args));
-        let (hashes, _) = Self::usable_hashes(entry.as_ref(), &PersistFile::load(id));
-        let lines = remote_ls(&meta.program, &meta.args, &hashes).map_err(|e| ("remote", e))?;
+        let entry = host_get(&host_key(&program, &args));
+        let (hashes, _) = Self::usable_hashes(entry.as_ref(), &file);
+        let lines = remote_ls(&program, &args, &hashes).map_err(|e| ("remote", e))?;
         Ok((host, classify_sessions(&lines, &local)))
+    }
+
+    /// The ssh transport terminal `id` reaches a host with: its own command
+    /// for a Pulse ssh terminal, or the live typed ssh in a pwsh/cmd tab.
+    /// (terminal, program, args, the checkpoint that names its builds)
+    fn remote_transport(&self, id: Uuid) -> Result<Transport, (&'static str, String)> {
+        let meta = self
+            .state
+            .lock()
+            .terminal(id)
+            .cloned()
+            .ok_or(("not_found", format!("no terminal {id}")))?;
+        if matches!(
+            crate::state::shell_family(&meta.kind, &meta.program, &meta.args),
+            crate::state::ShellFamily::Ssh { .. }
+        ) {
+            return Ok(Transport { program: meta.program.clone(), args: meta.args.clone(), file: PersistFile::load(id) });
+        }
+        let typed = meta
+            .nested_chain
+            .as_ref()
+            .and_then(|c| c.cmds.first())
+            .and_then(|o| tracker::typed_ssh_argv(o));
+        match typed {
+            Some((p, a)) => {
+                let sid = typed_session_id(id, &host_key(&p, &a));
+                Ok(Transport { program: p, args: a, file: PersistFile::load(sid) })
+            }
+            None => Err(("not_ssh", "remote sessions are for ssh terminals (or a tab running a typed ssh)".into())),
+        }
     }
 
     /// Phase 3: end one held session on that host (orphans included).
@@ -1637,25 +2196,19 @@ impl Core {
         let Ok(sid) = Uuid::parse_str(session) else {
             return Err(("usage", "session must be a session id".into()));
         };
-        let meta = self
-            .state
-            .lock()
-            .terminal(id)
-            .cloned()
-            .ok_or(("not_found", format!("no terminal {id}")))?;
-        let entry = host_get(&host_key(&meta.program, &meta.args));
-        let (hashes, _) = Self::usable_hashes(entry.as_ref(), &PersistFile::load(id));
-        remote_kill(&meta.program, &meta.args, sid, &hashes).map_err(|e| ("remote", e))?;
-        // If it was one of ours, it is gone now: the next launch starts fresh.
-        if self.state.lock().terminal(sid).is_some() {
-            let mut f = PersistFile::load(sid);
-            if f.session_live {
-                f.session_live = false;
-                f.mark = None;
-                f.mark_off = None;
-                f.inst.clear();
-                f.save(sid);
-            }
+        let Transport { program, args, file } = self.remote_transport(id)?;
+        let entry = host_get(&host_key(&program, &args));
+        let (hashes, _) = Self::usable_hashes(entry.as_ref(), &file);
+        remote_kill(&program, &args, sid, &hashes).map_err(|e| ("remote", e.text()))?;
+        // If it was one of ours (a terminal's own, or a typed session's
+        // file), it is gone now: the next launch starts fresh.
+        let mut f = PersistFile::load(sid);
+        if f.session_live {
+            f.session_live = false;
+            f.mark = None;
+            f.mark_off = None;
+            f.inst.clear();
+            f.save(sid);
         }
         Ok(())
     }
@@ -1689,8 +2242,9 @@ impl Core {
             .map(|(id, _)| *id)
             .collect();
         for id in late {
-            self.inband_finish(id, "the upload took too long");
+            self.inband_finish(id, "the upload took too long", true, true);
         }
+        typed_promotion_expire();
         pending_kill_pump();
     }
 }
@@ -1806,6 +2360,82 @@ pub(crate) fn win32_enter_down(bytes: &[u8]) -> bool {
     false
 }
 
+/// A typed-ssh episode, captured when its promotion starts: everything a
+/// late step re-checks before typing anything.
+#[derive(Debug, Clone)]
+struct Episode {
+    id: Uuid,
+    gen: u64,
+    depth: usize,
+    token: String,
+    opener: String,
+    program: String,
+    args: Vec<String>,
+    key: String,
+    login_root: bool,
+}
+
+/// Per-terminal flags of the typed lane (small, process-lifetime maps).
+static PROMO_PENDING: Mutex<Option<HashMap<Uuid, Instant>>> = Mutex::new(None);
+static CRED_STANDDOWN: Mutex<Option<HashSet<Uuid>>> = Mutex::new(None);
+static HOOKED_BASH: Mutex<Option<HashMap<Uuid, String>>> = Mutex::new(None);
+
+fn typed_promotion_begin(id: Uuid) {
+    PROMO_PENDING.lock().get_or_insert_with(HashMap::new).insert(id, Instant::now());
+}
+fn typed_promotion_done(id: Uuid) {
+    if let Some(m) = PROMO_PENDING.lock().as_mut() {
+        m.remove(&id);
+    }
+}
+fn typed_promotion_is_pending(id: Uuid) -> bool {
+    PROMO_PENDING.lock().as_ref().is_some_and(|m| m.contains_key(&id))
+}
+/// A promotion that never resolved (no answer from the host) stops
+/// holding the chain re-establish back.
+fn typed_promotion_expire() {
+    if let Some(m) = PROMO_PENDING.lock().as_mut() {
+        m.retain(|_, t| t.elapsed() < INBAND_MAX + Duration::from_secs(60));
+    }
+}
+fn cred_standdown_set(id: Uuid) {
+    CRED_STANDDOWN.lock().get_or_insert_with(HashSet::new).insert(id);
+}
+fn cred_standdown_clear(id: Uuid) {
+    if let Some(s) = CRED_STANDDOWN.lock().as_mut() {
+        s.remove(&id);
+    }
+}
+fn cred_standdown_is_set(id: Uuid) -> bool {
+    CRED_STANDDOWN.lock().as_ref().is_some_and(|s| s.contains(&id))
+}
+fn hooked_bash_set(id: Uuid, token: &str) {
+    HOOKED_BASH.lock().get_or_insert_with(HashMap::new).insert(id, token.to_string());
+}
+fn hooked_bash_is(id: Uuid, token: &str) -> bool {
+    HOOKED_BASH.lock().as_ref().is_some_and(|m| m.get(&id).is_some_and(|t| t == token))
+}
+fn hooked_bash_clear(id: Uuid) {
+    if let Some(m) = HOOKED_BASH.lock().as_mut() {
+        m.remove(&id);
+    }
+}
+
+/// The hook tokens of the promoted shell and everything nested in it, as
+/// checkpointed (index 0 = the promoted shell at `depth`): the whole
+/// subtree, or the creation token alone when no checkpoint recorded more.
+fn typed_subtree(file: &PersistFile, depth: usize) -> Vec<String> {
+    let saved: Vec<String> = file.nested_tokens.iter().skip(depth - 1).cloned().collect();
+    if saved.first().is_some_and(|t| *t == file.typed_token) || (file.typed_token.is_empty() && !saved.is_empty()) {
+        return saved;
+    }
+    if file.typed_token.is_empty() {
+        Vec::new()
+    } else {
+        vec![file.typed_token.clone()]
+    }
+}
+
 /// Re-arms of a typed episode's hook injection after a password prompt.
 const TYPED_REARMS: u32 = 3;
 static REARMS: Mutex<Option<HashMap<Uuid, u32>>> = Mutex::new(None);
@@ -1886,12 +2516,13 @@ impl Core {
         size: portable_pty::PtySize,
     ) -> Option<super::pipelane::PipeConn> {
         held?;
-        let secret = self.persist.lock().get(&id).map(|r| r.secret)?;
+        let (secret, htok) = self.persist.lock().get(&id).map(|r| (r.secret, r.htok.clone()))?;
         let hello = pulse_hold::wire::pipe::PipeHello {
             secret: pulse_hold::hex(&secret),
             cols: size.cols,
             rows: size.rows,
             term: "xterm-256color".into(),
+            htok,
         };
         let key = self.state.lock().terminal(id).map(|m| host_key(&m.program, &m.args))?;
         match super::pipelane::connect(program, args, &hello, size, super::pipelane::HANDSHAKE) {
@@ -1905,7 +2536,10 @@ impl Core {
             }
             Err(why) => {
                 log::info!("terminal {id}: pipe lane unavailable ({why}) — using the tty lane");
-                host_put(&key, |e| e.pipe_fail_ms = now_ms());
+                // A session that simply ended is not a transport failure.
+                if !why.starts_with(super::pipelane::PIPE_SESSION_ENDED) {
+                    host_put(&key, |e| e.pipe_fail_ms = now_ms());
+                }
                 None
             }
         }
@@ -1924,15 +2558,15 @@ fn pipe_host_ok(meta: &TerminalMeta) -> bool {
 
 /// One upload in flight per terminal: the platform question, then the
 /// stream, under a per-upload token (printed holder verbs from anything
-/// else are inert).
+/// else are inert). Every write it causes is made under the terminal's
+/// writer lock AFTER checking, under that same lock, that this very upload
+/// (`tok`) still owns the remote tty.
 struct Upload {
     tok: String,
-    depth: usize,
-    program: String,
-    args: Vec<String>,
-    key: String,
+    ep: Episode,
     phase: UpPhase,
-    /// Input typed while the stream owns the tty (delivered after).
+    /// Input typed while the stream owns the tty (delivered after — or,
+    /// when the remote shell is gone, never: it was meant for it).
     held: Vec<u8>,
     started: Instant,
 }
@@ -2010,13 +2644,39 @@ pub(crate) fn inband_lines(bytes: &[u8]) -> Vec<String> {
     out
 }
 
+/// What the platform probe said (pure): the holder to send, or why not.
+pub(crate) fn inband_arch_verdict(text: &str, login_root: bool) -> Result<HolderBin, String> {
+    let mut parts = text.split('|');
+    let uname = parts.next().unwrap_or("");
+    let tools = parts.next().unwrap_or("");
+    let uid = parts.next().unwrap_or("").strip_prefix("uid").unwrap_or("");
+    if uid == "0" && !login_root {
+        return Err("the shell in front is root (a holder never runs as root for a non-root login)".into());
+    }
+    if tools != "tools" {
+        return Err("the host has no base64/gzip".into());
+    }
+    let mut it = uname.split_whitespace();
+    let (os, machine) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+    bin_for_machine(machine)
+        .filter(|_| os == "Linux")
+        .ok_or_else(|| format!("{uname:?} is not supported yet (Linux x86_64/aarch64)"))
+}
+
 impl Core {
-    /// Begin the in-band upload into the typed session at `depth`.
-    fn inband_start(&self, id: Uuid, depth: usize, program: String, args: Vec<String>, key: String) {
+    /// Begin the in-band upload into the typed session of episode `ep`.
+    fn inband_start(&self, ep: Episode) {
+        let id = ep.id;
         if self.persist.lock().get(&id).is_some_and(|r| r.typed.is_some()) {
             return;
         }
+        if let Err(why) = self.typed_episode_check(id, &ep) {
+            log::info!("terminal {id}: in-band holder install dropped — {why}");
+            typed_promotion_done(id);
+            return;
+        }
         let tok = bootstrap::mint_token();
+        let (depth, token) = (ep.depth, ep.token.clone());
         {
             let mut map = uploads();
             if map.contains_key(&id) {
@@ -2024,32 +2684,33 @@ impl Core {
             }
             map.insert(
                 id,
-                Upload {
-                    tok: tok.clone(),
-                    depth,
-                    program,
-                    args,
-                    key,
-                    phase: UpPhase::Arch,
-                    held: Vec::new(),
-                    started: Instant::now(),
-                },
+                Upload { tok: tok.clone(), ep, phase: UpPhase::Arch, held: Vec::new(), started: Instant::now() },
             );
         }
         log::info!("terminal {id}: this host has no key auth — installing the session holder through the ssh session (one-time)");
         self.persist_status(id, |s| s.note = "setting up: keep running when this PC is off (one-time)".into());
         let script = bootstrap::inband_arch_script(&tok);
-        self.inband_inject(id, depth, &script);
+        self.inband_inject(id, depth, &script, token);
     }
 
-    fn inband_inject(&self, id: Uuid, depth: usize, script: &str) {
+    fn inband_inject(&self, id: Uuid, depth: usize, script: &str, token: String) {
         let opener = self
             .state
             .lock()
             .terminal(id)
             .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()))
             .unwrap_or_default();
-        self.arm_nesthook_with(id, depth, bootstrap::nested_injection_with(script), &opener);
+        self.arm_nesthook_with(id, depth, bootstrap::nested_injection_with(script), &opener, Some(token));
+    }
+
+    /// The injection carrying an upload step stood down (it will never
+    /// answer): end the upload now — its held input goes back to the
+    /// remote shell, which is still the one in front.
+    pub(super) fn inband_injection_stopped(&self, id: Uuid) {
+        let pending = uploads().get(&id).is_some_and(|u| matches!(u.phase, UpPhase::Arch | UpPhase::Ready(_)));
+        if pending {
+            self.inband_finish(id, "its injection stood down", false, true);
+        }
     }
 
     /// An `hnote` arrived: true when it was this terminal's upload talking.
@@ -2062,19 +2723,17 @@ impl Core {
                 return false;
             }
             match (u.phase, note.kind.as_str()) {
-                (UpPhase::Arch, "arch") => {
-                    let (uname, tools) = note.text.split_once('|').unwrap_or((note.text.as_str(), ""));
-                    let mut it = uname.split_whitespace();
-                    let (os, machine) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
-                    match bin_for_machine(machine).filter(|_| os == "Linux") {
-                        _ if tools != "tools" => Err("the host has no base64/gzip".to_string()),
-                        Some(bin) => {
-                            u.phase = UpPhase::Ready(bin.arch);
-                            Ok(Some((u.depth, bootstrap::inband_upload_script(&u.tok, bin.h12(), bin.sha))))
-                        }
-                        None => Err(format!("{uname:?} is not supported yet (Linux x86_64/aarch64)")),
+                (UpPhase::Arch, "arch") => match inband_arch_verdict(&note.text, u.ep.login_root) {
+                    Ok(bin) => {
+                        u.phase = UpPhase::Ready(bin.arch);
+                        Ok(Some((
+                            u.ep.depth,
+                            bootstrap::inband_upload_script(&u.tok, bin.h12(), bin.sha),
+                            u.ep.token.clone(),
+                        )))
                     }
-                }
+                    Err(why) => Err(why),
+                },
                 (UpPhase::Ready(arch), "ready") => {
                     u.phase = UpPhase::Sending(arch);
                     Ok(None)
@@ -2085,19 +2744,21 @@ impl Core {
             }
         };
         match step {
-            Ok(Some((depth, script))) => self.inband_inject(id, depth, &script),
+            Ok(Some((depth, script, token))) => self.inband_inject(id, depth, &script, token),
             Ok(None) => self.inband_stream(id),
             Err(why) if why.is_empty() => self.inband_done(id),
-            Err(why) => self.inband_finish(id, &why),
+            Err(why) => self.inband_finish(id, &why, false, true),
         }
         true
     }
 
-    /// Write the stream off-thread, batch by batch, each under the PTY
-    /// writer lock (keystrokes in between are held by `inband_hold`).
+    /// Write the stream off-thread, batch by batch. Each batch: take the
+    /// writer, THEN check this upload still owns the tty, write, release —
+    /// so a cancellation (which takes the writer too) can never be
+    /// overtaken by a batch already past its check.
     fn inband_stream(&self, id: Uuid) {
-        let arch = match uploads().get(&id).map(|u| u.phase) {
-            Some(UpPhase::Sending(a)) => a,
+        let (arch, tok) = match uploads().get(&id).map(|u| (u.phase, u.tok.clone())) {
+            Some((UpPhase::Sending(a), t)) => (a, t),
             _ => return,
         };
         let Some(bin) = bins().into_iter().find(|b| b.arch == arch) else { return };
@@ -2105,11 +2766,12 @@ impl Core {
             let lines = inband_lines(bin.bytes);
             let Some(core) = SHUTDOWN_CORE.get() else { return };
             for batch in lines.chunks(INBAND_BATCH) {
-                if !matches!(uploads().get(&id).map(|u| u.phase), Some(UpPhase::Sending(_))) {
-                    return; // abandoned
-                }
                 let Some(writer) = core.sessions.lock().get(&id).map(|s| s.writer.clone()) else { return };
                 let mut w = writer.lock();
+                let owns = uploads().get(&id).is_some_and(|u| u.tok == tok && matches!(u.phase, UpPhase::Sending(_)));
+                if !owns {
+                    return; // cancelled — nothing more is written
+                }
                 let joined = batch.concat();
                 if w.write_all(joined.as_bytes()).and_then(|_| w.flush()).is_err() {
                     return;
@@ -2122,54 +2784,75 @@ impl Core {
     /// Verified on the host: record it and promote as with a side-lane
     /// delivery.
     fn inband_done(&self, id: Uuid) {
-        let Some(u) = uploads().get(&id).map(|u| (u.depth, u.program.clone(), u.args.clone(), u.key.clone(), u.phase))
-        else {
-            return;
-        };
-        let (depth, program, args, key, phase) = u;
+        let Some((ep, phase)) = uploads().get(&id).map(|u| (u.ep.clone(), u.phase)) else { return };
         if let UpPhase::Sending(arch) = phase {
             if let Some(bin) = bins().into_iter().find(|b| b.arch == arch) {
-                record_delivery(&key, Ok(bin));
+                record_delivery(&ep.key, Ok(bin));
             }
         }
         log::info!("terminal {id}: the session holder was installed through the ssh session");
-        self.inband_release(id);
+        self.inband_finish(id, "", false, true);
         self.persist_status(id, |s| s.note.clear());
-        self.typed_arm(id, depth, program, args, key);
+        self.typed_arm(ep);
     }
 
-    /// Give up (honestly): the typed ssh simply stays an ordinary one.
-    fn inband_finish(&self, id: Uuid, why: &str) {
-        let sending = matches!(uploads().get(&id).map(|u| u.phase), Some(UpPhase::Sending(_)));
-        if sending {
-            // Unblock a `sed` still reading the stream.
-            if let Some(writer) = self.sessions.lock().get(&id).map(|s| s.writer.clone()) {
-                let mut w = writer.lock();
-                let _ = w.write_all(format!("\r{}\r", bootstrap::INBAND_END).as_bytes());
-                let _ = w.flush();
-            }
-        }
-        log::info!("terminal {id}: in-band holder install stopped: {why}");
-        self.inband_release(id);
-        self.remove_nesthook(id, None);
-        let why = why.to_string();
-        self.persist_status(id, |s| s.note = format!("not persistent: {why}"));
-    }
-
-    /// Drop the upload and deliver what the user typed meanwhile.
-    fn inband_release(&self, id: Uuid) {
+    /// End the upload. Under the writer lock, in this order: the upload is
+    /// removed (no batch can write after this), then — only if the remote
+    /// shell may still be reading the stream (`unblock`) — the end line
+    /// that releases its `sed`, then the user's held input — only when the
+    /// remote shell is still the one in front (`deliver`); otherwise it is
+    /// dropped, never typed into another shell.
+    fn inband_finish(&self, id: Uuid, why: &str, unblock: bool, deliver: bool) {
         let writer = self.sessions.lock().get(&id).map(|s| s.writer.clone());
-        let Some(writer) = writer else {
-            uploads().remove(&id);
-            return;
-        };
-        let mut w = writer.lock();
-        let held = uploads().remove(&id).map(|u| u.held).unwrap_or_default();
-        if !held.is_empty() {
-            let _ = w.write_all(&held);
+        let mut guard = writer.as_ref().map(|w| w.lock());
+        let Some(u) = uploads().remove(&id) else { return };
+        if let Some(w) = guard.as_mut() {
+            if unblock && matches!(u.phase, UpPhase::Sending(_)) {
+                let _ = w.write_all(format!("\r{}\r", bootstrap::INBAND_END).as_bytes());
+            }
+            if !u.held.is_empty() {
+                if deliver {
+                    let _ = w.write_all(&u.held);
+                    log::info!("terminal {id}: {} byte(s) typed during the holder install delivered", u.held.len());
+                } else {
+                    log::info!(
+                        "terminal {id}: {} byte(s) typed for the remote shell during the holder install dropped — that shell is gone",
+                        u.held.len()
+                    );
+                }
+            }
             let _ = w.flush();
-            log::info!("terminal {id}: {} byte(s) typed during the holder install delivered", held.len());
         }
+        drop(guard);
+        if !why.is_empty() {
+            log::info!("terminal {id}: in-band holder install stopped: {why}");
+            typed_promotion_done(id);
+            let why = why.to_string();
+            self.persist_status(id, |s| s.note = format!("not persistent: {why}"));
+            self.remove_nesthook(id, None);
+        }
+    }
+
+    /// May the typed reattach splice the tab journal at `cut`? Only when
+    /// every outer-scope command started since the cut is the episode's own
+    /// opener (its replay by the reconnect, or the user re-typing it): the
+    /// range then holds only the dead link's tail and the reconnect's noise.
+    /// Anything else the user ran in the tab meanwhile stays.
+    fn typed_splice_allowed(&self, id: Uuid, cut: u64, file: &PersistFile) -> bool {
+        let opener = self
+            .state
+            .lock()
+            .terminal(id)
+            .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()))
+            .unwrap_or_default();
+        let map = self.blocks.lock();
+        let Some(store) = map.get(&id) else { return false };
+        let foreign = store
+            .recs
+            .iter()
+            .filter(|r| r.start_off >= cut)
+            .any(|r| r.cmd.trim() != opener.trim() && !file.typed_program.is_empty() && tracker::typed_ssh_argv(&r.cmd).is_none());
+        !foreign
     }
 }
 
@@ -2183,6 +2866,37 @@ struct PendingKill {
     hashes: Vec<String>,
     at_ms: u64,
     tries: u32,
+    /// The host refused BatchMode: NEVER retried on a timer (repeated
+    /// failed logins get an IP banned). It is carried out in-band by the
+    /// next interactive (typed) connection to the same host.
+    #[serde(default)]
+    interactive: bool,
+    /// Earliest next try (exponential backoff for the others).
+    #[serde(default)]
+    next_ms: u64,
+}
+
+/// When a failed kill is tried again (pure): 10 min, doubling, at most 6 h.
+pub(crate) fn pending_backoff_ms(tries: u32) -> u64 {
+    (600_000u64 << tries.min(6)).min(6 * 3600 * 1000)
+}
+
+/// Run one kill now; on an ambiguous outcome queue it — never on a timer
+/// for an auth refusal.
+fn end_remote_now(program: &str, args: &[String], sid: Uuid, hashes: &[String]) {
+    match remote_kill(program, args, sid, hashes) {
+        Ok(()) => log::info!("remote session {sid} ended"),
+        Err(KillErr::NoKeyAuth) => {
+            log::info!(
+                "remote session {sid}: the host needs a password — it will be ended the next time you ssh there from Pulse (never retried in the background)"
+            );
+            pending_kill_add(program, args, sid, hashes, true);
+        }
+        Err(e) => {
+            log::info!("remote session {sid}: could not end it now ({}) — queued", e.text());
+            pending_kill_add(program, args, sid, hashes, false);
+        }
+    }
 }
 
 static PENDING_NEXT: Mutex<Option<Instant>> = Mutex::new(None);
@@ -2213,7 +2927,7 @@ fn pending_save(v: &[PendingKill]) {
 
 static PENDING_LOCK: Mutex<()> = Mutex::new(());
 
-fn pending_kill_add(program: &str, args: &[String], id: Uuid, hashes: &[String]) {
+fn pending_kill_add(program: &str, args: &[String], id: Uuid, hashes: &[String], interactive: bool) {
     let _g = PENDING_LOCK.lock();
     let mut v = pending_load();
     v.retain(|p| p.id != id);
@@ -2224,8 +2938,38 @@ fn pending_kill_add(program: &str, args: &[String], id: Uuid, hashes: &[String])
         hashes: hashes.to_vec(),
         at_ms: now_ms(),
         tries: 0,
+        interactive,
+        next_ms: now_ms() + pending_backoff_ms(0),
     });
     pending_save(&v);
+}
+
+/// A launch that does not expect to reattach ends whatever runs under its
+/// id itself (`--fresh`): its queued kill is moot.
+fn pending_kill_remove(id: Uuid) {
+    let _g = PENDING_LOCK.lock();
+    if !pending_path().exists() {
+        return;
+    }
+    let mut v = pending_load();
+    let n = v.len();
+    v.retain(|p| p.id != id);
+    if v.len() != n {
+        pending_save(&v);
+    }
+}
+
+/// Kills waiting for an interactive connection to `key`'s host: handed to
+/// that connection (and removed — it runs them in-band before attaching).
+fn pending_take_interactive(key: &str) -> Vec<Uuid> {
+    let _g = PENDING_LOCK.lock();
+    if !pending_path().exists() {
+        return Vec::new();
+    }
+    let mut v = pending_load();
+    let (mine, rest): (Vec<_>, Vec<_>) = v.drain(..).partition(|p| p.interactive && host_key(&p.program, &p.args) == key);
+    pending_save(&rest);
+    mine.into_iter().map(|p| p.id).collect()
 }
 
 /// Retry queued kills every 10 minutes (and drop them after 30 days — the
@@ -2237,24 +2981,37 @@ fn pending_kill_pump() {
         if next.is_some_and(|n| now < n) {
             return;
         }
-        *next = Some(now + Duration::from_secs(600));
+        *next = Some(now + Duration::from_secs(60));
+    }
+    if !pending_path().exists() {
+        return; // nothing queued: no thread
     }
     let _ = std::thread::Builder::new()
         .name("holder-pending-kills".into())
         .spawn(|| {
             let _g = PENDING_LOCK.lock();
             let mut v = pending_load();
-            if v.is_empty() {
-                return;
-            }
             let now = now_ms();
             v.retain(|p| now.saturating_sub(p.at_ms) < 30 * 86_400_000);
             let mut keep = Vec::new();
             for mut p in v {
+                if p.interactive || p.next_ms > now {
+                    keep.push(p);
+                    continue;
+                }
                 match remote_kill(&p.program, &p.args, p.id, &p.hashes) {
-                    Ok(_) => log::info!("queued remote session {} ended", p.id),
-                    Err(_) => {
+                    Ok(()) => log::info!("queued remote session {} ended", p.id),
+                    Err(KillErr::NoKeyAuth) => {
+                        // Never again on a timer.
+                        p.interactive = true;
+                        keep.push(p);
+                    }
+                    Err(KillErr::NoHolder) => {
+                        log::info!("queued remote session {}: no holder build known for the host — dropped", p.id);
+                    }
+                    Err(KillErr::Failed(_)) => {
                         p.tries += 1;
+                        p.next_ms = now + pending_backoff_ms(p.tries);
                         keep.push(p);
                     }
                 }
@@ -2292,6 +3049,17 @@ mod tests {
         // simply has none).
         if bundled() {
             assert!(bin_for_machine("x86_64").is_some() || bin_for_machine("aarch64").is_some());
+        }
+        // A release build (PULSE_REQUIRE_HOLDERS=1 at compile time) carries
+        // BOTH, and each manifest entry is the hash of the embedded bytes.
+        if option_env!("PULSE_REQUIRE_HOLDERS") == Some("1") {
+            for b in bins() {
+                assert!(!b.bytes.is_empty(), "{} holder missing from a release build", b.arch);
+                assert_eq!(pulse_hold::sha256_hex(b.bytes), b.sha, "{} manifest disagrees with its bytes", b.arch);
+            }
+        }
+        for b in bins().iter().filter(|b| !b.bytes.is_empty()) {
+            assert_eq!(pulse_hold::sha256_hex(b.bytes), b.sha);
         }
     }
 
@@ -2341,10 +3109,29 @@ mod tests {
             since: Some("a1b2c3:42".into()),
             hashes: vec!["eba6ee0c157d".into(), "1111aaaa2222".into()],
             reap_days: 14,
+            fresh: false,
         };
-        let secret = new_secret();
+        // The REAL runtime of this spawn: its secret and its holder token
+        // must appear nowhere on the remote command line (argv is world-
+        // readable); only the one-shot nonce does.
+        let plan = PersistPlan {
+            spawn: held.clone(),
+            secret: new_secret(),
+            file: PersistFile::default(),
+            program: "ssh".into(),
+            args: vec!["h".into()],
+            expect_reattach: false,
+            staged: Staged::default(),
+        };
+        let rt = PersistRt::from_plan(Uuid::nil(), 1, plan, 0);
         let cmd = bootstrap::ssh_remote_command_held(rc, &held);
-        assert!(!cmd.contains(&pulse_hold::hex(&secret)));
+        assert!(!cmd.contains(&pulse_hold::hex(&rt.secret)), "the secret is never on argv");
+        assert!(!cmd.contains(&rt.htok), "the verb token is never on argv");
+        assert!(cmd.contains(&rt.nonce) && rt.nonce != rt.htok, "argv carries only the nonce");
+        assert!(cmd.find("hok \"$h\"").unwrap() < cmd.find("exec \"$h\" attach").unwrap(), "the path is trusted before the exec");
+        assert!(!cmd.contains("--fresh"));
+        let fresh = bootstrap::ssh_remote_command_held(rc, &bootstrap::HeldSpawn { fresh: true, ..held.clone() });
+        assert!(fresh.contains("--create --fresh"), "a session Pulse ended is never reattached");
         assert!(cmd.starts_with("sh -c '") && cmd.ends_with('\''));
         let body = &cmd[7..cmd.len() - 1];
         assert!(!body.contains('\'') && !body.contains('!') && !body.contains('\\'));
@@ -2390,13 +3177,29 @@ mod tests {
             since: Some("ab12:3".into()),
             hashes: vec!["eba6ee0c157d".into()],
             reap_days: 14,
+            fresh: false,
         };
-        let script = bootstrap::typed_promotion_script("feedfacecafebeef", &held);
+        let plan = PersistPlan {
+            spawn: held.clone(),
+            secret: new_secret(),
+            file: PersistFile::default(),
+            program: "ssh".into(),
+            args: vec!["h".into()],
+            expect_reattach: false,
+            staged: Staged::default(),
+        };
+        let rt = PersistRt::from_plan(a, 1, plan, 0);
+        let killed = Uuid::new_v4();
+        let extras = bootstrap::TypedExtras { login_root: false, kills: vec![killed] };
+        let script = bootstrap::typed_promotion_script("feedfacecafebeef", &held, &extras);
         assert!(script.contains("__TC_TOK='feedfacecafebeef'"), "the injected token survives promotion");
         assert!(script.contains(&format!("attach --id {a} --create")));
         assert!(script.contains("--since ab12:3"));
-        let secret = new_secret();
-        assert!(!script.contains(&pulse_hold::hex(&secret)));
+        assert!(!script.contains(&pulse_hold::hex(&rt.secret)), "the real secret is nowhere in the payload");
+        assert!(!script.contains(&rt.htok), "nor the verb token");
+        assert!(script.contains(r#"[ "$(id -u)" != 0 ] || [ -n "" ]"#), "a root shell is not promoted for a non-root login");
+        assert!(script.contains(&format!("kill --id {killed}")), "kills the side lane could not do run in-band first");
+        assert!(script.find("hok \"$__h\"").unwrap() < script.find("exec \"$__h\"").unwrap());
         assert!(
             script.contains(r#"[ -z "$PULSE_HOLD_ID" ]"#),
             "a shell already inside a holder is never promoted again"
@@ -2404,7 +3207,101 @@ mod tests {
         let inj = bootstrap::nested_injection_with(&script);
         assert!(inj.within_line_limit(), "promotion must fit the reader's line limit");
         let none = bootstrap::HeldSpawn { hashes: vec![], ..held };
-        assert!(bootstrap::typed_promotion_script("t", &none).is_empty());
+        assert!(bootstrap::typed_promotion_script("t", &none, &bootstrap::TypedExtras::default()).is_empty());
+        // M7 (refuted, pinned): a typed ssh with a remote command after the
+        // destination is not a login and is never promoted.
+        assert!(tracker::typed_ssh_argv("ssh -t host sudo -i").is_none());
+    }
+
+    /// Round 1 (#17): `hauth` — and only `hauth` — is accepted under the
+    /// argv-visible nonce; every other verb needs the real token.
+    #[test]
+    fn only_hauth_rides_the_argv_nonce() {
+        for v in [verbs::HEXIT, verbs::HKICK, verbs::HATTACH, verbs::HNOTE, verbs::HMARK] {
+            assert!(!holder_token_ok(v, "nonce1", "realtok", "nonce1"), "{v} under the nonce must be inert");
+            assert!(holder_token_ok(v, "realtok", "realtok", "nonce1"));
+        }
+        assert!(holder_token_ok(verbs::HAUTH, "nonce1", "realtok", "nonce1"));
+        assert!(!holder_token_ok(verbs::HAUTH, "", "realtok", ""));
+    }
+
+    /// Round 1 (#14): a kill counts only with exit 0 AND the holder's
+    /// positive answer for exactly this session.
+    #[test]
+    fn kill_needs_a_positive_answer() {
+        let id = Uuid::new_v4();
+        assert!(kill_verdict(Some(0), &format!("killed {id}\n"), id).is_ok());
+        assert!(kill_verdict(Some(0), &format!("absent {id}\n"), id).is_ok());
+        assert!(kill_verdict(Some(1), "", id).is_err(), "the watchdog's TerminateProcess(…, 1)");
+        assert!(kill_verdict(Some(-1), "", id).is_err());
+        assert!(kill_verdict(None, "", id).is_err());
+        assert!(kill_verdict(Some(0), "nohold\n", id).is_err());
+        assert!(kill_verdict(Some(0), &format!("killed {}\n", Uuid::new_v4()), id).is_err(), "another session's answer");
+        assert!(kill_verdict(Some(3), &format!("error {id}: timeout\n"), id).is_err());
+        assert_eq!(pending_backoff_ms(0), 600_000);
+        assert!(pending_backoff_ms(1) > pending_backoff_ms(0));
+        assert_eq!(pending_backoff_ms(40), 6 * 3600 * 1000, "capped");
+    }
+
+    /// Round 1 (#12): a watermark is durable only after a successful fsync
+    /// with no rewrite of the file in between.
+    #[test]
+    fn durability_needs_success_and_the_same_revision() {
+        assert_eq!(durable_watermark(true, 3, 3, 100), Some(100));
+        assert_eq!(durable_watermark(false, 3, 3, 100), None, "a failed fsync certifies nothing");
+        assert_eq!(durable_watermark(true, 3, 4, 100), None, "a splice/compaction rewrote the file");
+    }
+
+    /// Round 1 (#9): the in-band upload refuses a shell that became root
+    /// for a non-root login, and anything without base64/gzip.
+    #[test]
+    fn inband_platform_verdicts() {
+        assert!(inband_arch_verdict("Linux x86_64|tools|uid1000", false).is_ok() || !bundled());
+        assert!(inband_arch_verdict("Linux x86_64|tools|uid0", false).is_err(), "root for a non-root login");
+        assert!(inband_arch_verdict("Linux x86_64||uid1000", false).is_err());
+        assert!(inband_arch_verdict("Darwin arm64|tools|uid501", false).is_err());
+    }
+
+    /// Round 1 (#6): a typed reattach restores the WHOLE token subtree from
+    /// the checkpoint (the promoted shell, then `sudo su`'s, …).
+    #[test]
+    fn typed_reattach_restores_the_token_subtree() {
+        let f = PersistFile {
+            typed_token: "T1".into(),
+            nested_tokens: vec!["T1".into(), "R2".into(), "R3".into()],
+            ..Default::default()
+        };
+        assert_eq!(typed_subtree(&f, 1), vec!["T1".to_string(), "R2".into(), "R3".into()]);
+        let no_ckpt = PersistFile { typed_token: "T1".into(), ..Default::default() };
+        assert_eq!(typed_subtree(&no_ckpt, 1), vec!["T1".to_string()]);
+        // A checkpoint from another shell (not the promoted one) is not
+        // trusted over the creation token.
+        let other = PersistFile { typed_token: "T1".into(), nested_tokens: vec!["X1".into(), "X2".into()], ..Default::default() };
+        assert_eq!(typed_subtree(&other, 1), vec!["T1".to_string()]);
+    }
+
+    /// Round 1 (pipe lane): our keepalives go AFTER the user's flags (theirs
+    /// win), BatchMode/no-tty before them (ours win).
+    #[test]
+    fn pipe_args_let_user_keepalives_win() {
+        let a = pipe_args(&["-o".into(), "ServerAliveInterval=60".into(), "u@h".into()], "R");
+        let pos = |x: &str| a.iter().position(|s| s == x).unwrap();
+        assert!(pos("BatchMode=yes") < pos("ServerAliveInterval=60"));
+        assert!(pos("ServerAliveInterval=60") < pos("ServerAliveInterval=30"));
+        assert_eq!(a[a.len() - 2], "u@h");
+        assert_eq!(a.last().unwrap(), "R");
+    }
+
+    /// Round 1 (#11): every script that runs a holder trusts its path and,
+    /// where it can, verifies its bytes BEFORE executing it.
+    #[test]
+    fn scripts_trust_paths_and_hashes_before_exec() {
+        let sha = "ab".repeat(32);
+        let up = bootstrap::inband_upload_script("0123456789abcdef", "abababababab", &sha);
+        let check = up.find(&format!("[ \"$(sha \"$__pt\")\" = \"{sha}\" ]")).expect("sha checked");
+        assert!(check < up.find("chmod 700").unwrap(), "hash before chmod/exec");
+        assert!(up.find("pt \"$__pd\"").unwrap() < up.find("mktemp").unwrap(), "the dir is trusted before the temp is made");
+        assert!(up.contains("mktemp \"$__pd/.up.XXXXXX\""), "the temp is created exclusively in it");
     }
 
     /// Phase 2 in-band upload: the typed stream decodes back to exactly
@@ -2480,14 +3377,21 @@ mod tests {
     fn sessions_classify_owner_and_orphans() {
         let mine = Uuid::new_v4();
         let other = Uuid::new_v4();
-        let local: HashSet<Uuid> = [mine].into_iter().collect();
+        let tab = Uuid::new_v4();
+        let typed = Uuid::new_v4();
+        let dead = Uuid::new_v4();
+        let local: HashMap<Uuid, Uuid> = [(mine, mine), (typed, tab)].into_iter().collect();
         let lines = vec![
             format!(r#"{{"id":"{mine}","attached":true,"detached_s":null,"fg_shell":false}}"#),
             format!(r#"{{"id":"{other}","attached":false,"detached_s":120,"fg_shell":true}}"#),
             "garbage".to_string(),
+            format!(r#"{{"id":"{typed}","attached":false,"detached_s":5,"fg_shell":false}}"#),
+            format!(r#"{{"id":"{dead}","stale":true}}"#),
         ];
         let s = classify_sessions(&lines, &local);
-        assert_eq!(s.len(), 2);
+        assert_eq!(s.len(), 3, "a stale sidecar is not a session");
+        assert_eq!(s[2].owner, Some(tab), "a typed session belongs to its tab, not an orphan");
+        assert!(!s[2].orphan);
         assert_eq!(s[0].owner, Some(mine));
         assert!(!s[0].orphan && s[0].attached);
         assert!(s[1].orphan && s[1].owner.is_none());

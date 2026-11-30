@@ -6,6 +6,7 @@
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pulse_hold::verbs;
@@ -26,6 +27,10 @@ pub struct AttachArgs {
     pub reap_days: u64,
     pub ring_mb: usize,
     pub pipe: bool,
+    /// Pulse believes no session lives under this id (first launch, or one
+    /// it ended): a holder still found here is one whose kill did not get
+    /// through — end it first, never reattach it.
+    pub fresh: bool,
     pub cmd: Vec<String>,
 }
 
@@ -38,6 +43,7 @@ pub fn parse(args: &[String]) -> Result<AttachArgs, String> {
         reap_days: 14,
         ring_mb: 48,
         pipe: false,
+        fresh: false,
         cmd: Vec::new(),
     };
     let mut i = 0;
@@ -58,6 +64,7 @@ pub fn parse(args: &[String]) -> Result<AttachArgs, String> {
             "--reap-days" => a.reap_days = val(&mut i)?.parse().map_err(|_| "bad --reap-days")?,
             "--ring-mb" => a.ring_mb = val(&mut i)?.parse().map_err(|_| "bad --ring-mb")?,
             "--pipe" => a.pipe = true,
+            "--fresh" => a.fresh = true,
             "--" => {
                 a.cmd = args[i + 1..].to_vec();
                 break;
@@ -124,24 +131,41 @@ fn exec_fallback(tty: &RawTty, cmd: &[String], why: &str) -> i32 {
 }
 
 /// Version skew: a holder started by another Pulse version keeps running its
-/// own binary. Attach through THAT binary (`/proc/<pid>/exe` works even
-/// after the file was replaced or deleted), so client and holder always
-/// speak one protocol.
-fn maybe_reexec(run: &Path, id: &str) {
+/// own binary. Attach through THAT binary, so client and holder always speak
+/// one protocol.
+pub(super) fn maybe_reexec(run: &Path, id: &str) {
     if std::env::var_os("PULSE_HOLD_REEXEC").is_some() {
         return;
     }
-    let Ok(meta) = std::fs::read_to_string(run.join(format!("{id}.json"))) else { return };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&meta) else { return };
-    let (Some(pid), Some(proto)) = (v["pid"].as_i64(), v["proto"].as_u64()) else { return };
-    let build = v["build"].as_str().unwrap_or("");
+    let Some(sc) = super::ctl::sidecar(run, id) else { return };
     let mine = sys::self_sha();
-    if (proto as u32 == PROTO && (build.is_empty() || build == mine)) || !sys::alive(pid as i32) {
+    if sc.proto == PROTO && (sc.build.is_empty() || sc.build == mine) {
         return;
     }
-    eprintln!("pulse-hold: holder {pid} runs another build (proto {proto}) — attaching through its own binary");
+    // Only a holder that is running NOW (same boot, socket answering): a
+    // stale sidecar's pid may belong to anything after a reboot.
+    if !super::ctl::sidecar_live(run, id, &sc) {
+        return;
+    }
+    // The holder's own build, found by its hash under ~/.pulse/rt and
+    // verified before it runs (`/proc/<pid>/exe` of a non-dumpable holder
+    // is unreadable to its own user).
+    let Some(bin) = sys::verified_build(&sc.build) else {
+        eprintln!(
+            "pulse-hold: holder {} runs build {} which is not installed; attaching with this build",
+            sc.pid,
+            &sc.build[..sc.build.len().min(12)]
+        );
+        return;
+    };
+    eprintln!(
+        "pulse-hold: holder {} runs another build (proto {}) — attaching through its own binary {}",
+        sc.pid,
+        sc.proto,
+        bin.display()
+    );
     std::env::set_var("PULSE_HOLD_REEXEC", "1");
-    let exe = sys::cstr(&format!("/proc/{pid}/exe"));
+    let exe = sys::cstr(&bin.to_string_lossy());
     let all: Vec<std::ffi::CString> = std::env::args().map(|a| sys::cstr(&a)).collect();
     let mut p: Vec<*const libc::c_char> = all.iter().map(|a| a.as_ptr()).collect();
     p.push(std::ptr::null());
@@ -149,9 +173,19 @@ fn maybe_reexec(run: &Path, id: &str) {
     eprintln!("pulse-hold: re-exec failed ({}); attaching with this build", sys::errno());
 }
 
+/// What `hauth` brings back: the session secret, this connection's holder
+/// token, and whatever arrived after the secret line in the same read
+/// (the user's first keystrokes — forwarded, never dropped).
+pub(super) struct Auth {
+    pub secret: [u8; 32],
+    pub htok: String,
+    pub rest: Vec<u8>,
+}
+
 /// Read the secret line Pulse types after `hauth`. Lines that are not a
-/// secret line (keystrokes typed into a reconnecting terminal) are dropped.
-fn read_secret(deadline: Instant) -> Option<[u8; 32]> {
+/// secret line (keystrokes typed into a reconnecting terminal) are dropped;
+/// keystrokes in front of it on the same line are tolerated.
+fn read_secret(deadline: Instant) -> Option<Auth> {
     let mut line = Vec::new();
     let mut b = [0u8; 256];
     while Instant::now() < deadline {
@@ -162,13 +196,22 @@ fn read_secret(deadline: Instant) -> Option<[u8; 32]> {
             continue;
         }
         let n = unsafe { libc::read(0, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+        if n < 0 && sys::errno().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
         if n <= 0 {
             return None;
         }
-        for &c in &b[..n as usize] {
+        let got = &b[..n as usize];
+        for (i, &c) in got.iter().enumerate() {
             if c == b'\r' || c == b'\n' {
-                if let Some(s) = verbs::parse_secret_line(&line) {
-                    return Some(s);
+                if let Some((secret, htok)) = verbs::parse_secret_line(&line) {
+                    let mut rest = got[i + 1..].to_vec();
+                    // The line's own LF after its CR is not the user's.
+                    if c == b'\r' && rest.first() == Some(&b'\n') {
+                        rest.remove(0);
+                    }
+                    return Some(Auth { secret, htok, rest });
                 }
                 line.clear();
             } else if line.len() < 512 {
@@ -183,7 +226,7 @@ pub(super) fn peer_label() -> String {
     // SSH_CONNECTION = "client_ip client_port server_ip server_port".
     std::env::var("SSH_CONNECTION")
         .ok()
-        .and_then(|c| c.split_whitespace().next().map(str::to_string))
+        .and_then(|c| c.split_whitespace().next().map(|s| s.chars().take(64).collect()))
         .unwrap_or_default()
 }
 
@@ -191,6 +234,22 @@ pub(super) fn peer_label() -> String {
 /// logind would otherwise kill it at logout and linger is on). Returns once
 /// its socket accepts: `Ok(true)` when THIS call created it, `Ok(false)`
 /// when a concurrent attach did first.
+/// `--fresh`: end a holder still running under this id (bounded wait for
+/// its socket to go away).
+pub(super) fn end_stale(run: &Path, id: &str) {
+    let sock = run.join(format!("{id}.sock"));
+    let Ok(mut s) = UnixStream::connect(&sock) else { return };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+    if wire::write_frame(&mut s, &C2H::Kill).is_err() {
+        return;
+    }
+    let _ = wire::read_frame::<H2C>(&mut s);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(5) && UnixStream::connect(&sock).is_ok() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, secret: [u8; 32]) -> io::Result<bool> {
     let lockp = sys::cstr(&run.join(format!("{}.lock", a.id)).to_string_lossy());
     let lock = unsafe { libc::open(lockp.as_ptr(), libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC, 0o600) };
@@ -220,7 +279,16 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
                 libc::close(wr);
                 libc::setsid();
             }
+            // The secret is read HERE, once: a systemd-run that fails after
+            // consuming a pipe must not leave the fallback without it.
+            let secret = read_secret_fd(rd);
             if lg.use_scope {
+                let mut q = [0i32; 2];
+                if unsafe { libc::pipe(q.as_mut_ptr()) } != 0 {
+                    unsafe { libc::_exit(7) };
+                }
+                let (srd, swr) = (q[0], q[1]);
+                sys::set_cloexec(swr);
                 // The scope makes the holder a unit of the user's systemd
                 // manager (kept alive by linger) instead of a member of this
                 // login session's scope, which logind tears down at logout.
@@ -247,7 +315,7 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
                     "--persist".into(),
                     lg.verdict.clone(),
                     "--secret-fd".into(),
-                    rd.to_string(),
+                    srd.to_string(),
                     "--".into(),
                 ];
                 argv.extend(a.cmd.iter().cloned());
@@ -266,6 +334,9 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
                         libc::_exit(127);
                     }
                 }
+                unsafe { libc::close(srd) };
+                let _ = sys::write_all_fd(swr, &secret);
+                unsafe { libc::close(swr) };
                 if g > 0 && scope_came_up(&sock, g) {
                     unsafe { libc::_exit(0) };
                 }
@@ -277,7 +348,6 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
             if pid2 != 0 {
                 unsafe { libc::_exit(0) };
             }
-            let secret = read_secret_fd(rd);
             detach_stdio(&[]);
             holder::holder_main(HoldArgs {
                 id: a.id.clone(),
@@ -314,9 +384,9 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
 }
 
 /// Wait for a holder started under `systemd-run` (pid `g`) to come up:
-/// true once its socket accepts (or it is still starting after the wait —
-/// systemd-run is then busy being the holder); false when systemd-run
-/// exited first (it could not register the scope).
+/// true once its socket accepts; false when systemd-run exited first (it
+/// could not register the scope) or hung (a dead user bus) — then it is
+/// stopped and the caller starts the holder itself.
 fn scope_came_up(sock: &Path, g: i32) -> bool {
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(4) {
@@ -329,7 +399,12 @@ fn scope_came_up(sock: &Path, g: i32) -> bool {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    true
+    unsafe {
+        libc::kill(g, libc::SIGKILL);
+        let mut st = 0;
+        libc::waitpid(g, &mut st, 0);
+    }
+    false
 }
 
 pub fn read_secret_fd(fd: i32) -> [u8; 32] {
@@ -358,12 +433,8 @@ pub fn detach_stdio(keep: &[i32]) {
         libc::dup2(null, 0);
         libc::dup2(null, 1);
         libc::dup2(null, 2);
-        for fd in 3..4096 {
-            if !keep.contains(&fd) {
-                libc::close(fd);
-            }
-        }
     }
+    sys::close_fds_from(3, keep);
 }
 
 pub fn cmd_attach(args: &[String]) -> i32 {
@@ -382,20 +453,31 @@ pub fn cmd_attach(args: &[String]) -> i32 {
         }
     };
     maybe_reexec(&run, &a.id);
+    if a.fresh {
+        end_stale(&run, &a.id);
+    }
     if a.pipe {
         return super::pipe::run(&run, a);
     }
-    let htok = std::env::var("PULSE_HTOK").unwrap_or_else(|_| pulse_hold::hex(&sys::random_bytes::<8>()));
+    // PULSE_HTOK on the command line is a one-shot NONCE (argv is world-
+    // readable): it stamps `hauth` only. The token every later verb is
+    // stamped with comes back in the secret line, over the encrypted link.
+    let nonce = std::env::var("PULSE_HTOK").unwrap_or_else(|_| pulse_hold::hex(&sys::random_bytes::<8>()));
+    // The secret will sit in this process's memory: same-uid processes
+    // must not be able to read it out (or core-dump it).
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     let tty = RawTty::enter();
     // Keystrokes typed into a reconnecting terminal must not be read as the
     // secret: drop what is queued, THEN ask.
     unsafe { libc::tcflush(0, libc::TCIFLUSH) };
     let mut out = io::stdout();
-    let _ = out.write_all(&verbs::osc(&htok, verbs::HAUTH, "{}"));
+    let _ = out.write_all(&verbs::osc(&nonce, verbs::HAUTH, "{}"));
     let _ = out.flush();
-    let Some(secret) = read_secret(Instant::now() + AUTH_WAIT) else {
+    let Some(auth) = read_secret(Instant::now() + AUTH_WAIT) else {
         return exec_fallback(&tty, &a.cmd, "no session secret from Pulse");
     };
+    let Auth { secret, htok, rest } = auth;
+    let htok = if htok.is_empty() { nonce } else { htok };
     let (cols, rows) = a.size.or_else(|| sys::get_winsize(0)).unwrap_or((80, 24));
     let sock = run.join(format!("{}.sock", a.id));
     let mut created_here = false;
@@ -419,7 +501,7 @@ pub fn cmd_attach(args: &[String]) -> i32 {
             return 3;
         }
     };
-    let link = Link { secret, htok, cols, rows, created_here };
+    let link = Link { secret, htok, cols, rows, created_here, early: rest };
     bridge(stream, &a, &tty, link)
 }
 
@@ -430,10 +512,12 @@ struct Link {
     cols: u16,
     rows: u16,
     created_here: bool,
+    /// Keystrokes that arrived right behind the secret line.
+    early: Vec<u8>,
 }
 
 fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
-    let Link { secret, htok, cols, rows, created_here } = link;
+    let Link { secret, htok, cols, rows, created_here, early } = link;
     let req = AttachReq {
         proto: PROTO,
         cols,
@@ -445,11 +529,18 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
         peer: peer_label(),
         pipe: false,
     };
-    let mut w = match stream.try_clone() {
+    let w = match stream.try_clone() {
         Ok(w) => w,
         Err(e) => return exec_fallback(tty, &a.cmd, &e.to_string()),
     };
-    if wire::write_frame(&mut w, &C2H::Attach(req)).is_err() {
+    // ONE writer for the socket: input and resize frames are written whole,
+    // never interleaved (two threads on dup'ed fds would splice frames).
+    let w = Arc::new(Mutex::new(w));
+    let send = |w: &Arc<Mutex<UnixStream>>, m: &C2H| -> bool {
+        let mut g = w.lock().unwrap_or_else(|e| e.into_inner());
+        wire::write_frame(&mut *g, m).is_ok()
+    };
+    if !send(&w, &C2H::Attach(req)) {
         return exec_fallback(tty, &a.cmd, "holder went away");
     }
     let mut rd = match stream.try_clone() {
@@ -486,19 +577,22 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
     std::thread::spawn(|| {
         let _ = super::ctl::gc();
     });
+    if !early.is_empty() && !send(&w, &C2H::Input(early)) {
+        return exec_fallback(tty, &a.cmd, "holder went away");
+    }
     {
-        let mut w = w.try_clone().expect("socket clone");
+        let w = w.clone();
         std::thread::spawn(move || {
             let mut stdin = io::stdin();
             let mut b = [0u8; 16 * 1024];
             loop {
                 match stdin.read(&mut b) {
                     Ok(0) | Err(_) => {
-                        let _ = wire::write_frame(&mut w, &C2H::Detach);
+                        send(&w, &C2H::Detach);
                         break;
                     }
                     Ok(n) => {
-                        if wire::write_frame(&mut w, &C2H::Input(b[..n].to_vec())).is_err() {
+                        if !send(&w, &C2H::Input(b[..n].to_vec())) {
                             break;
                         }
                     }
@@ -507,7 +601,7 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
         });
     }
     if a.size.is_none() {
-        let mut w = w.try_clone().expect("socket clone");
+        let w = w.clone();
         std::thread::spawn(move || {
             let mut last = (cols, rows);
             loop {
@@ -515,7 +609,7 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
                 if let Some(s) = sys::get_winsize(0) {
                     if s != last {
                         last = s;
-                        if wire::write_frame(&mut w, &C2H::Resize { cols: s.0, rows: s.1 }).is_err() {
+                        if !send(&w, &C2H::Resize { cols: s.0, rows: s.1 }) {
                             break;
                         }
                     }

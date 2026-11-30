@@ -896,6 +896,34 @@ pub struct HeldSpawn {
     pub hashes: Vec<String>,
     /// Idle-at-a-bare-prompt reap policy in days (0 = never).
     pub reap_days: u32,
+    /// No live session is believed to exist for this id (first launch, or
+    /// after Kill / an end): a holder still found under it is one Pulse
+    /// asked to end (a kill that did not get through) — end it, never
+    /// reattach it.
+    pub fresh: bool,
+}
+
+/// The trust check every exec of a holder binary passes first, in plain
+/// POSIX sh with none of ' ! \ (the remote-body charset): `pt P` = P is
+/// ours, not a symlink, and not group/other-writable; `hok BIN` = that holds
+/// for ~/.pulse, ~/.pulse/rt, the build directory and the binary — and the
+/// home itself is not world-writable without the sticky bit (where another
+/// account could swap ~/.pulse). A binary is executed only after `hok`.
+pub const SH_TRUST: &str = "pt() { [ -L \"$1\" ] && return 1; [ -n \"$(find \"$1\" -prune -user \"$(id -u)\" 2>/dev/null)\" ] || return 1; \
+[ -n \"$(find \"$1\" -prune -perm -020 2>/dev/null)$(find \"$1\" -prune -perm -002 2>/dev/null)\" ] && return 1; return 0; }; \
+hok() { [ -n \"$(find \"$HOME\" -prune -perm -002 2>/dev/null)\" ] && [ -z \"$(find \"$HOME\" -prune -perm -1000 2>/dev/null)\" ] && return 1; \
+pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"${1%/*}\" && pt \"$1\"; }; ";
+
+/// sha256 of file `$1` with whatever the host has (coreutils, perl's
+/// shasum, openssl), first field only; empty when none exists.
+pub const SH_SHA256: &str = "sha() { ( sha256sum \"$1\" || shasum -a 256 \"$1\" || openssl dgst -sha256 -r \"$1\" ) 2>/dev/null | cut -c1-64; }; ";
+
+fn fresh_flag(held: &HeldSpawn) -> &'static str {
+    if held.fresh {
+        " --fresh"
+    } else {
+        ""
+    }
 }
 
 /// remote-persistence: the held bootstrap body. Same contract and charset as
@@ -925,12 +953,13 @@ pub fn ssh_bootstrap_body_held(rc: &[u8], held: &HeldSpawn) -> String {
         String::new()
     } else {
         format!(
-            "if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then \
-             for h in {}; do if [ -x \"$h\" ]; then export TC_RC=\"$f\" PULSE_HTOK={htok}; \
-             exec \"$h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
+            "if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then {SH_TRUST}\
+             for h in {}; do if [ -x \"$h\" ] && hok \"$h\"; then export TC_RC=\"$f\" PULSE_HTOK={htok}; \
+             exec \"$h\" attach --id {} --create{} --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
              unset PULSE_HTOK; ",
             hashes.join(" "),
             held.id,
+            fresh_flag(held),
             held.reap_days
         )
     };
@@ -969,13 +998,14 @@ pub fn ssh_pipe_command_held(rc: &[u8], held: &HeldSpawn) -> String {
     }
     let body = format!(
         "f=$(mktemp); printf %s {b64} | base64 -d > \"$f\" 2>/dev/null; \
-         if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then \
-         for h in {}; do if [ -x \"$h\" ]; then export TC_RC=\"$f\" PULSE_HTOK={}; \
-         exec \"$h\" attach --pipe --id {} --create --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
+         if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then {SH_TRUST}\
+         for h in {}; do if [ -x \"$h\" ] && hok \"$h\"; then export TC_RC=\"$f\" PULSE_HTOK={}; \
+         exec \"$h\" attach --pipe --id {} --create{} --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
          rm -f -- \"$f\"; echo PULSE-NO-PIPE; exit 5",
         hashes.join(" "),
         held.htok,
         held.id,
+        fresh_flag(held),
         held.reap_days
     );
     debug_assert!(
@@ -1003,7 +1033,18 @@ pub fn ssh_remote_command_held(rc: &[u8], held: &HeldSpawn) -> String {
 /// SAME nested token) and execs the holder's attach client — which
 /// reattaches the session if it is alive, or starts it running that rc.
 /// Without a holder it does nothing: the shell stays exactly as hooked.
-pub fn typed_promotion_script(token: &str, held: &HeldSpawn) -> String {
+/// What a typed promotion must also know: the login user the ssh named
+/// (`root` only when the user asked for root — a promotion never turns a
+/// shell that BECAME root into a root-run holder), and sessions of this host
+/// whose kill could not get through the side lane (a password-only host):
+/// they are ended in-band first.
+#[derive(Debug, Clone, Default)]
+pub struct TypedExtras {
+    pub login_root: bool,
+    pub kills: Vec<Uuid>,
+}
+
+pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtras) -> String {
     let safe = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-');
     let hashes: Vec<String> = held
         .hashes
@@ -1026,16 +1067,25 @@ pub fn typed_promotion_script(token: &str, held: &HeldSpawn) -> String {
         bash_hooks_body().replace("{TOKEN}", token)
     );
     // Never inside a held session already: a holder's shell attaching to
-    // its own id would kick its own link (the session would be lost).
+    // its own id would kick its own link (the session would be lost). Never
+    // in a shell that BECAME root (sudo -i / su in front of the prompt): the
+    // holder runs as the login user only.
+    let root_ok = if extras.login_root { "1" } else { "" };
+    let kills: String = extras
+        .kills
+        .iter()
+        .map(|k| format!("\"$__h\" kill --id {k} >/dev/null 2>&1; "))
+        .collect();
     format!(
-        "__pr=$(mktemp 2>/dev/null)\n\
-         if [ -n \"$__pr\" ] && [ -z \"$PULSE_HOLD_ID\" ]; then\n\
+        "{SH_TRUST}__pr=$(mktemp 2>/dev/null)\n\
+         if [ -n \"$__pr\" ] && [ -z \"$PULSE_HOLD_ID\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }}; then\n\
          cat > \"$__pr\" <<'__PULSE_RC_EOF__'\n{rc}__PULSE_RC_EOF__\n\
-         for __h in {}; do if [ -x \"$__h\" ]; then export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
-         exec \"$__h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
+         for __h in {}; do if [ -x \"$__h\" ] && hok \"$__h\"; then {kills}export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
+         exec \"$__h\" attach --id {} --create{} --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
          rm -f -- \"$__pr\"\nfi\nunset __pr __h\n",
         hashes.join(" "),
         held.id,
+        fresh_flag(held),
         held.reap_days
     )
 }
@@ -1059,7 +1109,8 @@ pub fn inband_arch_script(utok: &str) -> String {
     }
     format!(
         "__pa=\"$(uname -sm 2>/dev/null)|\"; command -v base64 >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 && __pa=\"${{__pa}}tools\"\n\
-         printf '\\033]7717;{utok};hnote;%s\\007' \"$(printf '{{\"kind\":\"arch\",\"text\":\"%s\"}}' \"$__pa\" | od -v -An -tx1 | tr -d ' \\n')\"\n\
+         __pa=\"${{__pa}}|uid$(id -u 2>/dev/null)\"\n\
+         printf '\\033]7717;{utok};hnote;%s\\007' \"$(printf '{{\"kind\":\"arch\",\"text\":\"%s\"}}' \"$__pa\" | command -p od -v -An -tx1 | command -p tr -d ' \\n')\"\n\
          unset __pa\n"
     )
 }
@@ -1075,12 +1126,13 @@ pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
         return String::new();
     }
     format!(
-        "umask 077; __pd=\"$HOME/.pulse/rt/{h12}\"; __pt=\"$__pd/pulse-hold.up.$$\"; __pr=0\n\
-         if mkdir -p \"$__pd\" 2>/dev/null; then\n\
+        "{SH_TRUST}{SH_SHA256}umask 077; __pd=\"$HOME/.pulse/rt/{h12}\"; __pt=; __pr=0\n\
+         mkdir -p \"$__pd\" 2>/dev/null\n\
+         if pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"$__pd\" && __pt=$(mktemp \"$__pd/.up.XXXXXX\" 2>/dev/null); then\n\
          stty -echo 2>/dev/null; {ready}\n\
          sed -n '/^{end}$/q;p' | base64 -d 2>/dev/null | gzip -dc > \"$__pt\" 2>/dev/null\n\
          stty echo 2>/dev/null\n\
-         chmod 700 \"$__pt\" 2>/dev/null && \"$__pt\" self-check {sha} >/dev/null 2>&1 && mv -f \"$__pt\" \"$__pd/pulse-hold\" && __pr=1\n\
+         [ \"$(sha \"$__pt\")\" = \"{sha}\" ] && chmod 700 \"$__pt\" 2>/dev/null && \"$__pt\" self-check {sha} >/dev/null 2>&1 && mv -f \"$__pt\" \"$__pd/pulse-hold\" && __pr=1\n\
          rm -f \"$__pt\"\nfi\n\
          if [ \"$__pr\" = 1 ]; then {ok}; else {fail}; fi\n\
          unset __pd __pt __pr\n",
@@ -1094,6 +1146,9 @@ pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
 /// A nested-injection payload carrying an arbitrary bash `body` (the
 /// promotion) instead of the hook body; zsh gets nothing to evaluate.
 pub fn nested_injection_with(body: &str) -> NestedInjection {
+    // The reader line is scrubbed from the history FIRST (the promotion
+    // ends in `exec`, so nothing after it would run).
+    let body = format!("{BASH_HIST_SCRUB}{body}");
     NestedInjection {
         reader: NESTED_READER.to_string(),
         bash_b64: base64_encode(body.as_bytes()),

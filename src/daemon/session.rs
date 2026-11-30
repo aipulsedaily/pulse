@@ -127,6 +127,31 @@ pub struct Session {
     /// session starts un-muted. One relaxed load per ingest batch — nothing
     /// on the awake path.
     pub mute_fanout: Arc<AtomicBool>,
+    /// remote-persistence: a held spawn's ingest thread waits on this until
+    /// launch() has published the session (and staged its fresh-shell
+    /// effects) — holder verbs must never run against a session that is not
+    /// in the map yet. None for every other spawn.
+    pub publish_gate: Option<Gate>,
+}
+
+/// A one-shot "go" signal (see `Session::publish_gate`).
+pub type Gate = Arc<(Mutex<bool>, parking_lot::Condvar)>;
+
+pub fn open_gate(g: &Gate) {
+    *g.0.lock() = true;
+    g.1.notify_all();
+}
+
+/// Wait for `g` (bounded: a launch that never publishes — the terminal was
+/// deleted mid-spawn — must not wedge the reader forever).
+fn wait_gate(g: &Gate, max: std::time::Duration) {
+    let deadline = Instant::now() + max;
+    let mut open = g.0.lock();
+    while !*open {
+        if g.1.wait_until(&mut open, deadline).timed_out() {
+            break;
+        }
+    }
 }
 
 /// Claude-Code SESSION-LINEAGE markers that must never reach a spawned
@@ -408,7 +433,7 @@ pub fn spawn(
                     if core.pipe_lane_due(meta) {
                         let body = super::bootstrap::ssh_pipe_command_held(rc, h);
                         if !body.is_empty() {
-                            pipe_try = Some(super::persist::side_args(&meta.args, &core.pipe_lane_command(body)));
+                            pipe_try = Some(super::persist::pipe_args(&meta.args, &core.pipe_lane_command(body)));
                         }
                     }
                 }
@@ -608,9 +633,14 @@ pub fn spawn(
     let ingest_term = term.clone();
     let ingest_writer = writer.clone();
     let panic_core = core.clone();
+    let publish_gate: Option<Gate> = held_on.then(|| Arc::new((Mutex::new(false), parking_lot::Condvar::new())));
+    let ingest_gate = publish_gate.clone();
     std::thread::Builder::new()
         .name(format!("pty-ingest-{id}"))
         .spawn(move || {
+            if let Some(g) = &ingest_gate {
+                wait_gate(g, std::time::Duration::from_secs(5));
+            }
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let mut parser = ImmediateProcessor::new();
                 // remote-persistence: the stream's alt-screen state at each
@@ -858,6 +888,7 @@ pub fn spawn(
         last_output,
         in_flight,
         mute_fanout,
+        publish_gate,
     })
 }
 

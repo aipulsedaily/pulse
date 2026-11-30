@@ -65,6 +65,13 @@ fn main() -> anyhow::Result<()> {
         Some("--daemon") => daemon::run(),
         Some("--install") => install(),
         Some("--probe") => probe::run(args.get(2).map(String::as_str)),
+        // Release check: the session holders this exe carries, one JSON
+        // line (arch, sha256 of the embedded bytes, the compiled-in
+        // manifest sha, length). release.yml compares it to the artifacts.
+        Some("--holders") => {
+            println!("{}", daemon::persist::holders_manifest_json());
+            Ok(())
+        }
         // #34 lifecycle UI: the branded uninstall / update-transition
         // windows, run from a %TEMP% copy of this exe (the install dir is
         // being deleted/swapped underneath — a process running from

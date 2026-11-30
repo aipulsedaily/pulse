@@ -853,6 +853,38 @@ impl Core {
         }
     }
 
+    /// remote-persistence: what the query lane knows about each depth's
+    /// shell — (depth, shell, proved `comp`) — so a REATTACHED session
+    /// (whose shells never re-send `init`) keeps Tab completion.
+    pub(super) fn comp_snapshot(&self, id: Uuid) -> Vec<(usize, String, bool)> {
+        let map = self.completion.lock();
+        let Some(st) = map.get(&id) else { return Vec::new() };
+        let mut v: Vec<(usize, String, bool)> = st
+            .shells
+            .iter()
+            .map(|(d, s)| (*d, s.clone(), st.capable.contains(d)))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The other half: re-seed the lane after a reattach, at the CURRENT
+    /// spawn's epoch and the innermost restored depth.
+    pub(super) fn comp_restore(&self, id: Uuid, epoch: u32, depth: usize, shells: &[(usize, String, bool)]) {
+        if shells.is_empty() {
+            return;
+        }
+        let mut map = self.completion.lock();
+        let st = map.entry(id).or_default();
+        st.rebase(epoch, depth);
+        for (d, s, capable) in shells {
+            st.shells.insert(*d, s.clone());
+            if *capable {
+                st.capable.insert(*d);
+            }
+        }
+    }
+
     /// Terminal death / relaunch: drop everything. The next spawn's `init`
     /// rebuilds it from scratch.
     pub(super) fn comp_forget(&self, id: Uuid) {

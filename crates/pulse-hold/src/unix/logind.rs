@@ -62,20 +62,23 @@ fn kill_user_processes() -> Option<bool> {
             return parse_busctl_bool(&s);
         }
     }
-    // Config fallback: later files override earlier ones.
+    // Config fallback, with systemd's own precedence: the main file, then
+    // every drop-in ordered by FILE NAME across the directories, where a
+    // name in /etc masks the same name in /run, which masks /usr/lib.
     let mut val = None;
     let mut files = vec!["/etc/systemd/logind.conf".to_string()];
-    for dir in ["/usr/lib/systemd/logind.conf.d", "/etc/systemd/logind.conf.d", "/run/systemd/logind.conf.d"] {
+    let mut by_name: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for dir in ["/usr/lib/systemd/logind.conf.d", "/run/systemd/logind.conf.d", "/etc/systemd/logind.conf.d"] {
         if let Ok(rd) = std::fs::read_dir(dir) {
-            let mut v: Vec<String> = rd
-                .flatten()
-                .map(|e| e.path().to_string_lossy().into_owned())
-                .filter(|p| p.ends_with(".conf"))
-                .collect();
-            v.sort();
-            files.extend(v);
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".conf") {
+                    by_name.insert(name, e.path().to_string_lossy().into_owned());
+                }
+            }
         }
     }
+    files.extend(by_name.into_values());
     for f in files {
         if let Ok(text) = std::fs::read_to_string(&f) {
             if let Some(v) = parse_conf(&text) {
@@ -106,8 +109,8 @@ pub fn parse_conf(text: &str) -> Option<bool> {
             continue;
         }
         if let Some(rest) = l.strip_prefix("KillUserProcesses") {
-            let val = rest.trim_start().strip_prefix('=').map(str::trim);
-            v = match val {
+            let val = rest.trim_start().strip_prefix('=').map(|s| s.trim().to_ascii_lowercase());
+            v = match val.as_deref() {
                 Some("yes" | "true" | "1" | "on") => Some(true),
                 Some("no" | "false" | "0" | "off") => Some(false),
                 _ => v,
@@ -133,8 +136,10 @@ pub fn verdict() -> Verdict {
                     .stderr(Stdio::null())
                     .status()
                     .is_ok_and(|s| s.success());
+                // Linger without systemd-run: the holder cannot leave the
+                // login session's scope, so logout may still end it.
                 Verdict {
-                    verdict: "linger".into(),
+                    verdict: if have { "linger" } else { "scope-failed" }.into(),
                     use_scope: have,
                 }
             } else {
@@ -163,6 +168,8 @@ mod tests {
         assert_eq!(parse_busctl_bool("s x"), None);
         assert_eq!(parse_conf("[Login]\n#KillUserProcesses=yes\n"), None);
         assert_eq!(parse_conf("[Login]\nKillUserProcesses=yes\n"), Some(true));
+        assert_eq!(parse_conf("KillUserProcesses=Yes\n"), Some(true), "values are case-insensitive");
+        assert_eq!(parse_conf("KillUserProcesses=FALSE\n"), Some(false));
         assert_eq!(parse_conf("KillUserProcesses = no\nKillUserProcesses=yes"), Some(true));
     }
 }

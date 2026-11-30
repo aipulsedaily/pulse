@@ -1118,12 +1118,20 @@ impl Core {
         // parked inner-CLI resume waits on.
         if is_init {
             if let blocks::HookScope::Nested { depth } = scope {
-                self.nesthook_on_init(id, depth);
                 // remote-persistence Phase 2: a typed `ssh host` landed in a
                 // hooked bash — promote it into a session holder (when the
-                // user allowed that host; ask once otherwise).
+                // user allowed that host; ask once otherwise). A promotion
+                // that is due is flagged BEFORE the injection flips to
+                // Hooked: the chain re-establish waits on that flag, so it
+                // can never type its next step into the login shell the
+                // promotion is about to replace.
+                let shell = init_shell.as_deref().unwrap_or("");
                 if !replaying {
-                    self.typed_on_nested_init(id, depth, init_shell.as_deref().unwrap_or(""));
+                    self.typed_promotion_precheck(id, depth, shell);
+                }
+                self.nesthook_on_init(id, depth);
+                if !replaying {
+                    self.typed_on_nested_init(id, depth, shell);
                 }
             }
         }
@@ -1187,10 +1195,14 @@ impl Core {
                 }
             } else if scope.is_outer() {
                 // remote-persistence Phase 2: a typed episode's attach client
-                // is gone once the outer prompt is back.
-                self.persist_on_outer_pre(id);
-                let consumed = self.reestablish_on_pre(id);
-                if !consumed {
+                // is gone once the outer prompt is back. If the held session
+                // ENDED on purpose (`exit`, even `exit 255`), the nested
+                // world is over: never replay it.
+                let ended = self.persist_on_outer_pre(id);
+                if ended {
+                    self.cancel_reestablish(id, "the held session was ended on purpose");
+                    self.clear_nested_chain(id, "the held session was ended on purpose");
+                } else if !self.reestablish_on_pre(id) {
                     // nested-death reinstate: the nested world just ended.
                     // Did the user leave it, or did the link under it die?
                     // Only a death earns a replay — a session closed on
@@ -1329,6 +1341,12 @@ impl Core {
     /// panic handler from a PREVIOUS process must not tear down a successor
     /// session that a fast relaunch already put in the map under the same id.
     pub fn on_exit(&self, id: Uuid, gen: u64, code: Option<u32>) {
+        // remote-persistence: a held spawn's exit is classified only once
+        // its final output (`hexit` / `hkick`) has been ingested — ssh can
+        // exit while those bytes are still on their way through the reader
+        // and ingest threads (and a kicked attach client's exit code alone
+        // says "elsewhere").
+        self.persist_exit_settle(id, gen, code);
         let removed;
         {
             let mut sessions = self.sessions.lock();
@@ -1385,11 +1403,14 @@ impl Core {
         // Restore affordance already say it, and any seam text would survive
         // in scrollback forever — persistence should read as if the process
         // never went away.
+        // Durable up to `abs` only if the fsync actually succeeded: the
+        // remote checkpoint is certified from this.
         let mut abs = 0u64;
         if let Ok(journal) = self.journal(id) {
             let mut j = journal.lock();
-            j.sync();
-            abs = j.absolute_len();
+            if j.sync() {
+                abs = j.absolute_len();
+            }
         }
         // remote-persistence: a held session whose LINK died is still
         // running remotely — its open block (claude) stays open and its CLI
@@ -2178,6 +2199,13 @@ impl Core {
                             .then(|| (reestablish_steps.clone(), nested_resume.clone()));
                         let gen = self.sessions.lock().get(&id).map(|s| s.gen).unwrap_or(0);
                         self.persist_after_spawn(id, gen, f2, notices);
+                        // Only now may the ingest thread act on holder verbs:
+                        // the session is published and its staged fresh-shell
+                        // effects are in place (a fast `hattach` must never
+                        // find no session to splice or release input into).
+                        if let Some(g) = self.sessions.lock().get(&id).and_then(|s| s.publish_gate.clone()) {
+                            session::open_gate(&g);
+                        }
                     }
                     false => {
                         if let Some(s) = self.sessions.lock().get(&id) {
@@ -4259,7 +4287,11 @@ impl Core {
                     }
                 });
             }
-            C2D::PersistHostConsent { id, allow } => self.persist_set_host_consent(id, allow),
+            C2D::PersistHostConsent { id, allow } => {
+                if let Err((_, msg)) = self.persist_set_host_consent(id, allow) {
+                    log::debug!("terminal {id}: persistence answer ignored ({msg})");
+                }
+            }
         }
     }
 
@@ -4548,7 +4580,7 @@ impl Core {
 
     fn flush_all(&self) {
         for j in self.journals.lock().values() {
-            j.lock().sync();
+            let _ = j.lock().sync();
         }
     }
 
@@ -5401,16 +5433,22 @@ pub fn run() -> anyhow::Result<()> {
                     // racing the sync re-mark dirty; the journal only
                     // appends, so a handle taken now covers every byte
                     // appended up to this point — exposure unchanged.
-                    let (pending, upto) = {
+                    let (pending, upto, rev) = {
                         let mut g = j.lock();
-                        (g.begin_tick_sync(), g.absolute_len())
+                        (g.begin_tick_sync(), g.absolute_len(), g.revision())
                     };
                     if let Some(f) = pending {
                         let res = f.sync_data();
-                        j.lock().finish_tick_sync(&res);
+                        let rev_now = {
+                            let mut g = j.lock();
+                            g.finish_tick_sync(&res);
+                            g.revision()
+                        };
                         // remote-persistence: the checkpoint may only name a
-                        // mark the disk now holds (power-cut safety).
-                        if res.is_ok() {
+                        // mark the disk now holds (power-cut safety) — and a
+                        // watermark taken before a splice/compaction rewrote
+                        // the file says nothing about the bytes after it.
+                        if let Some(upto) = persist::durable_watermark(res.is_ok(), rev, rev_now, upto) {
                             flush_core.persist_on_durable(jid, upto);
                         }
                     }

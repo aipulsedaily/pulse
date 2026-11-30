@@ -60,12 +60,32 @@ if (-not $vpk) {
 
 # -- build ---------------------------------------------------------------
 if (-not $SkipBuild) {
-    Write-Host 'cargo build --release'
+    Write-Host 'scripts\build-holder.ps1 + cargo build --release (holders required)'
     Push-Location $root
     try {
+        & (Join-Path $root 'scripts\build-holder.ps1')
+        if ($LASTEXITCODE -ne 0) { throw "holder build failed ($LASTEXITCODE)" }
+        $env:PULSE_REQUIRE_HOLDERS = '1'
         cargo build --release
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
-    } finally { Pop-Location }
+    } finally {
+        Remove-Item Env:PULSE_REQUIRE_HOLDERS -ErrorAction SilentlyContinue
+        Pop-Location
+    }
+}
+
+# -- the shipped pulse.exe must carry both session holders ----------------
+# (a release without them silently keeps no ssh session alive)
+$holders = (& (Join-Path $root 'target\release\pulse.exe') --holders) | ConvertFrom-Json
+foreach ($a in 'x86_64', 'aarch64') {
+    $e = $holders | Where-Object { $_.arch -eq $a }
+    if (-not $e -or $e.len -le 0 -or $e.sha -ne $e.manifest) {
+        throw "pulse.exe does not embed a valid $a session holder - run scripts\build-holder.ps1 and rebuild"
+    }
+    $f = Join-Path $root "target\pulse-hold\$a\pulse-hold"
+    if ((Test-Path $f) -and ((Get-FileHash $f -Algorithm SHA256).Hash.ToLower() -ne $e.sha)) {
+        throw "pulse.exe embeds a different $a holder than target\pulse-hold - rebuild"
+    }
 }
 
 # -- stage the pack dir (exactly the two shipped binaries) ---------------

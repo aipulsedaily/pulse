@@ -30,3 +30,9 @@ sha2 = "0.11"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[features]
+# TEST ONLY (holder harness S9): build the NEXT wire protocol, to prove a
+# version-skewed attach really re-executes the live holder's own binary.
+# Never shipped (release builds use the default features).
+test-proto-next = []

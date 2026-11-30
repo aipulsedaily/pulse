@@ -49,6 +49,10 @@ pub struct Journal {
     last_append: Instant,
     /// When the journal was last fsync'd (bounds sustained-output exposure).
     last_sync: Instant,
+    /// Bumped whenever the file is REWRITTEN rather than appended to
+    /// (splice, compaction): a durability watermark taken before a rewrite
+    /// says nothing about the bytes after it.
+    revision: u64,
 }
 
 fn journal_path(id: Uuid) -> PathBuf {
@@ -76,6 +80,7 @@ impl Journal {
             sync_err_logged: false,
             last_append: Instant::now(),
             last_sync: Instant::now(),
+            revision: 0,
         })
     }
 
@@ -134,7 +139,15 @@ impl Journal {
     }
 
     /// Force the OS to flush this journal to disk.
-    pub fn sync(&mut self) {
+    /// The rewrite counter (see `revision`).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// fsync the journal. True only when the bytes up to `absolute_len()`
+    /// are on disk now — callers certify durability from this, never from
+    /// having merely asked.
+    pub fn sync(&mut self) -> bool {
         // C5: a silently failing fsync is indistinguishable from the
         // crash-atomicity bugs compact_crash exists to prevent — log it
         // (once per failure run), but never toast: the append path already
@@ -148,15 +161,18 @@ impl Journal {
                 // unsynced dirty flag would end retries forever and leave the
                 // tail page-cache-only.
                 self.dirty = false;
+                self.last_sync = Instant::now();
+                true
             }
             Err(e) => {
                 if !self.sync_err_logged {
                     log::warn!("journal fsync failed for {:?}: {e}", self.path);
                     self.sync_err_logged = true;
                 }
+                self.last_sync = Instant::now();
+                false
             }
         }
-        self.last_sync = Instant::now();
     }
 
     /// Power-loss-grade flush policy, first half (flush-tick thread): under
@@ -189,7 +205,7 @@ impl Journal {
             }
             Err(_) => {
                 // Degrade: sync under the lock (the pre-r3 behavior).
-                self.sync();
+                let _ = self.sync();
                 None
             }
         }
@@ -259,6 +275,7 @@ impl Journal {
         std::fs::rename(&tmp, &self.path)?;
         self.file = OpenOptions::new().create(true).append(true).open(&self.path)?;
         self.len = self.file.metadata()?.len();
+        self.revision += 1;
         // The cut bytes leave the file but not the stream's coordinate space.
         self.base += skip + start as u64;
         Ok(())
@@ -379,6 +396,7 @@ impl Journal {
         }
         self.file = OpenOptions::new().create(true).append(true).open(&self.path)?;
         self.len = keep;
+        self.revision += 1;
         let mut add = Vec::with_capacity(insert.len() + tail.len());
         add.extend_from_slice(insert);
         add.extend_from_slice(&tail);

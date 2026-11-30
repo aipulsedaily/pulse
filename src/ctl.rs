@@ -1468,14 +1468,14 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             let mut conn = connect()?;
             let id = resolve_term(&mut conn, &term)?;
             match end {
-                Some(session) => match conn.call(CtlRequest::RemoteEnd { id, session })? {
+                Some(session) => match conn.call_deadline(CtlRequest::RemoteEnd { id, session }, Duration::from_secs(40))? {
                     CtlBody::Done => {
                         print_json(&serde_json::json!({"v":1,"ok":true}));
                         Ok(())
                     }
                     body => Err(body_err(body)),
                 },
-                None => match conn.call(CtlRequest::RemoteSessions { id })? {
+                None => match conn.call_deadline(CtlRequest::RemoteSessions { id }, Duration::from_secs(40))? {
                     CtlBody::RemoteSessions { host, sessions } => {
                         let list: Vec<serde_json::Value> = sessions
                             .iter()

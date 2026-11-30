@@ -17,10 +17,10 @@
 //! the session either way.
 
 use std::io::{self, Read, Write};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child as StdChild, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,10 @@ pub(crate) const HANDSHAKE: Duration = Duration::from_secs(20);
 
 /// What the stdout pump hands the reader.
 enum Msg {
+    /// The attach client itself is reading stdin: HELLO may go now.
+    Ready,
+    /// Another client took the session over.
+    Kicked,
     Output(Vec<u8>),
     /// The session ended (its code is ssh's own exit status).
     Exit,
@@ -70,12 +74,6 @@ pub(crate) fn connect(
         let _ = child.kill();
         return Err("ssh stdio unavailable".into());
     };
-    let hello_json = serde_json::to_vec(hello).unwrap_or_default();
-    if stdin.write_all(&pipe::frame(pipe::HELLO, &hello_json)).and_then(|_| stdin.flush()).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("ssh closed its stdin".into());
-    }
     let err_tail: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
     {
         let tail = err_tail.clone();
@@ -93,7 +91,9 @@ pub(crate) fn connect(
             }
         });
     }
-    let (tx, rx) = mpsc::channel::<Msg>();
+    // Bounded: a flood (or a hostile server) waits in the pipe — TCP
+    // backpressure — instead of growing pulse.exe without limit.
+    let (tx, rx): (SyncSender<Msg>, Receiver<Msg>) = mpsc::sync_channel(64);
     let _ = std::thread::Builder::new().name("pipe-lane-rx".into()).spawn(move || {
         let mut stdout = stdout;
         let mut dec = pipe::Decoder::default();
@@ -108,6 +108,12 @@ pub(crate) fn connect(
                     }
                     Ok(Some((pipe::EXIT, _))) => {
                         let _ = tx.send(Msg::Exit);
+                    }
+                    Ok(Some((pipe::READY, _))) => {
+                        let _ = tx.send(Msg::Ready);
+                    }
+                    Ok(Some((pipe::KICKED, _))) => {
+                        let _ = tx.send(Msg::Kicked);
                     }
                     Ok(Some((pipe::REFUSED, p))) => {
                         let why = serde_json::from_slice::<serde_json::Value>(&p)
@@ -135,13 +141,30 @@ pub(crate) fn connect(
         }
     });
     let t0 = Instant::now();
-    let first = loop {
-        match rx.recv_timeout(handshake.saturating_sub(t0.elapsed())) {
-            Ok(Msg::Exit) => continue, // only after output; ignore here
-            Ok(m) => break Ok(m),
-            Err(RecvTimeoutError::Timeout) => break Err("no answer in time".to_string()),
-            Err(RecvTimeoutError::Disconnected) => break Err("the pipe closed".to_string()),
+    let next = |rx: &Receiver<Msg>| match rx.recv_timeout(handshake.saturating_sub(t0.elapsed())) {
+        Ok(m) => Ok(m),
+        Err(RecvTimeoutError::Timeout) => Err("no answer in time".to_string()),
+        Err(RecvTimeoutError::Disconnected) => Err("the pipe closed".to_string()),
+    };
+    // 1. The client says it is there; only then does the secret go out —
+    //    never blind into whatever else might be reading stdin.
+    let ready = match next(&rx) {
+        Ok(Msg::Ready) => Ok(()),
+        Ok(Msg::Refused(why)) => Err(format!("the holder refused the pipe lane: {why}")),
+        Ok(Msg::Broken(why)) | Err(why) => Err(why),
+        Ok(_) => Err("no READY from the attach client".to_string()),
+    };
+    let first = match ready {
+        Ok(()) => {
+            let hello_json = serde_json::to_vec(hello).unwrap_or_default();
+            if stdin.write_all(&pipe::frame(pipe::HELLO, &hello_json)).and_then(|_| stdin.flush()).is_err() {
+                Err("ssh closed its stdin".to_string())
+            } else {
+                // 2. The first frame decides.
+                next(&rx)
+            }
         }
+        Err(e) => Err(e),
     };
     let fail = |child: &mut StdChild, why: String| {
         let _ = child.kill();
@@ -157,11 +180,16 @@ pub(crate) fn connect(
     let pending = match first {
         Ok(Msg::Output(b)) => b,
         Ok(Msg::Refused(why)) => return Err(fail(&mut child, format!("the holder refused the pipe lane: {why}"))),
+        Ok(Msg::Exit) => return Err(fail(&mut child, PIPE_SESSION_ENDED.to_string())),
+        Ok(Msg::Kicked) => return Err(fail(&mut child, "taken over before it attached".to_string())),
+        Ok(Msg::Ready) => return Err(fail(&mut child, "a second READY".to_string())),
         Ok(Msg::Broken(why)) | Err(why) => return Err(fail(&mut child, why)),
-        Ok(Msg::Exit) => unreachable!("skipped above"),
     };
     let stdin = Arc::new(Mutex::new(stdin));
     let pid = child.id();
+    // The killer holds its OWN handle to this process (never a pid that
+    // Windows may hand to another process once ssh has exited).
+    let handle = child.as_handle().try_clone_to_owned().map(Arc::new).map_err(|e| fail(&mut child, format!("process handle: {e}")))?;
     let master = PipeMaster {
         stdin: stdin.clone(),
         size: Mutex::new(size),
@@ -169,9 +197,13 @@ pub(crate) fn connect(
     };
     Ok(PipeConn {
         master: Box::new(master),
-        child: Box::new(PipeChild { child, pid }),
+        child: Box::new(PipeChild { child, pid, handle }),
     })
 }
+
+/// The reason `connect` gives when the session ended just as the pipe
+/// connected (not a transport failure: the host is not blacklisted).
+pub(crate) const PIPE_SESSION_ENDED: &str = "the session ended as the pipe connected";
 
 struct PipeReader {
     rx: Receiver<Msg>,
@@ -195,8 +227,8 @@ impl Read for PipeReader {
                 }
                 // The session's end is ssh's exit (the watcher thread); the
                 // stream simply ends after it.
-                Ok(Msg::Exit) => {}
-                Ok(Msg::Refused(_) | Msg::Broken(_)) | Err(_) => return Ok(0),
+                Ok(Msg::Exit | Msg::Ready) => {}
+                Ok(Msg::Kicked | Msg::Refused(_) | Msg::Broken(_)) | Err(_) => return Ok(0),
             }
         }
     }
@@ -212,7 +244,9 @@ impl Write for FrameWriter {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.stdin.lock().write_all(&pipe::frame(pipe::INPUT, buf))?;
+        // Any size (a large paste): CHUNK-sized frames, never one the
+        // client must refuse.
+        self.stdin.lock().write_all(&pipe::frames(pipe::INPUT, buf))?;
         Ok(buf.len())
     }
 
@@ -257,30 +291,23 @@ impl MasterPty for PipeMaster {
 struct PipeChild {
     child: StdChild,
     pid: u32,
+    handle: Arc<OwnedHandle>,
 }
 
-/// Kills by pid (the watcher thread owns the `Child` inside `wait`).
+/// Kills through a duplicated process HANDLE (the watcher thread owns the
+/// `Child` inside `wait`). A handle keeps naming the same process even
+/// after it exited — a raw pid could name a stranger by then.
 #[derive(Debug, Clone)]
-struct PidKiller {
-    pid: u32,
+struct HandleKiller {
+    handle: Arc<OwnedHandle>,
 }
 
-fn terminate(pid: u32) -> io::Result<()> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-    // SAFETY: plain Win32 calls on a pid this module started; the handle is
-    // closed on every path.
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, false, pid).map_err(io::Error::other)?;
-        let r = TerminateProcess(h, 1).map_err(io::Error::other);
-        let _ = CloseHandle(h);
-        r
-    }
-}
-
-impl ChildKiller for PidKiller {
+impl ChildKiller for HandleKiller {
     fn kill(&mut self) -> io::Result<()> {
-        terminate(self.pid)
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::TerminateProcess;
+        // SAFETY: the handle is owned (and kept open) by this killer.
+        unsafe { TerminateProcess(HANDLE(self.handle.as_raw_handle()), 1).map_err(io::Error::other) }
     }
 
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
@@ -294,7 +321,7 @@ impl ChildKiller for PipeChild {
     }
 
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
-        Box::new(PidKiller { pid: self.pid })
+        Box::new(HandleKiller { handle: self.handle.clone() })
     }
 }
 
@@ -328,7 +355,7 @@ mod tests {
     /// a broken stream; an EXIT frame does not end it early.
     #[test]
     fn reader_concatenates_output_and_ends_cleanly() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(16);
         tx.send(Msg::Output(b"world".to_vec())).unwrap();
         tx.send(Msg::Exit).unwrap();
         tx.send(Msg::Output(b"!".to_vec())).unwrap();
@@ -372,8 +399,12 @@ mod tests {
             t,
         );
         assert!(refused.err().is_some_and(|e| e.contains("test")), "a refusal falls back, with its reason");
-        let ok = connect("powershell.exe", &emitter(&pipe::frame(pipe::OUTPUT, b"hi")), &hello, size, t)
-            .expect("an OUTPUT frame connects");
+        // OUTPUT without READY first: the secret would have gone out blind.
+        let blind = connect("powershell.exe", &emitter(&pipe::frame(pipe::OUTPUT, b"hi")), &hello, size, t);
+        assert!(blind.is_err(), "no HELLO before the client said READY");
+        let mut ok_stream = pipe::frame(pipe::READY, b"{}");
+        ok_stream.extend(pipe::frame(pipe::OUTPUT, b"hi"));
+        let ok = connect("powershell.exe", &emitter(&ok_stream), &hello, size, t).expect("READY then OUTPUT connects");
         let mut r = ok.master.try_clone_reader().unwrap();
         let mut b = [0u8; 2];
         r.read_exact(&mut b).unwrap();

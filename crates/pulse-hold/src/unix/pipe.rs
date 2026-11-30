@@ -31,9 +31,22 @@ fn send(out: &Out, kind: u8, payload: &[u8]) -> bool {
 }
 
 fn refuse(out: &Out, why: &str) -> i32 {
+    // The rc prepared for a fresh shell (it holds the hook token) is ours
+    // to remove when no shell will ever read it.
+    if let Ok(rc) = std::env::var("TC_RC") {
+        if !rc.is_empty() && Path::new(&rc).is_file() {
+            let _ = std::fs::remove_file(&rc);
+        }
+    }
     let body = serde_json::json!({ "reason": why }).to_string();
     send(out, pipe::REFUSED, body.as_bytes());
     5
+}
+
+/// Output of any size, as CHUNK-sized OUTPUT frames under one lock hold.
+fn send_output(out: &Out, bytes: &[u8]) -> bool {
+    let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+    o.write_all(&pipe::frames(pipe::OUTPUT, bytes)).and_then(|_| o.flush()).is_ok()
 }
 
 /// Read frames from stdin until HELLO (anything else first is refused).
@@ -42,10 +55,11 @@ fn read_hello(stdin: &mut io::Stdin, dec: &mut pipe::Decoder) -> Result<pipe::Pi
     let mut b = [0u8; 4096];
     loop {
         match dec.pop() {
-            Ok(Some((pipe::HELLO, payload))) => {
+            Ok(Some((pipe::HELLO, payload))) if payload.len() <= pipe::HELLO_MAX => {
                 return serde_json::from_slice(&payload).map_err(|e| format!("bad hello: {e}"));
             }
             Ok(Some((kind, _))) => return Err(format!("frame {kind} before hello")),
+            Ok(None) if dec.len() > pipe::HEADER + pipe::HELLO_MAX => return Err("hello too large".into()),
             Ok(None) => {}
             Err(e) => return Err(e),
         }
@@ -66,6 +80,14 @@ fn read_hello(stdin: &mut io::Stdin, dec: &mut pipe::Decoder) -> Result<pipe::Pi
 
 pub fn run(run: &Path, a: AttachArgs) -> i32 {
     let out: Out = Arc::new(Mutex::new(io::stdout()));
+    // The secret will sit in this process's memory.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    // Say we are here FIRST: Pulse sends HELLO (the secret) only once the
+    // attach client itself is reading stdin — never blind into whatever
+    // else might be (a ForceCommand, a recording logger, an rc file).
+    if !send(&out, pipe::READY, b"{}") {
+        return 255;
+    }
     let mut stdin = io::stdin();
     let mut dec = pipe::Decoder::default();
     let hello = match read_hello(&mut stdin, &mut dec) {
@@ -76,11 +98,14 @@ pub fn run(run: &Path, a: AttachArgs) -> i32 {
         Some(s) => s,
         None => return refuse(&out, "no session secret in the hello"),
     };
-    let htok = std::env::var("PULSE_HTOK").unwrap_or_default();
-    if htok.is_empty() {
+    // The token rides HELLO (stdin, encrypted); the command line's
+    // PULSE_HTOK is only a nonce and is never trusted for verbs.
+    let htok = hello.htok.clone();
+    if htok.is_empty() || htok.len() > 64 || !htok.bytes().all(|b| b.is_ascii_hexdigit()) {
         return refuse(&out, "no holder token");
     }
     let (cols, rows) = if hello.cols > 0 && hello.rows > 0 { (hello.cols, hello.rows) } else { (80, 24) };
+    let (cols, rows) = pulse_hold::engine::clamp_size(cols, rows);
     // No pty request on `ssh -T`: sshd set no TERM. A session created here
     // gets the terminal Pulse emulates (the tty lane's ssh sends the same).
     if std::env::var("TERM").map_or(true, |t| t.is_empty() || t == "dumb") {
@@ -122,7 +147,7 @@ pub fn run(run: &Path, a: AttachArgs) -> i32 {
     }
     match wire::read_frame::<H2C>(&mut rd) {
         Ok(H2C::Output(b)) => {
-            if !send(&out, pipe::OUTPUT, &b) {
+            if !send_output(&out, &b) {
                 return 255;
             }
         }
@@ -154,11 +179,18 @@ pub fn run(run: &Path, a: AttachArgs) -> i32 {
                         Ok(Some((pipe::INPUT, p))) => Some(C2H::Input(p)),
                         Ok(Some((pipe::RESIZE, p))) => serde_json::from_slice::<serde_json::Value>(&p)
                             .ok()
-                            .and_then(|v| Some((v["cols"].as_u64()? as u16, v["rows"].as_u64()? as u16)))
+                            .and_then(|v| {
+                                let c = u16::try_from(v["cols"].as_u64()?).ok()?;
+                                let r = u16::try_from(v["rows"].as_u64()?).ok()?;
+                                Some((c, r))
+                            })
                             .filter(|(c, r)| *c > 0 && *r > 0)
-                            .map(|(cols, rows)| C2H::Resize { cols, rows }),
+                            .map(|(c, r)| {
+                                let (cols, rows) = pulse_hold::engine::clamp_size(c, r);
+                                C2H::Resize { cols, rows }
+                            }),
                         Ok(Some((pipe::PING, p))) => {
-                            send(&out, pipe::PONG, &p);
+                            send(&out, pipe::PONG, &p[..p.len().min(pipe::PING_MAX)]);
                             None
                         }
                         Ok(Some(_)) => None, // a kind from a newer Pulse
@@ -188,7 +220,7 @@ pub fn run(run: &Path, a: AttachArgs) -> i32 {
     loop {
         match wire::read_frame::<H2C>(&mut rd) {
             Ok(H2C::Output(b)) => {
-                if !send(&out, pipe::OUTPUT, &b) {
+                if !send_output(&out, &b) {
                     return 255;
                 }
             }
@@ -196,7 +228,10 @@ pub fn run(run: &Path, a: AttachArgs) -> i32 {
                 send(&out, pipe::EXIT, serde_json::json!({ "code": c }).to_string().as_bytes());
                 return c;
             }
-            Ok(H2C::Kicked(_)) => return 4,
+            Ok(H2C::Kicked(by)) => {
+                send(&out, pipe::KICKED, serde_json::json!({ "by": by }).to_string().as_bytes());
+                return 4;
+            }
             Ok(_) => {}
             Err(_) => return 255, // holder gone
         }

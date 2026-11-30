@@ -139,20 +139,31 @@ pub fn decode(verb: &str, json: &[u8]) -> Option<Verb> {
     })
 }
 
-/// Parse a `SECRET_PREFIX` line (CR/LF already stripped) into the secret.
-pub fn parse_secret_line(line: &[u8]) -> Option<[u8; 32]> {
+/// Parse a `SECRET_PREFIX` line (CR/LF already stripped): the secret and
+/// the holder token Pulse assigned this connection. The token is NOT in the
+/// remote command line (argv is world-readable); argv carries only a
+/// one-shot nonce that `hauth` is stamped with. A keystroke that reached the
+/// tty before the line (type-ahead after the client's flush) is ignored:
+/// the LAST prefix on the line counts.
+pub fn parse_secret_line(line: &[u8]) -> Option<([u8; 32], String)> {
     let s = std::str::from_utf8(line).ok()?.trim();
-    let h = s.strip_prefix(SECRET_PREFIX)?;
-    if h.len() != 64 {
+    let at = s.rfind(SECRET_PREFIX)?;
+    let rest = &s[at + SECRET_PREFIX.len()..];
+    let (h, tok) = match rest.split_once(':') {
+        Some((h, t)) => (h, t),
+        None => (rest, ""),
+    };
+    if h.len() != 64 || tok.len() > 64 || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let v = crate::unhex(h)?;
-    v.try_into().ok()
+    Some((v.try_into().ok()?, tok.to_string()))
 }
 
-/// The line Pulse types in answer to `hauth`.
-pub fn secret_line(secret: &[u8; 32]) -> String {
-    format!("{SECRET_PREFIX}{}\r", crate::hex(secret))
+/// The line Pulse types in answer to `hauth`: the secret and this
+/// connection's holder token.
+pub fn secret_line(secret: &[u8; 32], htok: &str) -> String {
+    format!("{SECRET_PREFIX}{}:{htok}\r", crate::hex(secret))
 }
 
 #[cfg(test)]
@@ -191,10 +202,18 @@ mod tests {
         for (i, b) in s.iter_mut().enumerate() {
             *b = i as u8 * 7;
         }
-        let line = secret_line(&s);
+        let line = secret_line(&s, "0123456789abcdef");
         assert!(line.ends_with('\r'));
-        assert_eq!(parse_secret_line(line.trim_end().as_bytes()), Some(s));
+        assert_eq!(
+            parse_secret_line(line.trim_end().as_bytes()),
+            Some((s, "0123456789abcdef".to_string()))
+        );
+        // Type-ahead in front of the line does not lose the secret.
+        let typed = format!("ls -la{}", line.trim_end());
+        assert_eq!(parse_secret_line(typed.as_bytes()).map(|x| x.0), Some(s));
         assert_eq!(parse_secret_line(b"PULSE-SECRET:00"), None);
         assert_eq!(parse_secret_line(b"hello"), None);
+        let bad_tok = format!("{SECRET_PREFIX}{}:zz;rm", crate::hex(&s));
+        assert_eq!(parse_secret_line(bad_tok.as_bytes()), None);
     }
 }
