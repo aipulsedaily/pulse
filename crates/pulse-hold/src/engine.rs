@@ -451,9 +451,22 @@ impl Engine {
     /// Stamp a mark into the stream (ring included) and return its bytes for
     /// the attached client. Callers ensure `mark_safe()`.
     pub fn mark(&mut self, htok: &str) -> Vec<u8> {
+        self.mark_with(htok, false)
+    }
+
+    /// A mark placed after the stream has been QUIET (`idle`): nothing
+    /// follows it closely enough for a re-rendering client (Windows ConPTY
+    /// paints whole input chunks before passing an OSC through) to move
+    /// output across it — the only marks a client should checkpoint on.
+    pub fn mark_idle(&mut self, htok: &str) -> Vec<u8> {
+        self.mark_with(htok, true)
+    }
+
+    fn mark_with(&mut self, htok: &str, idle: bool) -> Vec<u8> {
         let id = self.next_mark;
         self.next_mark += 1;
-        let osc = verbs::osc(htok, verbs::HMARK, &format!("{{\"m\":{id}}}"));
+        let json = if idle { format!("{{\"m\":{id},\"idle\":true}}") } else { format!("{{\"m\":{id}}}") };
+        let osc = verbs::osc(htok, verbs::HMARK, &json);
         // A mark is an OSC: the mirror ignores it, the ground stays ground.
         self.ground.feed(&osc);
         self.ring.extend(&osc);

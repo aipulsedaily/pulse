@@ -263,7 +263,13 @@ impl Holder {
             return;
         }
         let htok = self.active.as_ref().map(|a| a.htok.clone()).unwrap_or_default();
-        let m = self.engine.mark(&htok);
+        // Quiet for MARK_IDLE: nothing can be reordered across this mark by a
+        // re-rendering client — the checkpoint-grade kind.
+        let m = if self.last_out.elapsed() >= MARK_IDLE {
+            self.engine.mark_idle(&htok)
+        } else {
+            self.engine.mark(&htok)
+        };
         self.last_mark = Instant::now();
         self.send_active(m);
     }

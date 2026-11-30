@@ -84,6 +84,9 @@ pub struct AttachInfo {
 #[serde(default)]
 pub struct MarkInfo {
     pub m: u64,
+    /// Placed after ≥100ms of quiet: safe to checkpoint on through a
+    /// re-rendering client (see `Engine::mark_idle`).
+    pub idle: bool,
 }
 
 /// `hexit` payload.
@@ -174,7 +177,8 @@ mod tests {
         assert!(matches!(old, Verb::Attach(a) if a.created && a.pid == 7 && a.inst.is_empty()));
         let newer = decode(HATTACH, br#"{"v":9,"created":false,"future":[1,2]}"#).unwrap();
         assert!(matches!(newer, Verb::Attach(a) if a.v == 9 && !a.created));
-        assert_eq!(decode(HMARK, br#"{"m":12}"#), Some(Verb::Mark(MarkInfo { m: 12 })));
+        assert_eq!(decode(HMARK, br#"{"m":12}"#), Some(Verb::Mark(MarkInfo { m: 12, idle: false })));
+        assert_eq!(decode(HMARK, br#"{"m":3,"idle":true}"#), Some(Verb::Mark(MarkInfo { m: 3, idle: true })));
         assert_eq!(decode("pre", b"{}"), None);
         let o = osc("tok", HMARK, r#"{"m":1}"#);
         assert!(o.starts_with(b"\x1b]7717;tok;hmark;"));

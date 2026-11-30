@@ -2388,6 +2388,39 @@ fn case_flood() -> anyhow::Result<()> {
 /// full scrollback. Fills the mirror's 2000-line history, then measures 20
 /// Attach→Replay round-trips at a constant size (constant so the daemon-side
 /// resize no-ops and the number is pure serialize+frame+deliver). Report-only.
+/// Hidden diagnostic (never swept): attach to the terminal named by
+/// `TC_DUMP_TERM` at `TC_DUMP_SIZE` (COLSxROWS, default 120x40) and write
+/// the daemon's Replay bytes to `TC_DUMP_OUT` — what a GUI attaching right
+/// now would be handed.
+fn case_dump_attach() -> anyhow::Result<()> {
+    let name = std::env::var("TC_DUMP_TERM").map_err(|_| anyhow::anyhow!("set TC_DUMP_TERM"))?;
+    let out = std::env::var("TC_DUMP_OUT").map_err(|_| anyhow::anyhow!("set TC_DUMP_OUT"))?;
+    let (cols, rows) = std::env::var("TC_DUMP_SIZE")
+        .ok()
+        .and_then(|s| s.split_once('x').and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?))))
+        .unwrap_or((120u16, 40u16));
+    let mut c = Conn::open()?;
+    let s = c.first_snapshot()?;
+    let id = s
+        .terminals
+        .iter()
+        .find(|t| t.name == name)
+        .map(|t| t.id)
+        .ok_or_else(|| anyhow::anyhow!("no terminal {name}"))?;
+    c.send(&C2D::Attach { id, cols, rows })?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        anyhow::ensure!(Instant::now() < deadline, "no Replay within 10s");
+        if let Ok(D2C::Replay { id: rid, bytes }) = c.recv() {
+            if rid == id {
+                std::fs::write(&out, &bytes)?;
+                println!("[dump_attach] {} bytes -> {out}", bytes.len());
+                return Ok(());
+            }
+        }
+    }
+}
+
 fn case_perf_attach() -> anyhow::Result<()> {
     let mut c = Conn::open()?;
     let _ = c.first_snapshot()?;
@@ -12801,6 +12834,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
             sweep_probes();
             return r;
         }
+        Some("dump_attach") => return case_dump_attach(),
         Some("perf_idle") => {
             sweep_probes();
             let r = case_perf_idle();

@@ -829,7 +829,14 @@ impl Core {
                 let end_replay = {
                     let mut map = self.persist.lock();
                     let Some(rt) = map.get_mut(&id) else { return 0 };
-                    rt.last_mark = Some(MarkRec { inst: rt.inst.clone(), m: m.m, off: abs, alt });
+                    // Only QUIET marks become checkpoint candidates: through
+                    // ConPTY, output that followed a mark in the same input
+                    // chunk can be painted BEFORE the mark is passed through
+                    // (field-found: a streaming-time cut lost a line). A mark
+                    // placed after ≥100ms of quiet has nothing to reorder.
+                    if accept_as_checkpoint(&m) {
+                        rt.last_mark = Some(MarkRec { inst: rt.inst.clone(), m: m.m, off: abs, alt });
+                    }
                     rt.replaying.is_some()
                 };
                 if end_replay {
@@ -1258,6 +1265,12 @@ fn checkpoint_candidate(last: Option<&MarkRec>, durable_upto: u64, current: Opti
     last.filter(|m| m.off <= durable_upto && current != Some(m.m)).cloned()
 }
 
+/// INVARIANT 3 through ConPTY: a checkpoint must be a mark at which the
+/// local screen provably equals the holder's — a quiet one.
+fn accept_as_checkpoint(m: &verbs::MarkInfo) -> bool {
+    m.idle
+}
+
 fn record_delivery(key: &str, res: Result<HolderBin, DeliverErr>) {
     let now = now_ms();
     host_put(key, |e| match res {
@@ -1425,6 +1438,10 @@ mod tests {
         assert_eq!(checkpoint_candidate(Some(&m), 9000, Some(6)), Some(m.clone()));
         assert_eq!(checkpoint_candidate(Some(&m), 9000, Some(7)), None, "already the checkpoint");
         assert_eq!(checkpoint_candidate(None, 9000, None), None);
+        // Streaming-time marks never become checkpoints (ConPTY may paint
+        // output across them); quiet ones do.
+        assert!(!accept_as_checkpoint(&verbs::MarkInfo { m: 1, idle: false }));
+        assert!(accept_as_checkpoint(&verbs::MarkInfo { m: 2, idle: true }));
     }
 
     /// INVARIANT 6 (+1): the held remote command carries the holder token and
