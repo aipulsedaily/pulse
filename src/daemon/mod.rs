@@ -44,20 +44,44 @@ pub(crate) mod testpoint {
     use std::collections::HashMap;
     use std::sync::mpsc::{channel, Receiver, Sender};
 
-    static POINTS: Mutex<Option<HashMap<&'static str, Sender<()>>>> = Mutex::new(None);
+    use uuid::Uuid;
+
+    /// A point is armed for any terminal (`None`) or for one terminal only —
+    /// tests running in parallel never take each other's points.
+    type Key = (&'static str, Option<Uuid>);
+    static POINTS: Mutex<Option<HashMap<Key, Sender<()>>>> = Mutex::new(None);
 
     pub fn arm(name: &'static str) -> Receiver<()> {
+        arm_key((name, None))
+    }
+
+    pub fn arm_for(name: &'static str, id: Uuid) -> Receiver<()> {
+        arm_key((name, Some(id)))
+    }
+
+    fn arm_key(k: Key) -> Receiver<()> {
         let (tx, rx) = channel();
-        POINTS.lock().get_or_insert_with(HashMap::new).insert(name, tx);
+        POINTS.lock().get_or_insert_with(HashMap::new).insert(k, tx);
         rx
     }
 
     pub fn hit(name: &'static str) {
-        let tx = POINTS.lock().as_mut().and_then(|m| m.remove(name));
+        hit_key((name, None));
+    }
+
+    /// A point of terminal `id`: fires a point armed for `id`, else one
+    /// armed for any terminal.
+    pub fn hit_for(name: &'static str, id: Uuid) {
+        hit_key((name, Some(id)));
+        hit_key((name, None));
+    }
+
+    fn hit_key(k: Key) {
+        let tx = POINTS.lock().as_mut().and_then(|m| m.remove(&k));
         if let Some(tx) = tx {
             let _ = tx.send(());
         }
-        let go = PAUSES.lock().as_mut().and_then(|m| m.remove(name));
+        let go = PAUSES.lock().as_mut().and_then(|m| m.remove(&k));
         if let Some((reached, go)) = go {
             let _ = reached.send(());
             let _ = go.recv();
@@ -65,14 +89,22 @@ pub(crate) mod testpoint {
     }
 
     type Pause = (Sender<()>, Receiver<()>);
-    static PAUSES: Mutex<Option<HashMap<&'static str, Pause>>> = Mutex::new(None);
+    static PAUSES: Mutex<Option<HashMap<Key, Pause>>> = Mutex::new(None);
 
     /// Hold the production path AT `name` until the returned sender fires;
     /// the receiver tells when it got there.
     pub fn pause(name: &'static str) -> (Receiver<()>, Sender<()>) {
+        pause_key((name, None))
+    }
+
+    pub fn pause_for(name: &'static str, id: Uuid) -> (Receiver<()>, Sender<()>) {
+        pause_key((name, Some(id)))
+    }
+
+    fn pause_key(k: Key) -> (Receiver<()>, Sender<()>) {
         let (rtx, rrx) = channel();
         let (gtx, grx) = channel();
-        PAUSES.lock().get_or_insert_with(HashMap::new).insert(name, (rtx, grx));
+        PAUSES.lock().get_or_insert_with(HashMap::new).insert(k, (rtx, grx));
         (rrx, gtx)
     }
 }
@@ -1111,8 +1143,6 @@ impl Core {
         // (epoch, changed recs, store snapshot to persist) — built under the
         // leaf blocks lock, acted on after it is released.
         let outcome = {
-            // G5: a retirement below is serialized with upload writes.
-            let _serial = persist::RETIRE.write();
             let mut map = self.blocks.lock();
             let Some(store) = map.get_mut(&id) else { return };
             // classify_token also marks the bootstrap live (P5 hooks_live).

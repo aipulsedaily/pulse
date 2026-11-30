@@ -3898,10 +3898,13 @@ struct Upload {
     /// Stream lines actually written — acknowledgements never count past it.
     sent: usize,
     /// The episode's transport as the upload found it: the Win32 ssh.exe
-    /// processes below the tab's shell when it started. Liveness is judged
-    /// against THESE only; none found (a WSL tab, a wrapper or MSYS ssh) =
-    /// no process evidence — the shell-token verdict alone decides.
-    ssh_pids: Vec<u32>,
+    /// processes below the tab's shell when it started, watched by handle.
+    /// Liveness is judged against THESE only (a zero-timeout wait — never a
+    /// snapshot under a lock); none found (a WSL tab, a wrapper or MSYS ssh)
+    /// = no process evidence: the shell-token verdict alone decides whether
+    /// a stream line is written, and held input is never released on it
+    /// after a failure (J7).
+    ssh_pids: Vec<Arc<super::procinfo::ProcWatch>>,
 }
 
 /// The host's reader acknowledges every this many stream lines.
@@ -4111,11 +4114,6 @@ pub(super) fn test_upload_acked(id: Uuid) -> Option<usize> {
     uploads().get(&id).map(|u| u.acked)
 }
 
-/// TEST ONLY: run by the next upload write between its verdict and its
-/// write (the contested point a shell retirement must not cross).
-#[cfg(test)]
-pub(super) static TEST_BEFORE_WRITE: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
-
 /// TEST ONLY: the stream reports here each time it blocks on the window
 /// (the index of the line it waits to write).
 #[cfg(test)]
@@ -4137,7 +4135,7 @@ pub(super) fn test_hold_input(id: Uuid, bytes: &[u8]) {
 #[cfg(test)]
 pub(super) fn test_set_upload_pids(id: Uuid, pids: Vec<u32>) {
     if let Some(u) = uploads().get_mut(&id) {
-        u.ssh_pids = pids;
+        u.ssh_pids = pids.into_iter().map(|p| Arc::new(super::procinfo::ProcWatch::new(p))).collect();
     }
 }
 
@@ -4180,14 +4178,6 @@ pub(super) fn test_kill_phase_state(id: Uuid) -> (bool, bool) {
     (KILL_PHASE.lock().as_ref().is_some_and(|m| m.contains_key(&id)), typed_promotion_is_pending(id))
 }
 
-/// G5: shell retirement (a token-checked hook popping nested shells) and
-/// every write Pulse makes for an upload (verdict + write) are serialized:
-/// a write holds it shared from its verdict to the end of its write, a
-/// retirement holds it exclusively — no write is ever decided before a
-/// retirement and performed after it. Order: after `Session.writer`, before
-/// `blocks`.
-pub(super) static RETIRE: parking_lot::RwLock<()> = parking_lot::const_rwlock(());
-
 /// The upload table, locked.
 fn uploads() -> UploadsGuard {
     let mut g = UPLOADS.lock();
@@ -4222,9 +4212,20 @@ pub(super) fn ssh_transport_pids(root: u32) -> Vec<u32> {
 /// Is the upload's transport still there (G5)? No process evidence at its
 /// start (`started` empty: a WSL tab, a wrapper/MSYS ssh) = not judged by
 /// process — the shell verdict decides. Otherwise one of THOSE ssh.exe
-/// processes must still be below the tab's shell.
-pub(crate) fn transport_alive(started: &[u32], now: &[u32]) -> bool {
-    started.is_empty() || started.iter().any(|p| now.contains(p))
+/// processes must still be running (watched by handle: a zero-timeout
+/// wait, cheap enough to run under the session's writer).
+pub(crate) fn transport_alive(started: &[Arc<super::procinfo::ProcWatch>]) -> bool {
+    started.is_empty() || started.iter().any(|w| w.alive())
+}
+
+/// Watches on the ssh.exe processes below `root` now (taken with no lock
+/// held: a process-table snapshot).
+pub(super) fn ssh_transport_watch(root: Option<u32>) -> Vec<Arc<super::procinfo::ProcWatch>> {
+    root.map(ssh_transport_pids)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| Arc::new(super::procinfo::ProcWatch::new(p)))
+        .collect()
 }
 
 /// Pure: the ssh.exe pids in `root`'s process subtree.
@@ -4372,12 +4373,15 @@ impl Core {
         }
         let tok = bootstrap::mint_token();
         let (depth, token) = (ep.depth, ep.token.clone());
+        // The transport evidence (a process-table walk) is taken with NO
+        // lock held — never under the upload table (J1).
+        let root = self.sessions.lock().get(&id).and_then(|s| s.root_pid);
+        let ssh_pids = ssh_transport_watch(root);
         {
             let mut map = uploads();
             if map.contains_key(&id) {
                 return; // one at a time
             }
-            let ssh_pids = self.sessions.lock().get(&id).and_then(|s| s.root_pid).map(ssh_transport_pids).unwrap_or_default();
             map.insert(
                 id,
                 Upload { tok: tok.clone(), ep, phase: UpPhase::Arch, held: Vec::new(), started: Instant::now(), acked: 0, sent: 0, ssh_pids },
@@ -4583,25 +4587,29 @@ impl Core {
     /// dead ssh hands the tty back to the LOCAL shell before its prompt
     /// tells Pulse so). False = nothing written, stop.
     pub(super) fn inband_write_owned(&self, id: Uuid, gen: u64, tok: &str, bytes: &[u8]) -> bool {
-        let found = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| (s.writer.clone(), s.root_pid));
-        let Some((writer, root_pid)) = found else { return false };
+        let found = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| s.writer.clone());
+        let Some(writer) = found else { return false };
         #[cfg(test)]
-        super::testpoint::hit("writer");
+        super::testpoint::hit_for("writer", id);
+        // The verdict runs under THIS session's writer only (J1): nothing
+        // shared with ingest is held across the PTY write below, so a
+        // blocked write stalls this tab's input alone, never another
+        // terminal's hooks — and a retirement never waits on it. A shell
+        // retirement observed after this verdict cannot recall the bytes
+        // (output is observed after the fact anyway): every stream line is
+        // a comment whose remainder is a syntax error.
         let mut w = writer.lock();
-        let _serial = RETIRE.read();
         // The upload map is a leaf: copy out, release, then judge.
         let owns = uploads()
             .get(&id)
             .filter(|u| u.tok == tok && u.ep.gen == gen && matches!(u.phase, UpPhase::Sending(_)))
             .map(|u| (u.ep.gen, u.ep.depth, u.ep.token.clone(), u.ssh_pids.clone()));
         let Some((ep_gen, depth, token, pids)) = owns else { return false };
-        if self.upload_verdict(id, ep_gen, depth, &token, &pids, root_pid) != UpOwner::Owns {
+        if self.upload_verdict(id, ep_gen, depth, &token, &pids) != UpOwner::Owns {
             return false;
         }
         #[cfg(test)]
-        if let Some(f) = TEST_BEFORE_WRITE.lock().take() {
-            f();
-        }
+        super::testpoint::hit_for("upload-write", id);
         w.write_all(bytes).and_then(|_| w.flush()).is_ok()
     }
 
@@ -4609,26 +4617,19 @@ impl Core {
     /// it (batches, the terminator, the held input's release) passes it,
     /// under the writer of the spawn it belongs to: its spawn, its remote
     /// shell in front (token and depth), and its transport still there.
-    fn upload_verdict(&self, id: Uuid, ep_gen: u64, depth: usize, token: &str, pids: &[u32], root_pid: Option<u32>) -> UpOwner {
+    fn upload_verdict(&self, id: Uuid, ep_gen: u64, depth: usize, token: &str, pids: &[Arc<super::procinfo::ProcWatch>]) -> UpOwner {
         let session_gen = self.sessions.lock().get(&id).map(|s| s.gen);
         let nested_open = self.nested_open.lock().contains(&id);
         let nested = self.blocks.lock().get(&id).map(|s| s.tokens().1).unwrap_or_default();
         match upload_owner(session_gen, ep_gen, nested_open, &nested, depth, token) {
-            UpOwner::Owns => {
-                let now = if pids.is_empty() { Vec::new() } else { root_pid.map(ssh_transport_pids).unwrap_or_default() };
-                if transport_alive(pids, &now) {
-                    UpOwner::Owns
-                } else {
-                    UpOwner::ShellGone
-                }
-            }
+            UpOwner::Owns if transport_alive(pids) => UpOwner::Owns,
+            UpOwner::Owns => UpOwner::ShellGone,
             other => other,
         }
     }
 
     fn inband_owner_locked(&self, id: Uuid, u: &Upload) -> UpOwner {
-        let root_pid = self.sessions.lock().get(&id).and_then(|s| s.root_pid);
-        self.upload_verdict(id, u.ep.gen, u.ep.depth, &u.ep.token, &u.ssh_pids, root_pid)
+        self.upload_verdict(id, u.ep.gen, u.ep.depth, &u.ep.token, &u.ssh_pids)
     }
 
     /// End the upload. Under the writer lock of the upload's OWN spawn, in
@@ -4643,8 +4644,13 @@ impl Core {
     fn inband_finish(&self, id: Uuid, why: &str, unblock: bool, deliver: bool) {
         let Some((gen, tok)) = uploads().get(&id).map(|u| (u.ep.gen, u.tok.clone())) else { return };
         let writer = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| s.writer.clone());
-        let mut guard = writer.as_ref().map(|w| w.lock());
-        let serial = RETIRE.read();
+        let spawn_live = writer.is_some();
+        // The writer is taken only when something may be written (J1): an
+        // ending that writes nothing (the shell retired — called from the
+        // hook ingest) never waits on a PTY write in progress. Stream writes
+        // re-check the upload table under their writer, so its removal
+        // below stops them either way.
+        let mut guard = if unblock || deliver { writer.as_ref().map(|w| w.lock()) } else { None };
         // Only the upload this was called for: one that replaced it while
         // the writer was awaited is not ended by it.
         let u = {
@@ -4656,7 +4662,7 @@ impl Core {
             }
         };
         let Some(u) = u else { return };
-        let owner = if guard.is_some() { self.inband_owner_locked(id, &u) } else { UpOwner::SpawnGone };
+        let owner = if spawn_live { self.inband_owner_locked(id, &u) } else { UpOwner::SpawnGone };
         #[cfg(test)]
         {
             *TEST_LAST_FINISH.lock() = Some((owner, u.held.len()));
@@ -4678,7 +4684,6 @@ impl Core {
                 u.held.len()
             );
         }
-        drop(serial);
         drop(guard);
         if owner == UpOwner::SpawnGone {
             // Its spawn is gone: the id's flags, status and injection (if

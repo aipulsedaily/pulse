@@ -231,6 +231,50 @@ pub struct ProcEntry {
     pub exe: String,
 }
 
+/// A process watched by HANDLE (J1/J7): the handle keeps its pid from being
+/// reused, and liveness is a zero-timeout wait — no snapshot, no lock, no
+/// blocking. A process that could not be opened when watching began (it
+/// was already gone) is never alive.
+pub struct ProcWatch(Option<HANDLE>);
+
+// SAFETY: a process handle is a kernel object reference usable from any
+// thread; it is only waited on (zero timeout) and closed once, on drop.
+unsafe impl Send for ProcWatch {}
+unsafe impl Sync for ProcWatch {}
+
+impl ProcWatch {
+    pub fn new(pid: u32) -> ProcWatch {
+        use windows::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+        // SAFETY: plain OpenProcess; the handle is owned by the watch.
+        ProcWatch(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok())
+    }
+
+    /// Still running (now, without waiting)?
+    pub fn alive(&self) -> bool {
+        use windows::Win32::Foundation::WAIT_TIMEOUT;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: a zero-timeout wait on a handle this watch owns.
+        self.0.is_some_and(|h| unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT)
+    }
+}
+
+impl Drop for ProcWatch {
+    fn drop(&mut self) {
+        if let Some(h) = self.0 {
+            // SAFETY: closed exactly once.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for ProcWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ProcWatch(alive={})", self.alive())
+    }
+}
+
 /// One system-wide process table snapshot: (pid, parent pid, exe name). Taken
 /// once per tracker tick and reused for every session to keep idle CPU low.
 pub fn snapshot_processes() -> Vec<(u32, u32, String)> {

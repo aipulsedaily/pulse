@@ -344,11 +344,11 @@ fn an_upload_never_writes_once_its_shell_retired() {
     // Control: while its shell is in front, the stream writes.
     assert!(core.inband_write_owned(id, 7, &tok, b"#AAAA\r"), "control: the owning upload writes");
     let w = writer.lock();
+    let reached = testpoint::arm_for("writer", id);
     let c2 = core.clone();
     let t2 = tok.clone();
     let job = std::thread::spawn(move || c2.inband_write_owned(id, 7, &t2, b"#AAAA\r"));
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(!job.is_finished(), "premise: the write is parked on the writer");
+    reached.recv_timeout(Duration::from_secs(10)).expect("premise: the write reached the writer it is parked on");
     // The ssh ended: the local prompt's hook retires the depth-1 shell.
     core.blocks.lock().get_mut(&id).map(|s| s.pop_nested_below(0));
     drop(w);
@@ -1012,46 +1012,50 @@ fn a_question_torn_down_before_its_answer_lands_records_nothing() {
 }
 
 
-/// G5: shell retirement is serialized with upload writes — a write whose
-/// verdict was taken is completed before a retirement can land, and every
-/// write after the retirement is refused. The write is paused exactly at
-/// its contested point (after the verdict, before the bytes).
+/// J1: a PTY write that blocks (an upload write on terminal A, held INSIDE
+/// its write with A's writer locked) never stalls hook ingestion — neither
+/// another terminal's hooks nor A's own shell retirement wait on it. No
+/// lock shared with ingest is held across a PTY write. Each hook's progress
+/// is an event the test waits for (bounded), not a sleep.
 #[test]
-fn a_shell_retirement_never_lands_between_a_verdict_and_its_write() {
+fn a_blocked_pty_write_never_stalls_hook_ingest() {
     let core = test_core();
-    let id = Uuid::new_v4();
-    add_ssh_terminal(&core, id);
-    add_session(&core, id, 7);
-    core.nested_open.lock().insert(id);
-    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUTER".into(), vec!["T1".into()]);
-    let tok = persist::test_start_upload(id, 7, "T1");
-    let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
-    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-    *persist::TEST_BEFORE_WRITE.lock() = Some(Box::new(move || {
-        let _ = paused_tx.send(());
-        let _ = go_rx.recv();
-    }));
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    add_ssh_terminal(&core, a);
+    add_ssh_terminal(&core, b);
+    let writer_a = add_session(&core, a, 7);
+    add_session(&core, b, 3);
+    core.nested_open.lock().insert(a);
+    core.blocks.lock().entry(a).or_insert_with(|| blocks::BlockStore::load(a)).restore_tokens("OUTER".into(), vec!["T1".into()]);
+    core.blocks.lock().entry(b).or_insert_with(|| blocks::BlockStore::load(b)).restore_tokens("BTOK".into(), vec![]);
+    let tok = persist::test_start_upload(a, 7, "T1");
+    let (inside, go) = testpoint::pause_for("upload-write", a);
     let (c1, t1) = (core.clone(), tok.clone());
-    let writer = std::thread::spawn(move || c1.inband_write_owned(id, 7, &t1, b"#AAAA\r"));
-    paused_rx.recv_timeout(Duration::from_secs(10)).expect("premise: the write is paused after its verdict");
-    let c2 = core.clone();
-    let retire = std::thread::spawn(move || {
-        c2.on_block_event(id, 10, blocks::BlockEvent {
-            token: "OUTER".into(),
-            verb: blocks::HookVerb::Pre { exit: Some(0), n: 1, cwd: "/".into(), native: None },
-            offset_in_chunk: 0,
+    let write = std::thread::spawn(move || c1.inband_write_owned(a, 7, &t1, b"#AAAA ) <\r"));
+    inside.recv_timeout(Duration::from_secs(10)).expect("premise: A's write is in progress");
+    assert!(writer_a.try_lock().is_none(), "premise: A's writer is held by the blocked write");
+    let hook = |token: &str| blocks::BlockEvent {
+        token: token.into(),
+        verb: blocks::HookVerb::Pre { exit: Some(0), n: 1, cwd: "/".into(), native: None },
+        offset_in_chunk: 0,
+    };
+    for (id, token) in [(b, "BTOK"), (a, "OUTER")] {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (c2, ev) = (core.clone(), hook(token));
+        std::thread::spawn(move || {
+            c2.on_block_event(id, 10, ev);
+            let _ = done_tx.send(());
         });
-    });
-    // The retirement must wait for the write (bounded check of a
-    // NON-event: it stays blocked while the write is held).
-    assert!(!poll(1, || retire.is_finished()), "a retirement landed between a verdict and its write");
-    let (_, nested) = core.blocks.lock().get(&id).map(|s| s.tokens()).expect("store");
-    assert_eq!(nested, vec!["T1".to_string()], "the shell is not retired while its write is in flight");
-    go_tx.send(()).expect("release");
-    assert!(writer.join().expect("writer"), "the write decided before the retirement completes");
-    retire.join().expect("retire");
-    assert!(!core.inband_write_owned(id, 7, &tok, b"#AAAA\r"), "after the retirement nothing is written");
-    persist::test_end_upload(id);
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("a hook of {} waited on a blocked PTY write", if id == b { "another terminal" } else { "the writing terminal" }));
+    }
+    let (_, nested) = core.blocks.lock().get(&a).map(|s| s.tokens()).expect("store");
+    assert!(nested.is_empty(), "A's retirement landed while its write was blocked");
+    go.send(()).expect("release");
+    let _ = write.join().expect("write");
+    assert!(!core.inband_write_owned(a, 7, &tok, b"#AAAA ) <\r"), "after the retirement nothing more is written");
+    persist::test_end_upload(a);
 }
 
 /// G5: a refused stream write ENDS the upload at once (its input hold
