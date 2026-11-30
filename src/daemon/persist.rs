@@ -3243,7 +3243,9 @@ impl Core {
             if !script.is_empty() {
                 log::info!("terminal {id}: ending {} queued remote session(s) of this host in-band first", kills.len());
                 KILL_PHASE.lock().get_or_insert_with(HashMap::new).insert(id, (ack, kills, ep.clone()));
-                if self.arm_nesthook_with(id, ep.depth, bootstrap::nested_injection_with(&script), &opener, Some(ep.token.clone())) {
+                let armed = bootstrap::nested_payload_for(&ep.token, &script)
+                    .is_some_and(|inj| self.arm_nesthook_with(id, ep.depth, inj, &opener, Some(ep.token.clone())));
+                if armed {
                     return;
                 }
                 // Not armed: no kill phase is waiting for a "done" that can
@@ -3319,7 +3321,11 @@ impl Core {
             typed_promotion_done(id);
             return;
         }
-        let inj = bootstrap::nested_injection_with(&script);
+        // K5: it runs only in the shell carrying the episode's token.
+        let Some(inj) = bootstrap::nested_payload_for(&token, &script) else {
+            typed_promotion_done(id);
+            return;
+        };
         let launch_off = self.journal(id).map(|j| j.lock().absolute_len()).unwrap_or(0);
         let expect_reattach = file.session_live;
         let plan = PersistPlan {
@@ -4877,7 +4883,10 @@ impl Core {
             .terminal(id)
             .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()))
             .unwrap_or_default();
-        if !self.arm_nesthook_with(id, depth, bootstrap::nested_injection_with(script), &opener, Some(token)) {
+        // K5: the step runs only in the shell carrying the episode's token.
+        let armed = bootstrap::nested_payload_for(&token, script)
+            .is_some_and(|inj| self.arm_nesthook_with(id, depth, inj, &opener, Some(token)));
+        if !armed {
             // A step that is never typed never answers: the upload (and the
             // input it holds) ends now, not at the 150 s timeout.
             self.inband_finish(id, "an install step could not be typed", false, true);
@@ -5792,7 +5801,7 @@ mod tests {
             script.contains(r#"[ -z "$PULSE_HOLD_ID" ]"#),
             "a shell already inside a holder is never promoted again"
         );
-        let inj = bootstrap::nested_injection_with(&script);
+        let inj = bootstrap::nested_payload_for("0123456789abcdef", &script).expect("payload");
         assert!(
             inj.within_line_limit(),
             "promotion must fit the reader's line limit: {:?}",
@@ -6363,7 +6372,7 @@ mod tests {
         let script = bootstrap::typed_kill_script(&hashes, &first, &bootstrap::mint_token(), true);
         assert!(!script.is_empty());
         assert!(
-            bootstrap::nested_injection_with(&script).within_line_limit(),
+            bootstrap::nested_payload_for("0123456789abcdef", &script).expect("payload").within_line_limit(),
             "a full kill phase must always fit the payload line limit"
         );
     }

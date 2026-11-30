@@ -677,6 +677,11 @@ pub(crate) enum NestState {
     Hooked,
 }
 
+/// TEST ONLY: held input an injection's removal discarded (terminal -> bytes).
+#[cfg(test)]
+pub(super) static TEST_HELD_DISCARDED: parking_lot::Mutex<std::collections::BTreeMap<Uuid, usize>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
 impl Core {
     /// Arm an injection for a WITNESSED nested-shell episode. The single
     /// call site is `open_nested_chain`, which fires only from a
@@ -874,6 +879,44 @@ impl Core {
         }
     }
 
+    /// K5: does the shell an injection's held input was typed for still own
+    /// it? (Called under the terminal's writer, like every release.)
+    fn held_input_owned(&self, id: Uuid, e: &NestHook) -> bool {
+        let registered = self.blocks.lock().get(&id).is_some_and(|s| s.nested_depth() >= e.depth);
+        if !registered {
+            return false;
+        }
+        match &e.guard {
+            // No process evidence (WSL, MSYS ssh) is not ownership.
+            Some(pg) => !pg.ssh.is_empty() && self.payload_guard_check(id, pg).is_ok(),
+            None => true,
+        }
+    }
+
+    /// TEST ONLY: terminal `id` has an armed injection holding `held`, its
+    /// reader typed (the pump waits for its echo).
+    #[cfg(test)]
+    pub(super) fn test_injection_holding(&self, id: Uuid, depth: usize, held: &[u8]) {
+        let now = Instant::now();
+        let mut e = NestHook::new(depth, bootstrap::nested_injection("T1"), "ssh u@h", 0, now);
+        e.phase = Phase::AwaitEcho { sent: now, last_len: 0, last_change: now, rtt: None };
+        e.held = held.to_vec();
+        self.nesthooks.lock().insert(id, e);
+    }
+
+    /// TEST ONLY: a GUARDED payload for the depth-1 shell carrying `T1` of
+    /// spawn `gen` (episode `opener`, host `key`, transport evidence `ssh`),
+    /// its reader typed, holding `held`.
+    #[cfg(test)]
+    pub(super) fn test_guarded_injection_holding(&self, id: Uuid, gen: u64, opener: &str, key: &str, ssh: Vec<std::sync::Arc<super::procinfo::ProcWatch>>, held: &[u8]) {
+        let now = Instant::now();
+        let mut e = NestHook::new(1, bootstrap::nested_injection_with("true"), opener, 0, now);
+        e.guard = Some(PayloadGuard { gen, ssh, depth: 1, token: "T1".into(), opener: opener.into(), key: key.into() });
+        e.phase = Phase::AwaitEcho { sent: now, last_len: 0, last_change: now, rtt: None };
+        e.held = held.to_vec();
+        self.nesthooks.lock().insert(id, e);
+    }
+
     /// Stop an injection, logged (only when one was in flight).
     pub(super) fn cancel_nesthook(&self, id: Uuid, why: &str) {
         self.remove_nesthook(id, Some(why));
@@ -933,6 +976,23 @@ impl Core {
             self.persist_payload_stopped(id);
         }
         if e.held.is_empty() {
+            return;
+        }
+        // K5: what the user typed while the injection waited was typed FOR
+        // the injected shell. It is released only on the same verdict as
+        // every other release, decided here under the writer: that shell is
+        // still registered (a returning outer prompt retires it — both
+        // retirement paths remove the injection AFTER that), and for a
+        // guarded episode its transport is positively alive and the episode
+        // current. Otherwise it is discarded — never typed into whatever
+        // shell is in front now.
+        if !self.held_input_owned(id, &e) {
+            #[cfg(test)]
+            TEST_HELD_DISCARDED.lock().insert(id, e.held.len());
+            log::info!(
+                "terminal {id}: {} byte(s) of input typed while the hook injection waited were DISCARDED — the shell they were typed for is gone (or its ownership is unknown); they are never typed into another shell",
+                e.held.len()
+            );
             return;
         }
         let delivered = guard

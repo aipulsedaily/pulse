@@ -1205,6 +1205,19 @@ pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
 
 /// A nested-injection payload carrying an arbitrary bash `body` (the
 /// promotion) instead of the hook body; zsh gets nothing to evaluate.
+/// K5: an EXECUTABLE payload for the hooked shell carrying `token` — it
+/// runs only in that shell (`__TC_TOK`, which Pulse's hooks set in it). In
+/// any other shell in front by the time it lands (the local shell after the
+/// link died — on WSL with no process evidence to have noticed — or a
+/// nested shell above it) the body is skipped: a shell's identity, not
+/// timing or process evidence, decides. An unsafe token yields no payload.
+pub fn nested_payload_for(token: &str, body: &str) -> Option<NestedInjection> {
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(nested_injection_with(&format!("if [ \"${{__TC_TOK-}}\" = '{token}' ]; then\n{body}\nfi\n")))
+}
+
 pub fn nested_injection_with(body: &str) -> NestedInjection {
     // The reader line is scrubbed from the history FIRST (the promotion
     // ends in `exec`, so nothing after it would run).
@@ -1503,6 +1516,11 @@ pub fn delete_script(id: Uuid) {
     let _ = std::fs::remove_file(script_path(id));
     let _ = std::fs::remove_file(script_path_bash(id));
     let _ = std::fs::remove_file(script_path_cmd(id));
+}
+
+#[cfg(test)]
+pub(crate) fn test_b64_decode(s: &str) -> Vec<u8> {
+    tests::b64_decode(s)
 }
 
 #[cfg(test)]
@@ -1856,7 +1874,7 @@ mod tests {
 
     /// Round-trip helper: decode our own base64 so the goldens above assert
     /// on the bytes the remote shell will actually eval.
-    fn b64_decode(s: &str) -> Vec<u8> {
+    pub(crate) fn b64_decode(s: &str) -> Vec<u8> {
         const AL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = Vec::new();
         let mut acc = 0u32;

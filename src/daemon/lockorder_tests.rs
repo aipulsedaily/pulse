@@ -1182,6 +1182,112 @@ fn a_new_typed_session_is_not_verified_by_its_predecessor() {
     persist::PersistFile::delete(sid);
 }
 
+/// A writer that records what reaches the PTY.
+struct Capture(Arc<Mutex<Vec<u8>>>);
+impl Write for Capture {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Terminal `id`'s PTY writer, replaced by a recorder.
+fn capture_writes(core: &Core, id: Uuid) -> Arc<Mutex<Vec<u8>>> {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    if let Some(s) = core.sessions.lock().get_mut(&id) {
+        s.writer = Arc::new(Mutex::new(Box::new(Capture(buf.clone()))));
+    }
+    buf
+}
+
+/// K5: a pwsh tab with a hooked nested ssh shell (T1) whose injection is
+/// holding what the user typed for it.
+fn nested_injection_holding(core: &Core, id: Uuid) -> Arc<Mutex<Vec<u8>>> {
+    add_typed_tab(core, id, "ssh u@h");
+    add_session(core, id, 3);
+    add_journal(core, id);
+    core.nested_open.lock().insert(id);
+    core.nested_life.lock().insert(id, NestedLife { opened: Instant::now(), established: true });
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["T1".into()], true);
+    core.test_injection_holding(id, 1, b"rm -rf build\r");
+    capture_writes(core, id)
+}
+
+/// K5: input held for a nested shell is NEVER flushed into the local shell
+/// once the nested world retired — through both production retirement
+/// callers, reached by the real outer prompt (ssh died: 255 → the
+/// reinstate path; a clean logout: 0 → the clear path). Control: while the
+/// shell it was typed for still stands, a stand-down delivers it.
+#[test]
+fn held_input_is_never_flushed_into_the_shell_left_behind() {
+    for (exit, path) in [(255i64, "reinstate_nested_chain"), (0, "clear_nested_chain")] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        let written = nested_injection_holding(&core, id);
+        let outer_prompt = blocks::BlockEvent {
+            token: "OUT".into(),
+            verb: blocks::HookVerb::Pre { exit: Some(exit), n: 1, cwd: "C:\\".into(), native: None },
+            offset_in_chunk: 0,
+        };
+        core.on_block_event(id, 10, outer_prompt);
+        assert!(!core.nesthooks.lock().contains_key(&id), "premise ({path}): the retirement removed the injection");
+        // Premise: the path taken is the one named (a death replays the
+        // chain, a clean logout retires the breadcrumb).
+        let replays = core.reestablish.lock().contains_key(&id);
+        let chain = core.state.lock().terminal(id).is_some_and(|t| t.nested_chain.is_some());
+        assert_eq!((replays, chain), if exit == 255 { (true, true) } else { (false, false) }, "premise: the {path} path ran");
+        assert!(written.lock().is_empty(), "({path}) nothing typed for the nested shell reached the local one: {:?}", String::from_utf8_lossy(&written.lock()));
+        assert_eq!(nesthook::TEST_HELD_DISCARDED.lock().get(&id).copied(), Some(13), "({path}) the held input was discarded");
+    }
+    // Control: the shell it was typed for still stands — a stand-down
+    // delivers what the user typed.
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let written = nested_injection_holding(&core, id);
+    core.cancel_nesthook(id, "test stand-down");
+    assert_eq!(&written.lock()[..], b"rm -rf build\r", "control: delivered to the shell it was typed for");
+}
+
+/// K5: a GUARDED episode's held input needs POSITIVE transport evidence:
+/// with none (a WSL tab: no ssh.exe to watch) it is discarded even though
+/// everything else about the episode checks out; with a live watched
+/// process (control) it is delivered.
+#[test]
+fn held_input_of_a_guarded_episode_needs_transport_evidence() {
+    for evidence in [false, true] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        add_typed_tab(&core, id, "ssh u@h");
+        add_session(&core, id, 3);
+        add_journal(&core, id);
+        core.nested_open.lock().insert(id);
+        core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["T1".into()], true);
+        let key = persist::host_key("ssh", &["u@h".to_string()]);
+        persist::consent_set(&key, true);
+        let ssh = if evidence { vec![Arc::new(procinfo::ProcWatch::new(std::process::id()))] } else { Vec::new() };
+        core.test_guarded_injection_holding(id, 3, "ssh u@h", &key, ssh, b"ls\r");
+        let written = capture_writes(&core, id);
+        core.cancel_nesthook(id, "test stand-down");
+        let got = written.lock().clone();
+        assert_eq!(got.is_empty(), !evidence, "evidence {evidence}: delivered exactly with positive transport evidence ({:?})", String::from_utf8_lossy(&got));
+    }
+}
+
+/// K5: an executable payload runs only in the shell carrying its episode's
+/// token — its body is wrapped in that check (the local shell left behind
+/// a dead link never runs it, whatever the process evidence said).
+#[test]
+fn an_executable_payload_runs_only_in_its_own_shell() {
+    let inj = bootstrap::nested_payload_for("0123456789abcdef", "echo PAYLOAD").expect("payload");
+    let body = String::from_utf8(crate::daemon::bootstrap::test_b64_decode(&inj.bash_b64)).expect("utf8");
+    let guard = body.find("if [ \"${__TC_TOK-}\" = '0123456789abcdef' ]; then").expect("the token check");
+    assert!(guard < body.find("echo PAYLOAD").expect("body"), "the body runs inside the check: {body}");
+    assert!(bootstrap::nested_payload_for("bad'token", "x").is_none(), "an unsafe token yields no payload");
+}
+
 /// G3: a certification's snapshot of the held shells, taken before its
 /// unlocked fsync, never overwrites a NEWER identity written meanwhile. The
 /// competing write (a nested shell registering) is injected exactly at the
