@@ -36,6 +36,21 @@ pub fn gui_proto_verdict(proto: u32) -> Result<(), String> {
     }
 }
 
+/// J14: the other direction — a client (window or `pulse-ctl`) talking to an
+/// OLDER running service cannot read what it sends (its Snapshot and its
+/// session listing grew in this generation): refuse to connect, honestly,
+/// instead of failing to decode and retrying forever.
+pub fn daemon_proto_verdict(daemon: u32) -> Result<(), String> {
+    if daemon < PROTO {
+        Err(format!(
+            "the running Pulse service speaks protocol {daemon}, this Pulse speaks {PROTO}: \
+             restart Pulse (quit it from the tray) so both come from the same version"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Client -> Daemon
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum C2D {
@@ -1109,6 +1124,53 @@ mod mixed_version_fixture {
         elsewhere: bool,
         note: String,
         ask_host: String,
+    }
+
+    /// The proto-15 CtlRemoteSession, frozen (no `adoptable`).
+    #[derive(Deserialize)]
+    struct Proto15RemoteSession {
+        session: String,
+        owner: Option<Uuid>,
+        orphan: bool,
+        attached: bool,
+        detached_s: Option<u64>,
+        idle_prompt: bool,
+        raw: String,
+    }
+
+    /// J14: a real proto-16 session listing (the `CtlBody` a `pulse-ctl
+    /// remote` reads) is not what a proto-15 peer decodes — the reason both
+    /// directions are refused at connect time (a newer GUI/ctl against an
+    /// older service: `daemon_proto_verdict`).
+    #[test]
+    fn a_proto_16_listing_is_not_readable_as_proto_15() {
+        let rows: Vec<CtlRemoteSession> = (0..2)
+            .map(|i| CtlRemoteSession {
+                session: format!("s{i}"),
+                owner: None,
+                orphan: true,
+                attached: false,
+                detached_s: Some(5),
+                idle_prompt: true,
+                raw: "{}".into(),
+                adoptable: true,
+            })
+            .collect();
+        let frame = bincode::serialize(&rows).expect("encode");
+        let old: Result<Vec<Proto15RemoteSession>, _> = bincode::deserialize(&frame);
+        let read_right = old.as_ref().is_ok_and(|v| {
+            v.len() == 2
+                && v[1].session == "s1"
+                && v[1].owner.is_none()
+                && v[1].orphan
+                && !v[1].attached
+                && v[1].detached_s == Some(5)
+                && v[1].idle_prompt
+                && v[1].raw == "{}"
+        });
+        assert!(!read_right, "a proto-15 reader cannot read a proto-16 listing");
+        assert!(daemon_proto_verdict(PROTO - 1).is_err(), "a newer client refuses an older service");
+        assert!(daemon_proto_verdict(PROTO).is_ok());
     }
 
     /// G10: why an older GUI is refused up front — a proto-16 status is

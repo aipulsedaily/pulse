@@ -206,17 +206,25 @@ fn read_d2c<R: std::io::Read>(r: &mut R, scratch: &mut Vec<u8>) -> anyhow::Resul
     Ok(bincode::deserialize(scratch)?)
 }
 
+/// J14: the running service is of an OLDER protocol generation — what it
+/// sends cannot be read. Not a "not running": never spawn over it, never
+/// loop on decode failures; say so.
+#[derive(Debug)]
+pub struct ProtoSkew(pub String);
+
+impl std::fmt::Display for ProtoSkew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProtoSkew {}
+
 fn try_connect(ctx: egui::Context) -> anyhow::Result<IpcClient> {
     let info: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
-    if info.proto < 2 {
-        // Version skew: this GUI understands the blocks UI but the running
-        // daemon predates it. Everything else still works — bincode D2C
-        // indices are append-only — so warn rather than refuse. Single-exe
-        // ships both roles; skew is transient.
-        log::warn!(
-            "daemon protocol {} predates blocks UI (P2); restart the daemon from this build",
-            info.proto
-        );
+    if let Err(msg) = crate::protocol::daemon_proto_verdict(info.proto) {
+        log::warn!("{msg}");
+        return Err(ProtoSkew(msg).into());
     }
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], info.port));
     let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
@@ -385,8 +393,11 @@ pub fn request_shutdown_at(info_path: &std::path::Path) -> anyhow::Result<()> {
 
 /// Connect to the daemon, launching it if needed.
 pub fn connect_or_spawn(ctx: egui::Context) -> anyhow::Result<IpcClient> {
-    if let Ok(client) = try_connect(ctx.clone()) {
-        return Ok(client);
+    match try_connect(ctx.clone()) {
+        Ok(client) => return Ok(client),
+        // An older service IS running: spawning another would not help.
+        Err(e) if e.is::<ProtoSkew>() => return Err(e),
+        Err(_) => {}
     }
     spawn_daemon()?;
     for _ in 0..50 {

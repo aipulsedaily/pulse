@@ -1037,6 +1037,16 @@ fn resolve_folder(conn: &mut CtlConn, arg: &str) -> Result<Uuid, CliErr> {
 /// variants fail its bincode decode and it drops the connection — a
 /// confusing "connection lost" instead of this named error (the install
 /// copy-race skew window).
+/// J14: `list` and `remote` read records that grew in this generation: an
+/// OLDER service is refused with restart guidance, never a decode error.
+fn require_current_proto(conn: &CtlConn) -> Result<(), CliErr> {
+    proto_gate(conn.info.proto)
+}
+
+fn proto_gate(daemon: u32) -> Result<(), CliErr> {
+    crate::protocol::daemon_proto_verdict(daemon).map_err(|m| CliErr::new("proto_skew", m))
+}
+
 fn require_sleep_proto(conn: &CtlConn) -> Result<(), CliErr> {
     if conn.info.proto < 9 {
         return Err(CliErr::new(
@@ -1080,6 +1090,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
         }
         Cmd::List { folder } => {
             let mut conn = connect()?;
+            require_current_proto(&conn)?;
             let (folders, terms) = conn.listing()?;
             let folder_id = match &folder {
                 Some(name) => {
@@ -1468,6 +1479,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
         }
         Cmd::Remote { term, end } => {
             let mut conn = connect()?;
+            require_current_proto(&conn)?;
             let id = resolve_term(&mut conn, &term)?;
             match end {
                 Some(session) => match conn.call_deadline(CtlRequest::RemoteEnd { id, session }, Duration::from_secs(40))? {
@@ -1778,6 +1790,16 @@ fn set_high_qos_self() {
 
 #[cfg(test)]
 mod tests {
+    /// J14: `list` / `remote` against an OLDER service are refused with the
+    /// restart guidance (proto_skew), never left to a decode error.
+    #[test]
+    fn list_and_remote_refuse_an_older_service() {
+        let e = proto_gate(crate::protocol::PROTO - 1).expect_err("an older service is refused");
+        assert_eq!(e.code, "proto_skew");
+        assert!(e.msg.contains("restart Pulse"), "{}", e.msg);
+        assert!(proto_gate(crate::protocol::PROTO).is_ok());
+    }
+
     use super::*;
 
     fn s(v: &[&str]) -> Vec<String> {

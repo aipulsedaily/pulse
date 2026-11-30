@@ -2741,7 +2741,12 @@ impl App {
                     log::info!("[perf] gui reconnected ms={}", gui_ms());
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                // J14: an older running service is said, not retried in
+                // silence (the notice stays up while it is the case).
+                if let Some(skew) = e.downcast_ref::<ipc::ProtoSkew>() {
+                    self.notice = Some((skew.0.clone(), Instant::now()));
+                }
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
         }

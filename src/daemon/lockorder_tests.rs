@@ -1567,6 +1567,35 @@ fn an_ssh_death_during_the_window_wait_ends_the_upload() {
     persist::TEST_WINDOW_WAIT.lock().get_or_insert_with(HashMap::new).remove(&id);
 }
 
+/// J14: an OLDER GUI's Hello2 over a real TCP connection, through the
+/// production handshake (`handle_client`): it gets an honest `D2C::Error`
+/// before anything else — never a Snapshot it cannot read. Control: a
+/// current GUI gets its Snapshot.
+#[test]
+fn an_older_gui_is_refused_over_the_wire() {
+    for (proto, refused) in [(crate::protocol::PROTO - 1, true), (crate::protocol::PROTO, false)] {
+        let core = test_core();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let c2 = core.clone();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_client(c2, stream, "TOK");
+            }
+        });
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+        let hello = frame_bytes(&C2D::Hello2 { token: "TOK".into(), proto }).expect("frame");
+        s.write_all(&hello).expect("hello");
+        let first: D2C = read_frame(&mut s).expect("first frame");
+        match (refused, first) {
+            (true, D2C::Error { message }) => assert!(message.contains("restart Pulse"), "{message}"),
+            (false, D2C::Snapshot { .. }) => {}
+            (_, other) => panic!("proto {proto}: unexpected first frame {other:?}"),
+        }
+    }
+}
+
 /// G12: a question torn down at the contested point (after the answer read
 /// the tab's state, before it claimed the question) is never answered —
 /// nothing is recorded.
