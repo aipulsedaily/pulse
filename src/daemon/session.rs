@@ -136,6 +136,10 @@ pub struct Session {
     /// (reader EOF, everything ingested) or `Failed` (the reader or the
     /// ingest died — its final output may be lost). See `on_exit`.
     pub drained: Drain,
+    /// Opened once launch() published this session (or gave it up): the
+    /// exit watcher reports nothing before — an exit can never be finalized
+    /// against a session that is not in the map yet.
+    pub exit_gate: Gate,
 }
 
 /// How a session's output pipeline ended.
@@ -175,6 +179,30 @@ pub fn drain_max() -> std::time::Duration {
         std::time::Duration::from_millis(300)
     } else {
         std::time::Duration::from_secs(10)
+    }
+}
+
+/// G4: every spawn generation's exit is FINALIZED exactly once. Its drain
+/// is registered here when it spawns — outside the session map, so a
+/// second exit report (the reader's or the ingest's panic path, the
+/// waiter) can never find "no session" and take that for drained.
+static EXITS: Mutex<Option<std::collections::HashMap<uuid::Uuid, (u64, Drain)>>> = Mutex::new(None);
+
+/// A spawn generation exists: its exit will be finalized once.
+pub fn register_exit(id: uuid::Uuid, gen: u64, drain: Drain) {
+    EXITS.lock().get_or_insert_with(Default::default).insert(id, (gen, drain));
+}
+
+/// Claim the finalization of generation `gen`'s exit: its drain for the
+/// FIRST caller; None for every later caller (already finalized) and for
+/// a generation a newer spawn superseded.
+pub fn claim_exit(id: uuid::Uuid, gen: u64) -> Option<Drain> {
+    let mut g = EXITS.lock();
+    let map = g.get_or_insert_with(Default::default);
+    if map.get(&id).is_some_and(|(g, _)| *g == gen) {
+        map.remove(&id).map(|(_, d)| d)
+    } else {
+        None
     }
 }
 
@@ -659,6 +687,7 @@ pub fn spawn(
     // How this generation's output pipeline ended (see `on_exit`).
     let drained = new_drain();
     let reader_drained = drained.clone();
+    register_exit(id, gen, drained.clone());
     std::thread::Builder::new()
         .name(format!("pty-read-{id}"))
         .spawn(move || {
@@ -948,13 +977,16 @@ pub fn spawn(
             }
         })?;
 
-    // Exit watcher: mark dead, notify clients.
+    // Exit watcher: mark dead, notify clients — after the publication.
+    let exit_gate: Gate = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
+    let waiter_gate = exit_gate.clone();
     let exit_core = core;
     std::thread::Builder::new()
         .name(format!("pty-wait-{id}"))
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let code = child.wait().ok().map(|s| s.exit_code());
+                let _ = wait_gate(&waiter_gate, std::time::Duration::from_secs(10));
                 let fast = spawned_at.elapsed().as_secs() < 3;
                 exit_core.note_fast_exit(id, fast);
                 exit_core.on_exit(id, gen, code);
@@ -985,6 +1017,7 @@ pub fn spawn(
         mute_fanout,
         publish_gate,
         drained,
+        exit_gate,
     })
 }
 

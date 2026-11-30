@@ -114,7 +114,9 @@ fn add_session(core: &Core, id: Uuid, gen: u64) -> Arc<Mutex<Box<dyn Write + Sen
         mute_fanout: Arc::new(AtomicBool::new(false)),
         publish_gate: None,
         drained: session::new_drain(),
+        exit_gate: Arc::new((Mutex::new(true), parking_lot::Condvar::new())),
     };
+    session::register_exit(id, gen, s.drained.clone());
     core.sessions.lock().insert(id, s);
     writer
 }
@@ -861,7 +863,7 @@ fn the_stream_loop_is_bounded_by_acknowledged_sent_lines() {
     use persist::{INBAND_ACK_EVERY, INBAND_WINDOW};
     let core = test_core();
     let id = Uuid::new_v4();
-    add_session(&core, id, 7);
+    let writer = add_session(&core, id, 7);
     core.nested_open.lock().insert(id);
     core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).push_nested_token("T1".into());
     let tok = persist::test_start_upload(id, 7, "T1");
@@ -879,14 +881,51 @@ fn the_stream_loop_is_bounded_by_acknowledged_sent_lines() {
         verb: blocks::HookVerb::Holder { verb: "hnote".into(), json: br#"{"kind":"ack","text":""}"#.to_vec() },
         offset_in_chunk: 0,
     };
+    // The flood lands while the loop cannot write (the writer is held):
+    // whatever the window allows, nothing more is SENT meanwhile.
+    let w = writer.lock();
     for _ in 0..12 {
         core.on_holder_event(id, 7, persist::HolderAt { abs: 0, alt: false }, &ack);
     }
     assert_eq!(persist::test_upload_acked(id), Some(INBAND_WINDOW), "acks count only lines actually sent");
+    drop(w);
     let _ = rx.recv_timeout(Duration::from_secs(10)).expect("the loop blocks again");
     assert_eq!(persist::test_upload_sent(id, None), Some(2 * INBAND_WINDOW), "the window opened by exactly what was acknowledged");
     let _ = INBAND_ACK_EVERY;
     persist::test_end_upload(id);
     assert!(!job.join().expect("job"), "an ended upload stops the loop");
     *persist::TEST_WINDOW_WAIT.lock() = None;
+}
+
+
+/// G4: competing production reporters of ONE exit (the reader's panic
+/// path and the waiter) finalize it exactly once — the later one never
+/// takes "no session any more" for "drained" and never starts the
+/// automatic reconnect of a held session whose end was not seen.
+#[test]
+fn one_exit_is_finalized_once_whoever_reports_it() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 3);
+    let drain = core.sessions.lock().get(&id).map(|s| s.drained.clone()).expect("session");
+    session::drain_fail(&drain); // premise: the reader died
+    persist::test_install_held(&core, id, 3);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).hooks_live = true;
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let mut jobs = Vec::new();
+    for code in [None, Some(255)] {
+        let (c2, g2) = (core.clone(), gate.clone());
+        jobs.push(std::thread::spawn(move || {
+            g2.wait();
+            c2.on_exit(id, 3, code);
+        }));
+    }
+    for j in jobs {
+        j.join().expect("reporter");
+    }
+    assert!(!core.reconnects.lock().contains_key(&id), "no reporter may turn the unconfirmed end into a reconnect");
+    assert!(session::claim_exit(id, 3).is_none(), "finalized: nothing left to claim");
+    let st = core.state.lock().terminal(id).and_then(|t| t.persist.clone()).unwrap_or_default();
+    assert!(st.retry, "the one finalizer offered Retry");
 }

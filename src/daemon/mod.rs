@@ -1416,6 +1416,13 @@ impl Core {
         // An in-band upload belongs to its spawn: this spawn's teardown ends
         // it (stale exits included).
         self.inband_on_teardown(id, Some(gen));
+        // G4: ONE finalizer per generation. A later report of the same exit
+        // (a panic path, the waiter), or one of a superseded generation,
+        // finalizes nothing.
+        let Some(drain) = session::claim_exit(id, gen) else {
+            log::info!("terminal {id}: exit of gen {gen} already finalized (or superseded) — ignored");
+            return;
+        };
         let removed;
         {
             let mut sessions = self.sessions.lock();
@@ -1433,7 +1440,6 @@ impl Core {
             .unwrap_or_default();
         // Session drop closes the ConPTY (cross-process) — do it OUTSIDE the
         // sessions mutex, like every other blockable per-session syscall.
-        let drained = removed.as_ref().map(|s| s.drained.clone());
         drop(removed);
         // The DRAIN BARRIER: closing the ConPTY flushes conhost's last frames
         // and ends the reader with EOF; nothing below runs until THIS
@@ -1442,7 +1448,7 @@ impl Core {
         // therefore never arrive after the exit was classified — however
         // long the ingest is busy. A pipeline that does not drain is said so
         // and classified as "not proven ended", never as drained.
-        let outcome = drained.map_or(session::DrainState::Drained, |d| session::wait_drain(&d, session::drain_max()));
+        let outcome = session::wait_drain(&drain, session::drain_max());
         let drain_ok = outcome == session::DrainState::Drained;
         if !drain_ok {
             log::warn!(
@@ -2181,6 +2187,7 @@ impl Core {
                 // exit's drain barrier) waiting out the gate's timeout.
                 let spawned_gen = s.gen;
                 let spawned_gate = s.publish_gate.clone();
+                let exit_gate = s.exit_gate.clone();
                 // The terminal may have been deleted while the process spawned;
                 // if so, kill what we just started instead of resurrecting it.
                 let mut state = self.state.lock();
@@ -2249,6 +2256,7 @@ impl Core {
                         // (it already fed the preface above).
                         self.nested_open.lock().remove(&id);
                         self.sessions.lock().insert(id, s);
+                        session::open_gate(&exit_gate);
                         // SLEEP freeze-frame: waking IS launching — the frame
                         // sidecar dies in the SAME success path that clears
                         // the asleep flag (a failed spawn keeps both, so the
@@ -2260,6 +2268,7 @@ impl Core {
                         drop(state);
                         let mut s = s;
                         let _ = s.killer.kill();
+                        session::open_gate(&exit_gate);
                         return;
                     }
                 }
