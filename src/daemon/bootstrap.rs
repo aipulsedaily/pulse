@@ -1155,7 +1155,7 @@ pub fn inband_arch_script(utok: &str) -> String {
         return String::new();
     }
     format!(
-        "__pa=\"$(uname -sm 2>/dev/null)|\"; command -v base64 >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 && __pa=\"${{__pa}}tools\"\n\
+        "__pa=\"$(uname -sm 2>/dev/null)|\"; command -v base64 >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 && command -v awk >/dev/null 2>&1 && awk 'BEGIN {{ fflush(\"/dev/null\") }}' >/dev/null 2>&1 && __pa=\"${{__pa}}tools\"\n\
          __pa=\"${{__pa}}|uid$(id -u 2>/dev/null)\"\n\
          printf '\\033]7717;{utok};hnote;%s\\007' \"$(printf '{{\"kind\":\"arch\",\"text\":\"%s\"}}' \"$__pa\" | command -p od -v -An -tx1 | command -p tr -d ' \\n')\"\n\
          unset __pa\n"

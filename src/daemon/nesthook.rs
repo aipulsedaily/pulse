@@ -813,6 +813,24 @@ impl Core {
         self.nesthooks.lock().insert(id, e);
     }
 
+    /// TEST ONLY: a late payload (guard of spawn `guard_gen`) whose reader
+    /// echo came back, holding `held` — then the payload write, under the
+    /// writer, as the pump does it. Returns (written, entry left).
+    #[cfg(test)]
+    pub(super) fn test_payload_write(&self, id: Uuid, guard_gen: u64, held: &[u8]) -> (bool, bool) {
+        let now = Instant::now();
+        let mut e = NestHook::new(1, bootstrap::nested_injection_with("true"), "ssh u@h", 0, now);
+        e.guard = Some(PayloadGuard { gen: guard_gen, depth: 1, token: "T1".into(), opener: "ssh u@h".into(), key: String::new() });
+        e.phase = Phase::AwaitEcho { sent: now, last_len: 0, last_change: now, rtt: None };
+        e.held = held.to_vec();
+        self.nesthooks.lock().insert(id, e);
+        let Some(writer) = self.sessions.lock().get(&id).map(|s| s.writer.clone()) else { return (false, false) };
+        let mut w = writer.lock();
+        let ok = self.write_nesthook_payload_locked(id, &mut **w, "test");
+        drop(w);
+        (ok, self.nesthooks.lock().contains_key(&id))
+    }
+
     /// Stop an injection, logged (only when one was in flight).
     pub(super) fn cancel_nesthook(&self, id: Uuid, why: &str) {
         self.remove_nesthook(id, Some(why));
@@ -1100,6 +1118,18 @@ impl Core {
                 _ => return true,
             }
         };
+        // G5: a late payload's episode must still be in front HERE, under
+        // the writer, right before the payload is typed. Lost: nothing is
+        // typed, and its held input is discarded (it was for that shell).
+        let guard = self.nesthooks.lock().get(&id).and_then(|e| e.guard.clone());
+        if let Some(g) = guard {
+            if let Err(why) = self.payload_guard_check(id, &g) {
+                let dropped = self.nesthooks.lock().remove(&id).map_or(0, |e| e.held.len());
+                log::info!("terminal {id}: late payload not typed — its shell is not in front any more ({why}); {dropped} held byte(s) discarded");
+                self.inband_abandoned_by_input(id);
+                return false;
+            }
+        }
         let erase_row = self.nesthook_erase_row(id, &reader);
         let taken = self
             .nesthooks

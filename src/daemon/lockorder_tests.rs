@@ -348,14 +348,18 @@ fn an_upload_never_writes_once_its_ssh_is_gone() {
     core.nested_open.lock().insert(id);
     core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).push_nested_token("T1".into());
     let tok = persist::test_start_upload(id, 7, "T1");
-    assert!(core.inband_write_owned(id, 7, &tok, b"#AAAA\r"), "control: unknown root = no evidence of a death");
-    // Premise: the shell's root is a real process with no ssh below it.
+    // Premise: the shell's root is a real process with no ssh.exe below it.
     let me = std::process::id();
-    assert!(!persist::ssh_child_alive(Some(me)), "premise: no ssh below this process");
+    assert!(persist::ssh_transport_pids(me).is_empty(), "premise: no ssh.exe below this process");
     if let Some(s) = core.sessions.lock().get_mut(&id) {
         s.root_pid = Some(me);
     }
-    assert!(!core.inband_write_owned(id, 7, &tok, b"#AAAA\r"), "a dead ssh hands the tty back: nothing written");
+    // G5: an upload that started with NO Win32 ssh.exe below the shell (a
+    // WSL tab, a wrapper or MSYS ssh) is not judged by process: it writes.
+    assert!(core.inband_write_owned(id, 7, &tok, b"#AAAA\r"), "a WSL-family transport is never taken for dead");
+    // One that started over ssh.exe 4242, which is no longer there: dead.
+    persist::test_set_upload_pids(id, vec![4242]);
+    assert!(!core.inband_write_owned(id, 7, &tok, b"#AAAA\r"), "the episode's own ssh is gone: nothing written");
     persist::test_end_upload(id);
 }
 
@@ -802,4 +806,45 @@ fn a_retiring_nested_shell_leaves_the_checkpoint() {
     assert!(nested.is_empty(), "premise: the outer prompt retired the nested shell");
     assert!(persist::PersistFile::load(id).nested_tokens.is_empty(), "the checkpoint no longer names the dead nested shell");
     persist::PersistFile::delete(id);
+}
+
+
+/// G5: held input is released only under the SAME complete verdict as
+/// every stream write — an upload whose transport died (its ssh.exe gone)
+/// never flushes what the user typed for the remote shell into whatever
+/// shell is in front now.
+#[test]
+fn held_input_is_never_released_into_another_shell() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_session(&core, id, 7);
+    core.nested_open.lock().insert(id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).push_nested_token("T1".into());
+    let _tok = persist::test_start_upload(id, 7, "T1");
+    persist::test_upload_to_arch(id);
+    persist::test_hold_input(id, b"secret-cmd\r");
+    let me = std::process::id();
+    if let Some(s) = core.sessions.lock().get_mut(&id) {
+        s.root_pid = Some(me);
+    }
+    persist::test_set_upload_pids(id, vec![4242]);
+    core.inband_injection_stopped(id);
+    let last = *persist::TEST_LAST_FINISH.lock();
+    assert_eq!(last.map(|l| l.1), Some(11), "premise: the upload ended holding the typed bytes");
+    assert_ne!(last.map(|l| l.0), Some(persist::UpOwner::Owns), "a dead transport never owns the release of held input");
+}
+
+/// G5: a late payload re-checks its episode under the writer right before
+/// it is typed; lost, nothing is typed and its held input is discarded.
+#[test]
+fn a_late_payload_is_never_typed_once_its_episode_is_gone() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 7);
+    persist::test_begin_kill_phase(id, 7);
+    // The guard names spawn 6: the terminal restarted (spawn 7 in front).
+    let (written, left) = core.test_payload_write(id, 6, b"typed\r");
+    assert!(!written && !left, "nothing typed, the injection and its held input gone");
+    assert_eq!(persist::test_kill_phase_state(id), (false, false), "its kill phase and promotion released");
 }

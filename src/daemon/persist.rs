@@ -3833,6 +3833,11 @@ struct Upload {
     /// most that much is still queued for the tty — and then reaches the
     /// LOCAL shell (as comment lines: nothing runs).
     acked: usize,
+    /// The episode's transport as the upload found it: the Win32 ssh.exe
+    /// processes below the tab's shell when it started. Liveness is judged
+    /// against THESE only; none found (a WSL tab, a wrapper or MSYS ssh) =
+    /// no process evidence — the shell-token verdict alone decides.
+    ssh_pids: Vec<u32>,
 }
 
 /// The host's reader acknowledges every this many stream lines.
@@ -3910,7 +3915,7 @@ pub(super) fn test_start_upload(id: Uuid, gen: u64, token: &str) -> String {
         key: host_key("ssh", &["u@h".to_string()]),
         login_root: false,
     };
-    uploads().insert(id, Upload { tok: tok.clone(), ep, phase: UpPhase::Sending("x86_64"), held: Vec::new(), started: Instant::now(), acked: 0 });
+    uploads().insert(id, Upload { tok: tok.clone(), ep, phase: UpPhase::Sending("x86_64"), held: Vec::new(), started: Instant::now(), acked: 0, ssh_pids: Vec::new() });
     tok
 }
 
@@ -3996,6 +4001,26 @@ pub(super) fn test_upload_acked(id: Uuid) -> Option<usize> {
     uploads().get(&id).map(|u| u.acked)
 }
 
+/// TEST ONLY: the last upload end's verdict and how many held bytes it had.
+#[cfg(test)]
+pub(super) static TEST_LAST_FINISH: Mutex<Option<(UpOwner, usize)>> = Mutex::new(None);
+
+/// TEST ONLY: `bytes` typed while terminal `id`'s upload held the input.
+#[cfg(test)]
+pub(super) fn test_hold_input(id: Uuid, bytes: &[u8]) {
+    if let Some(u) = uploads().get_mut(&id) {
+        u.held.extend_from_slice(bytes);
+    }
+}
+
+/// TEST ONLY: the transport evidence terminal `id`'s upload started with.
+#[cfg(test)]
+pub(super) fn test_set_upload_pids(id: Uuid, pids: Vec<u32>) {
+    if let Some(u) = uploads().get_mut(&id) {
+        u.ssh_pids = pids;
+    }
+}
+
 /// TEST ONLY: is an upload of terminal `id` still in the table?
 #[cfg(test)]
 pub(super) fn test_upload_present(id: Uuid) -> bool {
@@ -4060,14 +4085,23 @@ const INBAND_BATCH: usize = 4;
 /// typed episode's transport: once it is gone, the tty belongs to the
 /// local shell again (whatever Pulse has not yet seen of its prompt).
 /// Unknown root: no evidence either way — say yes.
-pub(super) fn ssh_child_alive(root: Option<u32>) -> bool {
-    let Some(root) = root else { return true };
-    let procs = super::procinfo::snapshot_processes();
-    ssh_below(root, &procs)
+/// The Win32 ssh.exe processes in `root`'s subtree now (the upload's
+/// transport evidence, captured when it starts).
+pub(super) fn ssh_transport_pids(root: u32) -> Vec<u32> {
+    ssh_pids_below(root, &super::procinfo::snapshot_processes())
 }
 
-/// Pure: is there an ssh.exe in `root`'s process subtree?
-pub(crate) fn ssh_below(root: u32, procs: &[(u32, u32, String)]) -> bool {
+/// Is the upload's transport still there (G5)? No process evidence at its
+/// start (`started` empty: a WSL tab, a wrapper/MSYS ssh) = not judged by
+/// process — the shell verdict decides. Otherwise one of THOSE ssh.exe
+/// processes must still be below the tab's shell.
+pub(crate) fn transport_alive(started: &[u32], now: &[u32]) -> bool {
+    started.is_empty() || started.iter().any(|p| now.contains(p))
+}
+
+/// Pure: the ssh.exe pids in `root`'s process subtree.
+pub(crate) fn ssh_pids_below(root: u32, procs: &[(u32, u32, String)]) -> Vec<u32> {
+    let mut out = Vec::new();
     let mut frontier = vec![root];
     let mut seen: HashSet<u32> = HashSet::new();
     while let Some(p) = frontier.pop() {
@@ -4077,13 +4111,13 @@ pub(crate) fn ssh_below(root: u32, procs: &[(u32, u32, String)]) -> bool {
         for (pid, ppid, exe) in procs {
             if *ppid == p && *pid != p {
                 if exe.eq_ignore_ascii_case("ssh.exe") {
-                    return true;
+                    out.push(*pid);
                 }
                 frontier.push(*pid);
             }
         }
     }
-    false
+    out
 }
 
 /// Who an upload may still write to (pure). An upload belongs to ONE spawn
@@ -4186,7 +4220,7 @@ pub(crate) fn inband_arch_verdict(text: &str, login_root: bool) -> Result<Holder
         return Err("the shell in front is root (a holder never runs as root for a non-root login)".into());
     }
     if tools != "tools" {
-        return Err("the host has no base64/gzip".into());
+        return Err("the host lacks base64, gzip or an awk with fflush".into());
     }
     let mut it = uname.split_whitespace();
     let (os, machine) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
@@ -4214,9 +4248,10 @@ impl Core {
             if map.contains_key(&id) {
                 return; // one at a time
             }
+            let ssh_pids = self.sessions.lock().get(&id).and_then(|s| s.root_pid).map(ssh_transport_pids).unwrap_or_default();
             map.insert(
                 id,
-                Upload { tok: tok.clone(), ep, phase: UpPhase::Arch, held: Vec::new(), started: Instant::now(), acked: 0 },
+                Upload { tok: tok.clone(), ep, phase: UpPhase::Arch, held: Vec::new(), started: Instant::now(), acked: 0, ssh_pids },
             );
         }
         log::info!("terminal {id}: this host has no key auth — installing the session holder through the ssh session (one-time)");
@@ -4346,7 +4381,12 @@ impl Core {
                     }
                 }
                 if !core.inband_write_owned(id, gen, &tok, batch.concat().as_bytes()) {
-                    return; // cancelled, or no longer its shell — nothing more is written
+                    // Cancelled, or no longer its shell: nothing more is
+                    // written, and the upload ends NOW (its input hold must
+                    // not last to the timeout). Held input goes only to the
+                    // shell it was typed for — the verdict decides.
+                    core.inband_finish(id, "the upload lost its shell", false, true);
+                    return;
                 }
             }
             if core.inband_write_owned(id, gen, &tok, b"\r") {
@@ -4386,25 +4426,41 @@ impl Core {
         let Some((writer, root_pid)) = found else { return false };
         let mut w = writer.lock();
         // The upload map is a leaf: copy out, release, then judge.
-        let ep = uploads()
+        let owns = uploads()
             .get(&id)
             .filter(|u| u.tok == tok && u.ep.gen == gen && matches!(u.phase, UpPhase::Sending(_)))
-            .map(|u| (u.ep.gen, u.ep.depth, u.ep.token.clone()));
-        let Some((ep_gen, depth, token)) = ep else { return false };
-        let session_gen = self.sessions.lock().get(&id).map(|s| s.gen);
-        let nested_open = self.nested_open.lock().contains(&id);
-        let nested = self.blocks.lock().get(&id).map(|s| s.tokens().1).unwrap_or_default();
-        if upload_owner(session_gen, ep_gen, nested_open, &nested, depth, &token) != UpOwner::Owns || !ssh_child_alive(root_pid) {
+            .map(|u| (u.ep.gen, u.ep.depth, u.ep.token.clone(), u.ssh_pids.clone()));
+        let Some((ep_gen, depth, token, pids)) = owns else { return false };
+        if self.upload_verdict(id, ep_gen, depth, &token, &pids, root_pid) != UpOwner::Owns {
             return false;
         }
         w.write_all(bytes).and_then(|_| w.flush()).is_ok()
     }
 
-    fn inband_owner_locked(&self, id: Uuid, u: &Upload) -> UpOwner {
+    /// THE ownership verdict of an upload (G5) — every write Pulse makes for
+    /// it (batches, the terminator, the held input's release) passes it,
+    /// under the writer of the spawn it belongs to: its spawn, its remote
+    /// shell in front (token and depth), and its transport still there.
+    fn upload_verdict(&self, id: Uuid, ep_gen: u64, depth: usize, token: &str, pids: &[u32], root_pid: Option<u32>) -> UpOwner {
         let session_gen = self.sessions.lock().get(&id).map(|s| s.gen);
         let nested_open = self.nested_open.lock().contains(&id);
         let nested = self.blocks.lock().get(&id).map(|s| s.tokens().1).unwrap_or_default();
-        upload_owner(session_gen, u.ep.gen, nested_open, &nested, u.ep.depth, &u.ep.token)
+        match upload_owner(session_gen, ep_gen, nested_open, &nested, depth, token) {
+            UpOwner::Owns => {
+                let now = if pids.is_empty() { Vec::new() } else { root_pid.map(ssh_transport_pids).unwrap_or_default() };
+                if transport_alive(pids, &now) {
+                    UpOwner::Owns
+                } else {
+                    UpOwner::ShellGone
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn inband_owner_locked(&self, id: Uuid, u: &Upload) -> UpOwner {
+        let root_pid = self.sessions.lock().get(&id).and_then(|s| s.root_pid);
+        self.upload_verdict(id, u.ep.gen, u.ep.depth, &u.ep.token, &u.ssh_pids, root_pid)
     }
 
     /// End the upload. Under the writer lock of the upload's OWN spawn, in
@@ -4432,6 +4488,10 @@ impl Core {
         };
         let Some(u) = u else { return };
         let owner = if guard.is_some() { self.inband_owner_locked(id, &u) } else { UpOwner::SpawnGone };
+        #[cfg(test)]
+        {
+            *TEST_LAST_FINISH.lock() = Some((owner, u.held.len()));
+        }
         if let (Some(w), UpOwner::Owns) = (guard.as_mut(), owner) {
             if unblock && matches!(u.phase, UpPhase::Sending(_)) {
                 let _ = w.write_all(format!("\r{}\r", bootstrap::INBAND_END).as_bytes());
@@ -4522,9 +4582,9 @@ impl Core {
             log::info!("terminal {id}: in-band holder install stopped: you typed at the prompt before it started");
             self.persist_status(id, |s| s.note = "not persistent: you typed at the prompt before the install started".into());
         }
-        // A late payload (promotion, upload step, re-arm) stood down: no
-        // promotion is pending for this tab any more.
-        typed_promotion_done(id);
+        // A late payload (promotion, upload step, re-arm, kill phase) stood
+        // down: its kill phase and pending promotion go (G5).
+        self.persist_payload_stopped(id);
     }
 
     /// May the typed reattach splice the tab journal at `cut`? Only when
