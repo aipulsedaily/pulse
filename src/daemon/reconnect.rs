@@ -541,6 +541,30 @@ impl Core {
         }
     }
 
+    /// remote-persistence Phase 4 — "reconnect now": the PC woke up or the
+    /// network changed, so every WAITING rung fires on the next pump instead
+    /// of sitting out its backoff (up to the 15-minute ceiling — a held
+    /// session survives the wait, but the user should not have to). The
+    /// ladder position is kept: a rung that fails backs off as before.
+    pub(super) fn reconnect_now(&self, why: &str) -> usize {
+        let now = Instant::now();
+        let n = {
+            let mut map = self.reconnects.lock();
+            let mut n = 0;
+            for rc in map.values_mut() {
+                if !rc.watching && rc.at > now {
+                    rc.at = now;
+                    n += 1;
+                }
+            }
+            n
+        };
+        if n > 0 {
+            log::info!("{n} ssh reconnect attempt(s) moved up: {why}");
+        }
+        n
+    }
+
     /// Is the current supervision (if any) the manual, unlimited ladder?
     /// (probe_aware_launch's synchronous-failure accounting needs it — the
     /// Reconnect fields are private to this module.)
@@ -612,9 +636,46 @@ impl Core {
     }
 }
 
+/// Phase 4 wake detection, pure: the 250ms flush tick saw the wall clock
+/// jump far past one tick — the machine was suspended (or the daemon was
+/// frozen) in between. Steady ticks and small scheduler hiccups are not.
+pub(super) fn woke_from_gap(prev_wall_ms: u64, now_wall_ms: u64) -> bool {
+    prev_wall_ms > 0 && now_wall_ms.saturating_sub(prev_wall_ms) >= 15_000
+}
+
+/// Phase 4 network-change detection: the local address the OS would route
+/// an outbound packet from. `connect` on a UDP socket only picks the route —
+/// nothing is sent (TEST-NET-1 destination, RFC 5737). None = no route.
+pub(super) fn route_local_ip() -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    s.local_addr().ok().map(|a| a.ip())
+}
+
+/// Did the route source change in a way that means "a different network"?
+/// Gaining a route (offline → online) counts; losing one does not (there
+/// is nothing to reconnect over yet).
+pub(super) fn network_changed(prev: Option<std::net::IpAddr>, now: Option<std::net::IpAddr>) -> bool {
+    now.is_some() && prev != now
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_and_network_change_detection() {
+        assert!(!woke_from_gap(0, 1_000_000), "first tick");
+        assert!(!woke_from_gap(1_000_000, 1_000_250));
+        assert!(!woke_from_gap(1_000_000, 1_005_000), "a slow tick is not a sleep");
+        assert!(woke_from_gap(1_000_000, 1_000_000 + 3_600_000), "an hour asleep");
+        let a: std::net::IpAddr = "192.168.1.5".parse().unwrap();
+        let b: std::net::IpAddr = "10.0.0.7".parse().unwrap();
+        assert!(network_changed(Some(a), Some(b)));
+        assert!(network_changed(None, Some(a)), "came online");
+        assert!(!network_changed(Some(a), None), "went offline: nothing to dial yet");
+        assert!(!network_changed(Some(a), Some(a)));
+    }
 
     fn lines(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

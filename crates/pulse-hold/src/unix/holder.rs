@@ -29,6 +29,8 @@ const MARK_IDLE: Duration = Duration::from_millis(100);
 const MARK_STREAM: Duration = Duration::from_millis(250);
 /// Longest an attach waits for the PTY stream to reach VT ground.
 const GROUND_WAIT: Duration = Duration::from_millis(300);
+/// How long an attached client may leave a terminal query unanswered.
+const QUERY_WAIT: Duration = Duration::from_secs(3);
 /// Output bytes between size-triggered marks (the engine's default).
 const MARK_EVERY_BYTES: usize = 16 << 10;
 
@@ -159,6 +161,9 @@ struct Holder {
     leader_exit: Option<(i32, Instant)>,
     killing: Option<Instant>,
     queries_answered: u64,
+    /// A query the attached client has not answered yet: (since, the reply
+    /// the mirror would give).
+    unanswered: Option<(Instant, Vec<u8>)>,
     started: Instant,
     log: Option<std::fs::File>,
     build: String,
@@ -242,6 +247,7 @@ impl Holder {
     }
 
     fn drop_active(&mut self) {
+        self.unanswered = None;
         if let Some(a) = self.active.take() {
             let _ = a.conn.stream.shutdown(std::net::Shutdown::Both);
             self.detached_since = Some(Instant::now());
@@ -295,17 +301,36 @@ impl Holder {
     /// the query it will never deliver can never be answered twice.
     fn answer_queries(&mut self) {
         let replies = self.engine.take_replies();
-        if replies.is_empty() {
-            return;
-        }
-        let stalled = self.active.as_ref().is_some_and(|a| a.conn.stalled());
-        if self.active.is_none() || stalled {
-            if stalled {
-                self.log("client stalled with a terminal query pending — holder answers, client handed off");
-                self.drop_active();
+        if !replies.is_empty() {
+            let stalled = self.active.as_ref().is_some_and(|a| a.conn.stalled());
+            if self.active.is_none() || stalled {
+                if stalled {
+                    self.log("client stalled with a terminal query pending — holder answers, client handed off");
+                    self.drop_active();
+                }
+                self.queries_answered += 1;
+                self.inq.extend_from_slice(&replies);
+                return;
             }
-            self.queries_answered += 1;
-            self.inq.extend_from_slice(&replies);
+            // Attached: the client's terminal answers. Remember what we
+            // WOULD answer, in case it never does (Phase 4, below).
+            if self.unanswered.is_none() {
+                self.unanswered = Some((Instant::now(), replies));
+            }
+        }
+        // Phase 4: a client that sends nothing back within QUERY_WAIT of a
+        // query is a dead link the kernel has not noticed yet (a PC that
+        // lost power leaves sshd holding a silent TCP connection): the app
+        // must not hang on its DSR. Answer from the mirror and hand that
+        // client off — closing it is what guarantees its terminal's late
+        // answer can never arrive as a second one.
+        if self.unanswered.as_ref().is_some_and(|(t, _)| t.elapsed() >= QUERY_WAIT) {
+            if let Some((_, r)) = self.unanswered.take() {
+                self.log("terminal query unanswered by the client — holder answers, client handed off");
+                self.drop_active();
+                self.queries_answered += 1;
+                self.inq.extend_from_slice(&r);
+            }
         }
     }
 
@@ -463,6 +488,12 @@ impl Holder {
         let _ = conn.queue(&H2C::Output(out));
         self.repoint_agent(req.agent_sock.as_deref());
         self.active = Some(Active { conn, htok: req.htok });
+        // A query the replaced client never answered will not reach the new
+        // one (the image carries no queries): answer it now, once.
+        if let Some((_, r)) = self.unanswered.take() {
+            self.queries_answered += 1;
+            self.inq.extend_from_slice(&r);
+        }
         self.detached_since = None;
         // A fresh mark right after the image: the client's splice point for
         // the NEXT reconnect is never older than this attach.
@@ -664,7 +695,12 @@ impl Holder {
                 }
                 for m in msgs {
                     match m {
-                        C2H::Input(b) => self.inq.extend(b),
+                        C2H::Input(b) => {
+                            // Anything from the client proves it is alive
+                            // and answering (its terminal's reply rides here).
+                            self.unanswered = None;
+                            self.inq.extend(b);
+                        }
                         C2H::Resize { cols, rows } => self.resize(cols, rows),
                         C2H::Detach => gone = true,
                         C2H::Kill => self.begin_kill(),
@@ -798,6 +834,7 @@ pub fn holder_main(args: HoldArgs) -> ! {
         leader_exit: None,
         killing: None,
         queries_answered: 0,
+        unanswered: None,
         started: Instant::now(),
         log,
         build: sys::self_sha(),

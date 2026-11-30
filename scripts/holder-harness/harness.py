@@ -140,7 +140,8 @@ class Local:
         self.cut = False
         self.info = None
         self.use_secret = secret or self.secret
-        cmd = f"PULSE_HTOK={self.tok} TERM=xterm-256color exec {bin_} attach {args} -- bash -l"
+        agent = f"SSH_AUTH_SOCK={self.agent} " if getattr(self, "agent", None) else ""
+        cmd = f"{agent}PULSE_HTOK={self.tok} TERM=xterm-256color exec {bin_} attach {args} -- bash -l"
         log(f"[{self.sid}] connect since={mid} size={size}")
         self.proc = subprocess.Popen(["ssh", "-tt", "-o", "BatchMode=yes", *SSH_ARGS, cmd],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -427,6 +428,62 @@ def s5b_one_responder():
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
 
 
+def s10_halfopen_query():
+    """Phase 4: the PC lost power (relay frozen: sshd still holds a silent,
+    live TCP connection and the holder believes it is attached). A query the
+    app issues then must not hang: the client never answers, so after 3s the
+    holder answers from its mirror and hands that client off."""
+    relay = Relay(target_hostport())
+    global SSH_ARGS
+    saved = SSH_ARGS
+    SSH_ARGS = list(saved)
+    host = SSH_ARGS[-1]
+    for i, a in enumerate(SSH_ARGS):
+        if a == "-p":
+            SSH_ARGS[i + 1] = str(relay.port)
+    SSH_ARGS[-1] = host.split("@")[0] + "@127.0.0.1"
+    L = Local("a0000000-0000-0000-0000-000000000010")
+    try:
+        L.connect()
+    finally:
+        SSH_ARGS = saved
+    L.wait_text("$ ")
+    L.send("rm -f /tmp/dsr3.txt; sleep 2; printf '\\033[6n'; IFS= read -rs -d R -t 10 r; echo \"DSR=${r#*[} rc=$?\" > /tmp/dsr3.txt\r")
+    time.sleep(0.5)
+    relay.frozen.set()  # the PC "loses power" before the query
+    time.sleep(9)
+    out = rsh("cat /tmp/dsr3.txt").strip()
+    check(re.match(r"DSR=\d+;\d+ rc=0", out) is not None, f"S10 query during a half-open link answered by the holder: {out!r}")
+    ls = rsh(f"{BIN} ls")
+    check(f'"id":"{L.sid}"' in ls and '"attached":false' in ls.split(L.sid, 1)[1].split("}", 1)[0],
+          "S10 the silent client was handed off")
+    L.kill()
+    rsh(f"{BIN} kill --id {L.sid}")
+
+
+def s11_agent_socket():
+    """Phase 4: a forwarded ssh agent survives reattach — the shell's
+    SSH_AUTH_SOCK is a stable link the holder re-points at each connection's
+    agent socket."""
+    L = Local("a0000000-0000-0000-0000-000000000011")
+    L.agent = "/tmp/fake-agent-1"
+    L.connect()
+    L.wait_text("$ ")
+    L.send("echo SOCK=$SSH_AUTH_SOCK LINK=$(readlink $SSH_AUTH_SOCK)\r")
+    L.wait_text("LINK=")
+    first = [x for x in L.text().splitlines() if x.startswith("SOCK=")][-1]
+    L.kill()
+    L.agent = "/tmp/fake-agent-2"
+    L.connect()
+    L.send("echo SOCK2=$SSH_AUTH_SOCK LINK2=$(readlink $SSH_AUTH_SOCK)\r")
+    L.wait_text("LINK2=")
+    second = [x for x in L.text().splitlines() if x.startswith("SOCK2=")][-1]
+    check(first.endswith("LINK=/tmp/fake-agent-1") and ".agent" in first, f"S11 stable agent link: {first}")
+    check(second.endswith("LINK2=/tmp/fake-agent-2"), f"S11 re-pointed on reattach: {second}")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
 def s6_security():
     """Another account cannot reach the session (dir, binary, socket)."""
     L = Local("a0000000-0000-0000-0000-000000000006")
@@ -561,7 +618,7 @@ def exit_kill():
     check(K.sid not in out.split("ok", 1)[-1], f"KILL ends a detached session: {out.strip()[:200]!r}")
 
 
-SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5b": s5b_one_responder, "s6": s6_security,
+SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5b": s5b_one_responder, "s10": s10_halfopen_query, "s11": s11_agent_socket, "s6": s6_security,
         "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "exit": exit_kill}
 
 if __name__ == "__main__":

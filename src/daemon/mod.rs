@@ -5337,8 +5337,33 @@ pub fn run() -> anyhow::Result<()> {
     // output. Idle terminals therefore lose ~0 on a power cut.
     {
         let flush_core = core.clone();
+        // remote-persistence Phase 4: wake / network-change witnesses for
+        // "reconnect now" (see reconnect::reconnect_now).
+        let mut prev_wall = 0u64;
+        let mut prev_route: Option<std::net::IpAddr> = None;
+        let mut route_known = false;
+        let mut route_checked = Instant::now();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(250));
+            let wall = now_ms();
+            if reconnect::woke_from_gap(prev_wall, wall) {
+                flush_core.reconnect_now("the PC woke up");
+            }
+            prev_wall = wall;
+            if route_checked.elapsed() >= Duration::from_secs(5) {
+                route_checked = Instant::now();
+                // Only while something waits to reconnect: idle cost zero.
+                if flush_core.reconnects.lock().is_empty() {
+                    route_known = false;
+                } else {
+                    let route = reconnect::route_local_ip();
+                    if route_known && reconnect::network_changed(prev_route, route) {
+                        flush_core.reconnect_now("the network changed");
+                    }
+                    prev_route = route;
+                    route_known = true;
+                }
+            }
             // Catch per ITERATION and log: a whole-loop catch_unwind would
             // let one panic silently end journal fsyncs (voiding the ≤600ms
             // power-loss window), wait-timeout expiry, and the reconnect
