@@ -914,6 +914,17 @@ impl Core {
     /// Runs AFTER ingest returned (journal lock released); takes only the
     /// leaf blocks lock, then notifies attached clients lock-free of it.
     pub fn on_block_event(&self, id: Uuid, abs_off: u64, ev: blocks::BlockEvent) {
+        self.on_block_event_inner(id, abs_off, ev);
+        // remote-persistence (G3): a hook can change the held shells'
+        // identity — a nested shell retiring (depth shrinks), the nested
+        // marker, the CLI block key. Into the checkpoint as it changes
+        // (change-gated: nothing is written when nothing changed).
+        if self.persist_held_spawn(id) {
+            self.persist_sync_held(id);
+        }
+    }
+
+    fn on_block_event_inner(&self, id: Uuid, abs_off: u64, ev: blocks::BlockEvent) {
         // PromptEnd (OSC 133;B) is a GUI-side prompt-end marker: it carries
         // no token, mutates nothing, notifies nothing — return BEFORE the
         // token comparison so it can never log a spoof warning (P3 §5.1).

@@ -897,6 +897,11 @@ pub(super) struct PersistRt {
     expect_reattach: bool,
     /// See `PersistPlan::reused_pending`.
     reused_pending: bool,
+    /// Bumped every time the held shells' identity is written into the
+    /// checkpoint (`persist_sync_held`, the local-retirement capture). A
+    /// certification reads it together with its snapshot of the shells and
+    /// writes that snapshot only if nothing newer was written since (G3).
+    shells_gen: u64,
     staged: Option<Staged>,
     /// `Some(created)` once `hattach` arrived on this spawn.
     attached: Option<bool>,
@@ -1040,6 +1045,7 @@ impl PersistRt {
             launch_off,
             expect_reattach,
             reused_pending,
+            shells_gen: 0,
             staged: Some(staged),
             attached: None,
             inst: String::new(),
@@ -2064,7 +2070,7 @@ impl Core {
     /// rewrite the file in between. The candidate is chosen and committed
     /// under ONE persist-lock hold, on the runtime it was chosen from.
     /// (Lock order: journal → persist / blocks / completion — never back.)
-    pub(super) fn persist_on_durable(&self, id: Uuid, upto: u64, live: HeldShells) -> Option<SaveJob> {
+    pub(super) fn persist_on_durable(&self, id: Uuid, upto: u64, live: HeldShells, gen: u64) -> Option<SaveJob> {
         // Probe hook (isolated data dirs only): no checkpoint is ever taken
         // — the premise of the no-checkpoint probes, enforced, not hoped for.
         if probe_flag("test-no-checkpoint") {
@@ -2079,16 +2085,20 @@ impl Core {
         if m.inst != rt.inst {
             return None; // a mark of another holder instance never names this one's bytes
         }
-        let shells = rt.held_shells.clone().unwrap_or(live);
         rt.file.inst = m.inst;
         rt.file.mark = Some(m.m);
         rt.file.mark_off = Some(m.off);
         rt.file.mark_alt = m.alt;
-        rt.file.outer_token = shells.outer;
-        rt.file.nested_tokens = shells.nested;
-        rt.file.nested_open = shells.nested_open;
-        rt.file.cli_block = shells.cli_block;
-        rt.file.comp_shells = shells.comp;
+        // The shells' identity only from a snapshot that is still current:
+        // one written since (a nested shell registered while the journal
+        // was syncing) is newer and stays.
+        if let Some(shells) = rt.held_shells.clone().or(Some(live).filter(|_| rt.shells_gen == gen)) {
+            rt.file.outer_token = shells.outer;
+            rt.file.nested_tokens = shells.nested;
+            rt.file.nested_open = shells.nested_open;
+            rt.file.cli_block = shells.cli_block;
+            rt.file.comp_shells = shells.comp;
+        }
         // The disk write happens after every lock is released (its order
         // against other saves of this file is kept by the sequence number).
         Some(SaveJob { fid: rt.file_id, file: rt.file.clone(), seq: next_save_seq() })
@@ -2121,6 +2131,7 @@ impl Core {
             rt.file.comp_shells = live.comp;
             rt.file.nested_open = live.nested_open;
             rt.file.cli_block = live.cli_block;
+            rt.shells_gen += 1;
             SaveJob { fid: rt.file_id, file: rt.file.clone(), seq: next_save_seq() }
         };
         job.run();
@@ -2131,9 +2142,17 @@ impl Core {
     /// — blocks, completion, nested_open, cli_blocks — rank below the
     /// journal and are never taken inside it). None: nothing to certify.
     pub(super) fn persist_live_shells(&self, id: Uuid) -> Option<HeldShells> {
-        if !self.persist.lock().get(&id).is_some_and(|r| r.attached.is_some() && r.hexit.is_none()) {
-            return None;
-        }
+        self.persist_live_shells_gen(id).map(|(s, _)| s)
+    }
+
+    /// `persist_live_shells` with the identity generation it was read at
+    /// (read BEFORE the shells: a write after it bumps it).
+    pub(super) fn persist_live_shells_gen(&self, id: Uuid) -> Option<(HeldShells, u64)> {
+        let gen = self.persist.lock().get(&id).filter(|r| r.attached.is_some() && r.hexit.is_none()).map(|r| r.shells_gen)?;
+        self.persist_live_shells_read(id).map(|s| (s, gen))
+    }
+
+    fn persist_live_shells_read(&self, id: Uuid) -> Option<HeldShells> {
         let (outer, nested) = self.blocks.lock().get(&id).map(|s| s.tokens()).unwrap_or_default();
         Some(HeldShells {
             outer,
@@ -2163,11 +2182,17 @@ impl Core {
     /// no journal held; under the journal only the persist lock is taken;
     /// the checkpoint file is written after every lock is released.
     pub(super) fn certify_and_checkpoint(&self, id: Uuid, journal: &Mutex<super::journal::Journal>, now_please: bool) -> u64 {
-        let live = self.persist_live_shells(id);
+        let live = self.persist_live_shells_gen(id);
+        // TEST ONLY: the contested point — between the snapshot and the
+        // commit (a competing identity write is injected here).
+        #[cfg(test)]
+        if let Some(f) = TEST_AFTER_SNAPSHOT.lock().take() {
+            f();
+        }
         let mut job = None;
         let upto = certify_journal(journal, now_please, |upto| {
-            if let Some(live) = live {
-                job = self.persist_on_durable(id, upto, live);
+            if let Some((live, gen)) = live {
+                job = self.persist_on_durable(id, upto, live, gen);
             }
         });
         if let Some(job) = job {
@@ -3907,6 +3932,20 @@ pub(super) fn test_make_typed(core: &super::Core, id: Uuid) {
 pub(super) fn test_edit_file(core: &super::Core, id: Uuid, f: impl FnOnce(&mut PersistFile)) {
     if let Some(rt) = core.persist.lock().get_mut(&id) {
         f(&mut rt.file);
+    }
+}
+
+/// TEST ONLY: run once by the next certification, between its snapshot of
+/// the held shells and its commit.
+#[cfg(test)]
+pub(super) static TEST_AFTER_SNAPSHOT: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+/// TEST ONLY: a quiet holder mark `m` at journal offset `off` is pending
+/// certification for terminal `id`.
+#[cfg(test)]
+pub(super) fn test_set_mark(core: &super::Core, id: Uuid, m: u64, off: u64) {
+    if let Some(rt) = core.persist.lock().get_mut(&id) {
+        rt.last_mark = Some(MarkRec { inst: rt.inst.clone(), m, off, alt: false });
     }
 }
 

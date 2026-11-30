@@ -746,3 +746,60 @@ fn a_reused_unsettled_incarnation_keeps_its_creation_token() {
     assert!(f.session_live && !f.pending && f.pending_token.is_empty(), "the attach settled it");
     persist::PersistFile::delete(id);
 }
+
+
+/// G3: a certification's snapshot of the held shells, taken before its
+/// unlocked fsync, never overwrites a NEWER identity written meanwhile. The
+/// competing write (a nested shell registering) is injected exactly at the
+/// contested point — between the snapshot and the commit — and the
+/// premise (the commit really wrote a checkpoint) is asserted.
+#[test]
+fn a_certification_never_overwrites_a_newer_held_identity() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let j = add_journal(&core, id);
+    persist::test_install_held(&core, id, 3);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUTER".into(), vec![]);
+    let len = j.lock().absolute_len();
+    persist::test_set_mark(&core, id, 5, len);
+    let c2 = core.clone();
+    *persist::TEST_AFTER_SNAPSHOT.lock() = Some(Box::new(move || {
+        c2.blocks.lock().get_mut(&id).map(|s| s.push_nested_token("ROOT".into()));
+        c2.persist_sync_held(id);
+    }));
+    let _ = j.lock().append(b"more\r\n");
+    core.persist_certify(id);
+    let f = persist::PersistFile::load(id);
+    assert_eq!(f.mark, Some(5), "premise: the certification committed a checkpoint");
+    assert_eq!(f.nested_tokens, vec!["ROOT".to_string()], "the newer held identity survives the certification");
+    persist::PersistFile::delete(id);
+}
+
+
+/// G3: when a nested shell retires (its outer prompt returns — depth
+/// shrinks), the checkpoint stops naming it at once, mark or no mark: a
+/// power cut a moment later must not restore a dead subtree. Through the
+/// real hook path (a token-checked outer `pre`).
+#[test]
+fn a_retiring_nested_shell_leaves_the_checkpoint() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 4);
+    add_journal(&core, id);
+    persist::test_install_held(&core, id, 4);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUTER".into(), vec!["ROOT".into()]);
+    core.nested_open.lock().insert(id);
+    core.persist_sync_held(id);
+    assert_eq!(persist::PersistFile::load(id).nested_tokens, vec!["ROOT".to_string()], "premise: the nested shell is checkpointed");
+    let outer_prompt = blocks::BlockEvent {
+        token: "OUTER".into(),
+        verb: blocks::HookVerb::Pre { exit: Some(0), n: 1, cwd: "/home/u".into(), native: None },
+        offset_in_chunk: 0,
+    };
+    core.on_block_event(id, 10, outer_prompt);
+    let (_, nested) = core.blocks.lock().get(&id).map(|s| s.tokens()).expect("store");
+    assert!(nested.is_empty(), "premise: the outer prompt retired the nested shell");
+    assert!(persist::PersistFile::load(id).nested_tokens.is_empty(), "the checkpoint no longer names the dead nested shell");
+    persist::PersistFile::delete(id);
+}
