@@ -528,39 +528,54 @@ struct NestedLife {
 /// one line are siblings: never two of them at once.
 ///
 ///  1. `Session.writer` — the terminal's PTY writer (every byte typed into a
-///     terminal, by the user or by Pulse, is serialized on it)
-///  2. `persist::RETIRE` — shared by an upload write from its verdict to its
-///     bytes; exclusive by a shell retirement (which holds no writer)
-///  3. `snapshot_order`
-///  4. `state`
-///  5. `sessions`
-///  6. `Session.master` (launch resizes under `state`; the debug dump and
-///     resizes take it with `sessions` already released)
-///  7. the `journals` map, then a terminal's `Journal`
-///  8. `Session.term`, then `Session.preface` (a serialization reads the
+///     terminal, by the user or by Pulse, is serialized on it). PER SESSION:
+///     it is the only lock held across a PTY write (no global lock ever is),
+///     and the hook ingest takes a terminal's own writer only for that
+///     terminal (VT replies, the `hauth` line, held-input release).
+///  2. `snapshot_order`
+///  3. `state`
+///  4. `sessions`
+///  5. `Session.master` (taken with `state` and `sessions` released — the
+///     debug dump, resizes, launch's catch-up resize)
+///  6. the `journals` map, then a terminal's `Journal`
+///  7. `Session.term`, then `Session.preface` (a serialization reads the
 ///     preface under the term); `Session.prompt` · `Session.osc_cwd` are
 ///     leaves of the session
-///  9. `clients` → `ClientConn.attached`
-/// 10. `persist`
-/// 11. `nesthooks` · `reestablish` · `nested_life` · `nested_retry`
-/// 12. leaf maps: `blocks` · `completion` · `comp_quiet` · `nested_open` ·
+///  8. `clients` → `ClientConn.attached`
+///  9. `persist`
+/// 10. `nesthooks` · `reestablish` · `nested_life` · `nested_retry`
+/// 11. leaf maps: `blocks` · `completion` · `comp_quiet` · `nested_open` ·
 ///     `cli_blocks` · `expected_exits` · `waiters` · … (and every other map
 ///     on `Core` not named above)
-/// 13. module statics: persist's `UPLOADS`, `KILL_PHASE`, `TYPED_DOWN`,
-///     `ASKED`, the promotion maps, `PENDING_LOCK` (the kill queue file),
-///     the small per-host stores `HOSTS` / `CONSENT` / `VAULT`, `SAVED_SEQ`
-///     (serializes one checkpoint file's write), the state writer's queue.
-///     `HOSTS` / `CONSENT` / `VAULT` / `SAVED_SEQ` are the only locks held
-///     across a (small, local) file write, nothing is acquired under them,
-///     and none of them is taken while `persist` or `state` is held.
+/// 12. module statics: persist's `UPLOADS`, `KILL_PHASE`, `TYPED_DOWN`,
+///     `ASKED`, the promotion maps, the small per-host stores `HOSTS` /
+///     `CONSENT` / `VAULT`, `SAVED_SEQ` (one checkpoint file's write),
+///     `PENDING_LOCK` (the kill queue file), the state writer's queue, a
+///     spawn's publication gates.
 ///
-/// Rules: no lock is held across an ssh subprocess or network I/O; the
-/// journal's fsync runs on a cloned handle with no lock held
-/// (`persist::certify_journal`); checkpoint files are written after the
-/// persist lock is released (`persist::SaveJob`); `state.json` is written by
-/// the ordered state writer with no lock held (`state::state_writer`). The deterministic tests in
-/// `lockorder_tests` hold one lock of each formerly inverted pair and prove
-/// the production path never waits on it while holding the other.
+/// Blocking calls and the locks held across them (the complete list):
+/// - a PTY write: that session's `Session.writer` only;
+/// - a ConPTY resize (`ResizePseudoConsole`): that session's `Session.master`
+///   only;
+/// - small local file writes: `HOSTS` / `CONSENT` / `VAULT` / `SAVED_SEQ` /
+///   `PENDING_LOCK` — nothing is acquired under them, and none is taken
+///   while `persist` or `state` is held;
+/// - the journal's OWN serialization: a terminal's `Journal` is held across
+///   its own rewrites' syncs (the transactional splice's `sync_all` and
+///   rename, compaction's `sync_all` and rename) and, when a handle cannot be
+///   duplicated, across the degraded in-lock `sync` — only that terminal's
+///   own paths (its ingest, attaches, certifiers) ever wait on it;
+/// - everything else runs with no lock held: the certify fsync (on a ticket's
+///   duplicated handle), checkpoint files (`persist::SaveJob`, after the
+///   persist lock), `state.json` (the state writer), block sidecar reads
+///   (`block_store_preload`) and writes (after `blocks`), process snapshots
+///   (Toolhelp), ssh subprocesses and network I/O.
+///
+/// The deterministic tests in `lockorder_tests` hold one lock of each
+/// formerly inverted pair (or pause the production path inside its lock
+/// region) and prove the path never waits on it while holding the other.
+/// The scanners in `scratchpad/` (`lockscan.py`, `heldcalls.py`) are search
+/// aids — lexical heuristics, not proof.
 pub struct Core {
     state: Mutex<SharedState>,
     sessions: Mutex<HashMap<Uuid, Session>>,
@@ -817,9 +832,9 @@ impl Core {
         // Lock order: `state` before the journals map (G11). Both held for
         // the double-checked insert, so a delete (state first, then the map)
         // can never interleave between the check and the insert.
+        let state = self.state.lock();
         #[cfg(test)]
         testpoint::hit_for("journal-insert", id);
-        let state = self.state.lock();
         let mut journals = self.journals.lock();
         if let Some(existing) = journals.get(&id) {
             return Ok(existing.clone());
@@ -832,10 +847,18 @@ impl Core {
     /// The persisted compaction base for `id`, loading the block store from
     /// its sidecar on first touch.
     fn block_store_base(&self, id: Uuid) -> u64 {
+        let pre = self.block_store_preload(id);
         let mut map = self.blocks.lock();
-        map.entry(id)
-            .or_insert_with(|| blocks::BlockStore::load(id))
-            .base
+        map.entry(id).or_insert_with(|| pre.unwrap_or_else(blocks::BlockStore::empty)).base
+    }
+
+    /// J15: `id`'s block store read from its sidecar with NO lock held —
+    /// only when the map does not have it yet. The caller inserts it under
+    /// `blocks` (`or_insert_with(|| pre.unwrap_or_else(BlockStore::empty))`):
+    /// no file I/O ever runs under the global blocks lock.
+    pub(super) fn block_store_preload(&self, id: Uuid) -> Option<blocks::BlockStore> {
+        let have = self.blocks.lock().contains_key(&id);
+        (!have).then(|| blocks::BlockStore::load(id))
     }
 
     /// Reader-thread output path: parse into the session's headless Term,
@@ -2140,9 +2163,10 @@ impl Core {
                 // STAGED: it commits only if a fresh shell actually speaks.
                 p.staged.rotation = Some((token, abs));
             } else {
+                let pre = self.block_store_preload(id);
                 let snap = {
                     let mut map = self.blocks.lock();
-                    let store = map.entry(id).or_insert_with(|| blocks::BlockStore::load(id));
+                    let store = map.entry(id).or_insert_with(|| pre.unwrap_or_else(blocks::BlockStore::empty));
                     // Epoch bump + fresh token + hooks_live reset (P5).
                     store.rotate(token);
                     store.close_dangling(abs, now_ms());
@@ -2277,7 +2301,9 @@ impl Core {
                 };
                 // The terminal may have been deleted while the process spawned;
                 // if so, kill what we just started instead of resurrecting it.
-                let early_exit = {
+                #[cfg(test)]
+        testpoint::hit_for("launch-spawned", id);
+        let early_exit = {
                 let mut state = self.state.lock();
                 let early_exit;
                 match state.terminal_mut(id) {
@@ -2309,29 +2335,10 @@ impl Core {
                         }
                         // A Resize can land while the process is spawning: its
                         // session lookup misses (nothing in the map yet), so
-                        // only state was updated. state is authoritative —
-                        // apply it to the fresh PTY+Term before publishing the
-                        // session. Holding the state lock through the insert
-                        // makes this watertight: a concurrent Resize either
-                        // already wrote last_* (visible here), or blocks on
-                        // the state lock until the session is in the map and
-                        // its own lookup succeeds.
-                        let (lc, lr) = (t.last_cols, t.last_rows);
-                        if lc >= 2 && lr >= 2 && (lc, lr) != (cols, rows) {
-                            let _ = s.master.lock().resize(portable_pty::PtySize {
-                                rows: lr,
-                                cols: lc,
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            });
-                            // Conhost-parity grow — see do_resize.
-                            serialize::resize_conhost(
-                                &mut s.term.lock(),
-                                lc as usize,
-                                lr as usize,
-                            );
-                            log::info!("[resize] {id} {lc}x{lr} (post-spawn catch-up)");
-                        }
+                        // only state was updated. state is authoritative — it
+                        // is applied to the fresh PTY+Term right after the
+                        // session is published (`apply_state_size`, J15:
+                        // never a ConPTY call under the global state lock).
                         if let Err(e) = state.save() {
                             drop(state);
                             self.report_error(&format!("failed to save state: {e}"));
@@ -2368,6 +2375,9 @@ impl Core {
                 }
                 early_exit
                 };
+                // J15: the size state holds (a Resize may have landed while
+                // the process spawned) — applied with no global lock held.
+                self.apply_state_size(id, (cols, rows));
                 if let Some(code) = early_exit {
                     // The spawn exited before it was published (J8): finalize
                     // it now — nothing fresh is staged into a dead session.
@@ -4759,6 +4769,41 @@ impl Core {
     /// every ResizePseudoConsole as real work). No snapshot broadcast —
     /// nothing user-visible changed. State is saved only on change so a
     /// repeated-size storm can't become an fsync storm.
+    /// J15: bring terminal `id`'s PTY and mirror to the size `state` holds
+    /// (spawned at `spawned`), with no global lock held across the ConPTY
+    /// call. A Resize racing it applies its own size; this re-reads `state`
+    /// after applying and repeats until they agree, so the newest size
+    /// always wins.
+    fn apply_state_size(&self, id: Uuid, spawned: (u16, u16)) {
+        let mut applied = spawned;
+        for _ in 0..4 {
+            let want = self.state.lock().terminal(id).map(|t| (t.last_cols, t.last_rows));
+            let Some((c, r)) = want.filter(|(c, r)| *c >= 2 && *r >= 2) else { return };
+            if (c, r) == applied {
+                return;
+            }
+            let handles = self.sessions.lock().get(&id).map(|s| (s.master.clone(), s.term.clone()));
+            let Some((master, term)) = handles else { return };
+            {
+                let master = master.lock();
+                let unchanged = {
+                    use alacritty_terminal::grid::Dimensions;
+                    let t = term.lock();
+                    t.columns() == c as usize && t.screen_lines() == r as usize
+                };
+                if !unchanged {
+                    #[cfg(test)]
+                    testpoint::hit_for("catch-up-resize", id);
+                    let _ = master.resize(portable_pty::PtySize { rows: r, cols: c, pixel_width: 0, pixel_height: 0 });
+                    // Conhost-parity grow — see do_resize.
+                    serialize::resize_conhost(&mut term.lock(), c as usize, r as usize);
+                    log::info!("[resize] {id} {c}x{r} (post-spawn catch-up)");
+                }
+            }
+            applied = (c, r);
+        }
+    }
+
     fn do_resize(&self, id: Uuid, cols: u16, rows: u16) {
         let cols = cols.clamp(2, 1000);
         let rows = rows.clamp(2, 1000);

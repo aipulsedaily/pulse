@@ -6510,11 +6510,25 @@ fn skip(reason: String) -> anyhow::Error {
 /// installed one (same enumerator the launcher uses — no `wsl -l` parse).
 fn wsl_probe_distro() -> Option<String> {
     let name = std::env::var("TC_PROBE_WSL_DISTRO").ok()?;
+    // The installed list is read only for an acceptable name (a user's
+    // distro is never even looked up).
     if !wsl_probe_distro_ok(&name) {
         eprintln!("[probe] refusing WSL distro {name:?}: only a disposable pulse-probe-* distro imported for the run is used");
         return None;
     }
-    crate::gui::shells::wsl_distros().into_iter().find(|d| d.name == name).map(|d| d.name)
+    let installed: Vec<String> = crate::gui::shells::wsl_distros().into_iter().map(|d| d.name).collect();
+    wsl_probe_pick(Some(&name), &installed)
+}
+
+/// The distro the WSL probe runner uses (pure, J15/H1 at the caller): the
+/// one NAMED, only when it is a disposable `pulse-probe-*` distro that is
+/// installed — never any other, however it is named or installed.
+fn wsl_probe_pick(named: Option<&str>, installed: &[String]) -> Option<String> {
+    let name = named?;
+    if !wsl_probe_distro_ok(name) {
+        return None;
+    }
+    installed.iter().find(|d| d.as_str() == name).cloned()
 }
 
 /// H1: the WSL probes run ONLY in a distro named explicitly
@@ -13754,11 +13768,12 @@ fn case_inband_ssh_death() -> anyhow::Result<()> {
     let leaked = replay.matches("> #").count();
     // A line ssh had half-read when it died reaches pwsh without its `#`:
     // its tail makes it a syntax error — rejected before anything runs.
-    let rejected = replay.matches("Unexpected token ')'").count().saturating_sub(typed);
-    anyhow::ensure!(
-        replay.matches("Unexpected token ')'").count() >= typed - 1,
-        "the typed remainders were not rejected as syntax errors"
-    );
+    // Every remainder is rejected: a syntax error, or (` <` / `<` only, in
+    // Windows PowerShell) a lookup of the command `<`, which cannot exist.
+    let lt_lookups = replay.matches("The term '<' is not recognized").count();
+    let syntax = replay.matches("Unexpected token ')'").count();
+    anyhow::ensure!(syntax + lt_lookups >= typed, "the typed remainders were not all rejected ({syntax} syntax errors, {lt_lookups} `<` lookups, {typed} typed)");
+    let rejected = (syntax + lt_lookups).saturating_sub(typed);
     println!(
         "[probe]   {leaked} streamed comment line(s) and {rejected} half-read remainder(s) reached the local pwsh after the ssh died; none ran"
     );
@@ -13766,18 +13781,19 @@ fn case_inband_ssh_death() -> anyhow::Result<()> {
         leaked + rejected <= crate::daemon::persist::INBAND_WINDOW + 4,
         "more than the flow-control window reached the local shell ({leaked} + {rejected} lines)"
     );
-    // A word that RAN is looked up as a command: never.
-    for bad in ["is not recognized", "CommandNotFoundException"] {
-        if let Some(at) = replay.find(bad) {
-            let from = replay.floor_char_boundary(at.saturating_sub(1200));
-            anyhow::bail!("a streamed line RAN in the local shell ({bad}):\n{}", &replay[from..]);
-        }
+    // A word that RAN is looked up as a command: never (other than `<`).
+    let lookups = replay.matches("is not recognized").count();
+    if lookups > lt_lookups {
+        let at = replay.find("is not recognized").unwrap_or(0);
+        let from = replay.floor_char_boundary(at.saturating_sub(1200));
+        anyhow::bail!("a streamed line RAN in the local shell (a word was looked up as a command):\n{}", &replay[from..]);
     }
     let after = log_since(log1);
     let _ = rig_script(&rig, "pkill -KILL -u pwuser\n", true);
-    for bad in ["is not recognized", "CommandNotFoundException"] {
-        anyhow::ensure!(!screen.contains(bad), "a streamed line RAN in the local shell ({bad}):\n{screen}");
-    }
+    anyhow::ensure!(
+        screen.matches("is not recognized").count() <= screen.matches("The term '<' is not recognized").count(),
+        "a streamed line RAN in the local shell:\n{screen}"
+    );
     anyhow::ensure!(
         !after.contains("the holder stream is written"),
         "the stream kept writing after its ssh died:\n{after}"
@@ -14621,13 +14637,20 @@ fn type_stream_remainders(c: &mut Conn, ctl: &mut Conn, rid: &mut u64, id: Uuid,
     let lines = crate::daemon::persist::inband_lines(&(0..6000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 9) as u8).collect::<Vec<_>>());
     let tail = crate::daemon::bootstrap::INBAND_TAIL.len() + 1;
     let line = &lines[0];
-    let cuts = [1, 17, line.len() / 2, line.len() - tail - 3, line.len() - tail - 1, line.len() - tail + 1];
-    for cut in cuts {
-        c.send(&C2D::Input { id, bytes: line.as_bytes()[cut..].to_vec() })?;
+    let end = lines.last().expect("the end line");
+    // Data line: mid-base64, at the last base64 character, and each cut
+    // inside the tail (`) <`, ` <`, `<`); the end line: inside its word.
+    let mut pieces: Vec<&[u8]> = [1, 17, line.len() / 2, line.len() - tail - 3, line.len() - tail - 1, line.len() - tail + 1, line.len() - tail + 2, line.len() - tail + 3]
+        .into_iter()
+        .map(|cut| &line.as_bytes()[cut..])
+        .collect();
+    pieces.extend([1, 7].into_iter().map(|cut| &end.as_bytes()[cut..]));
+    for p in &pieces {
+        c.send(&C2D::Input { id, bytes: p.to_vec() })?;
     }
     c.send(&C2D::Input { id, bytes: done.to_vec() })?;
     await_screen(ctl, rid, id, 60, expect, |l| l.iter().any(|x| x.contains(expect)))?;
-    Ok(cuts.len())
+    Ok(pieces.len())
 }
 
 /// The longest run of base64 characters on any line.
@@ -14698,8 +14721,8 @@ fn case_wsl_inband_upload() -> anyhow::Result<()> {
     };
     anyhow::ensure!(!rem.contains("command not found"), "a remainder RAN in the local bash:\n{rem}");
     anyhow::ensure!(
-        rem.matches("syntax error").count() >= typed - 1,
-        "the remainders were not rejected as syntax errors:\n{rem}"
+        rem.matches("syntax error").count() >= typed,
+        "the remainders were not all rejected as syntax errors:\n{rem}"
     );
     pw_login(&mut c, &mut ctl, &mut rid, id, &opener)?;
     await_screen(&mut ctl, &mut rid, id, 30, "the remote prompt", |l| last_nonblank(l).ends_with('$'))?;
@@ -14925,5 +14948,19 @@ mod wsl_isolation_tests {
             assert!(!super::wsl_probe_distro_ok(bad), "{bad:?} must be refused");
         }
         assert!(super::wsl_probe_distro_ok("pulse-probe-wsl1"));
+    }
+
+    /// J15 (H1 at the caller): the selection the probe runner makes — with
+    /// the user's distros INSTALLED (a fake list: nothing runs) — never
+    /// picks one of them, named or not; only the named disposable one.
+    #[test]
+    fn the_wsl_probe_runner_never_picks_a_users_distro() {
+        let installed: Vec<String> = ["Ubuntu", "Ubuntu-24.04", "docker-desktop", "pulse-probe-wsl"].iter().map(|s| s.to_string()).collect();
+        for bad in ["Ubuntu", "Ubuntu-24.04", "docker-desktop", "pulse-probe-"] {
+            assert_eq!(super::wsl_probe_pick(Some(bad), &installed), None, "{bad:?} must never be picked");
+        }
+        assert_eq!(super::wsl_probe_pick(None, &installed), None, "nothing named: no distro (never the default)");
+        assert_eq!(super::wsl_probe_pick(Some("pulse-probe-gone"), &installed), None, "not installed: none");
+        assert_eq!(super::wsl_probe_pick(Some("pulse-probe-wsl"), &installed).as_deref(), Some("pulse-probe-wsl"));
     }
 }

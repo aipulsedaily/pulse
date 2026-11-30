@@ -581,6 +581,8 @@ impl BlockStore {
     /// valid because offsets are absolute and a restore only APPENDS. The
     /// token starts unmatchable ("") until launch() rotates it.
     pub fn load(id: Uuid) -> Self {
+        #[cfg(test)]
+        super::testpoint::hit_for("block-load", id);
         // C2 honesty: a corrupt sidecar must not SILENTLY become an empty
         // store (the terminal's whole command history vanishing without a
         // trace). Same doctrine as state.json: back the bytes up, log, start
@@ -605,6 +607,24 @@ impl BlockStore {
             epoch: side.epoch,
             base: side.base,
             recs: side.recs,
+            open: None,
+            last_cwd: None,
+            hooks_live: false,
+            synthetic_open: false,
+            pending_close: None,
+            nested_tokens: Vec::new(),
+        }
+    }
+
+    /// An empty store (no sidecar read): what a store loaded for a terminal
+    /// with no sidecar is. J15: the map's fallback when a store vanished
+    /// between its preload and the lock — no file I/O under `blocks`.
+    pub fn empty() -> Self {
+        Self {
+            token: String::new(),
+            epoch: 0,
+            base: 0,
+            recs: Vec::new(),
             open: None,
             last_cwd: None,
             hooks_live: false,

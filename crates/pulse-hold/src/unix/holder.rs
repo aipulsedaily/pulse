@@ -284,7 +284,58 @@ fn log_open(run: &Path, id: &str) -> Option<std::fs::File> {
         .ok()
 }
 
+/// One turn's poll set, and where each kind of fd sits in it.
+struct PollSet {
+    fds: Vec<libc::pollfd>,
+    master_ix: Option<usize>,
+    pend_base: usize,
+    pend_n: usize,
+    /// The fd polled for the active client, to tell whether the revents
+    /// still belong to it after handshakes (a takeover replaces it within
+    /// this turn).
+    polled_active: Option<i32>,
+    active_ix: Option<usize>,
+}
+
 impl Holder {
+    /// The loop's poll set for this turn (J15: the WHOLE set the loop polls
+    /// — its draining part is pinned by a test of this, not of a helper).
+    fn poll_set(&self) -> PollSet {
+        let mut fds: Vec<libc::pollfd> = Vec::new();
+        fds.push(libc::pollfd { fd: self.listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        let hup_wait = self.master_hup.is_some_and(|t| t.elapsed() < HUP_RECHECK);
+        let master_ix = if self.master >= 0 && !hup_wait {
+            let mut ev = libc::POLLIN;
+            if !self.inq.is_empty() {
+                ev |= libc::POLLOUT;
+            }
+            fds.push(libc::pollfd { fd: self.master, events: ev, revents: 0 });
+            Some(fds.len() - 1)
+        } else {
+            None
+        };
+        let pend_base = fds.len();
+        let pend_n = self.pending.len();
+        for (c, _) in &self.pending {
+            fds.push(libc::pollfd { fd: c.fd(), events: libc::POLLIN, revents: 0 });
+        }
+        let polled_active = self.active.as_ref().map(|a| a.conn.fd());
+        let active_ix = self.active.as_ref().map(|a| {
+            // Not read while the shell is not taking input: the client
+            // waits (its socket fills) instead of the holder buffering.
+            let mut ev = if self.inq.len() < INQ_CAP { libc::POLLIN } else { 0 };
+            if !a.conn.out.is_empty() {
+                ev |= libc::POLLOUT;
+            }
+            fds.push(libc::pollfd { fd: a.conn.fd(), events: ev, revents: 0 });
+            fds.len() - 1
+        });
+        // Replies and kicks still draining wake the loop as soon as their
+        // peer can take more (not on the next 50 ms tick).
+        fds.extend(draining_pollfds(self.draining.iter().map(|(c, _)| (c.fd(), !c.out.is_empty()))));
+        PollSet { fds, master_ix, pend_base, pend_n, polled_active, active_ix }
+    }
+
     fn log(&mut self, msg: &str) {
         if self.log_bytes > 1 << 20 {
             // Bounded for the holder's whole life, not just at start.
@@ -827,41 +878,7 @@ impl Holder {
                 }
             }
 
-            let mut fds: Vec<libc::pollfd> = Vec::new();
-            fds.push(libc::pollfd { fd: self.listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-            let hup_wait = self.master_hup.is_some_and(|t| t.elapsed() < HUP_RECHECK);
-            let master_ix = if self.master >= 0 && !hup_wait {
-                let mut ev = libc::POLLIN;
-                if !self.inq.is_empty() {
-                    ev |= libc::POLLOUT;
-                }
-                fds.push(libc::pollfd { fd: self.master, events: ev, revents: 0 });
-                Some(fds.len() - 1)
-            } else {
-                None
-            };
-            let pend_base = fds.len();
-            let pend_n = self.pending.len();
-            for (c, _) in &self.pending {
-                fds.push(libc::pollfd { fd: c.fd(), events: libc::POLLIN, revents: 0 });
-            }
-            // The fd polled for the active client, to tell whether the
-            // revents still belong to it after handshakes (a takeover
-            // replaces it within this turn).
-            let polled_active = self.active.as_ref().map(|a| a.conn.fd());
-            let active_ix = self.active.as_ref().map(|a| {
-                // Not read while the shell is not taking input: the client
-                // waits (its socket fills) instead of the holder buffering.
-                let mut ev = if self.inq.len() < INQ_CAP { libc::POLLIN } else { 0 };
-                if !a.conn.out.is_empty() {
-                    ev |= libc::POLLOUT;
-                }
-                fds.push(libc::pollfd { fd: a.conn.fd(), events: ev, revents: 0 });
-                fds.len() - 1
-            });
-            // Replies and kicks still draining wake the loop as soon as
-            // their peer can take more (not on the next 50 ms tick).
-            fds.extend(draining_pollfds(self.draining.iter().map(|(c, _)| (c.fd(), !c.out.is_empty()))));
+            let PollSet { mut fds, master_ix, pend_base, pend_n, polled_active, active_ix } = self.poll_set();
             let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) };
             if r < 0 && sys::errno().kind() != io::ErrorKind::Interrupted {
                 std::thread::sleep(Duration::from_millis(50));
@@ -1192,6 +1209,66 @@ fn draining_pollfds(conns: impl Iterator<Item = (i32, bool)>) -> Vec<libc::pollf
         .filter(|(_, pending)| *pending)
         .map(|(fd, _)| libc::pollfd { fd, events: libc::POLLOUT, revents: 0 })
         .collect()
+}
+
+#[cfg(test)]
+mod poll_set_tests {
+    use super::*;
+
+    /// J15: the loop's REAL poll set (not the helper alone): a connection
+    /// still draining with bytes pending is polled for POLLOUT; one with
+    /// nothing pending is not polled.
+    #[test]
+    fn the_holders_poll_set_wakes_on_a_draining_peer() {
+        let dir = std::env::temp_dir().join(format!("pulse-pollset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = UnixListener::bind(dir.join("t.sock")).unwrap();
+        let args = HoldArgs { id: "a0000000-0000-0000-0000-0000000000aa".into(), cols: 80, rows: 24, cmd: Vec::new(), secret: [0; 32], reap_days: 0, ring_mb: 1, persist: String::new() };
+        let mut h = Holder {
+            run: dir.clone(),
+            engine: Engine::new(80, 24, "i".into(), Config::default()),
+            master: -1,
+            child: -1,
+            listener,
+            pending: Vec::new(),
+            draining: Vec::new(),
+            master_hup: None,
+            sigkilled: None,
+            waiting: None,
+            active: None,
+            inq: Vec::new(),
+            attaches: 0,
+            last_out: Instant::now(),
+            last_mark: Instant::now(),
+            detached_since: None,
+            leader_exit: None,
+            killing: None,
+            queries_answered: 0,
+            unanswered: Pending::default(),
+            rscan: ReplyScan::default(),
+            idle_owed: false,
+            started: Instant::now(),
+            log: None,
+            log_bytes: 0,
+            build: String::new(),
+            last_reap_check: Instant::now(),
+            args,
+        };
+        let (a, _pa) = UnixStream::pair().unwrap();
+        let (b, _pb) = UnixStream::pair().unwrap();
+        let mut busy = Conn::new(a);
+        busy.out.extend_from_slice(b"a reply still on its way");
+        let idle = Conn::new(b);
+        let (busy_fd, idle_fd) = (busy.fd(), idle.fd());
+        h.draining.push((busy, Instant::now()));
+        h.draining.push((idle, Instant::now()));
+        let set = h.poll_set();
+        let ev = |fd: i32| set.fds.iter().find(|p| p.fd == fd).map(|p| p.events);
+        assert_eq!(ev(busy_fd), Some(libc::POLLOUT), "a draining peer with bytes pending wakes the loop");
+        assert_eq!(ev(idle_fd), None, "nothing pending: not polled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

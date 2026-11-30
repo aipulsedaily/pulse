@@ -1142,10 +1142,14 @@ pub const INBAND_END: &str = "#pulse-up-end";
 
 /// The tail of EVERY streamed line (the end line included). Should the ssh
 /// die with a line half-read, the rest of that line reaches the LOCAL shell
-/// — no longer behind its `#`. This tail makes any such remainder a syntax
-/// error in every shell it can reach (pwsh, Windows PowerShell, cmd, bash,
-/// sh, zsh): the line is rejected before anything in it runs. The host's
-/// reader strips it.
+/// — no longer behind its `#`. With this tail no remainder runs anything in
+/// any shell it can reach: a remainder holding a word, or the `)`, is a
+/// syntax error in pwsh, Windows PowerShell, cmd, bash, sh and zsh (the line
+/// is rejected before anything in it runs); the two shortest remainders, ` <`
+/// and `<`, are a syntax error in the POSIX shells and cmd and, in Windows
+/// PowerShell, a lookup of a command named `<` — which cannot exist as a
+/// file on Windows (only the user's own profile could define one). The
+/// host's reader strips the tail.
 pub const INBAND_TAIL: &str = " ) <";
 
 /// `printf` of one holder `hnote` under the upload token `utok`, its JSON

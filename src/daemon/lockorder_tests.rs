@@ -126,24 +126,24 @@ fn add_session(core: &Core, id: Uuid, gen: u64) -> Arc<Mutex<Box<dyn Write + Sen
     writer
 }
 
-/// Wait (bounded) until `cond` holds; false on timeout.
-fn poll(secs: u64, mut cond: impl FnMut() -> bool) -> bool {
-    let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(secs) {
-        if cond() {
-            return true;
-        }
-        std::thread::yield_now();
-        std::thread::sleep(Duration::from_millis(2));
+/// Join `job`, failing (with `what`) if it does not finish within `secs` —
+/// a bounded wait for an EVENT (its completion), never a sleep.
+fn join_within<T: Send + 'static>(job: JoinHandle<T>, secs: u64, what: &str) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(job.join());
+    });
+    match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(r) => r.expect("the job panicked"),
+        Err(_) => panic!("{what}"),
     }
-    cond()
 }
 
 /// While `held` is held by this thread and `job` is running, `other` must
 /// stay acquirable: `job` waits on `held` WITHOUT holding `other`. The
 /// premise is DETERMINISTIC: `reached` fires when the production path is at
 /// its contested point — right before it takes `held` (a `testpoint`).
-fn assert_never_holds_while_waiting<T, U>(
+fn assert_never_holds_while_waiting<T: Send + 'static, U>(
     held_name: &str,
     other_name: &str,
     other: &Mutex<U>,
@@ -163,8 +163,7 @@ fn assert_never_holds_while_waiting<T, U>(
     }
     assert!(!job.is_finished(), "premise: still parked on `{held_name}`");
     release();
-    assert!(poll(10, || job.is_finished()), "the production path never finished once `{held_name}` was released");
-    job.join().expect("job")
+    join_within(job, 10, &format!("the production path never finished once `{held_name}` was released"))
 }
 
 /// D0a (flush tick / exit / link-death certify vs remote completion): the
@@ -1886,8 +1885,7 @@ fn a_state_save_never_writes_under_the_state_lock() {
     let c2 = core.clone();
     let saver = std::thread::spawn(move || c2.state.lock().save().is_ok());
     paused_rx.recv_timeout(Duration::from_secs(10)).expect("premise: the write is held at its contested point");
-    assert!(poll(5, || saver.is_finished()), "the save returned while its write is pending");
-    assert!(saver.join().expect("saver"));
+    assert!(join_within(saver, 5, "the save never returned while its write was pending"));
     assert!(core.state.try_lock().is_some(), "the state lock is free while the file is written");
     go_tx.send(()).expect("release");
     assert_eq!(crate::state::state_writer::flush_saves(Duration::from_secs(10)), Ok(()), "the queued snapshot reached the disk");
@@ -1994,20 +1992,79 @@ fn a_journal_open_never_holds_the_map_while_waiting_for_state() {
     let core = test_core();
     let id = Uuid::new_v4();
     add_ssh_terminal(&core, id);
+    // The open is held INSIDE its lock region: `state` taken, the map not
+    // yet — the only order that cannot deadlock with a delete (state, then
+    // the map). Deterministic: no waiting for a non-event.
     let (reached, go) = testpoint::pause_for("journal-insert", id);
     let c2 = core.clone();
     let job = std::thread::spawn(move || c2.journal(id).is_ok());
     reached.recv_timeout(Duration::from_secs(10)).expect("premise: the open reached its insert");
-    let st = core.state.lock();
+    assert!(core.state.try_lock().is_none(), "premise: the open holds `state`");
+    assert!(core.journals.try_lock().is_some(), "the journals map is taken before `state` (the inverted order)");
     go.send(()).expect("go");
-    // Bounded check of a non-event: while it waits for `state`, the map
-    // stays free.
-    for _ in 0..200 {
-        assert!(core.journals.try_lock().is_some(), "the journals map is held while `state` is awaited");
-        std::thread::sleep(Duration::from_millis(1));
+    assert!(join_within(job, 10, "the open never finished"));
+}
+
+/// J15: a block store is read from its sidecar (file I/O) with the
+/// global `blocks` lock FREE — held exactly inside the load of a journal's
+/// first open.
+#[test]
+fn a_block_store_is_never_loaded_under_the_blocks_lock() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    let (at, go) = testpoint::pause_for("block-load", id);
+    let c2 = core.clone();
+    let job = std::thread::spawn(move || c2.journal(id).is_ok());
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: the first open reached the sidecar load");
+    assert!(core.blocks.try_lock().is_some(), "the blocks map is held across a sidecar read");
+    go.send(()).expect("go");
+    assert!(join_within(job, 10, "the open never finished"));
+}
+
+/// J15: the post-spawn catch-up resize (a Resize that landed while the
+/// process spawned) runs with the global `state` lock FREE — a ConPTY call
+/// is never made under it — and the PTY ends at the size `state` holds.
+/// Through `launch`, held exactly at the resize.
+#[test]
+fn the_catch_up_resize_never_runs_under_the_state_lock() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    if let Some(t) = core.state.lock().terminal_mut(id) {
+        t.kind = TermKind::Custom;
+        t.program = "cmd.exe".into();
+        t.args = vec!["/d".into(), "/k".into()];
+        t.status = TermStatus::Dead;
+        t.cwd = std::env::temp_dir();
+        t.last_cols = 80;
+        t.last_rows = 24;
     }
-    drop(st);
-    assert!(job.join().expect("open"));
+    let (spawned, go1) = testpoint::pause_for("launch-spawned", id);
+    let (resizing, go2) = testpoint::pause_for("catch-up-resize", id);
+    let c2 = core.clone();
+    let launcher = std::thread::spawn(move || c2.launch(id));
+    spawned.recv_timeout(Duration::from_secs(20)).expect("premise: the process spawned (at 80x24)");
+    // A Resize lands while the session is not published yet: state only.
+    if let Some(t) = core.state.lock().terminal_mut(id) {
+        t.last_cols = 100;
+        t.last_rows = 30;
+    }
+    go1.send(()).expect("go");
+    resizing.recv_timeout(Duration::from_secs(20)).expect("premise: launch reached its catch-up resize");
+    assert!(core.state.try_lock().is_some(), "the catch-up resize runs under the state lock");
+    go2.send(()).expect("go");
+    join_within(launcher, 20, "launch never finished");
+    let size = core.sessions.lock().get(&id).map(|s| {
+        use alacritty_terminal::grid::Dimensions;
+        let t = s.term.lock();
+        (t.columns(), t.screen_lines())
+    });
+    assert_eq!(size, Some((100, 30)), "the PTY ends at the size state holds");
+    let gone = core.sessions.lock().remove(&id);
+    if let Some(mut s) = gone {
+        let _ = s.killer.kill();
+    }
 }
 
 /// G11: the debug dump never waits for a PTY master (a ResizePseudoConsole

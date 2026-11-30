@@ -1534,9 +1534,10 @@ impl Core {
     /// Apply launch()'s fresh-shell side effects that a held launch staged.
     fn persist_commit_staged(&self, id: Uuid, st: Staged) {
         if let Some((token, abs)) = st.rotation {
+            let pre = self.block_store_preload(id);
             let snap = {
                 let mut map = self.blocks.lock();
-                let store = map.entry(id).or_insert_with(|| blocks::BlockStore::load(id));
+                let store = map.entry(id).or_insert_with(|| pre.unwrap_or_else(blocks::BlockStore::empty));
                 store.rotate(token);
                 store.close_dangling(abs, now_ms());
                 (!store.recs.is_empty() || store.epoch > 1).then(|| store.clone())
@@ -1914,9 +1915,10 @@ impl Core {
                 info.since_bytes,
                 info.hooks
             );
+            let pre = self.block_store_preload(id);
             let epoch = {
                 let mut map = self.blocks.lock();
-                let store = map.entry(id).or_insert_with(|| blocks::BlockStore::load(id));
+                let store = map.entry(id).or_insert_with(|| pre.unwrap_or_else(blocks::BlockStore::empty));
                 let (outer, mut nested) = store.tokens();
                 nested.truncate(depth - 1);
                 let saved = typed_subtree(&file, depth);
@@ -1995,9 +1997,10 @@ impl Core {
         // it is the same instance — with or without a usable splice point
         // (a gapped image, a mark gone from the ring, no checkpoint mark).
         let same_inst_tokens = same_inst && !file.outer_token.is_empty();
+        let pre = self.block_store_preload(id);
         let epoch = {
             let mut map = self.blocks.lock();
-            let store = map.entry(id).or_insert_with(|| blocks::BlockStore::load(id));
+            let store = map.entry(id).or_insert_with(|| pre.unwrap_or_else(blocks::BlockStore::empty));
             let (outer, nested) = store.tokens();
             // The checkpoint's tokens are the reattached instance's own
             // (`cut` exists only for the same holder instance): they win
@@ -2159,7 +2162,13 @@ impl Core {
     /// Close the re-delivery window: deliver input held during it.
     pub(super) fn persist_end_replay(&self, id: Uuid, why: &str) {
         self.persist_release_input(id, why);
-        log::info!("terminal {id}: the reattach's re-delivery is complete ({why})");
+        // J15: completion and a timeout are told apart (a probe waits for
+        // the completion line only).
+        if why == "timeout" {
+            log::info!("terminal {id}: the reattach's re-delivery window closed by timeout");
+        } else {
+            log::info!("terminal {id}: the reattach's re-delivery is complete ({why})");
+        }
     }
 
     /// Stop holding input (attach completed, re-delivery done, the plain

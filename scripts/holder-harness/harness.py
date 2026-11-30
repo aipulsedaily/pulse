@@ -1144,33 +1144,43 @@ def s26_attach_inside_a_long_string():
 
 
 def s27_first_attach_inside_an_open_string():
-    """Round 3/5 (R3-2): the CREATING attach gets the raw stream — which
-    already ends inside a string the shell opened. The premise is ENFORCED:
-    the test build holds the creator's attach request back 1.5 s, while the
-    shell opens the string at once and keeps it open 3 s — the snapshot is
-    taken inside it. The string is never opened a second time, its remainder
-    never renders as text, and the screens agree."""
+    """Round 3/5/6 (R3-2): the CREATING attach gets the raw stream — which
+    already ends inside a string the shell opened. The premise is PROVED,
+    not timed: the shell opens the string and then waits for a go-file the
+    test creates only AFTER it saw the creator's hattach (the snapshot) —
+    so at the snapshot the string was open (asserted: the opener is in the
+    stream, its remainder is not). The string is never opened a second
+    time, its remainder never renders as text, and the screens agree."""
     if not HOLD_BIN_NEXT:
         check(False, "S27 needs HOLD_BIN_NEXT (test-faults build)")
         return
     nsha, nbin = upload_bin(HOLD_BIN_NEXT)
     sid = "a0000000-0000-0000-0000-00000000002b"
-    rsh(f"{BIN} kill --id {sid} >/dev/null 2>&1")
+    rsh(f"{BIN} kill --id {sid} >/dev/null 2>&1; rm -f /tmp/s27.go")
     L = Local(sid)
+    # The creator's attach request is held back, so the shell has opened
+    # the string by the time the snapshot is taken.
     L.env = "PULSE_HOLD_TEST_HELLO_DELAY_MS=1500 "
-    L.cmd = "sh -c \"printf '\\033]0;'; sleep 3; printf 'TI%sTLE\\007' x; echo; echo AFT$((3+4))ER; exec bash -l\""
+    L.cmd = ("sh -c \"printf '\\033]0;'; while [ ! -e /tmp/s27.go ]; do sleep 0.05; done; "
+             "printf 'TI%sTLE\\007' x; echo; echo AFT$((3+4))ER; exec bash -l\"")
     L.connect(bin_=nbin)
+    # The snapshot was taken (hattach seen); the shell cannot have closed the
+    # string yet (it waits for the go-file) — assert what the stream shows.
+    L.wait(lambda: b"\x1b]0;" in L.journal(), 20, "the opener in the creator's stream")
+    check(b"TIxTLE" not in L.journal(), "S27 premise: at the snapshot the string was still open")
+    rsh("touch /tmp/s27.go")
     L.wait_text("AFT7ER", 30)
     j = L.journal()
     first = j.find(b"\x1b]0;")
-    check(first >= 0 and first < j.find(b"TIxTLE"), "S27 premise: the creator's stream starts inside the open string")
+    check(first >= 0 and first < j.find(b"TIxTLE"), "S27 the creator's stream starts inside the open string")
     check(j.count(b"\x1b]0;") == 1, f"S27 the open string was opened {j.count(bytes([27]) + b']0;')} times in the creator's stream")
     check("TIxTLE" not in render(j, 120, 35), "S27 the rest of the open string never renders as text")
     L.wait_text("$ ", 20)
-    time.sleep(0.5)
-    check(render(L.journal(), 120, 35, True).rstrip() == L.screen().rstrip(), "S27 local screen == holder mirror")
+    L.wait(lambda: render(L.journal(), 120, 35, True).rstrip() == L.screen().rstrip(), 15, "S27 local screen == holder mirror")
+    check(True, "S27 local screen == holder mirror")
     L.send("exit\r")
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+    rsh("rm -f /tmp/s27.go")
 
 
 def s28_peer_label_is_bounded():
@@ -1222,36 +1232,40 @@ def s29_screen_needs_a_live_session():
 
 
 def s30_log_only_after_bind():
-    """Round 3/5 (F5): a session's log appears only once its socket ANSWERS
-    (a gc seeing the log must find a live session behind it). A watcher on
-    the host connects to the socket at the very moment it first sees the
-    log: the connect must succeed (responsiveness), and it must never have
-    seen the log before the socket existed (ordering)."""
+    """Round 3/5/6 (F5): a session's log appears only once the session
+    ANSWERS (a gc seeing the log must find a live session behind it). A
+    watcher on the host — announced ready BEFORE the session is created, so
+    it sees the log's very first appearance — asks the holder itself at that
+    moment (`ls`, an application-level exchange over the socket): the
+    session must be listed live (not stale, not unreachable), and the log
+    must never have existed without its socket."""
     sid = "a0000000-0000-0000-0000-000000000030"
     rsh(f"{BIN} kill --id {sid} >/dev/null 2>&1")
     run = rsh("ls -d $HOME/.pulse/run/*/ | head -1").strip()
-    watch = ("python3 - <<'EOF'\n"
-             "import os,socket,time\n"
+    watch = ("python3 -u - <<'EOF'\n"
+             "import os,subprocess,json,time\n"
              f"log='{run}{sid}.log'; sock='{run}{sid}.sock'\n"
+             "print('watch-ready', flush=True)\n"
              "t=time.time(); res='timeout'\n"
              "while time.time()-t<30:\n"
              "    if os.path.exists(log):\n"
              "        if not os.path.exists(sock): res='log-before-socket'; break\n"
-             "        c=socket.socket(socket.AF_UNIX)\n"
-             "        try:\n"
-             "            c.connect(sock); res='answered'\n"
-             "        except OSError as e:\n"
-             "            res='no-answer:'+str(e)\n"
+             f"        out=subprocess.run(['{BIN}','ls'],capture_output=True,text=True).stdout\n"
+             "        rows=[json.loads(l) for l in out.splitlines() if l.startswith('{')]\n"
+             f"        me=[r for r in rows if r.get('id')=='{sid}']\n"
+             "        live=bool(me) and not any(r.get(k) for r in me for k in ('stale','unreachable','unknown'))\n"
+             "        res='answered' if live else 'not-live:'+json.dumps(me)\n"
              "        break\n"
-             "print('watch='+res)\n"
+             "print('watch='+res, flush=True)\n"
              "EOF\n")
     p = subprocess.Popen(["ssh", "-o", "BatchMode=yes", *SSH_ARGS, watch], stdout=subprocess.PIPE)
-    time.sleep(0.5)
+    ready = p.stdout.readline().decode(errors="replace")
+    check("watch-ready" in ready, f"S30 premise: the watcher runs before the session exists: {ready.strip()!r}")
     L = Local(sid)
     L.connect()
     L.wait_text("$ ")
     out = p.communicate(timeout=40)[0].decode(errors="replace")
-    check("watch=answered" in out, f"S30 at its log's first appearance the socket already answers: {out.strip()!r}")
+    check("watch=answered" in out, f"S30 at its log's first appearance the holder answers for the session: {out.strip()!r}")
     L.send("exit\r")
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
 
