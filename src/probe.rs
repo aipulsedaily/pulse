@@ -13743,6 +13743,10 @@ fn case_inband_ssh_death() -> anyhow::Result<()> {
     await_screen(&mut ctl, &mut rid, id, 30, "the local prompt", |l| last_nonblank(l).trim_end().ends_with('>'))?;
     ctl_send(&mut ctl, &mut rid, id, b"Write-Output ('LOCAL' + 'OK=' + (6*7))\r")?;
     await_screen(&mut ctl, &mut rid, id, 60, "LOCALOK=42", |l| l.iter().any(|x| x.contains("LOCALOK=42")))?;
+    // Deterministic leg (whether this run's ssh died with a line half-read
+    // is timing): remainders of real streamed lines, typed into this pwsh —
+    // every one rejected as a syntax error, none run.
+    let typed = type_stream_remainders(&mut c, &mut ctl, &mut rid, id, b"Write-Output ('REM' + 'DONE=' + 7)\r", "REMDONE=7")?;
     let screen = screen_lines(&mut ctl, &mut rid, id)?.join("\n");
     let mut c2 = Conn::open()?;
     let _ = c2.first_snapshot()?;
@@ -13750,7 +13754,11 @@ fn case_inband_ssh_death() -> anyhow::Result<()> {
     let leaked = replay.matches("> #").count();
     // A line ssh had half-read when it died reaches pwsh without its `#`:
     // its tail makes it a syntax error — rejected before anything runs.
-    let rejected = replay.matches("Unexpected token ')'").count();
+    let rejected = replay.matches("Unexpected token ')'").count().saturating_sub(typed);
+    anyhow::ensure!(
+        replay.matches("Unexpected token ')'").count() >= typed - 1,
+        "the typed remainders were not rejected as syntax errors"
+    );
     println!(
         "[probe]   {leaked} streamed comment line(s) and {rejected} half-read remainder(s) reached the local pwsh after the ssh died; none ran"
     );
@@ -14604,6 +14612,24 @@ fn rig_pw_opener(rig: &[String]) -> String {
     format!("ssh {} -o PubkeyAuthentication=no pwuser@127.0.0.1", out.join(" "))
 }
 
+/// Remainders of REAL streamed upload lines — what reaches the local shell
+/// when ssh dies with a line half-read — cut mid-base64, at the last base64
+/// character, and inside the tail. Each is typed into the local shell as
+/// the dying ssh would leave it; `done` is typed after them so the caller
+/// knows the shell has worked through every one.
+fn type_stream_remainders(c: &mut Conn, ctl: &mut Conn, rid: &mut u64, id: Uuid, done: &[u8], expect: &str) -> anyhow::Result<usize> {
+    let lines = crate::daemon::persist::inband_lines(&(0..6000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 9) as u8).collect::<Vec<_>>());
+    let tail = crate::daemon::bootstrap::INBAND_TAIL.len() + 1;
+    let line = &lines[0];
+    let cuts = [1, 17, line.len() / 2, line.len() - tail - 3, line.len() - tail - 1, line.len() - tail + 1];
+    for cut in cuts {
+        c.send(&C2D::Input { id, bytes: line.as_bytes()[cut..].to_vec() })?;
+    }
+    c.send(&C2D::Input { id, bytes: done.to_vec() })?;
+    await_screen(ctl, rid, id, 60, expect, |l| l.iter().any(|x| x.contains(expect)))?;
+    Ok(cuts.len())
+}
+
 /// The longest run of base64 characters on any line.
 fn longest_b64_run(text: &str) -> usize {
     text.lines()
@@ -14662,6 +14688,19 @@ fn case_wsl_inband_upload() -> anyhow::Result<()> {
     let mut rid = 16100u64;
     await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
     std::thread::sleep(Duration::from_millis(500));
+    // The local shell of this family is bash: a half-read line's remainder
+    // reaching it is a syntax error, never a command.
+    let typed = type_stream_remainders(&mut c, &mut ctl, &mut rid, id, b"echo REM$((3+4))DONE\r", "REM7DONE")?;
+    let rem = {
+        let mut r = Conn::open()?;
+        let _ = r.first_snapshot()?;
+        strip_ansi(&String::from_utf8_lossy(&r.replay(id)?))
+    };
+    anyhow::ensure!(!rem.contains("command not found"), "a remainder RAN in the local bash:\n{rem}");
+    anyhow::ensure!(
+        rem.matches("syntax error").count() >= typed - 1,
+        "the remainders were not rejected as syntax errors:\n{rem}"
+    );
     pw_login(&mut c, &mut ctl, &mut rid, id, &opener)?;
     await_screen(&mut ctl, &mut rid, id, 30, "the remote prompt", |l| last_nonblank(l).ends_with('$'))?;
     std::thread::sleep(Duration::from_secs(3));
@@ -14683,7 +14722,8 @@ fn case_wsl_inband_upload() -> anyhow::Result<()> {
     let mut c2 = Conn::open()?;
     let _ = c2.first_snapshot()?;
     let replay = strip_ansi(&String::from_utf8_lossy(&c2.replay(id)?));
-    for bad in ["command not found", "syntax error", "No such file or directory"] {
+    // (Syntax errors are the remainder leg's — rejected, never run.)
+    for bad in ["command not found", "No such file or directory"] {
         anyhow::ensure!(!replay.contains(bad), "a streamed line RAN in a shell ({bad})");
     }
     let log = log_since(log0);
