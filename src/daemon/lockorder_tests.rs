@@ -1649,6 +1649,40 @@ fn an_allow_never_promotes_an_episode_other_than_the_one_asked_about() {
 }
 
 
+/// J10: an Allow to a question asked before the shell was identified
+/// hooks THAT shell first (control) — but when a same-host successor (a
+/// new depth-1 shell, its own token) is in front by the time the claimed
+/// answer acts (installed exactly there: after the claim, before the token
+/// is read), nothing is armed on the old question's word.
+#[test]
+fn hook_first_acts_only_on_the_shell_its_question_was_about() {
+    for successor in [false, true] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        let port = 30000 + (id.as_u128() % 20000) as u32;
+        let opener = format!("ssh -p {port} u@localhost");
+        let key = persist::host_key("ssh", &["-p".into(), port.to_string(), "u@localhost".into()]);
+        add_typed_tab(&core, id, &opener);
+        add_session(&core, id, 5);
+        add_journal(&core, id);
+        core.nested_open.lock().insert(id);
+        core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["T1".into()], true);
+        core.persist_ask(id, "u@localhost", &key, true);
+        let nonce = shown_nonce(&core, id);
+        let (at, go) = testpoint::pause_for("consent-claimed", id);
+        let c2 = core.clone();
+        let answer = std::thread::spawn(move || c2.persist_set_host_consent(id, true, Some("u@localhost"), Some(nonce)).is_ok());
+        at.recv_timeout(Duration::from_secs(10)).expect("premise: the answer claimed its question");
+        if successor {
+            core.blocks.lock().get_mut(&id).map(|s| s.restore_tokens("OUT".into(), vec!["T2".into()], true));
+        }
+        go.send(()).expect("release");
+        assert!(answer.join().expect("answer"), "premise: the answer was valid (successor={successor})");
+        let armed = core.nesthooks.lock().contains_key(&id);
+        assert_eq!(armed, !successor, "hooks armed exactly for the shell the question was about (successor={successor})");
+    }
+}
+
 /// A terminal with a held spawn whose journal holds 40 bytes, launched at
 /// offset 10, its checkpoint naming instance i1 with no mark (a markless
 /// reattach), its shells TOKOLD / NESTOLD, completion known at depths 0 and

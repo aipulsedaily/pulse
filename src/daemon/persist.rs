@@ -2927,9 +2927,11 @@ impl Core {
             (m.get(&id).cloned().or_else(|| taken.clone()), v.map(|w| (taken, w)))
         };
         let mut asked_ep: Option<Episode> = None;
+        let mut asked_shell: Option<(u64, String)> = None;
         let (key, asked_host, window) = match claimed {
             Ok((Some(a), window)) => {
                 asked_ep = a.ep;
+                asked_shell = a.shell;
                 (a.key, a.host, window)
             }
             Ok((None, _)) => return Err(("stale_answer", "nothing asked".into())),
@@ -2968,11 +2970,18 @@ impl Core {
         if !allow {
             return Ok(());
         }
+        #[cfg(test)]
+        super::testpoint::hit_for("consent-claimed", id);
         let token = self.blocks.lock().get(&id).and_then(|s| {
             let (_, nested) = s.tokens();
             (nested.len() == 1).then(|| nested[0].clone())
         });
         let Some(token) = token else { return Ok(()) };
+        // J10: the answer acts only on the shell its question was asked in
+        // front of (the same spawn, the same depth-1 token) — a successor
+        // that arrived since gets nothing typed on this question's word.
+        let gen_now = self.sessions.lock().get(&id).map(|s| s.gen);
+        let same_shell = asked_shell.as_ref().is_some_and(|(g, t)| Some(*g) == gen_now && *t == token);
         // (Read into a local: a lock guard in the match scrutinee would live
         // through the arms, and arming takes the same lock.)
         let armed = self.nesthooks.lock().contains_key(&id);
@@ -2991,13 +3000,18 @@ impl Core {
                     ),
                 }
             }
-            ConsentAct::HookFirst => {
+            ConsentAct::HookFirst if same_shell => {
                 // Never promote a shell nobody has identified (it may be
                 // zsh): inject the hooks first — their init decides, through
                 // the ordinary gate. Only while the question is fresh: the
                 // shell in front is still the login shell then.
                 log::info!("terminal {id}: hooking the typed ssh first (its shell was never identified)");
                 let _ = self.arm_nesthook_with(id, 1, bootstrap::nested_injection(&token), &opener, Some(token.clone()));
+            }
+            ConsentAct::HookFirst => {
+                log::info!(
+                    "terminal {id}: persistence allowed for {asked_host} — the shell it was asked about is not the one in front; nothing is typed now"
+                );
             }
             ConsentAct::RecordOnly => {
                 log::info!(
@@ -3658,6 +3672,10 @@ pub(crate) struct Asked {
     /// when its shell was not identified yet). An Allow promotes exactly
     /// THIS episode — never one re-discovered later.
     ep: Option<Episode>,
+    /// J10: the shell the question was asked in front of — the spawn and the
+    /// depth-1 token — captured even before that shell was identified. An
+    /// Allow acts on THAT shell only (hooking it first included).
+    shell: Option<(u64, String)>,
 }
 
 static ASKED: Mutex<Option<HashMap<Uuid, Asked>>> = Mutex::new(None);
@@ -3783,9 +3801,16 @@ impl Core {
     /// `persist_ask` about a captured episode (its shell identified).
     fn persist_ask_about(&self, id: Uuid, host: &str, key: &str, window: bool, ep: Option<Episode>) {
         let nonce = new_nonce();
+        // One lock at a time: the spawn, then its depth-1 shell's token.
+        let gen = self.sessions.lock().get(&id).map(|s| s.gen);
+        let token = self.blocks.lock().get(&id).and_then(|s| {
+            let (_, nested) = s.tokens();
+            (nested.len() == 1).then(|| nested[0].clone())
+        });
+        let shell = gen.zip(token);
         ASKED.lock().get_or_insert_with(HashMap::new).insert(
             id,
-            Asked { nonce, key: key.to_string(), host: host.to_string(), window, ep },
+            Asked { nonce, key: key.to_string(), host: host.to_string(), window, ep, shell },
         );
         let host = host.to_string();
         self.persist_status(id, |s| {
@@ -5694,7 +5719,7 @@ mod tests {
     /// never identified once anything was submitted after the question.
     #[test]
     fn consent_answers_bind_to_their_host_and_question() {
-        let q = Asked { nonce: 7, key: "ssh\u{1f}a".into(), host: "a".into(), window: true, ep: None };
+        let q = Asked { nonce: 7, key: "ssh\u{1f}a".into(), host: "a".into(), window: true, ep: None, shell: None };
         assert_eq!(consent_answer_verdict(Some(&q), 7, Some(7), Some("a"), Some("ssh\u{1f}a")), Ok(true));
         assert!(consent_answer_verdict(None, 0, None, Some("a"), Some("ssh\u{1f}a")).is_err(), "nothing asked");
         assert!(consent_answer_verdict(Some(&q), 7, Some(7), Some("b"), Some("ssh\u{1f}a")).is_err(), "about another host");
