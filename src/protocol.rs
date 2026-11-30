@@ -572,6 +572,20 @@ pub enum CtlRequest {
         id: Uuid,
         force_self: bool,
     },
+    /// remote-persistence Phase 3: every held session on the host this ssh
+    /// terminal connects to (a side-lane `pulse-hold ls`), each flagged with
+    /// the local terminal that owns it — or as an ORPHAN no local terminal
+    /// owns. APPENDED at the enum's end: bincode encodes variants
+    /// positionally.
+    RemoteSessions {
+        id: Uuid,
+    },
+    /// remote-persistence Phase 3: end one held session on that host (its
+    /// PTY closes; everything on it is hung up). APPENDED.
+    RemoteEnd {
+        id: Uuid,
+        session: String,
+    },
 }
 
 /// The scope bits a request needs. Token* need FULL (scoped tokens can never
@@ -581,7 +595,9 @@ pub fn required_scope(req: &CtlRequest) -> u32 {
     use CtlRequest::*;
     match req {
         List | ReadScreen { .. } | ReadTail { .. } | ReadBlocks { .. }
-        | ReadBlockText { .. } | Wait { .. } | Subscribe { .. } | Unsubscribe { .. } => SCOPE_READ,
+        | ReadBlockText { .. } | Wait { .. } | Subscribe { .. } | Unsubscribe { .. }
+        | RemoteSessions { .. } => SCOPE_READ,
+        RemoteEnd { .. } => SCOPE_MANAGE,
         Run { .. } | SendRaw { .. } | SendChord { .. } => SCOPE_INPUT,
         // Sleep kills processes and Wake spawns them — Kill/Restart's exact
         // class (S6). ReportCliSession mutates restore identity (the claude
@@ -714,6 +730,31 @@ pub enum CtlBody {
     Tokens {
         list: Vec<CtlTokenInfo>,
     },
+    /// Reply to `RemoteSessions`. APPENDED.
+    RemoteSessions {
+        host: String,
+        sessions: Vec<CtlRemoteSession>,
+    },
+}
+
+/// One held session on a host (remote-persistence Phase 3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CtlRemoteSession {
+    /// The session id (a Pulse terminal uuid on the machine that made it).
+    pub session: String,
+    /// The local terminal that owns it, if any.
+    pub owner: Option<Uuid>,
+    /// No local terminal owns it (made by another device, or by a terminal
+    /// since deleted). It can be ended; attaching needs its secret, which
+    /// only the owning Pulse holds.
+    pub orphan: bool,
+    pub attached: bool,
+    /// Seconds since its last client left (None while attached).
+    pub detached_s: Option<u64>,
+    /// The shell itself owns the terminal: nothing is running.
+    pub idle_prompt: bool,
+    /// The holder's raw `ls` JSON, for scripts.
+    pub raw: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -750,6 +791,10 @@ pub struct CtlTerm {
     /// window is the install copy-race that already exists).
     #[serde(default)]
     pub nested_chain: Option<crate::state::NestedChain>,
+    /// remote-persistence: held / attached-elsewhere / the honest note.
+    /// APPENDED last.
+    #[serde(default)]
+    pub persist: Option<crate::state::PersistStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

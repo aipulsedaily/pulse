@@ -12925,10 +12925,14 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
     let selected: Vec<_> = match case {
         None | Some("all") => cases,
         Some("sweep") => Vec::new(), // just clean up leftovers
+        // One case, or a comma-separated list (the full suite outgrew one
+        // foreground run; it is driven in chunks).
         Some(name) => {
-            let found: Vec<_> = cases.into_iter().filter(|(n, _)| *n == name).collect();
-            anyhow::ensure!(!found.is_empty(), "unknown probe case: {name}");
-            found
+            let wanted: Vec<&str> = name.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            for w in &wanted {
+                anyhow::ensure!(cases.iter().any(|(n, _)| n == w), "unknown probe case: {w}");
+            }
+            cases.into_iter().filter(|(n, _)| wanted.contains(n)).collect()
         }
     };
 

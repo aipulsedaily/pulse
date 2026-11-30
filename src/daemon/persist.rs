@@ -401,6 +401,55 @@ pub(crate) fn remote_kill(program: &str, meta_args: &[String], id: Uuid, hashes:
     Ok(true)
 }
 
+/// Phase 3: `pulse-hold ls` on the host — one JSON object per session.
+pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) -> Result<Vec<String>, String> {
+    let tries: Vec<String> = hashes
+        .iter()
+        .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|h| format!("[ -x $HOME/.pulse/rt/{h}/pulse-hold ] && exec $HOME/.pulse/rt/{h}/pulse-hold ls"))
+        .collect();
+    if tries.is_empty() {
+        return Err("no holder build known for this host yet".into());
+    }
+    let body = format!("{}; echo NOHOLD", tries.join("; "));
+    let out = crate::ssh_transport::run_hidden(program, &side_args(meta_args, &sh_c(&body)), None, Duration::from_secs(25))
+        .map_err(|e| e.to_string())?;
+    if out.status.code() == Some(255) {
+        return Err(classify_side_failure(&out).text().to_string());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.lines().any(|l| l.trim() == "NOHOLD") {
+        return Ok(Vec::new());
+    }
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{'))
+        .map(str::to_string)
+        .collect())
+}
+
+/// Phase 3 (pure): classify `ls` lines against the local terminals.
+pub(crate) fn classify_sessions(lines: &[String], local: &HashSet<Uuid>) -> Vec<crate::protocol::CtlRemoteSession> {
+    lines
+        .iter()
+        .filter_map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).ok()?;
+            let session = v["id"].as_str()?.to_string();
+            let owner = Uuid::parse_str(&session).ok().filter(|u| local.contains(u));
+            Some(crate::protocol::CtlRemoteSession {
+                orphan: owner.is_none(),
+                owner,
+                attached: v["attached"].as_bool().unwrap_or(false),
+                detached_s: v["detached_s"].as_u64(),
+                idle_prompt: v["fg_shell"].as_bool().unwrap_or(false),
+                raw: l.clone(),
+                session,
+            })
+        })
+        .collect()
+}
+
 // ─────────────────────────── runtime state ───────────────────────────
 
 /// Where a holder verb sits in the stream: the absolute journal offset just
@@ -1229,6 +1278,60 @@ impl Core {
             });
     }
 
+    /// Phase 3: the held sessions on the host terminal `id` connects to.
+    /// Blocking side lane (≤25s) — ctl conn threads only.
+    pub(super) fn persist_remote_sessions(
+        &self,
+        id: Uuid,
+    ) -> Result<(String, Vec<crate::protocol::CtlRemoteSession>), (&'static str, String)> {
+        let (meta, local) = {
+            let state = self.state.lock();
+            let meta = state
+                .terminal(id)
+                .cloned()
+                .ok_or(("not_found", format!("no terminal {id}")))?;
+            let local: HashSet<Uuid> = state.terminals.iter().map(|t| t.id).collect();
+            (meta, local)
+        };
+        let crate::state::ShellFamily::Ssh { host } =
+            crate::state::shell_family(&meta.kind, &meta.program, &meta.args)
+        else {
+            return Err(("not_ssh", "remote sessions are for ssh terminals".into()));
+        };
+        let entry = host_get(&host_key(&meta.program, &meta.args));
+        let (hashes, _) = Self::usable_hashes(entry.as_ref(), &PersistFile::load(id));
+        let lines = remote_ls(&meta.program, &meta.args, &hashes).map_err(|e| ("remote", e))?;
+        Ok((host, classify_sessions(&lines, &local)))
+    }
+
+    /// Phase 3: end one held session on that host (orphans included).
+    pub(super) fn persist_remote_end(&self, id: Uuid, session: &str) -> Result<(), (&'static str, String)> {
+        let Ok(sid) = Uuid::parse_str(session) else {
+            return Err(("usage", "session must be a session id".into()));
+        };
+        let meta = self
+            .state
+            .lock()
+            .terminal(id)
+            .cloned()
+            .ok_or(("not_found", format!("no terminal {id}")))?;
+        let entry = host_get(&host_key(&meta.program, &meta.args));
+        let (hashes, _) = Self::usable_hashes(entry.as_ref(), &PersistFile::load(id));
+        remote_kill(&meta.program, &meta.args, sid, &hashes).map_err(|e| ("remote", e))?;
+        // If it was one of ours, it is gone now: the next launch starts fresh.
+        if self.state.lock().terminal(sid).is_some() {
+            let mut f = PersistFile::load(sid);
+            if f.session_live {
+                f.session_live = false;
+                f.mark = None;
+                f.mark_off = None;
+                f.inst.clear();
+                f.save(sid);
+            }
+        }
+        Ok(())
+    }
+
     /// The 250ms tick: close re-delivery windows whose mark never came, and
     /// retry queued remote kills now and then.
     pub(super) fn pump_persist(&self) {
@@ -1480,6 +1583,26 @@ mod tests {
         };
         let b = bootstrap::ssh_bootstrap_body_held(rc, &bad);
         assert!(!b.contains("rm -rf") && !b.contains("attach --id"));
+    }
+
+    /// Phase 3: sessions owned by a local terminal vs orphans.
+    #[test]
+    fn sessions_classify_owner_and_orphans() {
+        let mine = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let local: HashSet<Uuid> = [mine].into_iter().collect();
+        let lines = vec![
+            format!(r#"{{"id":"{mine}","attached":true,"detached_s":null,"fg_shell":false}}"#),
+            format!(r#"{{"id":"{other}","attached":false,"detached_s":120,"fg_shell":true}}"#),
+            "garbage".to_string(),
+        ];
+        let s = classify_sessions(&lines, &local);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].owner, Some(mine));
+        assert!(!s[0].orphan && s[0].attached);
+        assert!(s[1].orphan && s[1].owner.is_none());
+        assert_eq!(s[1].detached_s, Some(120));
+        assert!(s[1].idle_prompt);
     }
 
     #[test]

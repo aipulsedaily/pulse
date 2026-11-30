@@ -189,6 +189,8 @@ const USAGE: &str = r#"pulse-ctl — Pulse controller CLI (JSON out)
   tc restart  <term> [--force-self]
   tc retry    <term>                             (dead ssh: keep reconnecting
               with backoff, unlimited, until the host answers; stop via kill)
+  tc remote   <term> [--end <session-id>]        (ssh: the persistent sessions on
+              that host — owner terminal or ORPHAN; --end closes one)
   tc sleep    (<term> [--force] [--force-self] | --folder <name> [--force])
   tc wake     (<term> | --folder <name>)
   tc delete   <term> --yes [--force-self]
@@ -293,6 +295,12 @@ pub enum Cmd {
     Retry {
         term: String,
         force_self: bool,
+    },
+    /// remote-persistence: list (or end one of) the held sessions on the
+    /// host an ssh terminal connects to.
+    Remote {
+        term: String,
+        end: Option<String>,
     },
     /// SLEEP: exactly one of `term`/`folder` is Some (parser-enforced).
     Sleep {
@@ -605,6 +613,17 @@ pub fn parse_args(args: &[String]) -> Result<Cmd, CliErr> {
                 term,
                 spec,
                 timeout_secs,
+            })
+        }
+        "remote" => {
+            let term = rest
+                .first()
+                .filter(|a| !a.starts_with("--"))
+                .ok_or_else(|| usage("remote needs <term>"))?
+                .to_string();
+            Ok(Cmd::Remote {
+                term,
+                end: flag_val("--end")?,
             })
         }
         "kill" | "restart" | "retry" => {
@@ -1415,6 +1434,36 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
                 body => Err(body_err(body)),
             }
         }
+        Cmd::Remote { term, end } => {
+            let mut conn = connect()?;
+            let id = resolve_term(&mut conn, &term)?;
+            match end {
+                Some(session) => match conn.call(CtlRequest::RemoteEnd { id, session })? {
+                    CtlBody::Done => {
+                        print_json(&serde_json::json!({"v":1,"ok":true}));
+                        Ok(())
+                    }
+                    body => Err(body_err(body)),
+                },
+                None => match conn.call(CtlRequest::RemoteSessions { id })? {
+                    CtlBody::RemoteSessions { host, sessions } => {
+                        let list: Vec<serde_json::Value> = sessions
+                            .iter()
+                            .map(|s| {
+                                serde_json::json!({
+                                    "session": s.session, "owner": s.owner, "orphan": s.orphan,
+                                    "attached": s.attached, "detached_s": s.detached_s,
+                                    "idle_prompt": s.idle_prompt,
+                                })
+                            })
+                            .collect();
+                        print_json(&serde_json::json!({"v":1,"ok":true,"host":host,"sessions":list}));
+                        Ok(())
+                    }
+                    body => Err(body_err(body)),
+                },
+            }
+        }
         Cmd::Retry { term, force_self } => {
             // F1: keep-retrying supervision (ssh, dead) — unlimited backoff
             // to a 30s ceiling until the host answers; stop via the GUI's
@@ -1614,6 +1663,10 @@ pub fn term_json(t: &CtlTerm, is_self: bool) -> serde_json::Value {
             // env-prefix-cli: the verbatim replay witness (the launch line
             // a re-establish re-types instead of composing a resume).
             "launch_cmd": n.launch_cmd,
+        })),
+        // remote-persistence (additive).
+        "persist": t.persist.as_ref().map(|p| serde_json::json!({
+            "held": p.held, "elsewhere": p.elsewhere, "note": p.note,
         })),
         "program": t.program,
         "cwd": t.cwd,
@@ -1987,6 +2040,7 @@ mod tests {
                 ended_ms: Some(1),
             }),
             nested_chain: None,
+            persist: None,
         };
         let v = term_json(&t, false);
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
@@ -2007,6 +2061,7 @@ mod tests {
                 "name",
                 "nested_chain",
                 "open_block",
+                "persist",
                 "program",
                 "rows",
                 "self",

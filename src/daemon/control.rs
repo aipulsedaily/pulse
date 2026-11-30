@@ -242,6 +242,16 @@ impl Core {
                     }
                 }
             }
+            CtlRequest::RemoteSessions { id } => match self.persist_remote_sessions(id) {
+                Ok((host, sessions)) => {
+                    self.ctl_reply(client, req_id, CtlBody::RemoteSessions { host, sessions })
+                }
+                Err((code, msg)) => self.ctl_err(client, req_id, code, msg),
+            },
+            CtlRequest::RemoteEnd { id, session } => match self.persist_remote_end(id, &session) {
+                Ok(()) => self.ctl_reply(client, req_id, CtlBody::Done),
+                Err((code, msg)) => self.ctl_err(client, req_id, code, msg),
+            },
             CtlRequest::Retry { id, force_self: _ } => {
                 // F1 (ssh-reestablish): the C2D::RetryReconnect path with a
                 // typed reply — unlimited manual supervision until success
@@ -644,6 +654,7 @@ impl Core {
                     open_block: bv.and_then(|b| b.open.clone()),
                     last_block: bv.and_then(|b| b.last.clone()),
                     nested_chain: t.nested_chain,
+                    persist: t.persist,
                 }
             })
             .collect();
