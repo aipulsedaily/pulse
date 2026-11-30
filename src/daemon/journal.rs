@@ -69,6 +69,10 @@ pub struct Journal {
     /// TEST ONLY: the next certify reports its fsync as failed.
     #[cfg(test)]
     pub(crate) fail_sync_for_test: bool,
+    /// TEST ONLY: the handle cannot be duplicated (the degraded in-lock
+    /// sync path).
+    #[cfg(test)]
+    pub(crate) fail_clone_for_test: bool,
     /// TEST ONLY: the next certify's out-of-lock sync announces itself on
     /// the first channel and waits on the second before it completes.
     #[cfg(test)]
@@ -113,6 +117,8 @@ impl Journal {
             revision: 0,
             #[cfg(test)]
             fail_sync_for_test: false,
+            #[cfg(test)]
+            fail_clone_for_test: false,
             #[cfg(test)]
             sync_gate_for_test: None,
             #[cfg(test)]
@@ -253,8 +259,14 @@ impl Journal {
 
     /// `begin_tick_sync`, optionally without the burst/age gate (`now`: the
     /// caller needs the bytes durable at once — an exit, a link death).
+    ///
+    /// K11: `now_please` also starts a sync when nothing is dirty but bytes
+    /// are not yet COVERED by a completed sync (another certifier's sync is
+    /// still in flight): a shutdown must not certify less than what is on
+    /// the file, nor wait on someone else's fsync — it syncs them itself.
     pub fn begin_sync(&mut self, now_please: bool) -> Option<SyncTicket> {
-        if !self.dirty {
+        let covered = self.synced >= self.base + self.len;
+        if !self.dirty && !(now_please && !covered) {
             return None;
         }
         let now = Instant::now();
@@ -263,7 +275,11 @@ impl Journal {
         if !(now_please || burst_ended || aged) {
             return None;
         }
-        match self.file.try_clone() {
+        #[cfg(test)]
+        let clone = if self.fail_clone_for_test { Err(std::io::Error::other("test: no duplicate handle")) } else { self.file.try_clone() };
+        #[cfg(not(test))]
+        let clone = self.file.try_clone();
+        match clone {
             Ok(file) => {
                 self.dirty = false;
                 self.last_sync = now;

@@ -1073,10 +1073,13 @@ pub(crate) struct HeldShells {
 /// Returns the certified length (0 = nothing certified). `now_please`: sync
 /// even if the burst/age gate would wait.
 pub(crate) fn certify_journal(journal: &Mutex<super::journal::Journal>, now_please: bool, commit: impl FnOnce(u64)) -> u64 {
+    // K11: `clean` and the watermark are read AFTER starting the sync — the
+    // degraded path (no duplicate handle) syncs under the lock inside
+    // `begin_sync`, and what it made durable is certified now.
     let (pending, rev, clean, synced) = {
         let mut g = journal.lock();
-        let clean = !g.is_dirty();
-        (g.begin_sync(now_please), g.revision(), clean, g.synced_len())
+        let pending = g.begin_sync(now_please);
+        (pending, g.revision(), !g.is_dirty(), g.synced_len())
     };
     #[cfg(test)]
     let gate = if pending.is_some() { journal.lock().sync_gate_for_test.take() } else { None };
@@ -6082,8 +6085,9 @@ mod tests {
             };
             at_rx.recv_timeout(Duration::from_secs(10)).expect("premise: the first certifier's sync is in flight");
             assert!(!j.lock().is_dirty(), "premise: nothing left to start — the in-flight sync cleared dirty");
+            // A TICK certifier (no sync of its own to start).
             let second = std::cell::Cell::new(None);
-            certify_journal(&j, true, |u| second.set(Some(u)));
+            certify_journal(&j, false, |u| second.set(Some(u)));
             assert!(
                 second.get().is_none_or(|u| u <= before),
                 "the second certifier certified {:?} while only {before} was durable (fail={fail})",
@@ -6094,6 +6098,54 @@ mod tests {
             assert_eq!(first, if fail { None } else { Some(len) }, "the first certifies its own sync's bytes only on success");
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    /// K11: a certification whose journal handle cannot be duplicated syncs
+    /// under the lock (degraded) — and certifies what that sync made
+    /// durable (R6 read `clean` before the sync and certified nothing).
+    #[test]
+    fn a_degraded_sync_is_certified() {
+        let path = std::env::temp_dir().join(format!("pulse-k11d-{}.log", Uuid::new_v4()));
+        let mut j = crate::daemon::journal::Journal::open_path(path.clone(), 0).expect("journal");
+        let _ = j.append(b"bytes to make durable\r\n");
+        j.fail_clone_for_test = true;
+        let len = j.absolute_len();
+        assert!(j.is_dirty(), "premise: dirty");
+        let j = Mutex::new(j);
+        let got = std::cell::Cell::new(None);
+        let upto = certify_journal(&j, true, |u| got.set(Some(u)));
+        assert_eq!((upto, got.get()), (len, Some(len)), "the degraded sync's bytes are certified");
+        drop(j);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// K11: a shutdown certification (`now_please`) while a tick's sync is
+    /// still in flight certifies everything on the file — it syncs it
+    /// itself, never certifying less (R6: the older watermark) and never
+    /// certifying the other sync's bytes before a sync of them completed.
+    #[test]
+    fn a_shutdown_certify_covers_bytes_another_sync_has_in_flight() {
+        let path = std::env::temp_dir().join(format!("pulse-k11s-{}.log", Uuid::new_v4()));
+        let mut j = crate::daemon::journal::Journal::open_path(path.clone(), 0).expect("journal");
+        let before = j.synced_len();
+        let _ = j.append(b"bytes a tick is syncing\r\n");
+        let (at_tx, at_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        j.sync_gate_for_test = Some((at_tx, go_rx));
+        let len = j.absolute_len();
+        let j = std::sync::Arc::new(Mutex::new(j));
+        let tick = {
+            let j = j.clone();
+            std::thread::spawn(move || certify_journal(&j, true, |_| {}))
+        };
+        at_rx.recv_timeout(Duration::from_secs(10)).expect("premise: the tick's sync is in flight");
+        assert!(!j.lock().is_dirty() && j.lock().synced_len() == before, "premise: nothing dirty, nothing newer certified yet");
+        let got = std::cell::Cell::new(None);
+        certify_journal(&j, true, |u| got.set(Some(u)));
+        assert_eq!(got.get(), Some(len), "the shutdown certification covers every byte on the file");
+        go_tx.send(()).expect("release");
+        let _ = tick.join();
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Round 3 (D0c, D9): the queue runs its kills (blocking ssh, up to
