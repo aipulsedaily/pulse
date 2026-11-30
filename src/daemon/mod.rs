@@ -3730,13 +3730,36 @@ impl Core {
     /// C2D::CreateTerminal arm and the controller's CreateTerminal (which
     /// must reply Created{id} — the legacy arm can't return it).
     fn create_terminal_inner(self: &Arc<Self>, spec: crate::state::NewTerminal) -> Uuid {
-        self.create_terminal_inner_with(spec, |_| {})
+        let id = self.record_terminal(spec);
+        // Worker-routed only when a remote-persistence delivery is due (a
+        // fresh ssh terminal to a host that has no holder yet); every other
+        // create launches inline exactly as before.
+        self.probe_aware_launch(id, None);
+        id
     }
 
     /// `create_terminal_inner` with `prep(id)` run after the terminal is
     /// recorded and before its first launch (a recovered session's
-    /// checkpoint must exist when the launch plans its attach).
-    fn create_terminal_inner_with(self: &Arc<Self>, spec: crate::state::NewTerminal, prep: impl FnOnce(Uuid)) -> Uuid {
+    /// checkpoint must exist when the launch plans its attach). K2: a prep
+    /// that fails leaves no terminal behind and launches nothing — the
+    /// launch would otherwise plan without the record it needs (a NEW
+    /// session beside the one being recovered).
+    fn create_terminal_inner_with(
+        self: &Arc<Self>,
+        spec: crate::state::NewTerminal,
+        prep: impl FnOnce(Uuid) -> Result<(), String>,
+    ) -> Result<Uuid, String> {
+        let id = self.record_terminal(spec);
+        if let Err(e) = prep(id) {
+            self.mutate(|s| s.terminals.retain(|t| t.id != id));
+            return Err(e);
+        }
+        self.probe_aware_launch(id, None);
+        Ok(id)
+    }
+
+    /// Record a new (not yet launched) terminal; its id.
+    fn record_terminal(self: &Arc<Self>, spec: crate::state::NewTerminal) -> Uuid {
         let id = Uuid::new_v4();
         {
             let mut state = self.state.lock();
@@ -3773,11 +3796,6 @@ impl Core {
                 self.report_error(&format!("failed to save state: {e}"));
             }
         }
-        prep(id);
-        // Worker-routed only when a remote-persistence delivery is due (a
-        // fresh ssh terminal to a host that has no holder yet); every other
-        // create launches inline exactly as before.
-        self.probe_aware_launch(id, None);
         id
     }
 

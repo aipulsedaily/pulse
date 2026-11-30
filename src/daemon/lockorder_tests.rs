@@ -979,6 +979,114 @@ fn a_typed_promotion_needs_its_creation_record() {
 }
 
 
+/// K2: a recovery (orphan adoption) whose record cannot be written creates
+/// no terminal and launches nothing — its launch would plan without the
+/// record and start a NEW session beside the one being recovered. Control:
+/// with the record written, the terminal exists and launches.
+#[test]
+fn a_recovery_whose_record_cannot_be_written_creates_nothing() {
+    for fail in [true, false] {
+        let core = test_core();
+        let spec = crate::state::NewTerminal {
+            name: "recovered".into(),
+            folder: None,
+            kind: TermKind::Custom,
+            program: "cmd.exe".into(),
+            args: vec!["/d".into(), "/c".into(), "exit 0".into()],
+            cwd: std::env::temp_dir(),
+            already_launched: false,
+            shell_cfg: None,
+        };
+        let prepped = Arc::new(Mutex::new(None));
+        let p2 = prepped.clone();
+        let r = core.create_terminal_inner_with(spec, move |nid| {
+            *p2.lock() = Some(nid);
+            if fail { Err("injected".into()) } else { Ok(()) }
+        });
+        let nid = prepped.lock().expect("premise: the record was attempted for the new terminal");
+        let exists = core.state.lock().terminal(nid).is_some();
+        let launched = core.state.lock().terminal(nid).is_some_and(|t| t.launched_once);
+        if fail {
+            assert!(r.is_err() && !exists && !launched, "nothing is created when its record cannot be written");
+        } else {
+            assert!(r.is_ok() && exists && launched, "control: recorded, it exists and launched");
+        }
+    }
+}
+
+/// K2: a REUSED unsettled incarnation (its holder may exist — its creation
+/// ran the rc, possibly resuming claude) stays held when its checkpoint
+/// cannot be rewritten: an unheld shell would be a second one beside it.
+#[test]
+fn a_failed_save_never_unholds_a_reused_unsettled_incarnation() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    let meta = core.state.lock().terminal(id).cloned().expect("meta");
+    require_embedded_holders(&meta.args);
+    let old = Uuid::new_v4();
+    persist::PersistFile { v: 1, hold_id: Some(old), secret: "ef".repeat(32), pending: true, pending_token: "P".into(), ..Default::default() }.save(id);
+    let path = persist::test_checkpoint_path(id);
+    privfile::test_fail_writes(&path, true);
+    let plan = core.persist_plan(id, &meta);
+    privfile::test_fail_writes(&path, false);
+    let plan = plan.expect("an unsettled incarnation stays held when its checkpoint cannot be rewritten");
+    assert!(plan.reused_pending && !plan.expect_reattach && plan.spawn.id == old, "it attaches the recorded unsettled incarnation");
+    assert_eq!(plan.rc_token, "P", "with the token its creation used");
+    persist::PersistFile::delete(id);
+}
+
+/// K2: a typed ssh whose held session is LIVE never falls back when its
+/// checkpoint cannot be rewritten: the promotion goes ahead (reattaching
+/// the live session) and the next chain step stays parked behind it —
+/// never typed into the login shell. Control: a NEW typed session whose
+/// record cannot be written is not created (and releases the chain).
+#[test]
+fn a_failed_save_never_abandons_a_live_typed_session() {
+    for live in [true, false] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        let port = 30000 + (id.as_u128() % 20000) as u32;
+        let opener = format!("ssh -p {port} u@localhost");
+        let args: Vec<String> = vec!["-p".into(), port.to_string(), "u@localhost".into()];
+        let key = persist::host_key("ssh", &args);
+        require_embedded_holders(&args);
+        add_typed_tab(&core, id, &opener);
+        add_session(&core, id, 5);
+        add_journal(&core, id);
+        core.nested_open.lock().insert(id);
+        core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["T1".into()], true);
+        let sid = persist::typed_session_id(id, &key);
+        let held = Uuid::new_v4();
+        if live {
+            persist::PersistFile {
+                v: 1,
+                hold_id: Some(held),
+                secret: "ab".repeat(32),
+                session_live: true,
+                typed_host: key.clone(),
+                typed_token: "T0".into(),
+                owner: Some(id),
+                ..Default::default()
+            }
+            .save(sid);
+        }
+        persist::test_ask_about_episode(&core, id, "u@localhost", &key);
+        persist::test_hooked_bash(id, "T1");
+        let path = persist::test_checkpoint_path(sid);
+        privfile::test_fail_writes(&path, true);
+        assert!(core.persist_set_host_consent(id, true, Some("u@localhost"), None).is_ok(), "premise: the answer is valid");
+        privfile::test_fail_writes(&path, false);
+        let parked = matches!(core.nesthook_state(id), NestState::Pending);
+        assert_eq!(persist::test_is_typed(&core, id), live, "promoted exactly when the session was already recorded (live: {live})");
+        assert_eq!(parked, live, "the next chain step stays parked behind a live session's promotion (live: {live})");
+        if live {
+            assert_eq!(persist::test_hold_id(&core, id), Some(held), "it reattaches the live session");
+        }
+        persist::PersistFile::delete(sid);
+    }
+}
+
 /// G3: a certification's snapshot of the held shells, taken before its
 /// unlocked fsync, never overwrites a NEWER identity written meanwhile. The
 /// competing write (a nested shell registering) is injected exactly at the

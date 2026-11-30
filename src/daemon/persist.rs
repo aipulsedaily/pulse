@@ -1308,15 +1308,16 @@ impl Core {
         // and the creation token. Not durable = not held (an incarnation
         // that might be created with an identity nobody recorded).
         //
-        // J5: the save is REQUIRED only when this launch records something
-        // new (a new or an unsettled incarnation and its creation token).
-        // Reattaching a live session records nothing new: a failed save is
+        // K2: the save is REQUIRED only when this launch records a NEW
+        // incarnation (its id, secret and creation token exist nowhere
+        // else). A live session (reattach) or an unsettled one being reused
+        // is already on disk and may exist on the host: a failed save is
         // logged and the launch stays held — falling back to an unheld
-        // shell would start a SECOND shell beside the live one (the chain
-        // re-typed, claude resumed twice).
+        // shell would start a SECOND shell beside it (the chain re-typed,
+        // claude resumed twice).
         if let Err(e) = file.save_checked(id) {
-            if expect_reattach {
-                log::warn!("terminal {id}: the checkpoint could not be rewritten ({e}) — reattaching the live session anyway");
+            if expect_reattach || reused_pending {
+                log::warn!("terminal {id}: the checkpoint could not be rewritten ({e}) — attaching the recorded session anyway");
             } else {
                 self.persist_status(id, |s| {
                     s.held = false;
@@ -3150,7 +3151,10 @@ impl Core {
         file.typed_args = args.clone();
         file.typed_depth = depth;
         let fresh = !file.session_live && !file.pending;
-        let (hold_id, _live) = file.next_incarnation(sid);
+        // K2: what `next_incarnation` reuses (exactly its condition).
+        let had_pending = file.pending && file.hold_id.is_some() && file.secret_bytes().is_some();
+        let (hold_id, live) = file.next_incarnation(sid);
+        let recorded = live || had_pending;
         if fresh {
             // A brand-new session runs this episode's shell. (An unsettled
             // one keeps the token its creation used: if it exists, its
@@ -3166,11 +3170,19 @@ impl Core {
             }
         };
         // J5: no typed holder is created with an identity nobody recorded.
+        // K2: a LIVE or unsettled session is already recorded (and may run
+        // its claude on the host): a failed rewrite never abandons it — the
+        // promotion goes ahead (reattaching it), and the chain re-establish
+        // stays parked behind it, never typed into the login shell.
         if let Err(e) = file.save_checked(sid) {
-            log::warn!("terminal {id}: typed ssh not made persistent — its checkpoint could not be written ({e})");
-            typed_promotion_done(id);
-            self.persist_status(id, |s| s.note = format!("not persistent this time: the session could not be recorded ({e})"));
-            return;
+            if recorded {
+                log::warn!("terminal {id}: the typed checkpoint could not be rewritten ({e}) — attaching the recorded session anyway");
+            } else {
+                log::warn!("terminal {id}: typed ssh not made persistent — its checkpoint could not be written ({e})");
+                typed_promotion_done(id);
+                self.persist_status(id, |s| s.note = format!("not persistent this time: the session could not be recorded ({e})"));
+                return;
+            }
         }
         vault_put(hold_id, &file.secret, &key);
         let entry = host_get(&key);
@@ -3371,7 +3383,11 @@ impl Core {
     pub(super) fn persist_remote_adopt(self: &Arc<Self>, id: Uuid, session: &str) -> Result<Uuid, (&'static str, String)> {
         let (spec, file) = self.persist_adopt_plan(id, session)?;
         let sid = file.hold_id.unwrap_or_default();
-        let nid = self.create_terminal_inner_with(spec, move |nid| file.save(nid));
+        // K2: the recovered session's record must be on disk before its
+        // first launch plans; a failed write adopts nothing.
+        let nid = self
+            .create_terminal_inner_with(spec, move |nid| file.save_checked(nid).map_err(|e| e.to_string()))
+            .map_err(|e| ("io", format!("the recovered session could not be recorded: {e}")))?;
         log::info!("terminal {nid}: recovering the orphaned session {sid}");
         Ok(nid)
     }
@@ -4351,6 +4367,12 @@ pub(super) fn test_attached(core: &super::Core, id: Uuid) -> Option<bool> {
 #[cfg(test)]
 pub(super) fn test_htok(core: &super::Core, id: Uuid) -> String {
     core.persist.lock().get(&id).map(|r| r.htok.clone()).unwrap_or_default()
+}
+
+/// TEST ONLY: the remote session terminal `id`'s held runtime attaches.
+#[cfg(test)]
+pub(super) fn test_hold_id(core: &super::Core, id: Uuid) -> Option<Uuid> {
+    core.persist.lock().get(&id).and_then(|r| r.file.hold_id)
 }
 
 /// TEST ONLY: a held spawn plan for terminal `id`.
