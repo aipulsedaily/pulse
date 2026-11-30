@@ -5740,6 +5740,12 @@ pub fn run() -> anyhow::Result<()> {
     // orphaned and the reap would irreversibly delete all journals, block
     // sidecars, and probe stores. Skipping a boot is free; the reap runs
     // again on the next healthy boot.
+    // L: crash-leftover temp copies of the private stores (the secrets file,
+    // checkpoints) never outlive the crash that left them.
+    let swept = privfile::sweep_leftover_temps(&[crate::state::data_dir(), crate::state::journals_dir()]);
+    if swept > 0 {
+        log::info!("removed {swept} leftover temporary store file(s) of an earlier run");
+    }
     if state_healthy {
         let ids: HashSet<Uuid> = core.state.lock().terminals.iter().map(|t| t.id).collect();
         let mut reaped = 0u32;

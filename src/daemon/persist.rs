@@ -366,6 +366,11 @@ impl PersistFile {
     }
 
     pub fn delete(id: Uuid) {
+        // L: the delete takes a sequence like a save, under the same leaf:
+        // a save queued before it (an older sequence) can never write the
+        // file back afterwards.
+        let mut saved = SAVED_SEQ.lock();
+        saved.get_or_insert_with(HashMap::new).insert(id, next_save_seq());
         let _ = std::fs::remove_file(file_path(id));
     }
 
@@ -2519,7 +2524,7 @@ impl Core {
             return;
         }
         if !drained {
-            log::info!("terminal {id}: the held session's final output was not all seen — treating the exit as a dropped link (the reattach will tell)");
+            log::info!("terminal {id}: the held session's final output was not all seen — its end cannot be confirmed (no automatic reconnect; Retry reattaches if it still runs)");
         }
         if code == Some(4) {
             let mut map = self.persist.lock();
@@ -5912,6 +5917,26 @@ mod tests {
         want.extend_from_slice(b"--X--Z");
         assert_eq!(std::fs::read(dir.join("f.log")).unwrap(), want, "the spliced journal, appended to");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// L: a checkpoint save decided BEFORE a delete (its sequence older)
+    /// never writes the deleted file back.
+    #[test]
+    fn a_delete_is_never_undone_by_an_older_save() {
+        let id = Uuid::new_v4();
+        crate::daemon::lockorder_tests::test_data_dir();
+        let f = PersistFile { v: 1, secret: "ab".repeat(32), ..Default::default() };
+        let first = SaveJob { fid: id, file: f.clone(), seq: next_save_seq() };
+        // A save decided before the delete, still in flight when it lands.
+        let job = SaveJob { fid: id, file: f.clone(), seq: next_save_seq() };
+        assert!(first.run().is_ok() && file_path(id).exists(), "premise: saved");
+        PersistFile::delete(id);
+        assert!(job.run().is_ok());
+        assert!(!file_path(id).exists(), "an older save resurrected a deleted checkpoint");
+        // A NEWER save still writes.
+        f.save(id);
+        assert!(file_path(id).exists());
+        PersistFile::delete(id);
     }
 
     /// J6: a certifier that finds nothing to START (the previous one cleared

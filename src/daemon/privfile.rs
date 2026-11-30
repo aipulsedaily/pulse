@@ -105,6 +105,36 @@ pub(crate) fn write_durable(path: &Path, data: &[u8], private: bool) -> std::io:
     Ok(())
 }
 
+/// The writer pid a `write_durable` temp name carries (`<name>.<pid>.<n>.tmp`),
+/// if `name` is one (pure).
+pub(crate) fn temp_writer_pid(name: &str) -> Option<u32> {
+    let stem = name.strip_suffix(".tmp")?;
+    let mut parts = stem.rsplitn(3, '.');
+    let n = parts.next()?;
+    let pid = parts.next()?;
+    let _base = parts.next()?;
+    (n.bytes().all(|b| b.is_ascii_digit()) && !n.is_empty()).then_some(())?;
+    pid.parse().ok()
+}
+
+/// L: delete crash-leftover temp copies (`<name>.<pid>.<n>.tmp` — possibly
+/// holding secrets) in `dirs` whose writer is not this process. Returns how
+/// many were removed.
+pub(crate) fn sweep_leftover_temps(dirs: &[std::path::PathBuf]) -> u32 {
+    let me = std::process::id();
+    let mut n = 0;
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if temp_writer_pid(&name).is_some_and(|pid| pid != me) && e.path().is_file() && std::fs::remove_file(e.path()).is_ok() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// The current user's SID, as a string (`S-1-5-21-…`).
 #[cfg(windows)]
 pub(crate) fn current_user_sid() -> std::io::Result<String> {
@@ -274,6 +304,25 @@ mod tests {
     /// after the create and before any byte is written, is already the
     /// protected owner-only one (no window for another account's handle).
     #[cfg(windows)]
+    /// L: an earlier run's leftover temp copies are swept; this run's are
+    /// kept; other files are untouched.
+    #[test]
+    fn leftover_temp_copies_of_an_earlier_run_are_swept() {
+        let d = dir().join("sweep");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let me = std::process::id();
+        let other = if me == 4 { 8 } else { 4 };
+        for n in [format!("holder-secrets.json.{other}.3.tmp"), format!("x.remote.json.{me}.1.tmp"), "state.json".into(), "a.json.tmp".into()] {
+            std::fs::write(d.join(&n), b"s").unwrap();
+        }
+        assert_eq!(sweep_leftover_temps(std::slice::from_ref(&d)), 1);
+        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, vec!["a.json.tmp".to_string(), "state.json".into(), format!("x.remote.json.{me}.1.tmp")]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A write whose final rename fails leaves no temp copy behind (it may
     /// hold a secret).
     #[test]

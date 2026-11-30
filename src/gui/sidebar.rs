@@ -1244,7 +1244,11 @@ impl App {
                         }
                     }
                     Some(_) => {
-                        if ui.button("Restore").clicked() {
+                        // L: ONE entry for the one action (RestartTerminal) —
+                        // named "Retry here" where a held session offers a
+                        // retry, "Restore" otherwise.
+                        let retry = t.persist.as_ref().is_some_and(|p| p.retry);
+                        if ui.button(dead_restart_label(t.status, retry, self.persist_supported())).clicked() {
                             self.send(C2D::RestartTerminal { id: t.id });
                             ui.close();
                         }
@@ -1279,15 +1283,6 @@ impl App {
                             self.send(C2D::SetRemotePersist { id: t.id, on: keep });
                         }
                     }
-                }
-                // E1 (compact rows have no second line): Retry here.
-                if t.status == TermStatus::Dead
-                    && t.persist.as_ref().is_some_and(|p| p.retry)
-                    && self.persist_supported()
-                    && ui.button("Retry here").clicked()
-                {
-                    self.send(C2D::RestartTerminal { id: t.id });
-                    ui.close();
                 }
                 // E2: every held session on this tab's host (orphans too).
                 if self.persist_answer_supported() && self.reaches_ssh_host(t) && ui.button("Sessions on this host").clicked() {
@@ -1332,8 +1327,29 @@ impl App {
 // rows' center axis. RAIL_W is the real constant (rail_peek::RAIL_W); the
 // literals mirror sidebar()'s Margin::same(4) rail body and
 // icons::footer_glyph (18px).
+
+/// L: the dead row's one restart entry in the context menu — "Retry here"
+/// where a held session offers a retry (E1), "Restore" otherwise. Both send
+/// the same `RestartTerminal`: one entry, never both.
+pub(crate) fn dead_restart_label(status: TermStatus, retry: bool, persist_supported: bool) -> &'static str {
+    if status == TermStatus::Dead && persist_supported && retry {
+        "Retry here"
+    } else {
+        "Restore"
+    }
+}
 #[cfg(test)]
 mod rail_layout_pins {
+    /// L: a dead held row whose session offers a retry shows ONE restart
+    /// entry, named for it; any other dead row shows "Restore".
+    #[test]
+    fn a_dead_row_offers_one_restart_entry() {
+        use super::{dead_restart_label, TermStatus};
+        assert_eq!(dead_restart_label(TermStatus::Dead, false, true), "Restore");
+        assert_eq!(dead_restart_label(TermStatus::Dead, true, true), "Retry here");
+        assert_eq!(dead_restart_label(TermStatus::Dead, true, false), "Restore", "an older service: the plain entry");
+    }
+
     use super::rail_peek::RAIL_W;
     const RAIL_MARGIN: f32 = 4.0;
     const GLYPH: f32 = 18.0;
