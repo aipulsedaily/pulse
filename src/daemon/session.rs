@@ -934,6 +934,11 @@ pub fn spawn(
             // Everything this generation produced is ingested (or the thread
             // died): release on_exit's drain barrier — BEFORE the panic path
             // below calls on_exit from this very thread.
+            // Probe hook (isolated data dir only): a pipeline that does not
+            // drain in time, deterministically.
+            if super::persist::probe_flag("test-stall-drain") {
+                std::thread::sleep(drain_max() + std::time::Duration::from_secs(2));
+            }
             drain_settle(&ingest_drained, result.is_ok());
             // A panic here would otherwise silently freeze the terminal; surface
             // it as an exit so the GUI shows Dead and restore is possible.

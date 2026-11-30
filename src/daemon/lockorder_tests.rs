@@ -465,6 +465,11 @@ fn consent_binds_to_the_question_and_its_transport() {
     assert_eq!(shown_nonce(&core, id), 0, "the spawn's teardown withdraws its question");
     assert!(core.persist_set_host_consent(id, false, Some("u@localhost"), Some(n3)).is_err());
     assert_eq!(persist::consent_get(&ka), None);
+    // Withdrawing (pulse-ctl, no question) only ever takes persistence away
+    // — from the transport in front, never another.
+    assert!(core.persist_set_host_consent(id, true, None, None).is_err(), "an Allow always needs its question");
+    assert!(core.persist_set_host_consent(id, false, None, None).is_ok());
+    assert_eq!((persist::consent_get(&ka), persist::consent_get(&kb)), (Some(false), Some(true)));
 }
 
 

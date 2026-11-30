@@ -13341,6 +13341,216 @@ fn remote_list(c: &mut Conn, req: C2D, id: Uuid, secs: u64) -> anyhow::Result<Ve
     anyhow::bail!("no session list within {secs}s")
 }
 
+
+/// Run `body` with the probe switch `name` present in the isolated data dir.
+fn with_probe_flag<T>(name: &str, body: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let flag = crate::state::data_dir().join(name);
+    std::fs::write(&flag, b"1")?;
+    let r = body();
+    let _ = std::fs::remove_file(&flag);
+    r
+}
+
+/// The `<file id>.remote.json` checkpoint, parsed.
+fn checkpoint_json(file_id: Uuid) -> serde_json::Value {
+    std::fs::read(crate::state::journals_dir().join(format!("{file_id}.remote.json")))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Round 3 (D2): a POWER CUT (daemon, ssh and all) right after `sudo su`
+/// hooked, before ANY checkpoint was ever published — the premise is
+/// enforced (`test-no-checkpoint`) and asserted (the checkpoint has no
+/// mark). The held shells' identity was written when it changed, so the
+/// reattached root shell's hooks are accepted.
+fn case_held_cut_before_checkpoint() -> anyhow::Result<()> {
+    ensure_isolated_daemon("held_cut_before_checkpoint")?;
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    with_probe_flag("test-no-checkpoint", || {
+        let log0 = daemon_log_len();
+        let mut c = Conn::open()?;
+        let _ = c.first_snapshot()?;
+        let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+        let id = create_ssh_terminal(&mut c, "__probe_cut_nockpt__", &args)?;
+        c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+        let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+        let mut rid = 15100u64;
+        await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+        await_log(log0, 10, "new held session")?;
+        let log1 = daemon_log_len();
+        ctl_send(&mut ctl, &mut rid, id, b"sudo su\r")?;
+        await_log(log1, 30, "nested shell hooked (depth 1")?;
+        ctl_send(&mut ctl, &mut rid, id, b"echo ROOTP=$$\r")?;
+        let shot = await_screen(&mut ctl, &mut rid, id, 15, "ROOTP", |l| l.iter().any(|x| x.starts_with("ROOTP=")))?;
+        let root = shot.iter().find_map(|l| l.strip_prefix("ROOTP=")).unwrap_or("").trim().to_string();
+        // The premise, asserted: no checkpoint mark was ever published, and
+        // the root shell's identity is on disk all the same.
+        let f = checkpoint_json(id);
+        anyhow::ensure!(f["mark"].is_null(), "premise: a checkpoint was published ({})", f["mark"]);
+        anyhow::ensure!(
+            f["nested_tokens"].as_array().is_some_and(|a| !a.is_empty()),
+            "the hooked root shell's token is not in the checkpoint before any mark: {f}"
+        );
+        let log2 = daemon_log_len();
+        let mut c = restart_isolated_daemon(c, true)?;
+        let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+        c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+        let after = await_log(log2, 150, "REATTACHED to the held session")?;
+        anyhow::ensure!(!after.contains("new held session"), "the power cut lost the session:\n{after}");
+        assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "CUT")?;
+        ensure_no_new_panics(0)?;
+        delete_terminal(&mut c, id);
+        Ok(())
+    })
+}
+
+/// Round 3 (D1): a typed session with NO checkpoint (enforced and
+/// asserted) whose output overflowed the holder's history (13 000 lines):
+/// the reattach must not replace the tab's history with the image's tail —
+/// the episode's first line is still in the tab journal afterwards.
+fn case_typed_nockpt_history() -> anyhow::Result<()> {
+    with_probe_flag("test-no-checkpoint", || {
+        let (id, mut c, mut ctl, mut rid, _opener, _root) = typed_root_episode("__probe_typed_nockpt_hist__")?;
+        ctl_send(&mut ctl, &mut rid, id, b"echo FIRST-D1-$((40+2)); seq 1 13000; echo DONE-D1-$((1+1))\r")?;
+        await_screen(&mut ctl, &mut rid, id, 90, "DONE-D1-2", |l| l.iter().any(|x| x.starts_with("DONE-D1-2")))?;
+        let sid = typed_sid_of(id)?;
+        let f = checkpoint_json(sid);
+        anyhow::ensure!(f["mark"].is_null(), "premise: a checkpoint was published ({})", f["mark"]);
+        let journal = crate::state::journals_dir().join(format!("{id}.log"));
+        let before = String::from_utf8_lossy(&std::fs::read(&journal)?).contains("FIRST-D1-42");
+        anyhow::ensure!(before, "premise: the first line never reached the journal");
+        let log2 = daemon_log_len();
+        anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+        await_log(log2, 120, "REATTACHED the typed ssh session")?;
+        std::thread::sleep(Duration::from_secs(4));
+        let text = String::from_utf8_lossy(&std::fs::read(&journal)?).into_owned();
+        anyhow::ensure!(text.contains("FIRST-D1-42"), "the reattach dropped the episode's history (its first line is gone)");
+        anyhow::ensure!(text.contains("DONE-D1-2"), "the episode's last line is gone");
+        ensure_no_new_panics(0)?;
+        delete_terminal(&mut c, id);
+        Ok(())
+    })
+}
+
+/// Round 3 (D3 + E1): the output pipeline of a held spawn does not drain
+/// in time after its exit (enforced: `test-stall-drain`), so its end is
+/// unknown — it may have been ended on purpose. It is NEVER reconnected on
+/// its own; the tab offers Retry; Retry reattaches the very same shell.
+fn case_held_unconfirmed_retry() -> anyhow::Result<()> {
+    ensure_isolated_daemon("held_unconfirmed_retry")?;
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, "__probe_unconfirmed__", &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 15300u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    await_log(log0, 10, "new held session")?;
+    ctl_send(&mut ctl, &mut rid, id, b"echo SHELLP=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 15, "SHELLP", |l| l.iter().any(|x| x.starts_with("SHELLP=")))?;
+    let pid = shot.iter().find_map(|l| l.strip_prefix("SHELLP=")).unwrap_or("").trim().to_string();
+    let log1 = daemon_log_len();
+    with_probe_flag("test-stall-drain", || {
+        anyhow::ensure!(kill_daemon_ssh_children()? >= 1, "no ssh.exe to kill");
+        await_log(log1, 30, "did not drain within")?;
+        Ok(())
+    })?;
+    await_log(log1, 30, "end could not be confirmed")?;
+    // Nothing reconnects on its own, for well past the first backoff.
+    std::thread::sleep(Duration::from_secs(15));
+    let quiet = log_since(log1);
+    anyhow::ensure!(!quiet.contains("auto-reconnect in") && !quiet.contains("REATTACHED"), "an unconfirmed end was reconnected:\n{quiet}");
+    let snap = Conn::open()?.first_snapshot()?;
+    let t = snap.terminal(id).ok_or_else(|| anyhow::anyhow!("terminal gone"))?;
+    anyhow::ensure!(t.status == TermStatus::Dead && t.persist.as_ref().is_some_and(|p| p.retry), "no Retry offered: {:?}", t.persist);
+    // Retry (the row's "Retry here" sends exactly this).
+    let log2 = daemon_log_len();
+    c.send(&C2D::RestartTerminal { id })?;
+    await_log(log2, 120, "REATTACHED to the held session")?;
+    std::thread::sleep(Duration::from_secs(2));
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    ctl_send(&mut ctl, &mut rid, id, b"echo SHELLQ=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 20, "SHELLQ", |l| l.iter().any(|x| x.starts_with("SHELLQ=")))?;
+    let again = shot.iter().find_map(|l| l.strip_prefix("SHELLQ=")).unwrap_or("").trim().to_string();
+    anyhow::ensure!(again == pid, "Retry did not reattach the same shell ({again} vs {pid})");
+    let snap = Conn::open()?.first_snapshot()?;
+    anyhow::ensure!(snap.terminal(id).and_then(|t| t.persist.as_ref()).is_some_and(|p| !p.retry), "Retry stays offered after the reattach");
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// Round 3 (E1 + F4 smoke for `hkick` / exit 4 and `persist_end_remote`):
+/// a second terminal attaches the same held session (as another device
+/// would): the first is told "attached elsewhere", is NOT reconnected,
+/// and offers Retry; Retry takes the session back (the other one is now
+/// the one elsewhere).
+fn case_held_elsewhere_retry() -> anyhow::Result<()> {
+    ensure_isolated_daemon("held_elsewhere_retry")?;
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let a = create_ssh_terminal(&mut c, "__probe_elsewhere_a__", &args)?;
+    c.send(&C2D::Attach { id: a, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 15500u64;
+    await_hooked_prompt(&mut ctl, &mut rid, a, 90)?;
+    await_log(log0, 10, "new held session")?;
+    ctl_send(&mut ctl, &mut rid, a, b"echo SHELLA=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, a, 15, "SHELLA", |l| l.iter().any(|x| x.starts_with("SHELLA=")))?;
+    let pid = shot.iter().find_map(|l| l.strip_prefix("SHELLA=")).unwrap_or("").trim().to_string();
+    // "Another device": a second terminal, its own session ended (Kill —
+    // persist_end_remote), then pointed at A's session with A's secret.
+    let b = create_ssh_terminal(&mut c, "__probe_elsewhere_b__", &args)?;
+    await_hooked_prompt(&mut ctl, &mut rid, b, 90)?;
+    let log1 = daemon_log_len();
+    c.send(&C2D::KillTerminal { id: b })?;
+    await_log(log1, 30, &format!("terminal {b} exited"))?;
+    std::thread::sleep(Duration::from_secs(2));
+    let fa = checkpoint_json(a);
+    let mut fb = fa.clone();
+    fb["owner"] = serde_json::Value::Null;
+    std::fs::write(crate::state::journals_dir().join(format!("{b}.remote.json")), serde_json::to_vec(&fb)?)?;
+    let log2 = daemon_log_len();
+    c.send(&C2D::RestartTerminal { id: b })?;
+    await_log(log2, 90, "taken over by")?;
+    await_log(log2, 30, &format!("terminal {a} exited"))?;
+    std::thread::sleep(Duration::from_secs(12));
+    let quiet = log_since(log2);
+    anyhow::ensure!(!quiet.contains(&format!("terminal {a}: unexpected ssh death")), "the taken-over terminal reconnected:\n{quiet}");
+    let snap = Conn::open()?.first_snapshot()?;
+    let ta = snap.terminal(a).ok_or_else(|| anyhow::anyhow!("terminal a gone"))?;
+    anyhow::ensure!(
+        ta.status == TermStatus::Dead && ta.persist.as_ref().is_some_and(|p| p.elsewhere && p.retry),
+        "A is not 'attached elsewhere' with Retry: {:?}",
+        ta.persist
+    );
+    // Retry on A takes it back.
+    let log3 = daemon_log_len();
+    c.send(&C2D::RestartTerminal { id: a })?;
+    await_log(log3, 120, &format!("terminal {a}: REATTACHED"))?;
+    await_log(log3, 30, &format!("terminal {b}: the remote session was taken over"))?;
+    std::thread::sleep(Duration::from_secs(2));
+    c.send(&C2D::Attach { id: a, cols: 120, rows: 30 })?;
+    ctl_send(&mut ctl, &mut rid, a, b"echo SHELLB=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, a, 20, "SHELLB", |l| l.iter().any(|x| x.starts_with("SHELLB=")))?;
+    let again = shot.iter().find_map(|l| l.strip_prefix("SHELLB=")).unwrap_or("").trim().to_string();
+    anyhow::ensure!(again == pid, "Retry did not take the same session back ({again} vs {pid})");
+    ensure_no_new_panics(0)?;
+    // B's checkpoint names A's session: forget it locally before deleting B
+    // (deleting it must not end the session A holds).
+    let _ = std::fs::remove_file(crate::state::journals_dir().join(format!("{b}.remote.json")));
+    delete_terminal(&mut c, b);
+    delete_terminal(&mut c, a);
+    Ok(())
+}
+
 /// Like `restart_isolated_daemon` (graceful), with `between` run while the
 /// daemon is down.
 fn restart_isolated_daemon_with(c: Conn, between: impl FnOnce()) -> anyhow::Result<Conn> {
@@ -13885,6 +14095,10 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("held_restart", case_held_restart),
         ("typed_restart", case_typed_restart),
         ("held_no_checkpoint", case_held_no_checkpoint),
+        ("held_cut_before_checkpoint", case_held_cut_before_checkpoint),
+        ("typed_nockpt_history", case_typed_nockpt_history),
+        ("held_unconfirmed_retry", case_held_unconfirmed_retry),
+        ("held_elsewhere_retry", case_held_elsewhere_retry),
         ("typed_holder_replaced", case_typed_holder_replaced),
         ("held_kill_restart", case_held_kill_restart),
         ("typed_aba", case_typed_aba),

@@ -16,3 +16,8 @@ typed_inband_kill
 persist_trust_hostile
 inband_restart_isolated
 typed_consent_binding
+# Review round 3.
+held_cut_before_checkpoint
+typed_nockpt_history
+held_unconfirmed_retry
+held_elsewhere_retry

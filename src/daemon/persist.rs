@@ -2556,16 +2556,27 @@ impl Core {
         let Some(meta) = self.state.lock().terminal(id).cloned() else {
             return Err(("not_found", format!("no terminal {id}")));
         };
-        let current = meta
+        let typed = meta
             .nested_chain
             .as_ref()
             .and_then(|c| c.cmds.first())
-            .and_then(|o| tracker::typed_ssh_argv(o))
-            .map(|(p, a)| host_key(&p, &a));
+            .and_then(|o| tracker::typed_ssh_argv(o));
+        let current = typed.as_ref().map(|(p, a)| host_key(p, a));
+        let current_dest = typed.as_ref().and_then(|(_, a)| crate::state::ssh_destination(a)).unwrap_or("").to_string();
         let asked = asked_get(id);
         let shown = meta.persist.as_ref().map_or(0, |p| p.ask_nonce);
-        let window = match consent_answer_verdict(asked.as_ref(), shown, nonce, host, current.as_deref()) {
-            Ok(window) => window,
+        let (key, asked_host, window) = match consent_answer_verdict(asked.as_ref(), shown, nonce, host, current.as_deref()) {
+            Ok(window) => match asked.as_ref() {
+                Some(a) => (a.key.clone(), a.host.clone(), window),
+                None => return Err(("stale_answer", "nothing asked".into())),
+            },
+            // "Don't keep sessions on this host" needs no question: it can
+            // only take persistence away — from the transport in front.
+            // (A nonce-less request — `pulse-ctl` — only: a GUI answer
+            // names its question, and a withdrawn question is no question.)
+            Err(_) if !allow && nonce.is_none() && asked.is_none() && current.is_some() && host.is_none_or(|h| h == current_dest) => {
+                (current.clone().unwrap_or_default(), current_dest.clone(), false)
+            }
             Err(why) => {
                 log::info!("terminal {id}: persistence answer rejected — {why}");
                 // A question that no longer describes this tab's ssh is
@@ -2576,7 +2587,6 @@ impl Core {
                 return Err(("stale_answer", why));
             }
         };
-        let Some(Asked { key, host: asked_host, .. }) = asked else { return Err(("stale_answer", "nothing asked".into())) };
         let opener = meta.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()).unwrap_or_default();
         consent_set(&key, allow);
         log::info!("terminal {id}: typed-ssh persistence {} for this host", if allow { "allowed" } else { "declined" });
