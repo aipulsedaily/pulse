@@ -22,6 +22,20 @@ pub const MAX_FRAME: u32 = 32 * 1024 * 1024;
 /// `daemon::run` (src\daemon\mod.rs).
 pub const PROTO: u32 = 16;
 
+/// G10: may a GUI speaking protocol `proto` (0 = the legacy Hello) talk to
+/// this daemon? Older ones cannot decode its Snapshot (PersistStatus and
+/// CtlRemoteSession grew in proto 16): refused, honestly, up front.
+pub fn gui_proto_verdict(proto: u32) -> Result<(), String> {
+    if proto < PROTO {
+        Err(format!(
+            "this Pulse window speaks protocol {proto}, the running Pulse service speaks {PROTO}: \
+             restart Pulse (quit it from the tray) so both come from the same version"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Client -> Daemon
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum C2D {
@@ -1086,5 +1100,28 @@ mod mixed_version_fixture {
             other => panic!("{other:?}"),
         }
         assert_eq!(PROTO, 16, "the answer's shape changed: the generation moved");
+    }
+
+    /// The proto-15 PersistStatus, frozen.
+    #[derive(Deserialize)]
+    struct Proto15Status {
+        held: bool,
+        elsewhere: bool,
+        note: String,
+        ask_host: String,
+    }
+
+    /// G10: why an older GUI is refused up front — a proto-16 status is
+    /// not what a proto-15 peer decodes (positional bincode), and the
+    /// handshake verdict refuses exactly the older generations.
+    #[test]
+    fn older_guis_are_refused_before_a_snapshot_they_cannot_read() {
+        let st = crate::state::PersistStatus { held: true, note: "n".into(), ask_nonce: 9, retry: true, orphans: 2, ..Default::default() };
+        let frame = bincode::serialize(&(st, 7u8)).expect("encode");
+        let old: Result<(Proto15Status, u8), _> = bincode::deserialize(&frame);
+        let misread = old.map(|(s, tail)| (s.held, s.elsewhere, s.note.len() + s.ask_host.len(), tail)).map_or(true, |(.., tail)| tail != 7);
+        assert!(misread, "a proto-15 reader misreads a proto-16 status");
+        assert!(gui_proto_verdict(15).is_err() && gui_proto_verdict(0).is_err());
+        assert!(gui_proto_verdict(PROTO).is_ok());
     }
 }

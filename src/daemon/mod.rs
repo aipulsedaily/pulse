@@ -5135,6 +5135,20 @@ fn handle_client(core: Arc<Core>, stream: TcpStream, token: &str) {
             return;
         }
     };
+    // G10: a GUI of an OLDER protocol cannot decode this daemon's Snapshot
+    // (its layout grew). Refuse it at once with an honest message, in the
+    // one frame every generation decodes, instead of letting it fail on
+    // the first Snapshot that carries a persistence status.
+    if scope == SCOPE_FULL && self_session.is_none() {
+        if let Err(msg) = crate::protocol::gui_proto_verdict(proto) {
+            log::warn!("client rejected: {msg}");
+            if let Some(f) = frame_bytes(&D2C::Error { message: msg }) {
+                let mut w = stream;
+                let _ = w.write_all(&f);
+            }
+            return;
+        }
+    }
 
     let (tx, rx) = sync_channel::<Arc<[u8]>>(CLIENT_QUEUE_DEPTH);
     let client = Arc::new(ClientConn {
