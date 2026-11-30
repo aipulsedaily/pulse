@@ -13168,11 +13168,20 @@ fn typed_root_episode(name: &str) -> anyhow::Result<(Uuid, Conn, Conn, u64, Stri
     std::thread::sleep(Duration::from_millis(500));
     c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
     await_log(log0, 60, "nested shell hooked (depth 1")?;
-    std::thread::sleep(Duration::from_millis(800));
-    rid += 1;
-    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: None }, 20)? {
-        CtlBody::Done => {}
-        other => anyhow::bail!("PersistHost returned {other:?}"),
+    // Answer the host question only if THIS tab asks it (an earlier case in
+    // the same daemon may have allowed the host already: then it promotes
+    // on its own, and an unasked answer is rightly refused as stale).
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(4) && !log_since(log0).contains(&format!("terminal {id}: typed ssh to")) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if log_since(log0).contains(&format!("terminal {id}: typed ssh to")) {
+        std::thread::sleep(Duration::from_millis(300));
+        rid += 1;
+        match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: None }, 20)? {
+            CtlBody::Done => {}
+            other => anyhow::bail!("PersistHost returned {other:?}"),
+        }
     }
     await_log(log0, 120, "new held session")?;
     await_screen(&mut ctl, &mut rid, id, 30, "the promoted prompt", |l| last_nonblank(l).ends_with('$'))?;
@@ -14060,7 +14069,10 @@ fn case_inband_restart_isolated() -> anyhow::Result<()> {
     let Some(rig) = persist_rig() else {
         return Err(skip("no TC_PERSIST_RIG (a disposable rig with the pwuser password account)".into()));
     };
-    let opener = rig_pw_opener(&rig);
+    // Its OWN host identity (one more option = another host key): an
+    // earlier case in the same daemon may already have installed the holder
+    // for the plain opener, and then no upload would ever start here.
+    let opener = rig_pw_opener(&rig).replacen(" pwuser@", " -o ServerAliveCountMax=7 pwuser@", 1);
     let master = master_token()?;
     let log0 = daemon_log_len();
     let mut c = Conn::open()?;
