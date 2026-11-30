@@ -844,9 +844,13 @@ impl App {
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         // remote-persistence: the honest one-liner (not persistent and why,
         // attached elsewhere, the logind/linger explanation) on hover.
-        let resp = match t.persist.as_ref().filter(|p| !p.note.is_empty()) {
-            Some(p) => resp.on_hover_text(&p.note),
-            None => resp,
+        let resp = match t.persist.as_ref() {
+            Some(p) if !p.ask_host.is_empty() => resp.on_hover_text(format!(
+                "Pulse can keep your ssh session on {} running while this PC is off - right-click to choose",
+                p.ask_host
+            )),
+            Some(p) if !p.note.is_empty() => resp.on_hover_text(&p.note),
+            _ => resp,
         };
 
         // Drag arming (§5.5): egui's decided-drag threshold (~6px of travel)
@@ -1235,6 +1239,27 @@ impl App {
                     let mut rc = t.shell_cfg.as_ref().is_none_or(|c| c.auto_reconnect);
                     if ui.checkbox(&mut rc, "Auto-reconnect").changed() {
                         self.send(C2D::SetAutoReconnect { id: t.id, on: rc });
+                    }
+                    // remote-persistence: the opt-out (default ON).
+                    if self.persist_supported() {
+                        let mut keep = t.shell_cfg.as_ref().is_none_or(|c| c.remote_persist);
+                        if ui.checkbox(&mut keep, "Keep running when this PC is off").changed() {
+                            self.send(C2D::SetRemotePersist { id: t.id, on: keep });
+                        }
+                    }
+                }
+                // remote-persistence Phase 2: the once-per-host question for
+                // a typed `ssh host` in this tab, answered from the menu.
+                if self.persist_supported() {
+                    if let Some(host) = t.persist.as_ref().map(|p| p.ask_host.clone()).filter(|h| !h.is_empty()) {
+                        if ui.button(format!("Keep sessions on {host} running when this PC is off")).clicked() {
+                            self.send(C2D::PersistHostConsent { id: t.id, allow: true });
+                            ui.close();
+                        }
+                        if ui.button(format!("Don't ask again for {host}")).clicked() {
+                            self.send(C2D::PersistHostConsent { id: t.id, allow: false });
+                            ui.close();
+                        }
                     }
                 }
                 ui.separator();

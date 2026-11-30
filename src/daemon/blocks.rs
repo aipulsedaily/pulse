@@ -722,6 +722,14 @@ impl BlockStore {
         self.hooks_live = true;
     }
 
+    /// remote-persistence Phase 2: a reattached typed session's shell still
+    /// carries the token it was created with — put it back at its depth.
+    pub fn replace_nested_token(&mut self, depth: usize, token: String) {
+        if depth >= 1 && depth <= self.nested_tokens.len() {
+            self.nested_tokens[depth - 1] = token;
+        }
+    }
+
     /// remote-persistence REATTACH: the block a held session left open (its
     /// command — claude — is still running remotely) stays open. `open` is
     /// runtime-only, so after a daemon restart it is re-derived from the

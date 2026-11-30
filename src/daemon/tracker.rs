@@ -847,6 +847,24 @@ fn box_enter(args: &[&str]) -> bool {
 ///
 /// Callers must still check `nested_shell_cmd` — this only names the family
 /// of opener, never that the argv is interactive.
+/// remote-persistence Phase 2: a TYPED `ssh …` opener as (program, args) —
+/// the same tokeniser and env-prefix rule as `crosses_to_posix` — when it
+/// is an interactive login to one destination (no remote command after it:
+/// `state::ssh_destination` insists the destination is the last word).
+/// That argv is what the side lane (holder delivery, `ls`, `kill`) reuses.
+pub fn typed_ssh_argv(cmd: &str) -> Option<(String, Vec<String>)> {
+    let owned = split_ws_quoted(cmd);
+    let words: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let argv = strip_env_prefix(&words)?;
+    let (first, rest) = argv.split_first()?;
+    if cmd_stem(first) != "ssh" {
+        return None;
+    }
+    let args: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+    crate::state::ssh_destination(&args)?;
+    Some((first.to_string(), args))
+}
+
 pub fn crosses_to_posix(cmd: &str) -> bool {
     // Same tokeniser as `nested_shell_cmd` — the two verdicts gate each
     // other at every call site, so they must never disagree about where the

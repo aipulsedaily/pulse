@@ -1087,8 +1087,8 @@ impl Core {
         {
             let epoch = self.blocks.lock().get(&id).map(|s| s.epoch).unwrap_or(0);
             let depth = scope.depth();
-            if let Some(shell) = init_shell {
-                self.comp_on_init(id, epoch, depth, &shell);
+            if let Some(shell) = &init_shell {
+                self.comp_on_init(id, epoch, depth, shell);
             }
             if is_pre {
                 self.comp_on_pre(id, epoch, depth);
@@ -1118,6 +1118,12 @@ impl Core {
         if is_init {
             if let blocks::HookScope::Nested { depth } = scope {
                 self.nesthook_on_init(id, depth);
+                // remote-persistence Phase 2: a typed `ssh host` landed in a
+                // hooked bash — promote it into a session holder (when the
+                // user allowed that host; ask once otherwise).
+                if !replaying {
+                    self.typed_on_nested_init(id, depth, init_shell.as_deref().unwrap_or(""));
+                }
             }
         }
         // P5 Prompt waiters resolve on EVERY token-checked `pre` — including
@@ -1179,6 +1185,9 @@ impl Core {
                     self.clear_nested_chain(id, "hooked prompt returned while detached");
                 }
             } else if scope.is_outer() {
+                // remote-persistence Phase 2: a typed episode's attach client
+                // is gone once the outer prompt is back.
+                self.persist_on_outer_pre(id);
                 let consumed = self.reestablish_on_pre(id);
                 if !consumed {
                     // nested-death reinstate: the nested world just ended.
@@ -4241,6 +4250,14 @@ impl Core {
                     self.cancel_reconnect(id);
                 }
             }
+            C2D::SetRemotePersist { id, on } => {
+                self.mutate(|s| {
+                    if let Some(t) = s.terminal_mut(id) {
+                        t.shell_cfg.get_or_insert_with(Default::default).remote_persist = on;
+                    }
+                });
+            }
+            C2D::PersistHostConsent { id, allow } => self.persist_set_host_consent(id, allow),
         }
     }
 

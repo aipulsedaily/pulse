@@ -2717,6 +2717,7 @@ dependencies = [
  "dirs",
  "eframe",
  "egui",
+ "flate2",
  "log",
  "memchr",
  "open",

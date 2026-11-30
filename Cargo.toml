@@ -30,6 +30,9 @@ path = "src/bin/pulse_ctl.rs"
 [dependencies]
 pulse-hold = { path = "crates/pulse-hold" }
 sha2 = "0.11"
+# remote-persistence in-band upload (hosts without key auth): gzip the
+# holder before it is typed through the tty. Already in the build graph.
+flate2 = "1"
 egui = "0.35"
 eframe = { version = "0.35", default-features = false, features = [
     "default_fonts",

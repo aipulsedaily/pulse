@@ -2082,6 +2082,12 @@ impl App {
         self.ipc.as_ref().is_some_and(|c| c.proto >= 10)
     }
 
+    /// remote-persistence: the daemon understands the proto-15 persistence
+    /// verbs (SetRemotePersist / PersistHostConsent).
+    fn persist_supported(&self) -> bool {
+        self.ipc.as_ref().is_some_and(|c| c.proto >= 15)
+    }
+
     /// Dead-relaunch fix b: the connected daemon understands proto-13
     /// C2D::RetryReconnect (same skew-window pattern as sleep/reconnect —
     /// an older daemon drops the connection on the unknown variant, so the

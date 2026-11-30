@@ -189,6 +189,8 @@ const USAGE: &str = r#"pulse-ctl — Pulse controller CLI (JSON out)
   tc restart  <term> [--force-self]
   tc retry    <term>                             (dead ssh: keep reconnecting
               with backoff, unlimited, until the host answers; stop via kill)
+  tc persist-host <term> allow|deny              (typed ssh in this tab: keep
+              that host's sessions running while the PC is off - asked once)
   tc remote   <term> [--end <session-id>]        (ssh: the persistent sessions on
               that host — owner terminal or ORPHAN; --end closes one)
   tc sleep    (<term> [--force] [--force-self] | --folder <name> [--force])
@@ -301,6 +303,10 @@ pub enum Cmd {
     Remote {
         term: String,
         end: Option<String>,
+    },
+    PersistHost {
+        term: String,
+        allow: bool,
     },
     /// SLEEP: exactly one of `term`/`folder` is Some (parser-enforced).
     Sleep {
@@ -614,6 +620,19 @@ pub fn parse_args(args: &[String]) -> Result<Cmd, CliErr> {
                 spec,
                 timeout_secs,
             })
+        }
+        "persist-host" => {
+            let term = rest
+                .first()
+                .filter(|a| !a.starts_with("--"))
+                .ok_or_else(|| usage("persist-host needs <term> allow|deny"))?
+                .to_string();
+            let allow = match rest.get(1).copied() {
+                Some("allow") => true,
+                Some("deny") => false,
+                _ => return Err(usage("persist-host needs <term> allow|deny")),
+            };
+            Ok(Cmd::PersistHost { term, allow })
         }
         "remote" => {
             let term = rest
@@ -1434,6 +1453,17 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
                 body => Err(body_err(body)),
             }
         }
+        Cmd::PersistHost { term, allow } => {
+            let mut conn = connect()?;
+            let id = resolve_term(&mut conn, &term)?;
+            match conn.call(CtlRequest::PersistHost { id, allow })? {
+                CtlBody::Done => {
+                    print_json(&serde_json::json!({"v":1,"ok":true}));
+                    Ok(())
+                }
+                body => Err(body_err(body)),
+            }
+        }
         Cmd::Remote { term, end } => {
             let mut conn = connect()?;
             let id = resolve_term(&mut conn, &term)?;
@@ -1666,7 +1696,7 @@ pub fn term_json(t: &CtlTerm, is_self: bool) -> serde_json::Value {
         })),
         // remote-persistence (additive).
         "persist": t.persist.as_ref().map(|p| serde_json::json!({
-            "held": p.held, "elsewhere": p.elsewhere, "note": p.note,
+            "held": p.held, "elsewhere": p.elsewhere, "note": p.note, "ask_host": p.ask_host,
         })),
         "program": t.program,
         "cwd": t.cwd,

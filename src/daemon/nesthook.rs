@@ -742,6 +742,24 @@ impl Core {
         );
     }
 
+    /// remote-persistence Phase 2: arm a SECOND payload for the nested shell
+    /// at `depth` — the session-holder promotion — through the very same
+    /// pump (prompt-shaped row, echo wait, erase, held input, honest aborts).
+    /// No token is minted: the promoted shell keeps the token the hooks
+    /// were injected under, so the depth-`depth` registration stays valid.
+    pub(super) fn arm_nesthook_with(&self, id: Uuid, depth: usize, inj: bootstrap::NestedInjection, opener: &str) {
+        if !inj.within_line_limit() {
+            log::warn!("terminal {id}: promotion payload exceeds the line limit — not armed");
+            return;
+        }
+        let len = self.journal(id).map(|j| j.lock().absolute_len()).unwrap_or(0);
+        self.remove_nesthook(id, None);
+        self.nesthooks
+            .lock()
+            .insert(id, NestHook::new(depth, inj, opener.trim(), len, Instant::now()));
+        log::info!("terminal {id}: nested payload armed (depth {depth}) — waiting for the nested prompt to settle");
+    }
+
     /// Stop an injection, logged (only when one was in flight).
     pub(super) fn cancel_nesthook(&self, id: Uuid, why: &str) {
         self.remove_nesthook(id, Some(why));
@@ -853,6 +871,13 @@ impl Core {
         }
         w.write_all(bytes)?;
         w.flush()?;
+        drop(w);
+        if submitted || super::persist::win32_enter_down(bytes) {
+            // remote-persistence Phase 2 (consented hosts only): a typed
+            // ssh's hook injection that stood down for a password prompt
+            // gets another go once the user has answered it.
+            self.typed_after_submit(id);
+        }
         Ok(Delivery::Written)
     }
 

@@ -248,6 +248,10 @@ impl Core {
                 }
                 Err((code, msg)) => self.ctl_err(client, req_id, code, msg),
             },
+            CtlRequest::PersistHost { id, allow } => {
+                self.persist_set_host_consent(id, allow);
+                self.ctl_reply(client, req_id, CtlBody::Done);
+            }
             CtlRequest::RemoteEnd { id, session } => match self.persist_remote_end(id, &session) {
                 Ok(()) => self.ctl_reply(client, req_id, CtlBody::Done),
                 Err((code, msg)) => self.ctl_err(client, req_id, code, msg),

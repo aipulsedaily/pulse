@@ -728,6 +728,11 @@ pub struct PersistStatus {
     /// explanation). Empty when all is well.
     #[serde(default)]
     pub note: String,
+    /// Phase 2: a typed `ssh host` in this tab could be kept running while
+    /// the PC is off — the host awaiting the user's one-time answer (empty =
+    /// nothing to ask).
+    #[serde(default)]
+    pub ask_host: String,
 }
 
 /// Derived presentation of (status, asleep) — NEVER persisted, NEVER on the

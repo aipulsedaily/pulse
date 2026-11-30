@@ -20,7 +20,7 @@ pub const MAX_FRAME: u32 = 32 * 1024 * 1024;
 /// This build's protocol generation — the single source for `DaemonInfo::
 /// proto` and `C2D::Hello2::proto`. History lives at the `proto:` field in
 /// `daemon::run` (src\daemon\mod.rs).
-pub const PROTO: u32 = 14;
+pub const PROTO: u32 = 15;
 
 /// Client -> Daemon
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +230,13 @@ pub enum C2D {
     /// APPENDED at the enum's end (the C2D tail; proto 13 → 14): bincode
     /// encodes variants positionally.
     RequestCompletion { id: Uuid, dir: String },
+    /// remote-persistence (proto 15): keep this Pulse ssh terminal's remote
+    /// shell in a session holder (ShellCfg.remote_persist; default ON).
+    /// APPENDED at the enum's end (the C2D tail; proto 14 -> 15).
+    SetRemotePersist { id: Uuid, on: bool },
+    /// remote-persistence Phase 2 (proto 15): the user's once-per-host
+    /// answer for the typed `ssh host` in this tab. APPENDED.
+    PersistHostConsent { id: Uuid, allow: bool },
 }
 
 /// remote-completion: one directory entry as the remote shell reported it.
@@ -586,6 +593,12 @@ pub enum CtlRequest {
         id: Uuid,
         session: String,
     },
+    /// remote-persistence Phase 2: answer the once-per-host question for the
+    /// typed ssh in this terminal (allow = promote it now). APPENDED.
+    PersistHost {
+        id: Uuid,
+        allow: bool,
+    },
 }
 
 /// The scope bits a request needs. Token* need FULL (scoped tokens can never
@@ -597,7 +610,7 @@ pub fn required_scope(req: &CtlRequest) -> u32 {
         List | ReadScreen { .. } | ReadTail { .. } | ReadBlocks { .. }
         | ReadBlockText { .. } | Wait { .. } | Subscribe { .. } | Unsubscribe { .. }
         | RemoteSessions { .. } => SCOPE_READ,
-        RemoteEnd { .. } => SCOPE_MANAGE,
+        RemoteEnd { .. } | PersistHost { .. } => SCOPE_MANAGE,
         Run { .. } | SendRaw { .. } | SendChord { .. } => SCOPE_INPUT,
         // Sleep kills processes and Wake spawns them — Kill/Restart's exact
         // class (S6). ReportCliSession mutates restore identity (the claude

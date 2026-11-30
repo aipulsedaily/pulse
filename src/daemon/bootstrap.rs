@@ -954,6 +954,113 @@ pub fn ssh_remote_command_held(rc: &[u8], held: &HeldSpawn) -> String {
     format!("sh -c '{body}'")
 }
 
+/// remote-persistence Phase 2 (typed `ssh host` in a pwsh/cmd tab): the
+/// PROMOTION, delivered through the nested-injection reader exactly like
+/// the hook body (`nested_injection_with`) into the remote login shell
+/// Pulse has just hooked. If a holder binary is present it writes a
+/// self-deleting rc (the user's ~/.bashrc, then the SAME hook body under the
+/// SAME nested token) and execs the holder's attach client — which
+/// reattaches the session if it is alive, or starts it running that rc.
+/// Without a holder it does nothing: the shell stays exactly as hooked.
+pub fn typed_promotion_script(token: &str, held: &HeldSpawn) -> String {
+    let safe = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-');
+    let hashes: Vec<String> = held
+        .hashes
+        .iter()
+        .filter(|h| !h.is_empty() && safe(h))
+        .map(|h| format!("\"$HOME/.pulse/rt/{h}/pulse-hold\""))
+        .collect();
+    let since = held
+        .since
+        .as_deref()
+        .filter(|s| safe(s))
+        .map(|s| format!(" --since {s}"))
+        .unwrap_or_default();
+    let htok = if safe(&held.htok) { held.htok.as_str() } else { "" };
+    if hashes.is_empty() || htok.is_empty() {
+        return String::new();
+    }
+    let rc = format!(
+        "[ -f ~/.bashrc ] && . ~/.bashrc\n{}[ -n \"$TC_RC\" ] && rm -f -- \"$TC_RC\"\n",
+        bash_hooks_body().replace("{TOKEN}", token)
+    );
+    // Never inside a held session already: a holder's shell attaching to
+    // its own id would kick its own link (the session would be lost).
+    format!(
+        "__pr=$(mktemp 2>/dev/null)\n\
+         if [ -n \"$__pr\" ] && [ -z \"$PULSE_HOLD_ID\" ]; then\n\
+         cat > \"$__pr\" <<'__PULSE_RC_EOF__'\n{rc}__PULSE_RC_EOF__\n\
+         for __h in {}; do if [ -x \"$__h\" ]; then export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
+         exec \"$__h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
+         rm -f -- \"$__pr\"\nfi\nunset __pr __h\n",
+        hashes.join(" "),
+        held.id,
+        held.reap_days
+    )
+}
+
+/// The end line of an in-band upload's base64 stream.
+pub const INBAND_END: &str = "#pulse-up-end";
+
+/// `printf` of one holder `hnote` under the upload token `utok`, its JSON
+/// hex-encoded here (a fixed note needs no `od` on the host).
+fn inband_note(utok: &str, kind: &str, text: &str) -> String {
+    let json = format!(r#"{{"kind":"{kind}","text":"{text}"}}"#);
+    format!("printf '\\033]7717;{utok};hnote;{}\\007'", pulse_hold::hex(json.as_bytes()))
+}
+
+/// Phase 2, in-band upload step 1 (a host without key auth, reached by a
+/// typed `ssh`): report the platform and whether `base64`+`gzip` exist,
+/// as one `hnote` under the upload token. Empty when the token is unsafe.
+pub fn inband_arch_script(utok: &str) -> String {
+    if utok.is_empty() || !utok.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return String::new();
+    }
+    format!(
+        "__pa=\"$(uname -sm 2>/dev/null)|\"; command -v base64 >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 && __pa=\"${{__pa}}tools\"\n\
+         printf '\\033]7717;{utok};hnote;%s\\007' \"$(printf '{{\"kind\":\"arch\",\"text\":\"%s\"}}' \"$__pa\" | od -v -An -tx1 | tr -d ' \\n')\"\n\
+         unset __pa\n"
+    )
+}
+
+/// Phase 2, in-band upload step 2: with echo off, read base64 lines up to
+/// [`INBAND_END`] from the tty, gunzip into a private temp file, self-check
+/// it against the expected sha and only then rename it into place. Reports
+/// `ready` (echo is off — the stream may start) and then `up` ok|fail.
+/// Input typed by the user meanwhile is held by Pulse, never read here.
+pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
+    let hexish = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !hexish(utok) || !hexish(h12) || !hexish(sha) {
+        return String::new();
+    }
+    format!(
+        "umask 077; __pd=\"$HOME/.pulse/rt/{h12}\"; __pt=\"$__pd/pulse-hold.up.$$\"; __pr=0\n\
+         if mkdir -p \"$__pd\" 2>/dev/null; then\n\
+         stty -echo 2>/dev/null; {ready}\n\
+         sed -n '/^{end}$/q;p' | base64 -d 2>/dev/null | gzip -dc > \"$__pt\" 2>/dev/null\n\
+         stty echo 2>/dev/null\n\
+         chmod 700 \"$__pt\" 2>/dev/null && \"$__pt\" self-check {sha} >/dev/null 2>&1 && mv -f \"$__pt\" \"$__pd/pulse-hold\" && __pr=1\n\
+         rm -f \"$__pt\"\nfi\n\
+         if [ \"$__pr\" = 1 ]; then {ok}; else {fail}; fi\n\
+         unset __pd __pt __pr\n",
+        ready = inband_note(utok, "ready", ""),
+        end = INBAND_END,
+        ok = inband_note(utok, "up", "ok"),
+        fail = inband_note(utok, "up", "fail"),
+    )
+}
+
+/// A nested-injection payload carrying an arbitrary bash `body` (the
+/// promotion) instead of the hook body; zsh gets nothing to evaluate.
+pub fn nested_injection_with(body: &str) -> NestedInjection {
+    NestedInjection {
+        reader: NESTED_READER.to_string(),
+        bash_b64: base64_encode(body.as_bytes()),
+        zsh_b64: String::new(),
+        erase_row: None,
+    }
+}
+
 /// The ONE argv element appended after the ssh destination: `sh -c '<body>'`.
 /// The remote login shell — whatever it is — sees a single simple command
 /// (valid in every shell family); everything interesting is POSIX inside sh.
