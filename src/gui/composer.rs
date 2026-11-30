@@ -5986,6 +5986,19 @@ mod tests {
     /// Fix a — the relaunch-hint strings (the spec's label test): ssh
     /// names its destination, a plain shell gets the bare gesture, and a
     /// Custom command names its program stem.
+    /// E1: a held tab's dead lane says WHY it offers one restart — another
+    /// device holds the session, or its end was not confirmed — and never
+    /// the generic relaunch line.
+    #[test]
+    fn held_retry_copy_is_honest() {
+        assert_eq!(held_retry_label(HeldRetry::Elsewhere), "attached on another device \u{2014} Enter takes it back here");
+        assert_eq!(
+            held_retry_label(HeldRetry::Unconfirmed),
+            "the remote session's end was not confirmed \u{2014} Enter reattaches if it is still there"
+        );
+        assert_ne!(held_retry_label(HeldRetry::Elsewhere), relaunch_label(None));
+    }
+
     #[test]
     fn relaunch_label_strings() {
         use crate::state::TermKind;
