@@ -880,6 +880,80 @@ pub fn ssh_bootstrap_body(rc: &[u8]) -> String {
     )
 }
 
+/// remote-persistence: what the held variant of the bootstrap needs to know.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldSpawn {
+    /// The Pulse terminal id — the remote session id.
+    pub id: Uuid,
+    /// This connection's holder token (stamped on the holder's verbs).
+    pub htok: String,
+    /// `<inst>:<mark>` of the last durable holder mark, if any.
+    pub since: Option<String>,
+    /// Content addresses (sha256[..12]) of holder binaries that may be on
+    /// the host, preferred first: the current build, then the build the
+    /// live holder itself runs (a Pulse update must still REATTACH to the
+    /// session an older holder is keeping).
+    pub hashes: Vec<String>,
+    /// Idle-at-a-bare-prompt reap policy in days (0 = never).
+    pub reap_days: u32,
+}
+
+/// remote-persistence: the held bootstrap body. Same contract and charset as
+/// `ssh_bootstrap_body` (no single quotes, backslashes or `!`), with ONE
+/// branch in front: when the rc decoded and a holder binary is present,
+/// exec the holder's attach client — which reattaches the session if it
+/// exists, or creates it running exactly the shell today's body would have
+/// run (`bash --rcfile "$f" -i`). Anything missing falls straight through to
+/// today's body: a host without the holder behaves exactly as before.
+pub fn ssh_bootstrap_body_held(rc: &[u8], held: &HeldSpawn) -> String {
+    let b64 = base64_encode(rc);
+    let safe = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-');
+    let hashes: Vec<String> = held
+        .hashes
+        .iter()
+        .filter(|h| !h.is_empty() && safe(h))
+        .map(|h| format!("\"$HOME/.pulse/rt/{h}/pulse-hold\""))
+        .collect();
+    let since = held
+        .since
+        .as_deref()
+        .filter(|s| safe(s))
+        .map(|s| format!(" --since {s}"))
+        .unwrap_or_default();
+    let htok = if safe(&held.htok) { held.htok.as_str() } else { "" };
+    let held_branch = if hashes.is_empty() || htok.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then \
+             for h in {}; do if [ -x \"$h\" ]; then export TC_RC=\"$f\" PULSE_HTOK={htok}; \
+             exec \"$h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
+             unset PULSE_HTOK; ",
+            hashes.join(" "),
+            held.id,
+            held.reap_days
+        )
+    };
+    format!(
+        "f=$(mktemp); printf %s {b64} | base64 -d > \"$f\" 2>/dev/null; \
+         {held_branch}\
+         if command -v bash >/dev/null 2>&1; then \
+         if [ -s \"$f\" ]; then export TC_RC=\"$f\"; exec bash --rcfile \"$f\" -i; fi; \
+         rm -f -- \"$f\"; exec bash -i; fi; \
+         rm -f -- \"$f\"; exec sh -i"
+    )
+}
+
+/// `ssh_remote_command` for a held session.
+pub fn ssh_remote_command_held(rc: &[u8], held: &HeldSpawn) -> String {
+    let body = ssh_bootstrap_body_held(rc, held);
+    debug_assert!(
+        !body.contains('\'') && !body.contains('!') && !body.contains('\\'),
+        "remote body must survive any login shell's single-quoting"
+    );
+    format!("sh -c '{body}'")
+}
+
 /// The ONE argv element appended after the ssh destination: `sh -c '<body>'`.
 /// The remote login shell — whatever it is — sees a single simple command
 /// (valid in every shell family); everything interesting is POSIX inside sh.

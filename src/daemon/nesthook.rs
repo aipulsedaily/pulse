@@ -842,6 +842,12 @@ impl Core {
         // F2: the user typing takes the shell back — any in-flight chain
         // re-establish stops, under the lock its typing takes too.
         self.cancel_reestablish(id, why);
+        // remote-persistence: keystrokes typed while a reattach's image and
+        // re-delivered hooks are still arriving wait until they are in —
+        // under this same lock, so they can never interleave with them.
+        if self.persist_hold_locked(id, bytes) {
+            return Ok(Delivery::Held);
+        }
         if !self.nesthook_route_locked(id, bytes, submitted, &mut **w) {
             return Ok(Delivery::Held);
         }

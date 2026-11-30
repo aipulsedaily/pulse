@@ -452,6 +452,16 @@ pub struct ShellCfg {
     /// shell stays hookless and the honest preface carries everything.
     #[serde(default = "default_true")]
     pub auto_reestablish: bool,
+    /// remote-persistence: run this ssh terminal's remote shell inside a
+    /// Pulse session holder (`~/.pulse/rt/<hash>/pulse-hold`, uploaded over
+    /// the terminal's own ssh with key auth), so it — and `sudo su` and the
+    /// `claude` in it — keeps running while the PC is off, and a reconnect
+    /// REATTACHES instead of starting over. Default ON (the user's call);
+    /// the opt-out. Only ever acts when `remote_hooks` is on too. Appended
+    /// with serde-default (fields are append-only-with-serde-default
+    /// forever).
+    #[serde(default = "default_true")]
+    pub remote_persist: bool,
 }
 
 impl Default for ShellCfg {
@@ -462,6 +472,7 @@ impl Default for ShellCfg {
             auto_reconnect: true,
             wsl_motd: false,
             auto_reestablish: true,
+            remote_persist: true,
         }
     }
 }
@@ -691,6 +702,32 @@ pub struct TerminalMeta {
     /// wire rules as `retry_attempt`, appended after it.
     #[serde(default)]
     pub retry_next_s: u32,
+    /// remote-persistence: what the session holder says about this ssh
+    /// terminal (None = not a held terminal — every other family, opted-out
+    /// ssh, a build without the holder). Presentation-only, rides the
+    /// Snapshot; runtime truth lives in Core::persist and the per-terminal
+    /// `journals/<id>.remote.json`. APPENDED after `retry_next_s` (bincode
+    /// Snapshot field order is wire order; same-exe rule; no proto bump).
+    #[serde(default)]
+    pub persist: Option<PersistStatus>,
+}
+
+/// remote-persistence: the honest per-terminal state the GUI shows.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PersistStatus {
+    /// The connection runs inside a live remote session holder: closing the
+    /// PC (or losing the link) leaves the remote shell running.
+    #[serde(default)]
+    pub held: bool,
+    /// Another device took this session over: auto-reconnect is off until
+    /// the user reattaches here.
+    #[serde(default)]
+    pub elsewhere: bool,
+    /// One honest line when something is not as it should be ("not
+    /// persistent: …", "attached elsewhere (…)", the logind/linger
+    /// explanation). Empty when all is well.
+    #[serde(default)]
+    pub note: String,
 }
 
 /// Derived presentation of (status, asleep) — NEVER persisted, NEVER on the
@@ -1186,6 +1223,7 @@ mod shell_family_tests {
             nested_chain: None,
             retry_attempt: 0,
             retry_next_s: 0,
+            persist: None,
         };
         // WSL, pre-first-hook: the `--cd ~` truth.
         assert_eq!(meta.display_cwd(), "~");
@@ -1262,6 +1300,7 @@ mod shell_family_tests {
             nested_chain: None,
             retry_attempt: 0,
             retry_next_s: 0,
+            persist: None,
         };
         meta.nested_chain = Some(NestedChain {
             cmds: vec!["sudo su".into(), "su - deploy".into()],
@@ -1354,6 +1393,7 @@ mod shell_family_tests {
             nested_chain: None,
             retry_attempt: 0,
             retry_next_s: 0,
+            persist: None,
         };
         // Never launched: --session-id regardless of disk state.
         let (_, args) = meta.launch_command();

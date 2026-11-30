@@ -12507,6 +12507,252 @@ fn case_nested_exit_is_not_a_death() -> anyhow::Result<()> {
     Ok(())
 }
 
+// ─────────────────────────── remote persistence ───────────────────────────
+
+/// The rig the held-session probes run against: `TC_PERSIST_RIG` = the ssh
+/// args of a DISPOSABLE Linux host with key auth and a passwordless-sudo
+/// user (space separated, e.g. `-i C:\rig\key -o UserKnownHostsFile=C:\rig\kh
+/// -p 2298 tester@127.0.0.1`). Never a real host: the probes run `sudo su`,
+/// kill the session holder and end sessions there. SKIPs without it.
+fn persist_rig() -> Option<Vec<String>> {
+    let v = std::env::var("TC_PERSIST_RIG").ok()?;
+    let args: Vec<String> = v.split_whitespace().map(str::to_string).collect();
+    (!args.is_empty()).then_some(args)
+}
+
+/// TerminateProcess every ssh.exe the daemon spawned (an abrupt link death
+/// — what a dead Wi-Fi or a closed lid does to the transport).
+fn kill_daemon_ssh_children() -> anyhow::Result<usize> {
+    let info: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
+    let kids: Vec<u32> = crate::daemon::procinfo::snapshot_processes()
+        .into_iter()
+        .filter(|(_, ppid, exe)| *ppid == info.pid && exe.eq_ignore_ascii_case("ssh.exe"))
+        .map(|(pid, _, _)| pid)
+        .collect();
+    for pid in &kids {
+        crate::ssh_transport::kill_pid(*pid);
+    }
+    Ok(kids.len())
+}
+
+fn screen_lines(ctl: &mut Conn, rid: &mut u64, id: Uuid) -> anyhow::Result<Vec<String>> {
+    *rid += 1;
+    match ctl.ctl(*rid, CtlRequest::ReadScreen { id }, 10)? {
+        CtlBody::Screen { lines, .. } => Ok(lines),
+        other => anyhow::bail!("ReadScreen returned {other:?}"),
+    }
+}
+
+/// Poll the daemon mirror until `pred` holds on its screen.
+fn await_screen(
+    ctl: &mut Conn,
+    rid: &mut u64,
+    id: Uuid,
+    secs: u64,
+    what: &str,
+    pred: impl Fn(&[String]) -> bool,
+) -> anyhow::Result<Vec<String>> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let lines = screen_lines(ctl, rid, id)?;
+        if pred(&lines) {
+            return Ok(lines);
+        }
+        anyhow::ensure!(Instant::now() < deadline, "{what} never showed on screen:\n{}", lines.join("\n"));
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn last_nonblank(lines: &[String]) -> String {
+    lines
+        .iter()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim_end().to_string())
+        .unwrap_or_default()
+}
+
+fn ctl_term(ctl: &mut Conn, rid: &mut u64, id: Uuid) -> anyhow::Result<crate::protocol::CtlTerm> {
+    *rid += 1;
+    match ctl.ctl(*rid, CtlRequest::List, 20)? {
+        CtlBody::Listing { terminals, .. } => terminals
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| anyhow::anyhow!("terminal {id} not listed")),
+        other => anyhow::bail!("List returned {other:?}"),
+    }
+}
+
+/// Wait for `needle` in daemon.log after `from`.
+fn await_log(from: u64, secs: u64, needle: &str) -> anyhow::Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let log = log_since(from);
+        if log.contains(needle) {
+            return Ok(log);
+        }
+        anyhow::ensure!(Instant::now() < deadline, "daemon.log never said {needle:?}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// REMOTE PERSISTENCE — the headline and invariants 1, 2 and 5, against a
+/// real sshd (`TC_PERSIST_RIG`):
+///
+///   - a Pulse ssh terminal runs inside a session holder; `sudo su`, then a
+///     CANARY (`cat > file`: every byte anyone types lands in the file);
+///   - the link dies abruptly (ssh.exe TerminateProcess'd) → the reconnect
+///     REATTACHES: same root shell, the canary's block still open, and the
+///     canary file EMPTY — nothing (no `sudo su`, no launch line, no hook
+///     injection) was typed into the running program (invariant 1);
+///   - the holder is killed remotely (a server reboot, as far as Pulse can
+///     tell) → the next reconnect finds it gone and falls back to exactly
+///     today's behaviour: F2 re-types `sudo su` into the FRESH shell
+///     (invariant 2);
+///   - `exit` twice ends the session: Dead, never reconnecting, the holder
+///     gone (invariant 5).
+fn case_held_ssh() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip(
+            "no TC_PERSIST_RIG (ssh args of a disposable key-auth host with passwordless sudo)".into(),
+        ));
+    };
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, "__probe_held_ssh__", &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 9100u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    let log = await_log(log0, 10, "new held session")?;
+    anyhow::ensure!(!log.contains("not persistent"), "the rig session is not held:\n{log}");
+
+    // sudo su → a hooked root shell (nested injection runs as today).
+    let log1 = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, b"sudo su\r")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    await_log(log1, 20, "nested hook payload written")?;
+    std::thread::sleep(Duration::from_millis(800));
+    let canary = format!("/tmp/pulse-canary-{}", &id.simple().to_string()[..8]);
+    ctl_send(&mut ctl, &mut rid, id, format!("echo ROOT1=$$; cat > {canary}\r").as_bytes())?;
+    let before = await_screen(&mut ctl, &mut rid, id, 15, "ROOT1", |l| l.iter().any(|x| x.starts_with("ROOT1=")))?;
+    let root1 = before.iter().find_map(|l| l.strip_prefix("ROOT1=")).unwrap_or("").trim().to_string();
+    std::thread::sleep(Duration::from_millis(1500)); // the open block + a durable mark
+    // The rig's root shell is bash, so the injected nested hooks report the
+    // canary as the open block.
+    let open = ctl_term(&mut ctl, &mut rid, id)?.open_block.map(|b| b.cmd);
+    anyhow::ensure!(
+        open.as_deref().is_some_and(|c| c.contains("cat >")),
+        "the canary is not the open block (is the rig's root shell bash?): {open:?}"
+    );
+
+    // ── 1. link death → REATTACH, nothing typed.
+    let log2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_ssh_children()? >= 1, "no ssh.exe to kill");
+    // While the link is down (the first reconnect rung is 2s away) the
+    // still-running remote program keeps its OPEN block — a dead link is not
+    // a finished command.
+    await_log(log2, 10, "auto-reconnect in")?;
+    let gap = ctl_term(&mut ctl, &mut rid, id)?;
+    anyhow::ensure!(
+        gap.open_block.as_ref().is_some_and(|b| b.cmd.contains("cat >")),
+        "the link death closed the remote program's block: {:?} (status {})",
+        gap.open_block.map(|b| b.cmd),
+        gap.status
+    );
+    await_log(log2, 60, "REATTACHED to the held session")?;
+    std::thread::sleep(Duration::from_secs(4)); // any (wrong) F2 / injection would have typed by now
+    let t = ctl_term(&mut ctl, &mut rid, id)?;
+    anyhow::ensure!(t.status == "running", "not running after the reattach: {}", t.status);
+    anyhow::ensure!(
+        t.open_block.as_ref().is_some_and(|b| b.cmd.contains("cat >")),
+        "the reattach closed the canary's block: {:?}",
+        t.open_block.map(|b| b.cmd)
+    );
+    let late = log_since(log2);
+    for forbidden in [
+        "nested chain re-establish armed",
+        "typing step",
+        "injecting Pulse hooks",
+        "block hook with wrong token rejected",
+    ] {
+        anyhow::ensure!(!late.contains(forbidden), "after the reattach the daemon logged {forbidden:?}:\n{late}");
+    }
+    // End the canary (EOF) and read what it captured: it must be EMPTY.
+    ctl_send(&mut ctl, &mut rid, id, b"\x04")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the root prompt after the canary", |l| last_nonblank(l).ends_with('#'))?;
+    ctl_send(&mut ctl, &mut rid, id, format!("echo CANARY=$(wc -c < {canary}) ROOT2=$$ ME=$(whoami)\r").as_bytes())?;
+    let after = await_screen(&mut ctl, &mut rid, id, 15, "CANARY", |l| l.iter().any(|x| x.starts_with("CANARY=")))?;
+    let line = after.iter().find(|l| l.starts_with("CANARY=")).cloned().unwrap_or_default();
+    anyhow::ensure!(
+        line.starts_with("CANARY=0 "),
+        "bytes were typed into the reattached program: {line}"
+    );
+    anyhow::ensure!(
+        line.contains(&format!("ROOT2={root1} ")) && line.contains("ME=root"),
+        "not the same root shell after the reattach: {line} (was ROOT1={root1})"
+    );
+    // The nested token survived (no rotation): the root shell's prompt hook
+    // closed the canary's block.
+    std::thread::sleep(Duration::from_millis(800));
+    anyhow::ensure!(
+        ctl_term(&mut ctl, &mut rid, id)?.open_block.is_none(),
+        "the root shell's hooks were not accepted after the reattach (rotated token?)"
+    );
+
+    // ── 2. the holder is gone (server restarted) → today's fallback.
+    let log3 = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, format!("pkill -9 -f 'pulse-hold attach --id {id}'\r").as_bytes())?;
+    await_log(log3, 90, "the held session was gone")?;
+    await_log(log3, 60, "typing step 1/1: sudo su")?;
+    await_screen(&mut ctl, &mut rid, id, 60, "the re-established root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    ctl_send(&mut ctl, &mut rid, id, b"echo WHO=$(whoami)\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "WHO=root", |l| l.iter().any(|x| x.starts_with("WHO=root")))?;
+
+    // ── 5. a deliberate exit ends it: no reconnect, holder gone.
+    let log4 = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, b"exit\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the outer prompt", |l| last_nonblank(l).ends_with('$'))?;
+    // A NON-zero status on purpose: today's ladder reads any non-zero ssh
+    // exit as a possible link death; only the holder's `hexit` tells it the
+    // session ended deliberately.
+    ctl_send(&mut ctl, &mut rid, id, b"exit 3\r")?;
+    c.snapshot_until(20, |s| {
+        s.terminals.iter().any(|t| t.id == id && t.status == TermStatus::Dead)
+    })?;
+    await_log(log4, 10, "the remote session ended")?;
+    std::thread::sleep(Duration::from_secs(5));
+    let t = ctl_term(&mut ctl, &mut rid, id)?;
+    anyhow::ensure!(t.status == "dead", "an exited held session came back: {}", t.status);
+    anyhow::ensure!(
+        !log_since(log4).contains("auto-reconnect in"),
+        "a deliberate exit scheduled a reconnect"
+    );
+
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+fn ctl_send(ctl: &mut Conn, rid: &mut u64, id: Uuid, bytes: &[u8]) -> anyhow::Result<()> {
+    *rid += 1;
+    match ctl.ctl(
+        *rid,
+        CtlRequest::SendRaw {
+            id,
+            bytes: bytes.to_vec(),
+            force_self: false,
+        },
+        10,
+    )? {
+        CtlBody::Done => Ok(()),
+        other => anyhow::bail!("SendRaw returned {other:?}"),
+    }
+}
+
 pub fn run(case: Option<&str>) -> anyhow::Result<()> {
     // Probes are measurement tools: a hidden background probe gets parked on
     // E-cores under foreground load, corrupting flood/latency numbers on the
@@ -12639,6 +12885,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("nested_failed_connect_is_not_a_death", case_nested_failed_connect_is_not_a_death),
         ("nested_death_reinstate", case_nested_death_reinstate),
         ("nested_exit_is_not_a_death", case_nested_exit_is_not_a_death),
+        ("held_ssh", case_held_ssh),
     ];
 
     let selected: Vec<_> = match case {

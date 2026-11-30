@@ -106,6 +106,13 @@ pub enum HookVerb {
         trunc: bool,
         list: String,
     },
+    /// remote-persistence: one of the session HOLDER's in-band verbs
+    /// (`pulse_hold::verbs` — hattach/hmark/hexit/hkick/hauth/hnote), carried
+    /// under the per-connection holder token (`htok`) in the token slot. The
+    /// shell token check never sees these: `Core::on_holder_event` compares
+    /// the htok of the CURRENT spawn instead, before trusting a byte of it.
+    /// `json` is the decoded payload. APPENDED last.
+    Holder { verb: String, json: Vec<u8> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -378,6 +385,16 @@ fn parse_hook(body: &[u8], offset_after: usize) -> Option<BlockEvent> {
             return None;
         }
     };
+    if pulse_hold::verbs::is_holder_verb(verb) {
+        return Some(BlockEvent {
+            token,
+            verb: HookVerb::Holder {
+                verb: verb.to_string(),
+                json,
+            },
+            offset_in_chunk: offset_after,
+        });
+    }
     let verb = match verb {
         "init" => serde_json::from_slice::<InitPayload>(&json).ok().map(|p| HookVerb::Init {
             pid: p.pid,
@@ -683,6 +700,59 @@ impl BlockStore {
         // nested-shell-hooks: a fresh spawn has no nested world yet — the
         // old nested shells died with the old process tree.
         self.nested_tokens.clear();
+    }
+
+    /// remote-persistence: the hook tokens the shells inside a held session
+    /// still carry (outer first, then the nested ones by depth) — persisted
+    /// beside the journal so a reattach after a daemon restart accepts them.
+    pub fn tokens(&self) -> (String, Vec<String>) {
+        (self.token.clone(), self.nested_tokens.clone())
+    }
+
+    /// remote-persistence REATTACH: the session survived, so its shells still
+    /// hold their ORIGINAL tokens — re-arm exactly those (never a rotation:
+    /// a rotated token would reject every hook of the living shell) and mark
+    /// the hooks live (the holder just proved the hooked shell is there).
+    pub fn restore_tokens(&mut self, outer: String, nested: Vec<String>) {
+        if !outer.is_empty() {
+            self.token = outer;
+        }
+        self.nested_tokens = nested;
+        self.nested_tokens.truncate(NESTED_TOKEN_MAX);
+        self.hooks_live = true;
+    }
+
+    /// remote-persistence REATTACH: the block a held session left open (its
+    /// command — claude — is still running remotely) stays open. `open` is
+    /// runtime-only, so after a daemon restart it is re-derived from the
+    /// records: the newest still-open one.
+    pub fn restore_open(&mut self) {
+        if self.open.is_none() {
+            self.open = self.recs.iter().rposition(|r| r.end_off.is_none());
+        }
+    }
+
+    /// remote-persistence SPLICE: the journal was cut back to `cut` and the
+    /// holder's image follows. Records that started after the cut are gone
+    /// with their bytes (their hooks are re-delivered after the image and
+    /// re-open them); records that CLOSED after the cut re-open (their
+    /// closing hook is re-delivered too); an armed close pointing past the
+    /// cut is dropped. Returns whether anything changed.
+    pub fn splice_at(&mut self, cut: u64) -> bool {
+        let before = self.recs.clone();
+        self.recs.retain(|r| r.start_off < cut);
+        for r in &mut self.recs {
+            if r.end_off.is_some_and(|e| e > cut) {
+                r.end_off = None;
+                r.ended_ms = None;
+                r.exit = None;
+            }
+        }
+        if self.pending_close.as_ref().is_some_and(|p| p.pre_off > cut) {
+            self.pending_close = None;
+        }
+        self.open = self.recs.iter().rposition(|r| r.end_off.is_none());
+        self.recs != before
     }
 
     /// Atomic tmp+rename write (same pattern as SharedState::save), so a
@@ -1320,6 +1390,47 @@ mod tests {
             end_off: end,
             truncated: false,
         }
+    }
+
+    /// remote-persistence INVARIANT 1 (store half): a reattach keeps the
+    /// shells' ORIGINAL tokens (outer + nested) — a rotation would reject
+    /// every hook of the living session — and keeps claude's still-running
+    /// block open, re-deriving `open` after a daemon restart.
+    #[test]
+    fn reattach_keeps_tokens_and_the_open_block() {
+        let mut s = BlockStore::load(Uuid::new_v4());
+        s.rotate("outer1".into());
+        assert_eq!(s.push_nested_token("nest1".into()), Some(1));
+        s.open_block("claude".into(), 100, 1);
+        let (outer, nested) = s.tokens();
+        // A daemon restart loads an empty-token store with open = None.
+        let mut r = BlockStore::load(Uuid::new_v4());
+        r.recs = s.recs.clone();
+        r.epoch = s.epoch;
+        r.restore_tokens(outer.clone(), nested.clone());
+        r.restore_open();
+        assert_eq!(r.classify_token("outer1"), Some(HookScope::Outer));
+        assert_eq!(r.classify_token("nest1"), Some(HookScope::Nested { depth: 1 }));
+        assert!(r.hooks_live, "the holder proved the hooked shell is alive");
+        assert_eq!(r.open.and_then(|i| r.recs.get(i)).map(|x| x.cmd.as_str()), Some("claude"));
+        assert_eq!(r.epoch, s.epoch, "no epoch bump: the block keys stay valid");
+    }
+
+    /// remote-persistence SPLICE: records born after the cut go (their hooks
+    /// are re-delivered), records closed after it re-open, older ones stay.
+    #[test]
+    fn splice_reopens_and_drops_by_the_cut() {
+        let mut s = BlockStore::load(Uuid::new_v4());
+        s.recs = vec![rec(10, Some(50)), rec(60, Some(200)), rec(250, Some(300)), rec(400, None)];
+        assert!(s.splice_at(220));
+        let got: Vec<(u64, Option<u64>)> = s.recs.iter().map(|r| (r.start_off, r.end_off)).collect();
+        assert_eq!(got, vec![(10, Some(50)), (60, Some(200))]);
+        let mut s = BlockStore::load(Uuid::new_v4());
+        s.recs = vec![rec(10, Some(50)), rec(60, Some(300))];
+        assert!(s.splice_at(100));
+        assert_eq!(s.recs[1].end_off, None, "closed after the cut: open again");
+        assert_eq!(s.open, Some(1));
+        assert!(!s.splice_at(100), "idempotent");
     }
 
     #[test]

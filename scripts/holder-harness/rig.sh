@@ -16,6 +16,7 @@ up)
         adduser -D -s /bin/bash tester
         sed -i "s/^tester:!/tester:*/" /etc/shadow
         adduser -D -s /bin/bash mallory
+        sed -i "s#^root:x:0:0:root:/root:/bin/sh#root:x:0:0:root:/root:/bin/bash#" /etc/passwd
         echo "tester ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/tester
         chmod 440 /etc/sudoers.d/tester
         ssh-keygen -A >/dev/null

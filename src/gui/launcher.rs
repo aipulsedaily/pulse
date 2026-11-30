@@ -1865,6 +1865,7 @@ mod tests {
             nested_chain: None,
             retry_attempt: 0,
             retry_next_s: 0,
+            persist: None,
         }
     }
 

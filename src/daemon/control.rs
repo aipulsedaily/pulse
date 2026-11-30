@@ -205,6 +205,9 @@ impl Core {
                     return;
                 }
                 let cancelled = self.cancel_reconnect(id);
+                // remote-persistence: Kill ends the held session, not only
+                // this connection to it.
+                self.persist_end_remote(id, false);
                 // Killer cloned under the sessions lock, TerminateProcess
                 // outside it (the C2D::Input if-let-temporary class).
                 let killer = self.sessions.lock().get(&id).map(|s| s.killer.clone_killer());
@@ -716,6 +719,9 @@ impl Core {
                     None => (false, false, None),
                 }
             };
+            // remote-persistence: a held spawn stages its epoch bump until
+            // the shell is known fresh — it is hooked all the same.
+            let hooked = hooked || self.persist_held_spawn(id);
             if !hooked {
                 self.ctl_err(
                     client,
@@ -862,6 +868,7 @@ impl Core {
                         None => (false, false, true),
                     }
                 };
+                let hooked = hooked || self.persist_held_spawn(id);
                 if !running {
                     self.ctl_err(client, req_id, "dead", "terminal is not running".into());
                     return;

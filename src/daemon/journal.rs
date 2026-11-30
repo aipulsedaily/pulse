@@ -343,6 +343,66 @@ impl Journal {
         Some(out)
     }
 
+    /// remote-persistence SPLICE: replace the absolute range `[cut, from)`
+    /// with `insert`, keeping everything after `from`. The reattach rule:
+    /// `cut` is the end of the last holder mark this journal made durable,
+    /// `from` is just past the new connection's `hattach`, `insert` is the
+    /// local screen erase — so the journal reads `kept history + erase +
+    /// the holder's image + live`, with nothing lost and nothing twice.
+    ///
+    /// Crash-safe in the order that matters: the tail after `from` (a few
+    /// KiB at most — it is the rest of the chunk that carried `hattach`) is
+    /// read first, the file is truncated at `cut`, then `insert + tail` is
+    /// appended and fsynced. A power cut in between leaves the journal ending
+    /// exactly at the durable mark — which is also where the checkpoint
+    /// points, so the next reattach redoes the splice. Returns the new
+    /// absolute offset of the byte that was at `from`.
+    pub fn splice(&mut self, cut: u64, from: u64, insert: &[u8]) -> std::io::Result<u64> {
+        let end = self.absolute_len();
+        if cut < self.base || cut > from || from > end {
+            return Err(std::io::Error::other(format!(
+                "splice out of range (base {} cut {cut} from {from} end {end})",
+                self.base
+            )));
+        }
+        let tail = if from < end {
+            self.delta_from(from)
+                .ok_or_else(|| std::io::Error::other("splice tail unreadable"))?
+        } else {
+            Vec::new()
+        };
+        let keep = cut - self.base;
+        {
+            let f = OpenOptions::new().write(true).open(&self.path)?;
+            f.set_len(keep)?;
+            f.sync_all()?;
+        }
+        self.file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        self.len = keep;
+        let mut add = Vec::with_capacity(insert.len() + tail.len());
+        add.extend_from_slice(insert);
+        add.extend_from_slice(&tail);
+        self.file.write_all(&add)?;
+        self.file.sync_data()?;
+        self.len += add.len() as u64;
+        self.dirty = false;
+        self.last_append = Instant::now();
+        self.last_sync = Instant::now();
+        Ok(cut + insert.len() as u64)
+    }
+
+    /// The replay-sized tail ENDING at absolute offset `upto` (the splice
+    /// rebuilds the preface from the kept history only), cut to a line
+    /// boundary when it starts mid-file.
+    pub fn tail_upto(&self, upto: u64) -> Vec<u8> {
+        let start = upto.saturating_sub(REPLAY_MAX).max(self.base);
+        let (mut data, _) = self.read_range(start, upto, REPLAY_MAX as usize);
+        if start > self.base {
+            drop_partial_first_line(&mut data);
+        }
+        data
+    }
+
     /// The replay tail for a newly attached client.
     pub fn tail(&self) -> Vec<u8> {
         let mut f = match File::open(&self.path) {
@@ -507,6 +567,47 @@ mod tests {
         let off1 = j.absolute_len();
         j.append(b"fresh bytes");
         assert_eq!(j.delta_from(off1).as_deref(), Some(&b"fresh bytes"[..]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// remote-persistence INVARIANT 3 (local half): the splice keeps the
+    /// journal up to the durable mark, drops everything after it — the bytes
+    /// a dying link delivered past the mark AND the reconnect's login noise
+    /// — and continues with the image. Simulated power cut: the journal
+    /// holds garbage past the checkpoint (a half-flushed page), which must
+    /// never survive into the result.
+    #[test]
+    fn splice_replaces_the_range_after_the_durable_mark() {
+        let dir = std::env::temp_dir().join(format!("tc-journal-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut j = Journal::open_path(dir.join("t.log"), 1000).unwrap();
+        j.append(b"line 1\r\nline 2\r\n\x1b]7717;h;hmark;7b226d223a317d\x07");
+        let mark_end = j.absolute_len();
+        j.append(b"line 3\r\nli\x00\x00\x00garbage-after-power-cut");
+        j.append(b"\r\n\x1b[8mSEAM\x1b[28m\r\n\r\n\x1b[H"); // the relaunch seam
+        j.append(b"ssh login noise ");
+        let hattach = b"\x1b]7717;h2;hattach;7b7d\x07";
+        let before_hattach = j.absolute_len();
+        j.append(hattach);
+        let from = before_hattach + hattach.len() as u64;
+        j.append(b"IMAGE: line 3\r\nline 4\r\n");
+        let at = j.splice(mark_end, from, b"\x1b[H\x1b[J").unwrap();
+        assert_eq!(at, mark_end + 6);
+        let all = j.delta_from(1000).unwrap();
+        assert_eq!(
+            all,
+            b"line 1\r\nline 2\r\n\x1b]7717;h;hmark;7b226d223a317d\x07\x1b[H\x1b[JIMAGE: line 3\r\nline 4\r\n"
+        );
+        assert_eq!(j.absolute_len(), 1000 + all.len() as u64);
+        // The file itself (a fresh open = a restart) agrees.
+        drop(j);
+        let j2 = Journal::open_path(dir.join("t.log"), 1000).unwrap();
+        assert_eq!(j2.delta_from(1000).unwrap(), all);
+        // Out-of-range splices are refused, never applied.
+        let mut j3 = Journal::open_path(dir.join("t.log"), 1000).unwrap();
+        assert!(j3.splice(10, 20, b"").is_err(), "cut before the compaction base");
+        let end = j3.absolute_len();
+        assert!(j3.splice(end, end + 1, b"").is_err(), "from beyond the end");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

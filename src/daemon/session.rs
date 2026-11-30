@@ -294,6 +294,7 @@ pub fn spawn(
     rows: u16,
     preface: super::serialize::Preface,
     bootstrap: Option<&Path>,
+    held: Option<&super::bootstrap::HeldSpawn>,
 ) -> anyhow::Result<Session> {
     let id = meta.id;
     let pty_system = portable_pty::native_pty_system();
@@ -394,9 +395,13 @@ pub fn spawn(
                     super::bootstrap::ssh_bootstrap_body(rc_bytes.as_deref().unwrap()),
                 ];
             } else {
-                let remote = rc_bytes
-                    .as_deref()
-                    .map(super::bootstrap::ssh_remote_command);
+                // remote-persistence: a held spawn's remote command first
+                // tries the session holder (reattach or create), then falls
+                // through to exactly today's body.
+                let remote = rc_bytes.as_deref().map(|rc| match held {
+                    Some(h) => super::bootstrap::ssh_remote_command_held(rc, h),
+                    None => super::bootstrap::ssh_remote_command(rc),
+                });
                 full_args = synth_ssh_args(&full_args, remote.as_deref());
             }
         }
@@ -512,6 +517,7 @@ pub fn spawn(
     let mute_fanout = Arc::new(AtomicBool::new(false));
     let ingest_mute = mute_fanout.clone();
     let spawned_at = Instant::now();
+    let held_on = held.is_some();
 
     let (event_tx, event_rx) = mpsc::channel();
     let term = Arc::new(FairMutex::new(Term::new(
@@ -586,6 +592,10 @@ pub fn spawn(
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let mut parser = ImmediateProcessor::new();
+                // remote-persistence: the stream's alt-screen state at each
+                // holder mark (the splice must leave a TUI's screen when the
+                // kept journal ends inside one). Held spawns only.
+                let mut alt_track = pulse_hold::ground::Ground::new();
                 let mut osc = OscScanner::new(ns);
                 let mut win32_scan = crate::win32_input::ModeScanner::new();
                 let mut block_scan = super::blocks::BlockScanner::new();
@@ -698,9 +708,28 @@ pub fn spawn(
                         // between ingest and on_block_event sees the store a
                         // moment stale — harmless, block frames are
                         // idempotent upserts.
+                        // remote-persistence: a holder verb's splice moves
+                        // every later byte of this chunk; `shift` carries
+                        // that to the events after it. `fed` advances the
+                        // alt-screen tracker (held spawns only) in step.
+                        let mut shift: i64 = 0;
+                        let mut fed = 0usize;
                         for ev in super::perf::time(&super::perf::SCAN_NS, || {
                             block_scan.feed(chunk)
                         }) {
+                            let ev_abs = (chunk_off as i64 + ev.offset_in_chunk as i64 + shift).max(0) as u64;
+                            if matches!(ev.verb, super::blocks::HookVerb::Holder { .. }) {
+                                if held_on {
+                                    alt_track.feed(&chunk[fed..ev.offset_in_chunk]);
+                                    fed = ev.offset_in_chunk;
+                                }
+                                let at = super::persist::HolderAt {
+                                    abs: ev_abs,
+                                    alt: alt_track.in_alt(),
+                                };
+                                shift += ingest_core.on_holder_event(id, gen, at, &ev);
+                                continue;
+                            }
                             // Cold-attach prompt certification: the chunk is
                             // already parsed into the mirror, so at a 133;B
                             // (which the bootstrap's 15ms drain lands alone)
@@ -745,13 +774,13 @@ pub fn spawn(
                                 super::blocks::HookVerb::Init { .. }
                                 | super::blocks::HookVerb::Beacon { .. }
                                 | super::blocks::HookVerb::PromptStart
-                                | super::blocks::HookVerb::Comp { .. } => {}
+                                | super::blocks::HookVerb::Comp { .. }
+                                | super::blocks::HookVerb::Holder { .. } => {}
                             }
-                            ingest_core.on_block_event(
-                                id,
-                                chunk_off + ev.offset_in_chunk as u64,
-                                ev,
-                            );
+                            ingest_core.on_block_event(id, ev_abs, ev);
+                        }
+                        if held_on {
+                            alt_track.feed(&chunk[fed..]);
                         }
                     }
                     // Freshness stamp for the controller's idle_ms and the

@@ -21,6 +21,7 @@ pub mod procinfo;
 mod reconnect;
 use reconnect::Reconnect;
 mod nesthook;
+pub(crate) mod persist;
 use nesthook::{NestHook, NestState};
 mod reestablish;
 use reestablish::Reestablish;
@@ -567,6 +568,10 @@ pub struct Core {
     /// contract — why the nested shell needs its own token, why the payload
     /// is written in two phases, and every honest abort.
     nesthooks: Mutex<HashMap<Uuid, NestHook>>,
+    /// remote-persistence: the runtime of each HELD ssh spawn (LEAF lock) —
+    /// holder token, session secret, staged fresh-shell side effects, the
+    /// last mark seen, the re-delivery window. See `persist`.
+    persist: Mutex<HashMap<Uuid, persist::PersistRt>>,
     /// remote-completion: per-terminal directory-listing cache + the
     /// in-flight query (LEAF lock). Filled by the hooked shell's own prompt
     /// hook (the prefetch lane) and by `pump_completion`'s bash-only query
@@ -898,6 +903,20 @@ impl Core {
             self.on_beacon(id, adapter, event, source, sid, cwd.as_deref());
             return;
         }
+        // remote-persistence: holder verbs are routed by the ingest loop
+        // (`on_holder_event`, which needs the stream's alt state and returns
+        // the splice shift); they never reach the shell-token check.
+        if matches!(ev.verb, blocks::HookVerb::Holder { .. }) {
+            return;
+        }
+        // remote-persistence: a held launch STAGED today's fresh-shell
+        // rotation; the fresh shell speaking with the staged token commits it
+        // (the holder created a new session, or was missing on the host).
+        self.persist_before_hook(id, &ev.token);
+        // remote-persistence: inside a reattach's re-delivery window the
+        // hooks describe what ran while Pulse was away — they update blocks
+        // and cwd, but nothing may TYPE into the reattached session.
+        let replaying = self.persist_replaying(id);
         let now = now_ms();
         let is_pre = matches!(ev.verb, blocks::HookVerb::Pre { .. });
         // nested-death reinstate: the outer shell's status for the command it
@@ -1058,6 +1077,7 @@ impl Core {
                 // It is pure side-channel data, filed below once this leaf
                 // lock is released.
                 blocks::HookVerb::Comp { .. } => None,
+                blocks::HookVerb::Holder { .. } => None, // early-returned above
             }
         };
         // remote-completion: everything the lane learns from a hook, applied
@@ -1151,7 +1171,14 @@ impl Core {
             // — the nested world is very much alive, and the F2 chain
             // trigger must never fire on it. Instead it is the settled
             // HOOKED nested prompt the parked inner-CLI resume waits for.
-            if scope.is_outer() {
+            if replaying {
+                // The nested world ended while Pulse was away (a re-delivered
+                // OUTER pre): retire the breadcrumb honestly — never replay
+                // an opener into a session nobody is watching.
+                if scope.is_outer() {
+                    self.clear_nested_chain(id, "hooked prompt returned while detached");
+                }
+            } else if scope.is_outer() {
                 let consumed = self.reestablish_on_pre(id);
                 if !consumed {
                     // nested-death reinstate: the nested world just ended.
@@ -1169,7 +1196,12 @@ impl Core {
         let Some((epoch, recs, snap)) = outcome else { return };
         self.clear_cli_block_on_close(id, &recs);
         if let Some(cmd) = &exec_cmd {
-            self.track_hook_exec(id, epoch, abs_off, cmd, hook_cwd, scope);
+            // Re-delivered execs were already tracked live (or ran unseen):
+            // opening a nested episode here would arm hook INJECTION — typing
+            // into the reattached session. Never inside the window.
+            if !replaying {
+                self.track_hook_exec(id, epoch, abs_off, cmd, hook_cwd, scope);
+            }
         }
         if let Some(s) = snap {
             s.save(id);
@@ -1349,9 +1381,15 @@ impl Core {
             j.sync();
             abs = j.absolute_len();
         }
+        // remote-persistence: a held session whose LINK died is still
+        // running remotely — its open block (claude) stays open and its CLI
+        // key stays, so the reattach finds them; a deliberate end (`hexit`)
+        // takes today's path below.
+        let held = self.persist_on_exit(id, gen, abs);
+        let remote_alive = matches!(held, persist::HeldExit::Alive | persist::HeldExit::Elsewhere);
         // Close a block the dying session left open (exit=None) and persist
         // the sidecar. Journal lock released first; blocks is a leaf.
-        {
+        if !remote_alive {
             let outcome = {
                 let mut map = self.blocks.lock();
                 map.get_mut(&id).and_then(|store| {
@@ -1385,7 +1423,9 @@ impl Core {
         // wrapper from it, and a resumed CLI re-announces through a fresh
         // exec hook that re-inserts its own key (the documented contract on
         // the `cli_blocks` field).
-        self.cli_blocks.lock().remove(&id);
+        if !remote_alive {
+            self.cli_blocks.lock().remove(&id);
+        }
         // P5: Exit waiters resolve; every other waiter for this id fails
         // "exited" (its condition can no longer occur); subscribers get the
         // event alongside the legacy broadcast.
@@ -1463,7 +1503,12 @@ impl Core {
         // journal's fsync and all wait timeouts once per backoff rung. The
         // `probing` claim + requeue below already coalesce concurrent
         // attempts for one id.
-        if reconnect_attempt.is_none() && !remote_probe::probe_due(self, id) {
+        // remote-persistence: a launch that must first DELIVER the session
+        // holder (a side-lane ssh, seconds) is worker-routed like a probe.
+        if reconnect_attempt.is_none()
+            && !remote_probe::probe_due(self, id)
+            && !self.delivery_due(id)
+        {
             run(self);
             return;
         }
@@ -1801,6 +1846,19 @@ impl Core {
         // previous session left open (exit=None — it never reported one).
         // Only hooked spawns rotate; degraded-mode terminals keep no store
         // state and no sidecar.
+        // remote-persistence: is this an ssh spawn inside a session holder?
+        // (May deliver the holder first — a launch that must is routed to
+        // the probe-launch worker by `delivery_due`.) The journal length
+        // before this launch's seam is the splice point of last resort.
+        let mut held_plan = if is_ssh && ssh_hooks {
+            self.persist_plan(id, &meta)
+        } else {
+            None
+        };
+        let launch_off = self
+            .journal(id)
+            .map(|j| j.lock().absolute_len())
+            .unwrap_or(0);
         let bootstrap_path = if hooked {
             let token = bootstrap::mint_token();
             let write_result = if is_wsl {
@@ -1861,16 +1919,24 @@ impl Core {
                 .journal(id)
                 .map(|j| j.lock().absolute_len())
                 .unwrap_or(0);
-            let snap = {
-                let mut map = self.blocks.lock();
-                let store = map.entry(id).or_insert_with(|| blocks::BlockStore::load(id));
-                // Epoch bump + fresh token + hooks_live reset (P5).
-                store.rotate(token);
-                store.close_dangling(abs, now_ms());
-                (!store.recs.is_empty() || store.epoch > 1).then(|| store.clone())
-            };
-            if let Some(s) = snap {
-                s.save(id);
+            if let Some(p) = held_plan.as_mut() {
+                // remote-persistence: the shells inside a surviving holder
+                // still carry the OLD token, and claude's block is still
+                // running — so the rotation (and the dangling close) is
+                // STAGED: it commits only if a fresh shell actually speaks.
+                p.staged.rotation = Some((token, abs));
+            } else {
+                let snap = {
+                    let mut map = self.blocks.lock();
+                    let store = map.entry(id).or_insert_with(|| blocks::BlockStore::load(id));
+                    // Epoch bump + fresh token + hooks_live reset (P5).
+                    store.rotate(token);
+                    store.close_dangling(abs, now_ms());
+                    (!store.recs.is_empty() || store.epoch > 1).then(|| store.clone())
+                };
+                if let Some(s) = snap {
+                    s.save(id);
+                }
             }
             path
         } else {
@@ -1956,14 +2022,27 @@ impl Core {
                 ));
             }
         }
-        match session::spawn(
+        // remote-persistence: the held runtime is installed BEFORE the spawn —
+        // the holder's first verb (`hauth`) must find it, however fast the
+        // link is. A failed spawn removes it again.
+        let held_spawn = held_plan.take().map(|plan| {
+            let spawn = plan.spawn.clone();
+            self.persist_install(id, 0, plan, launch_off);
+            spawn
+        });
+        let spawned = session::spawn(
             self.clone(),
             &spawn_meta,
             cols,
             rows,
             preface,
             bootstrap_path.as_deref(),
-        ) {
+            held_spawn.as_ref(),
+        );
+        if spawned.is_err() && held_spawn.is_some() {
+            self.persist.lock().remove(&id);
+        }
+        match spawned {
             Ok(s) => {
                 // The terminal may have been deleted while the process spawned;
                 // if so, kill what we just started instead of resurrecting it.
@@ -2047,6 +2126,14 @@ impl Core {
                         return;
                     }
                 }
+                // remote-persistence: a held spawn STAGES every fresh-shell
+                // side effect below — the re-establish notice, F2's chain
+                // auto-typing, the ambiguous/probe lines. They apply,
+                // verbatim, only if the holder reports a NEW session (or the
+                // plain shell speaks because the holder was missing); a
+                // REATTACH drops them: typing `sudo su` into a running claude
+                // would be the bug.
+                let mut notices: Vec<String> = Vec::new();
                 if let Some(text) = &nested_notice {
                     // F1 (I4): the honest re-establish line — preface-space
                     // like the ambiguous line below (mutually exclusive with
@@ -2054,16 +2141,7 @@ impl Core {
                     // ambiguous arm), never the mirror/PTY stream, never
                     // keystrokes (the F2 auto-typing lane is gated + armed
                     // separately below and types only the recorded chain).
-                    if let Some(s) = self.sessions.lock().get(&id) {
-                        s.preface.lock().push_info_line(text);
-                    }
-                }
-                if auto_reestablish {
-                    // F2: arm the chain re-establish — the first token-
-                    // checked `pre` (hooked prompt settled) types step 0;
-                    // a complete breadcrumb also carries the final
-                    // inner-CLI resume step (nested-cli-resume).
-                    self.arm_reestablish(id, reestablish_steps.clone(), nested_resume.clone());
+                    notices.push(text.clone());
                 }
                 if let Some(adapter) = &ambiguous_adapter {
                     // A CLI session was running here but its identity was
@@ -2071,11 +2149,9 @@ impl Core {
                     // Preface-space (not the mirror/PTY stream): informational
                     // lines must never shift the mirror's coordinates away
                     // from conhost's. The resync below carries it to clients.
-                    if let Some(s) = self.sessions.lock().get(&id) {
-                        s.preface.lock().push_info_line(&format!(
-                            "── a {adapter} session was running here but its identity was ambiguous; resume it manually (e.g. {adapter} --resume <session-id>) ──"
-                        ));
-                    }
+                    notices.push(format!(
+                        "── a {adapter} session was running here but its identity was ambiguous; resume it manually (e.g. {adapter} --resume <session-id>) ──"
+                    ));
                 }
                 if let Some(text) = &probe_notice {
                     // Remote correlate leg ended definitively ambiguous: the
@@ -2083,10 +2159,30 @@ impl Core {
                     // commands, newest-first). Preface-space like the line
                     // above; inner_cli was already cleared (DO-NOT 9), so
                     // the generic ambiguous arm can never double-report.
-                    if let Some(s) = self.sessions.lock().get(&id) {
-                        let mut preface = s.preface.lock();
-                        for line in text.lines() {
-                            preface.push_info_line(line);
+                    notices.push(text.clone());
+                }
+                match held_spawn.is_some() {
+                    true => {
+                        let f2 = auto_reestablish
+                            .then(|| (reestablish_steps.clone(), nested_resume.clone()));
+                        let gen = self.sessions.lock().get(&id).map(|s| s.gen).unwrap_or(0);
+                        self.persist_after_spawn(id, gen, f2, notices);
+                    }
+                    false => {
+                        if let Some(s) = self.sessions.lock().get(&id) {
+                            let mut preface = s.preface.lock();
+                            for text in &notices {
+                                for line in text.lines() {
+                                    preface.push_info_line(line);
+                                }
+                            }
+                        }
+                        if auto_reestablish {
+                            // F2: arm the chain re-establish — the first token-
+                            // checked `pre` (hooked prompt settled) types step 0;
+                            // a complete breadcrumb also carries the final
+                            // inner-CLI resume step (nested-cli-resume).
+                            self.arm_reestablish(id, reestablish_steps.clone(), nested_resume.clone());
                         }
                     }
                 }
@@ -3343,13 +3439,17 @@ impl Core {
                 nested_chain: None,
             retry_attempt: 0,
             retry_next_s: 0,
+            persist: None,
             });
             if let Err(e) = state.save() {
                 drop(state);
                 self.report_error(&format!("failed to save state: {e}"));
             }
         }
-        self.launch(id);
+        // Worker-routed only when a remote-persistence delivery is due (a
+        // fresh ssh terminal to a host that has no holder yet); every other
+        // create launches inline exactly as before.
+        self.probe_aware_launch(id, None);
         id
     }
 
@@ -3359,6 +3459,11 @@ impl Core {
     /// which keeps draining buffered ConPTY output for a while — can no
     /// longer resurrect the journal). Shared legacy/controller.
     fn delete_terminal_inner(&self, id: Uuid) {
+        // remote-persistence: a deleted terminal's held session ends too
+        // (background side lane; queued when the host is unreachable).
+        // Read BEFORE the state mutate below removes the meta.
+        self.persist_end_remote(id, true);
+        self.persist.lock().remove(&id);
         self.reconnects.lock().remove(&id);
         self.reestablish.lock().remove(&id);
         self.nesthooks.lock().remove(&id);
@@ -3571,6 +3676,9 @@ impl Core {
             C2D::RestartTerminal { id } => self.launch_from_conn(id),
             C2D::KillTerminal { id } => {
                 self.cancel_reconnect(id);
+                // remote-persistence: Kill means the session, not just this
+                // connection to it.
+                self.persist_end_remote(id, false);
                 // Killer cloned under the sessions lock, TerminateProcess
                 // outside it (the C2D::Input if-let-temporary class).
                 let killer = self.sessions.lock().get(&id).map(|s| s.killer.clone_killer());
@@ -5164,6 +5272,7 @@ pub fn run() -> anyhow::Result<()> {
         nested_retry: Mutex::new(HashMap::new()),
         nested_life: Mutex::new(HashMap::new()),
         nesthooks: Mutex::new(HashMap::new()),
+        persist: Mutex::new(HashMap::new()),
         completion: Mutex::new(HashMap::new()),
         comp_quiet: Mutex::new(HashMap::new()),
         probe_rt: Arc::new(remote_probe::Runtime::new()),
@@ -5235,18 +5344,31 @@ pub fn run() -> anyhow::Result<()> {
             // power-loss window), wait-timeout expiry, and the reconnect
             // pump for the daemon's lifetime, with zero diagnostic.
             let tick = catch_unwind(AssertUnwindSafe(|| {
-                let journals: Vec<_> = flush_core.journals.lock().values().cloned().collect();
-                for j in journals {
+                let journals: Vec<_> = flush_core
+                    .journals
+                    .lock()
+                    .iter()
+                    .map(|(id, j)| (*id, j.clone()))
+                    .collect();
+                for (jid, j) in journals {
                     // The fsync itself runs OUTSIDE the journal lock (dup'd
                     // handle): an echo chunk arriving during a slow fsync
                     // (saturated disk queue) must not wait it out. Appends
                     // racing the sync re-mark dirty; the journal only
                     // appends, so a handle taken now covers every byte
                     // appended up to this point — exposure unchanged.
-                    let pending = j.lock().begin_tick_sync();
+                    let (pending, upto) = {
+                        let mut g = j.lock();
+                        (g.begin_tick_sync(), g.absolute_len())
+                    };
                     if let Some(f) = pending {
                         let res = f.sync_data();
                         j.lock().finish_tick_sync(&res);
+                        // remote-persistence: the checkpoint may only name a
+                        // mark the disk now holds (power-cut safety).
+                        if res.is_ok() {
+                            flush_core.persist_on_durable(jid, upto);
+                        }
                     }
                 }
                 // P5 wait timeouts ride this existing tick (inv. 5: no new
@@ -5263,6 +5385,7 @@ pub fn run() -> anyhow::Result<()> {
                 flush_core.pump_reestablish();
             flush_core.pump_nesthook();
             flush_core.pump_completion();
+            flush_core.pump_persist();
                 // pw5-F3: coalesced state.json save for relabel-class
                 // changes (live_cwd folds, tracker verdicts). Serialize AND
                 // write stay under the state mutex — totally ordered with
@@ -5578,6 +5701,7 @@ mod sync_tests {
             nested_chain: None,
             retry_attempt: 0,
             retry_next_s: 0,
+            persist: None,
         };
         assert!(should_boot_restore(&t), "awake auto_restore terminal restores");
         t.asleep = true;

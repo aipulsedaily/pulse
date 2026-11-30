@@ -99,6 +99,7 @@ class Local:
         self.inst = None
         self.n = 0
         self.tok = TOK
+        self.answer_dsr = False
 
     def journal(self):
         with self.lock:
@@ -181,6 +182,12 @@ class Local:
                             self.after = bytearray(tail)
                 else:
                     self.after += b
+                # The local terminal answers cursor-position queries while
+                # attached (exactly what the Pulse daemon's Term does).
+                if self.cut and self.answer_dsr:
+                    for _ in range(b.count(b"\x1b[6n")):
+                        proc.stdin.write(b"\x1b[5;7R")
+                        proc.stdin.flush()
         self.rc = proc.wait()
 
     def send(self, s):
@@ -404,6 +411,22 @@ def s5_dsr():
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
 
 
+def s5b_one_responder():
+    """While attached, ONLY the client's terminal answers a query: the app
+    gets exactly one reply (the holder's mirror stays silent)."""
+    L = Local("a0000000-0000-0000-0000-00000000005b")
+    L.answer_dsr = True
+    L.connect()
+    L.wait_text("$ ")
+    L.send("rm -f /tmp/dsr2.txt; printf '\\033[6n'; IFS= read -rs -d R -t 3 r1; IFS= read -rs -d R -t 2 r2; "
+           "echo \"R1=${r1#*[} R2=${r2#*[}\" > /tmp/dsr2.txt\r")
+    time.sleep(6)
+    out = rsh("cat /tmp/dsr2.txt").strip()
+    check(out == "R1=5;7 R2=", f"S5b exactly one answer while attached (the client's): {out!r}")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
 def s6_security():
     """Another account cannot reach the session (dir, binary, socket)."""
     L = Local("a0000000-0000-0000-0000-000000000006")
@@ -538,7 +561,7 @@ def exit_kill():
     check(K.sid not in out.split("ok", 1)[-1], f"KILL ends a detached session: {out.strip()[:200]!r}")
 
 
-SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s6": s6_security,
+SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5b": s5b_one_responder, "s6": s6_security,
         "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "exit": exit_kill}
 
 if __name__ == "__main__":

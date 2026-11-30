@@ -842,6 +842,12 @@ impl App {
             Sense::click_and_drag(),
         );
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        // remote-persistence: the honest one-liner (not persistent and why,
+        // attached elsewhere, the logind/linger explanation) on hover.
+        let resp = match t.persist.as_ref().filter(|p| !p.note.is_empty()) {
+            Some(p) => resp.on_hover_text(&p.note),
+            None => resp,
+        };
 
         // Drag arming (§5.5): egui's decided-drag threshold (~6px of travel)
         // keeps plain clicks and context menus unaffected.
@@ -1002,16 +1008,27 @@ impl App {
         // static, honest "exited" — no persisted death-time exists and the
         // idle timer was lying (F13). Asleep rows say so (S14 — dormant, not
         // died; the Sleeping transient names the drain).
+        // remote-persistence: a held ssh terminal says so — quietly, on
+        // hover only (hover-only chrome); "attached elsewhere" is the one
+        // state shown at rest, because it changes what Retry means.
+        let persist = t.persist.as_ref();
+        let held = persist.is_some_and(|p| p.held);
+        let elsewhere = persist.is_some_and(|p| p.elsewhere);
         if !compact {
             let sub = match presented {
                 PresentedStatus::Asleep => "asleep".to_string(),
                 PresentedStatus::Sleeping => "sleeping\u{2026}".to_string(),
+                PresentedStatus::Dead if elsewhere && !t.reconnecting => "attached elsewhere".to_string(),
                 // SSH auto-reconnect supervision in progress: the row says
                 // so through the between-attempt Dead transients AND the
                 // in-flight attempt (status flaps; the flag doesn't).
                 PresentedStatus::Dead if t.reconnecting => "reconnecting\u{2026}".to_string(),
                 PresentedStatus::Dead => "exited".to_string(),
                 PresentedStatus::Running if t.reconnecting => "reconnecting\u{2026}".to_string(),
+                PresentedStatus::Running if held && hover_t > 0.5 => {
+                    let base = title.unwrap_or_else(|| self.idle_label(t.id));
+                    format!("{base} \u{b7} persistent")
+                }
                 PresentedStatus::Running => {
                     title.unwrap_or_else(|| self.idle_label(t.id))
                 }

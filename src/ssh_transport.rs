@@ -532,6 +532,73 @@ pub fn run_sftp(
     out
 }
 
+/// remote-persistence side lane: one hidden `ssh` run with optional stdin
+/// bytes (the holder upload), a deadline watchdog (TerminateProcess through
+/// a duplicated handle, like `run_sftp`) and full captured output.
+pub fn run_hidden(
+    program: &str,
+    args: &[String],
+    stdin: Option<Vec<u8>>,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    let pid = child.id();
+    // Feed stdin from its own thread: a remote that stops reading must never
+    // deadlock us against a full stdout pipe.
+    if let (Some(bytes), Some(mut sin)) = (stdin, child.stdin.take()) {
+        let _ = std::thread::Builder::new()
+            .name("ssh-side-stdin".into())
+            .spawn(move || {
+                let _ = sin.write_all(&bytes);
+            });
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    {
+        let done = done.clone();
+        let handle = dup_process_handle(&child);
+        let _ = std::thread::Builder::new()
+            .name("ssh-side-watchdog".into())
+            .spawn(move || {
+                use windows::Win32::Foundation::{CloseHandle, HANDLE};
+                use windows::Win32::System::Threading::TerminateProcess;
+                let end = std::time::Instant::now() + timeout;
+                while !done.load(Ordering::Relaxed) {
+                    if std::time::Instant::now() >= end {
+                        match handle {
+                            Some(h) => unsafe {
+                                let _ = TerminateProcess(HANDLE(h as _), 1);
+                            },
+                            None => kill_pid(pid),
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if let Some(h) = handle {
+                    unsafe {
+                        let _ = CloseHandle(HANDLE(h as _));
+                    }
+                }
+            });
+    }
+    let out = child.wait_with_output();
+    done.store(true, Ordering::Relaxed);
+    out
+}
+
 // ─────────────────────────── hook-install plumbing ───────────────────────────
 //
 // Shared by `claude_hooks::install_remote` and `codex_hooks::install_remote`,

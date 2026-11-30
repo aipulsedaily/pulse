@@ -747,7 +747,8 @@ impl TermBackend {
                 // remote-completion: side-channel data; it anchors nothing.
                 HookVerb::Init { .. }
                 | HookVerb::Beacon { .. }
-                | HookVerb::Comp { .. } => {}
+                | HookVerb::Comp { .. }
+                | HookVerb::Holder { .. } => {}
             }
         }
         self.parser.advance(&mut self.term, &bytes[done..]);
