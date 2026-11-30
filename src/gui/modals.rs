@@ -87,6 +87,8 @@ pub(super) enum Modal {
         host: String,
         list: Option<Vec<crate::protocol::CtlRemoteSession>>,
         error: String,
+        /// K10: the host could not list everything (why).
+        incomplete: String,
         confirm_end: Option<String>,
     },
 }
@@ -124,7 +126,7 @@ impl App {
         let mut actions: Vec<C2D> = Vec::new();
 
         match &mut modal {
-            Modal::RemoteSessions { id, host, list, error, confirm_end } => {
+            Modal::RemoteSessions { id, host, list, error, incomplete, confirm_end } => {
                 let tab = *id;
                 let title = if host.is_empty() { "Sessions on this host".to_string() } else { format!("Sessions on {host}") };
                 let mut select: Option<Uuid> = None;
@@ -136,7 +138,7 @@ impl App {
                         None => {
                             ui.label(RichText::new("Asking the host\u{2026}").size(13.0).color(TEXT_MUTED));
                         }
-                        Some(v) if v.is_empty() && error.is_empty() => {
+                        Some(v) if v.is_empty() && error.is_empty() && incomplete.is_empty() => {
                             ui.label(RichText::new("No sessions are running there.").size(13.0).color(TEXT_SECONDARY));
                         }
                         Some(v) if v.is_empty() => {}
@@ -198,6 +200,11 @@ impl App {
                                 }
                             });
                         }
+                    }
+                    if !incomplete.is_empty() {
+                        // K10: honest — the list is not all of them.
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(format!("The host could not list every session: {incomplete}")).size(12.0).color(TEXT_SECONDARY));
                     }
                     if !error.is_empty() {
                         // Honest: what failed, not an empty list.

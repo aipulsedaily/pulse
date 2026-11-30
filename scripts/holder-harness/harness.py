@@ -1338,6 +1338,41 @@ def s31_physical_home_survives_an_alias_swap():
     rsh("rm -rf /tmp/s31")
 
 
+def s32_an_unchecked_session_is_never_gone():
+    """Round 7 (K10): a LIVE session whose socket cannot be connected to
+    (mode 000 — EACCES for its non-root owner) or whose sidecar cannot be
+    read is never taken for gone: `ls` says unknown + incomplete (not stale,
+    not skew), `gc` (every attach runs it) removes none of its files, `kill`
+    is an error (not "absent"). Control: with the modes restored, `kill`
+    reaches it."""
+    sid = "a0000000-0000-0000-0000-000000000033"
+    rsh(f"{BIN} kill --id {sid} >/dev/null 2>&1")
+    L = Local(sid)
+    L.connect()
+    L.wait_text("$ ")
+    run = rsh("ls -d $HOME/.pulse/run/*/ | head -1").strip()
+    files = f"{run}{sid}.json {run}{sid}.sock {run}{sid}.lock"
+    for what, target in (("socket", f"{run}{sid}.sock"), ("sidecar", f"{run}{sid}.json")):
+        mode = rsh(f"stat -c %a {target}").strip()
+        rsh(f"chmod 000 {target}")
+        ls = rsh(f"{BIN} ls")
+        rows = [json.loads(x) for x in ls.splitlines() if x.startswith("{")]
+        mine = [r for r in rows if r.get("id") == sid]
+        check(mine and mine[0].get("unknown") is True and not mine[0].get("stale") and not mine[0].get("skew"),
+              f"S32 ({what} unreadable) ls reports the session unknown: {mine!r}")
+        check(any("incomplete" in r for r in rows), f"S32 ({what} unreadable) the listing says it is incomplete: {ls.strip()[-200:]!r}")
+        rsh(f"{BIN} gc >/dev/null 2>&1")
+        left = rsh(f"ls {files} 2>&1 | wc -l; ls {files} 2>&1 | grep -c 'No such' || true").split()
+        check(left and left[-1] == "0", f"S32 ({what} unreadable) gc removed none of its files: {left!r}")
+        out = rsh(f"{BIN} kill --id {sid}; echo rc=$?")
+        check(f"absent {sid}" not in out and "rc=3" in out, f"S32 ({what} unreadable) kill is an error, never absent: {out.strip()!r}")
+        rsh(f"chmod {mode} {target}")
+        check(L.proc.poll() is None, f"S32 ({what} unreadable) the attach client is still connected")
+    out = rsh(f"{BIN} kill --id {sid}")
+    check(f"killed {sid}" in out, f"S32 control: with the modes restored kill reaches it: {out.strip()!r}")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
 SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5b": s5b_one_responder, "s10": s10_halfopen_query, "s11": s11_agent_socket, "s6": s6_security,
         "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "s12": s12_stale_sidecar, "s13": s13_osc_flood, "s14": s14_query_then_disconnect, "s15": s15_faults,
         "s16": s16_machines_and_ctl, "s17": s17_query_matching, "s18": s18_idle_mark_after_reattach,
@@ -1346,6 +1381,7 @@ SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5
         "s26": s26_attach_inside_a_long_string, "s27": s27_first_attach_inside_an_open_string,
         "s28": s28_peer_label_is_bounded, "s29": s29_screen_needs_a_live_session, "s30": s30_log_only_after_bind,
         "s31": s31_physical_home_survives_an_alias_swap,
+        "s32": s32_an_unchecked_session_is_never_gone,
         "exit": exit_kill}
 
 if __name__ == "__main__":

@@ -1507,7 +1507,7 @@ fn execute_with(cmd: Cmd, connect_to: &dyn Fn() -> Result<CtlConn, CliErr>) -> R
                     body => Err(body_err(body)),
                 },
                 None => match conn.call_deadline(CtlRequest::RemoteSessions { id }, Duration::from_secs(40))? {
-                    CtlBody::RemoteSessions { host, sessions } => {
+                    CtlBody::RemoteSessions { host, sessions, incomplete } => {
                         let list: Vec<serde_json::Value> = sessions
                             .iter()
                             .map(|s| {
@@ -1518,7 +1518,7 @@ fn execute_with(cmd: Cmd, connect_to: &dyn Fn() -> Result<CtlConn, CliErr>) -> R
                                 })
                             })
                             .collect();
-                        print_json(&serde_json::json!({"v":1,"ok":true,"host":host,"sessions":list}));
+                        print_json(&serde_json::json!({"v":1,"ok":true,"host":host,"sessions":list,"incomplete":incomplete}));
                         Ok(())
                     }
                     body => Err(body_err(body)),

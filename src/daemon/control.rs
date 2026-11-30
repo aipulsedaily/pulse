@@ -243,9 +243,7 @@ impl Core {
                 }
             }
             CtlRequest::RemoteSessions { id } => match self.persist_remote_sessions(id) {
-                Ok((host, sessions)) => {
-                    self.ctl_reply(client, req_id, CtlBody::RemoteSessions { host, sessions })
-                }
+                Ok(l) => self.ctl_reply(client, req_id, CtlBody::RemoteSessions { host: l.host, sessions: l.list, incomplete: l.incomplete }),
                 Err((code, msg)) => self.ctl_err(client, req_id, code, msg),
             },
             CtlRequest::PersistHost { id, allow, host } => match self.persist_set_host_consent(id, allow, host.as_deref(), None) {

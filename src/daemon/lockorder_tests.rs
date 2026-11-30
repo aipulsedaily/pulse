@@ -656,6 +656,20 @@ fn an_incomplete_listing_never_prunes_a_kept_secret() {
         assert!(!persist::vault_after_listing(&key, &lines, &list, &none, later), "an incomplete listing prunes nothing");
         assert!(persist::vault_secret(gone, &key).is_some(), "the kept secret survives an incomplete listing: {lines:?}");
     }
+    // K10: a line that cannot be read fails CLOSED (incomplete), as does
+    // a non-object line — never "complete".
+    for garbage in [r#"{"id":"abc","attach"#, "not json", "[1,2]"] {
+        let lines = vec![garbage.to_string()];
+        assert!(persist::listing_incomplete(&lines).is_some(), "{garbage:?} makes the listing incomplete");
+        assert!(!persist::vault_after_listing(&key, &lines, &[], &none, later), "{garbage:?} prunes nothing");
+        assert!(persist::vault_secret(gone, &key).is_some());
+    }
+    // K10: the caller is told (the dialog, the orphan scan's retry).
+    let inc = persist::RemoteListing { host: "h".into(), list: vec![], incomplete: "x: Permission denied".into() };
+    assert!(!persist::orphan_scan_settled::<()>(&Ok(inc)), "an incomplete listing leaves the orphan scan to the next attach");
+    assert!(!persist::orphan_scan_settled::<()>(&Err(())), "a failed one too");
+    let full = persist::RemoteListing { host: "h".into(), list: vec![], incomplete: String::new() };
+    assert!(persist::orphan_scan_settled::<()>(&Ok(full)), "control: a complete listing settles it");
     // Control: a complete listing without it drops it.
     let complete: Vec<String> = Vec::new();
     assert!(persist::vault_after_listing(&key, &complete, &[], &none, later));

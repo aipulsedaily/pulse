@@ -1291,6 +1291,7 @@ impl App {
                         host: String::new(),
                         list: None,
                         error: String::new(),
+                        incomplete: String::new(),
                         confirm_end: None,
                     });
                     self.send(C2D::RemoteSessions { id: t.id });

@@ -264,8 +264,12 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
     unsafe { libc::flock(lock, libc::LOCK_EX) };
     let sock = run.join(format!("{}.sock", a.id));
     let result = (|| {
-        if UnixStream::connect(&sock).is_ok() {
-            return Ok(false); // another attach created it meanwhile
+        // K10: only a PROVEN absence starts a holder under this id — one
+        // whose socket could not be checked may be running.
+        match super::ctl::connect_verdict(&UnixStream::connect(&sock).map(|_| ())) {
+            super::ctl::Liveness::Live => return Ok(false), // another attach created it meanwhile
+            super::ctl::Liveness::Stale => {}
+            super::ctl::Liveness::Unknown(why) => return Err(io::Error::other(format!("the session's socket could not be checked: {why}"))),
         }
         let lg = logind::verdict();
         let mut persist = lg.verdict.clone();

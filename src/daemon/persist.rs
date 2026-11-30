@@ -851,11 +851,42 @@ pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) 
 /// record, no session whose liveness was unknown)? Only a complete listing
 /// may prune anything.
 pub(crate) fn listing_complete(lines: &[String]) -> bool {
-    !lines.iter().any(|l| {
-        serde_json::from_str::<serde_json::Value>(l)
-            .map(|v| v.get("incomplete").is_some() || v["unknown"].as_bool() == Some(true))
-            .unwrap_or(false)
-    })
+    listing_incomplete(lines).is_none()
+}
+
+/// K10: why a listing is NOT complete (None: complete). Fails closed: the
+/// holder's `incomplete` record, a session whose liveness is unknown, and
+/// any line that is not a JSON object (truncated, garbled) all make it
+/// incomplete — never "no sessions".
+pub(crate) fn listing_incomplete(lines: &[String]) -> Option<String> {
+    let mut why = Vec::new();
+    for l in lines {
+        match serde_json::from_str::<serde_json::Value>(l) {
+            Ok(v) if v.is_object() => {
+                if let Some(w) = v.get("incomplete") {
+                    why.push(w.as_str().map(str::to_string).unwrap_or_else(|| w.to_string()));
+                } else if v["unknown"].as_bool() == Some(true) {
+                    why.push(format!("session {} could not be checked", v["id"].as_str().unwrap_or("?")));
+                }
+            }
+            _ => why.push("a line of the listing could not be read".into()),
+        }
+    }
+    (!why.is_empty()).then(|| why.join("; "))
+}
+
+/// K10: an orphan scan is done for this run only on a COMPLETE listing —
+/// a failed or incomplete one is looked at again by the next attach.
+pub(crate) fn orphan_scan_settled<E>(listing: &Result<RemoteListing, E>) -> bool {
+    listing.as_ref().is_ok_and(|l| l.incomplete.is_empty())
+}
+
+/// A host's session list as Pulse read it. `incomplete` non-empty: the
+/// enumeration (or a liveness check) failed — what is listed is not all.
+pub(crate) struct RemoteListing {
+    pub host: String,
+    pub list: Vec<crate::protocol::CtlRemoteSession>,
+    pub incomplete: String,
 }
 
 /// Phase 3 (pure): classify `ls` lines against the local terminals.
@@ -3384,7 +3415,7 @@ impl Core {
     pub(super) fn persist_remote_sessions(
         &self,
         id: Uuid,
-    ) -> Result<(String, Vec<crate::protocol::CtlRemoteSession>), (&'static str, String)> {
+    ) -> Result<RemoteListing, (&'static str, String)> {
         let Transport { program, args, file } = self.remote_transport(id)?;
         let host = crate::state::ssh_destination(&args).unwrap_or("").to_string();
         // Every session id Pulse owns → the terminal owning it (typed
@@ -3400,10 +3431,13 @@ impl Core {
         // dropped — never young ones (a launch in flight) nor ones a local
         // checkpoint names.
         let named: HashSet<Uuid> = local.keys().copied().collect();
+        let incomplete = listing_incomplete(&lines);
         if !vault_after_listing(&key, &lines, &list, &named, now_ms()) {
             log::info!("terminal {id}: the host's session list is incomplete — no kept secret is dropped on it");
         }
-        Ok((host, list))
+        // K10: the caller is TOLD it is incomplete (the dialog says so; the
+        // orphan scan looks again) — never a successful "nothing there".
+        Ok(RemoteListing { host, list, incomplete: incomplete.unwrap_or_default() })
     }
 
     /// Every remote session id a local checkpoint names → its terminal.
@@ -3433,13 +3467,15 @@ impl Core {
         }
         let _ = std::thread::Builder::new().name(format!("holder-orphans-{id}")).spawn(move || {
             let Some(core) = SHUTDOWN_CORE.get() else { return };
-            let Ok((host, list)) = core.persist_remote_sessions(id) else {
-                // Transient: the next attach to this host looks again.
+            let listing = core.persist_remote_sessions(id);
+            // Transient, or (K10) an incomplete enumeration: the next attach
+            // to this host looks again — what this one saw is still shown.
+            if !orphan_scan_settled(&listing) {
                 if let Some(s) = ORPHAN_SCANNED.lock().as_mut() {
                     s.remove(&key);
                 }
-                return;
-            };
+            }
+            let Ok(RemoteListing { host, list, .. }) = listing else { return };
             let fresh = vault_note(list.iter().filter(|s| s.adoptable).filter_map(|s| Uuid::parse_str(&s.session).ok()));
             if fresh > 0 {
                 log::info!("terminal {id}: {fresh} earlier session(s) of this PC still run on {host} with no terminal — surfaced once");

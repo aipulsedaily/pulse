@@ -442,6 +442,9 @@ pub enum D2C {
         host: String,
         sessions: Vec<CtlRemoteSession>,
         error: String,
+        /// K10: non-empty = the host's enumeration was incomplete (why):
+        /// `sessions` is not all of them — never "none are running".
+        incomplete: String,
     },
 }
 
@@ -806,10 +809,12 @@ pub enum CtlBody {
     Tokens {
         list: Vec<CtlTokenInfo>,
     },
-    /// Reply to `RemoteSessions`. APPENDED.
+    /// Reply to `RemoteSessions`. APPENDED. `incomplete`: see
+    /// `D2C::RemoteSessions`.
     RemoteSessions {
         host: String,
         sessions: Vec<CtlRemoteSession>,
+        incomplete: String,
     },
 }
 

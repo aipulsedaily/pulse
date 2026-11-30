@@ -26,8 +26,19 @@ pub struct Sidecar {
 }
 
 pub fn sidecar(run: &Path, id: &str) -> Option<Sidecar> {
-    let meta = std::fs::read_to_string(run.join(format!("{id}.json"))).ok()?;
-    serde_json::from_str(&meta).ok()
+    sidecar_read(run, id).ok().flatten()
+}
+
+/// K10: a session's sidecar, telling "there is none" (Ok(None)) apart from
+/// "it could not be read" (Err: permissions, resources, a torn write) —
+/// the latter is never taken for a default (proto 0: a "skew"), nor for
+/// absence.
+pub fn sidecar_read(run: &Path, id: &str) -> Result<Option<Sidecar>, String> {
+    match std::fs::read_to_string(run.join(format!("{id}.json"))) {
+        Ok(meta) => serde_json::from_str(&meta).map(Some).map_err(|e| format!("its sidecar could not be parsed: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("its sidecar could not be read: {e}")),
+    }
 }
 
 /// The sidecar describes a holder that is running NOW: same boot, and its
@@ -141,7 +152,16 @@ pub fn cmd_ls() -> i32 {
     let (ids, mut incomplete) = scan_ids(&run);
     let mut out = std::io::stdout().lock();
     for id in ids {
-        let sc = sidecar(&run, &id).unwrap_or_default();
+        let sc = match sidecar_read(&run, &id) {
+            Ok(sc) => sc.unwrap_or_default(),
+            Err(why) => {
+                // K10: an unreadable sidecar is an unknown session, never
+                // a default one (proto 0 would read as a skew).
+                let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unknown": true }));
+                incomplete.push(format!("{id}: {why}"));
+                continue;
+            }
+        };
         match liveness(&run, &id, &sc) {
             Liveness::Live => {}
             Liveness::Stale => {
@@ -196,24 +216,49 @@ pub fn cmd_kill(id: &str) -> i32 {
     // stdout: "killed <id>" (the holder acknowledged) or "absent <id>" (no
     // holder for it exists — verified, not assumed). Anything else exits
     // non-zero and the kill stays queued.
-    let Some(sc) = sidecar(&run, id) else {
-        if UnixStream::connect(run.join(format!("{id}.sock"))).is_err() {
-            holder::cleanup(&run, id);
-            println!("absent {id}");
-            return 0;
+    // K10: "absent" only on PROOF (no socket, nobody listening, another
+    // boot, the holder's process gone) — a check that failed is an error.
+    let sc = match sidecar_read(&run, id) {
+        Ok(Some(sc)) => sc,
+        Ok(None) => {
+            return match connect_verdict(&UnixStream::connect(run.join(format!("{id}.sock"))).map(|_| ())) {
+                Liveness::Stale => {
+                    gc_session_if_dead(&run, id);
+                    println!("absent {id}");
+                    0
+                }
+                Liveness::Live => {
+                    println!("error {id}: a socket without a sidecar");
+                    3
+                }
+                Liveness::Unknown(why) => {
+                    println!("error {id}: its socket could not be checked ({why})");
+                    3
+                }
+            };
         }
-        println!("error {id}: a socket without a sidecar");
-        return 3;
+        Err(why) => {
+            println!("error {id}: {why}");
+            return 3;
+        }
     };
-    if !sidecar_live(&run, id, &sc) {
-        let same_boot = sc.boot.is_empty() || sc.boot == sys::boot_id();
-        if !same_boot || !sys::alive(sc.pid as i32) {
+    match liveness(&run, id, &sc) {
+        Liveness::Live => {}
+        Liveness::Stale => {
             gc_session_if_dead(&run, id);
             println!("absent {id}");
             return 0;
         }
-        println!("error {id}: holder {} alive but not answering", sc.pid);
-        return 3;
+        Liveness::Unknown(why) => {
+            if !sys::alive(sc.pid as i32) {
+                // Its holder process is gone (this boot): the session is.
+                // (Its files stay until a check can prove the socket dead.)
+                println!("absent {id}");
+                return 0;
+            }
+            println!("error {id}: holder {} alive but not answering ({why})", sc.pid);
+            return 3;
+        }
     }
     if skewed(&sc) {
         let why = reexec_build(&sc).unwrap_or_default();
@@ -287,9 +332,12 @@ fn gc_session_if_dead(run: &Path, id: &str) {
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return;
     }
-    // Dead = no socket answers (this machine's run dir only — another
-    // machine's sessions live in their own directory).
-    if UnixStream::connect(run.join(format!("{id}.sock"))).is_err() {
+    // Dead = PROVEN dead (K10): another boot's sidecar, no socket, or
+    // nobody listening (this machine's run dir only — another machine's
+    // sessions live in their own directory). A check that failed
+    // (permissions, resources) or an unreadable sidecar removes nothing.
+    let Ok(sc) = sidecar_read(run, id) else { return };
+    if liveness(run, id, &sc.unwrap_or_default()) == Liveness::Stale {
         holder::cleanup(run, id);
         let _ = std::fs::remove_file(run.join(format!("{id}.log")));
         let _ = std::fs::remove_file(run.join(format!("{id}.log.1")));
@@ -316,7 +364,9 @@ fn young(md: &std::fs::Metadata) -> bool {
 /// never collected; a sidecar of another machine is trusted as live (its
 /// socket cannot be checked from here). Recorded by the holder itself: a
 /// non-dumpable holder's `/proc/<pid>/exe` is unreadable to its own user.
-fn live_builds(run_root: &Path) -> Vec<String> {
+/// K10: None when a sidecar could not be read — then no build is known
+/// unused, and none is collected.
+fn live_builds(run_root: &Path) -> Option<Vec<String>> {
     let mut v = Vec::new();
     let dirs: Vec<PathBuf> = std::fs::read_dir(run_root)
         .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
@@ -326,7 +376,7 @@ fn live_builds(run_root: &Path) -> Vec<String> {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
                 if let Some(id) = n.strip_suffix(".json") {
-                    if let Some(sc) = sidecar(&d, id) {
+                    if let Some(sc) = sidecar_read(&d, id).ok()? {
                         if let Some(name) = sys::build_dir_name(&sc.build) {
                             v.push(name.to_string());
                         }
@@ -335,7 +385,7 @@ fn live_builds(run_root: &Path) -> Vec<String> {
             }
         }
     }
-    v
+    Some(v)
 }
 
 /// Remove stale sockets/sidecars, then content-addressed binaries that are
@@ -369,7 +419,7 @@ pub fn gc() -> Option<usize> {
         }
     }
     let me = std::env::current_exe().ok();
-    let live = live_builds(&root);
+    let Some(live) = live_builds(&root) else { return Some(0) };
     let mut others: Vec<(u64, PathBuf)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&rt) {
         for e in rd.flatten() {
@@ -539,6 +589,53 @@ mod listing_tests {
         for k in [ErrorKind::PermissionDenied, ErrorKind::TimedOut, ErrorKind::WouldBlock, ErrorKind::Other] {
             assert!(matches!(connect_verdict(&Err(Error::from(k))), Liveness::Unknown(_)), "{k:?} is not proof of absence");
         }
+    }
+
+    /// K10: gc removes a session's files only when it is PROVEN dead. A
+    /// socket whose check fails (here: a symlink loop, ELOOP — a failure
+    /// root cannot bypass, unlike a mode) and an unreadable sidecar (here:
+    /// a directory, EISDIR) keep everything; a socket path with nobody
+    /// behind it (control) is collected.
+    #[test]
+    fn gc_never_collects_a_session_it_could_not_check() {
+        let d = std::env::temp_dir().join(format!("pulse-gc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // 1. the socket check fails (ELOOP).
+        let a = "a0000000-0000-0000-0000-00000000000a";
+        std::fs::write(d.join(format!("{a}.json")), b"{}").unwrap();
+        std::os::unix::fs::symlink(format!("{a}.sock"), d.join(format!("{a}.sock"))).unwrap();
+        assert!(matches!(liveness(&d, a, &Sidecar::default()), Liveness::Unknown(_)), "premise: the check fails, not absent");
+        gc_session_if_dead(&d, a);
+        assert!(d.join(format!("{a}.json")).exists(), "an unchecked session's sidecar stays");
+        // 2. the sidecar cannot be read (EISDIR); no socket at all.
+        let b = "b0000000-0000-0000-0000-00000000000b";
+        std::fs::create_dir_all(d.join(format!("{b}.json"))).unwrap();
+        std::fs::write(d.join(format!("{b}.log")), b"log").unwrap();
+        assert!(sidecar_read(&d, b).is_err(), "premise: the sidecar is unreadable");
+        gc_session_if_dead(&d, b);
+        assert!(d.join(format!("{b}.log")).exists(), "a session with an unreadable sidecar keeps its files");
+        // 3. control: a sidecar and nobody listening — collected.
+        let c = "c0000000-0000-0000-0000-00000000000c";
+        std::fs::write(d.join(format!("{c}.json")), b"{}").unwrap();
+        std::fs::write(d.join(format!("{c}.log")), b"log").unwrap();
+        gc_session_if_dead(&d, c);
+        assert!(!d.join(format!("{c}.json")).exists() && !d.join(format!("{c}.log")).exists(), "a provably dead session is collected");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// K10: an unreadable sidecar is an error, a missing one is "none" — never
+    /// a default (proto 0) session.
+    #[test]
+    fn an_unreadable_sidecar_is_not_a_default_one() {
+        let d = std::env::temp_dir().join(format!("pulse-sc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let id = "d0000000-0000-0000-0000-00000000000d";
+        assert_eq!(sidecar_read(&d, id).map(|s| s.is_none()), Ok(true), "missing: none");
+        std::fs::create_dir_all(d.join(format!("{id}.json"))).unwrap();
+        assert!(sidecar_read(&d, id).is_err(), "unreadable: an error");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// J11: a runtime directory that cannot be read is an incomplete

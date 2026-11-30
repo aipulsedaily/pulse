@@ -3823,16 +3823,16 @@ impl Core {
                     core.persist_status(id, |s| s.orphans = 0);
                 }
             }
-            let (host, sessions) = match core.persist_remote_sessions(id) {
-                Ok(v) => v,
+            let (host, sessions, incomplete) = match core.persist_remote_sessions(id) {
+                Ok(l) => (l.host, l.list, l.incomplete),
                 Err((_, msg)) => {
                     if error.is_empty() {
                         error = msg;
                     }
-                    (String::new(), Vec::new())
+                    (String::new(), Vec::new(), String::new())
                 }
             };
-            if let Some(f) = frame_bytes(&D2C::RemoteSessions { id, host, sessions, error }) {
+            if let Some(f) = frame_bytes(&D2C::RemoteSessions { id, host, sessions, error, incomplete }) {
                 client.enqueue(&f);
             }
         });

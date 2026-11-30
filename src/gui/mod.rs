@@ -2828,14 +2828,15 @@ impl App {
             }
             match msg {
                 D2C::Snapshot { state } => self.apply_snapshot(state),
-                D2C::RemoteSessions { id, host, sessions, error } => {
-                    if let Some(Modal::RemoteSessions { id: mid, host: h, list, error: e, confirm_end }) = self.modal.as_mut() {
+                D2C::RemoteSessions { id, host, sessions, error, incomplete } => {
+                    if let Some(Modal::RemoteSessions { id: mid, host: h, list, error: e, incomplete: inc, confirm_end }) = self.modal.as_mut() {
                         if *mid == id {
                             if !host.is_empty() {
                                 *h = host;
                             }
                             *list = Some(sessions);
                             *e = error;
+                            *inc = incomplete;
                             *confirm_end = None;
                         }
                     }
@@ -3293,7 +3294,7 @@ impl App {
             if let Some(id) = std::env::var("TC_GUI_OPEN_SESSIONS").ok().and_then(|v| Uuid::parse_str(&v).ok()) {
                 if self.state.terminal(id).is_some() && !self.sandbox_sessions_opened {
                     self.sandbox_sessions_opened = true;
-                    self.modal = Some(Modal::RemoteSessions { id, host: String::new(), list: None, error: String::new(), confirm_end: None });
+                    self.modal = Some(Modal::RemoteSessions { id, host: String::new(), list: None, error: String::new(), incomplete: String::new(), confirm_end: None });
                     self.send(C2D::RemoteSessions { id });
                 }
             }
