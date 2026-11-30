@@ -1146,6 +1146,9 @@ impl Core {
         // remote-persistence: the hook tokens the OUTER shell's speaking is
         // about to retire (captured under the lock, before the pop).
         let mut retiring: Option<(String, Vec<String>)> = None;
+        // J4: the held identity's generation, read before the tokens the
+        // retirement captures.
+        let retire_gen = self.persist_shells_gen(id);
         // (epoch, changed recs, store snapshot to persist) — built under the
         // leaf blocks lock, acted on after it is released.
         let outcome = {
@@ -1236,7 +1239,7 @@ impl Core {
         // shells. Capture what they carry BEFORE the completion lane and the
         // token store retire it here.
         if let Some(tokens) = retiring {
-            self.persist_capture_held(id, tokens, true);
+            self.persist_capture_held(id, tokens, retire_gen, true);
         }
         // remote-completion: everything the lane learns from a hook, applied
         // with the blocks lock released (its own lock is a leaf too, and two
@@ -1594,9 +1597,10 @@ impl Core {
         // completion cache, the chain, the injections) forgets it.
         // (Read into a local: an `if let` scrutinee's guard would stay held
         // through the body — persist, completion and a checkpoint write.)
+        let read_gen = self.persist_shells_gen(id);
         let tokens = self.blocks.lock().get(&id).map(|s| s.tokens());
         if let Some(tokens) = tokens {
-            self.persist_capture_held(id, tokens, false);
+            self.persist_capture_held(id, tokens, read_gen, false);
         }
         self.maybe_schedule_reconnect(id, code, expected, hooks_were_live, &tail);
         // F2: a dying session ends any in-flight chain re-establish (the

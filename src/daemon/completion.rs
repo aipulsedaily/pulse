@@ -1126,6 +1126,13 @@ impl Core {
         CompGate::Arm
     }
 
+    /// TEST ONLY: terminal `id`'s output has been quiet for a while (and
+    /// nothing else about its completion state is seeded).
+    #[cfg(test)]
+    pub(super) fn test_comp_quiet(&self, id: Uuid, journal_len: u64) {
+        self.comp_quiet.lock().insert(id, (journal_len, Instant::now() - Duration::from_secs(30)));
+    }
+
     /// TEST ONLY: terminal `id`'s shell (depth 0) proved itself a
     /// completion-capable bash, and its output has been quiet for a while.
     #[cfg(test)]

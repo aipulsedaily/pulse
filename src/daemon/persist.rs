@@ -174,6 +174,12 @@ pub(crate) struct PersistFile {
     /// the incarnation hands its rc the SAME token: if that session exists,
     /// its shell carries this one; if it does not, the new shell gets it.
     pub pending_token: String,
+    /// J3: a hook of THIS incarnation's shells was authenticated with the
+    /// tokens recorded here (they are the shells' own): a reattach to this
+    /// same instance restores them LIVE. Cleared with a new incarnation;
+    /// never set for an adopted orphan (its file is built from the vault).
+    #[serde(default)]
+    pub hooks_verified: bool,
 }
 
 impl PersistFile {
@@ -208,6 +214,7 @@ impl PersistFile {
         self.mark_alt = false;
         self.outer_token.clear();
         self.nested_tokens.clear();
+        self.hooks_verified = false;
         self.nested_open = false;
         self.cli_block = None;
         self.comp_shells.clear();
@@ -248,8 +255,10 @@ pub(super) struct SaveJob {
 }
 
 impl SaveJob {
-    pub(super) fn run(self) {
-        let _ = self.file.save_ordered(self.fid, self.seq);
+    /// Write the checkpoint (outside every lock). The result says whether
+    /// it reached the disk (J5: callers that promise durability use it).
+    pub(super) fn run(self) -> std::io::Result<()> {
+        self.file.save_ordered(self.fid, self.seq)
     }
 }
 
@@ -953,6 +962,8 @@ pub(super) struct PersistRt {
 pub(crate) struct HeldShells {
     pub outer: String,
     pub nested: Vec<String>,
+    /// The shells authenticated a hook with these tokens (J3).
+    pub verified: bool,
     pub comp: Vec<(usize, String, bool)>,
     pub nested_open: bool,
     pub cli_block: Option<(u32, u64)>,
@@ -1456,7 +1467,7 @@ impl Core {
             host_put(&key, |e| e.ok_ms = 0);
         }
         if let Some(j) = deferred {
-            j.run();
+            let _ = j.run();
         }
         if let Some(mut st) = staged {
             if self.persist.lock().get(&id).is_some_and(|r| r.typed_ahead) && st.f2.take().is_some() {
@@ -1584,7 +1595,7 @@ impl Core {
                     }
                 }
                 if let Some(j) = deferred {
-                    j.run();
+                    let _ = j.run();
                 }
                 self.persist_status(id, |s| {
                     s.held = false;
@@ -1777,7 +1788,7 @@ impl Core {
             (info.created || fresh_to_us, staged, cut, file, rt.launch_off, typed, same_inst)
         };
         if let Some(j) = deferred {
-            j.run();
+            let _ = j.run();
         }
         // E3: look for this PC's orphans once the attach recorded the build
         // the host runs (the listing goes through it).
@@ -1851,7 +1862,10 @@ impl Core {
                 nested.truncate(depth - 1);
                 let saved = typed_subtree(&file, depth);
                 nested.extend(saved);
-                store.restore_tokens(outer, nested);
+                // J3: the tab's own shell stays as live as it was; the held
+                // subtree is known when its shells were verified before.
+                let live = store.hooks_live && file.hooks_verified;
+                store.restore_tokens(outer, nested, live);
                 store.epoch
             };
             if !file.comp_shells.is_empty() {
@@ -1929,10 +1943,15 @@ impl Core {
             // The checkpoint's tokens are the reattached instance's own
             // (`cut` exists only for the same holder instance): they win
             // over whatever this daemon's store carries now.
+            // J3: live at once only when these are this instance's shells'
+            // own, verified tokens (an idle reattach re-delivers no hook);
+            // never for unknown identity (an adopted orphan, a cut before
+            // any init, an empty token — G2).
             if same_inst_tokens || outer.is_empty() {
-                store.restore_tokens(file.outer_token.clone(), file.nested_tokens.clone());
+                let verified = same_inst_tokens && file.hooks_verified;
+                store.restore_tokens(file.outer_token.clone(), file.nested_tokens.clone(), verified);
             } else {
-                store.restore_tokens(outer, nested);
+                store.restore_tokens(outer, nested, false);
             }
             store.restore_open();
             store.epoch
@@ -2183,6 +2202,7 @@ impl Core {
         // was syncing) is newer and stays.
         if let Some(shells) = rt.held_shells.clone().or(Some(live).filter(|_| rt.shells_gen == gen)) {
             rt.file.outer_token = shells.outer;
+            rt.file.hooks_verified |= shells.verified;
             rt.file.nested_tokens = shells.nested;
             rt.file.nested_open = shells.nested_open;
             rt.file.cli_block = shells.cli_block;
@@ -2199,53 +2219,84 @@ impl Core {
     /// cut, a Shutdown or a reboot a moment later must still find it — the
     /// shells carry that token whether or not a quiet mark ever reached the
     /// disk. (Frozen captures are left alone: they are newer.)
-    pub(super) fn persist_sync_held(&self, id: Uuid) {
-        let Some(live) = self.persist_live_shells(id) else { return };
-        let job = {
-            let mut map = self.persist.lock();
-            let Some(rt) = map.get_mut(&id) else { return };
-            if rt.held_shells.is_some() {
-                return;
-            }
-            let same = rt.file.outer_token == live.outer
-                && rt.file.nested_tokens == live.nested
-                && rt.file.comp_shells == live.comp
-                && rt.file.nested_open == live.nested_open
-                && rt.file.cli_block == live.cli_block;
-            if same {
-                return;
-            }
-            rt.file.outer_token = live.outer;
-            rt.file.nested_tokens = live.nested;
-            rt.file.comp_shells = live.comp;
-            rt.file.nested_open = live.nested_open;
-            rt.file.cli_block = live.cli_block;
-            rt.shells_gen += 1;
-            SaveJob { fid: rt.file_id, file: rt.file.clone(), seq: next_save_seq() }
-        };
-        job.run();
+    ///
+    /// J4: the snapshot commits only against the identity generation it was
+    /// read at — a writer that committed a NEWER identity in between (a
+    /// nested shell registering while shutdown syncs) makes it re-read, never
+    /// overwrite. Returns whether the shells' current identity is on disk
+    /// (unchanged, or written); false when the write failed (J5: an
+    /// injection then must not type a token the checkpoint does not carry).
+    pub(super) fn persist_sync_held(&self, id: Uuid) -> bool {
+        for _ in 0..16 {
+            let Some((live, gen)) = self.persist_live_shells_gen(id) else { return true };
+            #[cfg(test)]
+            super::testpoint::hit_for("sync-snapshot", id);
+            let job = {
+                let mut map = self.persist.lock();
+                let Some(rt) = map.get_mut(&id) else { return true };
+                if rt.held_shells.is_some() {
+                    return true;
+                }
+                if rt.shells_gen != gen {
+                    continue; // a newer identity was committed since: re-read
+                }
+                let verified = rt.file.hooks_verified || live.verified;
+                let same = rt.file.outer_token == live.outer
+                    && rt.file.nested_tokens == live.nested
+                    && rt.file.comp_shells == live.comp
+                    && rt.file.nested_open == live.nested_open
+                    && rt.file.cli_block == live.cli_block
+                    && rt.file.hooks_verified == verified;
+                if same {
+                    return true;
+                }
+                rt.file.outer_token = live.outer;
+                rt.file.nested_tokens = live.nested;
+                rt.file.comp_shells = live.comp;
+                rt.file.nested_open = live.nested_open;
+                rt.file.cli_block = live.cli_block;
+                rt.file.hooks_verified = verified;
+                rt.shells_gen += 1;
+                SaveJob { fid: rt.file_id, file: rt.file.clone(), seq: next_save_seq() }
+            };
+            return job.run().is_ok();
+        }
+        log::warn!("terminal {id}: the held shells' identity kept changing — its checkpoint is written by the next change");
+        false
+    }
+
+    /// The held shells' identity generation now (read BEFORE their tokens
+    /// by a caller that commits a snapshot of them).
+    pub(super) fn persist_shells_gen(&self, id: Uuid) -> Option<u64> {
+        self.persist.lock().get(&id).map(|r| r.shells_gen)
     }
 
     /// The live held shells' state of a terminal whose held runtime could
     /// take a checkpoint — read with NO journal lock held (its leaf locks
     /// — blocks, completion, nested_open, cli_blocks — rank below the
     /// journal and are never taken inside it). None: nothing to certify.
-    pub(super) fn persist_live_shells(&self, id: Uuid) -> Option<HeldShells> {
-        self.persist_live_shells_gen(id).map(|(s, _)| s)
-    }
-
-    /// `persist_live_shells` with the identity generation it was read at
-    /// (read BEFORE the shells: a write after it bumps it).
+    /// Always with the identity generation it was read at (read BEFORE the
+    /// shells: a write after it bumps it) — every commit of the snapshot
+    /// validates it (J4).
     pub(super) fn persist_live_shells_gen(&self, id: Uuid) -> Option<(HeldShells, u64)> {
         let gen = self.persist.lock().get(&id).filter(|r| r.attached.is_some() && r.hexit.is_none()).map(|r| r.shells_gen)?;
         self.persist_live_shells_read(id).map(|s| (s, gen))
     }
 
     fn persist_live_shells_read(&self, id: Uuid) -> Option<HeldShells> {
-        let (outer, nested) = self.blocks.lock().get(&id).map(|s| s.tokens()).unwrap_or_default();
+        let (outer, nested, verified) = self
+            .blocks
+            .lock()
+            .get(&id)
+            .map(|s| {
+                let (o, n) = s.tokens();
+                (o, n, s.hooks_live)
+            })
+            .unwrap_or_default();
         Some(HeldShells {
             outer,
             nested,
+            verified,
             comp: self.comp_snapshot(id),
             nested_open: self.nested_open.lock().contains(&id),
             cli_block: self.cli_blocks.lock().get(&id).copied(),
@@ -2285,7 +2336,7 @@ impl Core {
             }
         });
         if let Some(job) = job {
-            job.run();
+            let _ = job.run();
         }
         upto
     }
@@ -2332,9 +2383,9 @@ impl Core {
     /// runtime first. `typed_only`: the outer local shell spoke — that
     /// detaches a typed episode, but on a Pulse ssh terminal it is the
     /// remote shell itself retiring a nested one (not ours to capture).
-    pub(super) fn persist_capture_held(&self, id: Uuid, tokens: (String, Vec<String>), typed_only: bool) {
+    pub(super) fn persist_capture_held(&self, id: Uuid, tokens: (String, Vec<String>), read_gen: Option<u64>, typed_only: bool) {
         #[cfg(test)]
-        super::testpoint::hit("capture");
+        super::testpoint::hit_for("capture", id);
         let applies = self.persist.lock().get(&id).is_some_and(|r| {
             r.attached.is_some() && r.hexit.is_none() && r.held_shells.is_none() && (!typed_only || r.typed.is_some())
         });
@@ -2344,29 +2395,43 @@ impl Core {
         let shells = HeldShells {
             outer: tokens.0,
             nested: tokens.1,
+            verified: self.blocks.lock().get(&id).is_some_and(|s| s.hooks_live),
             comp: self.comp_snapshot(id),
             nested_open: self.nested_open.lock().contains(&id),
             cli_block: self.cli_blocks.lock().get(&id).copied(),
         };
         let mut deferred: Option<SaveJob> = None;
         if let Some(rt) = self.persist.lock().get_mut(&id) {
-            if rt.held_shells.is_none() {
+            if rt.held_shells.is_none() && read_gen.is_some_and(|g| g != rt.shells_gen) {
+                // J4: a NEWER identity was committed after these tokens were
+                // read — it is what the shells carry: freeze that one.
+                rt.held_shells = Some(HeldShells {
+                    outer: rt.file.outer_token.clone(),
+                    nested: rt.file.nested_tokens.clone(),
+                    verified: rt.file.hooks_verified,
+                    comp: rt.file.comp_shells.clone(),
+                    nested_open: rt.file.nested_open,
+                    cli_block: rt.file.cli_block,
+                });
+            } else if rt.held_shells.is_none() {
                 // Into the checkpoint NOW, not only with the next mark: the
                 // tokens are which hooks to accept, not a byte position — the
                 // shells carry them whether or not a newer mark ever made it
                 // to disk before the link died.
                 rt.file.outer_token = shells.outer.clone();
+                rt.file.hooks_verified |= shells.verified;
                 rt.file.nested_tokens = shells.nested.clone();
                 rt.file.comp_shells = shells.comp.clone();
                 rt.file.nested_open = shells.nested_open;
                 rt.file.cli_block = shells.cli_block;
+                rt.shells_gen += 1;
                 let fid = rt.file_id;
                 deferred = Some(SaveJob { fid, file: rt.file.clone(), seq: next_save_seq() });
                 rt.held_shells = Some(shells);
             }
         }
         if let Some(j) = deferred {
-            j.run();
+            let _ = j.run();
         }
     }
 
@@ -3125,7 +3190,7 @@ impl Core {
             ended
         };
         if let Some(j) = deferred {
-            j.run();
+            let _ = j.run();
         }
         self.persist_ask_forget(id);
         self.persist_status(id, clear_typed_status);
@@ -3908,7 +3973,7 @@ impl Core {
                     }
                 }
                 if let Some(j) = deferred {
-                    j.run();
+                    let _ = j.run();
                 }
                 self.persist_status(id, |s| {
                     s.held = false;
@@ -4084,6 +4149,12 @@ pub(super) fn test_edit_file(core: &super::Core, id: Uuid, f: impl FnOnce(&mut P
     if let Some(rt) = core.persist.lock().get_mut(&id) {
         f(&mut rt.file);
     }
+}
+
+/// TEST ONLY: terminal `id`'s checkpoint as the runtime holds it.
+#[cfg(test)]
+pub(super) fn test_file(core: &super::Core, id: Uuid) -> PersistFile {
+    core.persist.lock().get(&id).map(|r| r.file.clone()).unwrap_or_default()
 }
 
 /// TEST ONLY: run once by the next consent answer, right before it claims

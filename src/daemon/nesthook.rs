@@ -747,8 +747,17 @@ impl Core {
         };
         // remote-persistence: the new token goes into a held session's
         // checkpoint BEFORE it is typed — a power cut right after the shell
-        // got it must not leave a checkpoint that rejects its hooks.
-        self.persist_sync_held(id);
+        // got it must not leave a checkpoint that rejects its hooks. J5: if
+        // that write failed, the token is NOT typed (its shell could not be
+        // recognized after a restart): it is withdrawn and the injection
+        // stands down.
+        if self.persist_held_spawn(id) && !self.persist_sync_held(id) {
+            if let Some(s) = self.blocks.lock().get_mut(&id) {
+                s.pop_nested_below(depth - 1);
+            }
+            log::warn!("terminal {id}: nested hook injection skipped — the held session's checkpoint could not be written");
+            return;
+        }
         let len = self
             .journal(id)
             .map(|j| j.lock().absolute_len())

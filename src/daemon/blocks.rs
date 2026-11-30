@@ -779,17 +779,20 @@ impl BlockStore {
 
     /// remote-persistence REATTACH: the session survived, so its shells still
     /// hold their ORIGINAL tokens — re-arm exactly those (never a rotation:
-    /// a rotated token would reject every hook of the living shell). The
-    /// hooks are NOT marked live here (G2): only an authenticated hook does
-    /// that (`classify_token`) — a reattach whose shells' identity is
-    /// unknown (an adopted orphan, a cut before any init) stays unautomated.
-    pub fn restore_tokens(&mut self, outer: String, nested: Vec<String>) {
+    /// a rotated token would reject every hook of the living shell).
+    /// `verified` (J3): these tokens are known to be the shells' own — this
+    /// very holder instance's shells authenticated a hook with them before
+    /// (persisted in the checkpoint) — so the hooks are live at once: an
+    /// idle reattach (no hook re-delivered) is automatable. Unknown identity
+    /// (G2: an adopted orphan, a cut before any init, an empty token) stays
+    /// unautomated until an authenticated hook arrives (`classify_token`).
+    pub fn restore_tokens(&mut self, outer: String, nested: Vec<String>, verified: bool) {
         if !outer.is_empty() {
             self.token = outer;
         }
         self.nested_tokens = nested;
         self.nested_tokens.truncate(NESTED_TOKEN_MAX);
-        self.hooks_live = false;
+        self.hooks_live = verified && !self.token.is_empty();
     }
 
     /// remote-persistence REATTACH: the block a held session left open (its
@@ -1477,7 +1480,7 @@ mod tests {
         let mut r = BlockStore::load(Uuid::new_v4());
         r.recs = s.recs.clone();
         r.epoch = s.epoch;
-        r.restore_tokens(outer.clone(), nested.clone());
+        r.restore_tokens(outer.clone(), nested.clone(), false);
         r.restore_open();
         assert_eq!(r.classify_token("outer1"), Some(HookScope::Outer));
         assert_eq!(r.classify_token("nest1"), Some(HookScope::Nested { depth: 1 }));

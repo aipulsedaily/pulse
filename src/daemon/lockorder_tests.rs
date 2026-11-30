@@ -14,6 +14,8 @@ use super::*;
 use std::sync::OnceLock;
 use std::thread::JoinHandle;
 
+use crate::protocol::{CtlBody, CtlRequest};
+
 /// Every test here runs against a throwaway data dir — never the user's.
 pub(crate) fn test_data_dir() {
     static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
@@ -420,6 +422,24 @@ fn a_stopped_late_payload_releases_its_kill_phase_and_promotion() {
 }
 
 
+/// One controller request through the real `handle_ctl`, with the master
+/// scope; the reply body.
+fn ctl_call(core: &Arc<Core>, req: CtlRequest) -> CtlBody {
+    let (tx, rx) = sync_channel(64);
+    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto: 16 });
+    core.handle_ctl(&client, 1, req);
+    for f in rx.try_iter() {
+        if let Ok(D2C::Ctl { body, .. }) = crate::protocol::read_frame::<_, D2C>(&mut &f[..]) {
+            return body;
+        }
+    }
+    panic!("no controller reply");
+}
+
+fn ctl_run(core: &Arc<Core>, id: Uuid) -> CtlBody {
+    ctl_call(core, CtlRequest::Run { id, cmd: "echo hi".into(), force: false, force_self: false, wait: None })
+}
+
 /// A GUI client of protocol `proto` (full scope).
 fn gui_client(proto: u32) -> Arc<ClientConn> {
     let (tx, _rx) = sync_channel(64);
@@ -636,7 +656,7 @@ fn same_instance_tokens_survive_a_gapped_reattach() {
         f.outer_token = "TOKOLD".into();
         f.nested_tokens = vec!["NESTOLD".into()];
     });
-    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("TOKNEW".into(), vec![]);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("TOKNEW".into(), vec![], false);
     let json = br#"{"v":2,"created":false,"pid":1,"inst":"i1","since_found":false,"since_bytes":0,"hooks":0,"gap":true,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":false}"#;
     let ev = blocks::BlockEvent {
         token: persist::test_htok(&core, id),
@@ -782,7 +802,7 @@ fn a_certification_never_overwrites_a_newer_held_identity() {
     let id = Uuid::new_v4();
     let j = add_journal(&core, id);
     persist::test_install_held(&core, id, 3);
-    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUTER".into(), vec![]);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUTER".into(), vec![], false);
     let len = j.lock().absolute_len();
     persist::test_set_mark(&core, id, 5, len);
     let c2 = core.clone();
@@ -811,7 +831,7 @@ fn a_retiring_nested_shell_leaves_the_checkpoint() {
     add_session(&core, id, 4);
     add_journal(&core, id);
     persist::test_install_held(&core, id, 4);
-    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUTER".into(), vec!["ROOT".into()]);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUTER".into(), vec!["ROOT".into()], false);
     core.nested_open.lock().insert(id);
     core.persist_sync_held(id);
     assert_eq!(persist::PersistFile::load(id).nested_tokens, vec!["ROOT".to_string()], "premise: the nested shell is checkpointed");
@@ -987,6 +1007,143 @@ fn an_adopted_orphan_is_never_automated() {
     core.on_block_event(id, 5, tokenless);
     let live = core.blocks.lock().get(&id).map(|s| s.hooks_live);
     assert_eq!(live, Some(false), "a hook carrying no token is never accepted");
+    // Through the real controller: `run` is refused, nothing typed.
+    assert!(
+        matches!(ctl_run(&core, id), CtlBody::Err { ref code, .. } if code == "hooks_unverified"),
+        "an adopted orphan is never automated"
+    );
+}
+
+/// The checkpointed held terminal of the J3 tests: instance i1, its
+/// shells' tokens TOKOLD (no nested), bash at depth 0 completion-capable,
+/// a quiet prompt on screen.
+fn idle_held(core: &Arc<Core>, id: Uuid, verified: bool) {
+    add_ssh_terminal(core, id);
+    add_session(core, id, 6);
+    add_journal(core, id);
+    persist::test_install_held(core, id, 6);
+    persist::test_edit_file(core, id, move |f| {
+        f.inst = "i1".into();
+        f.outer_token = "TOKOLD".into();
+        f.comp_shells = vec![(0, "bash".into(), true)];
+        f.hooks_verified = verified;
+    });
+    persist::test_expect_reattach(core, id);
+    core.blocks.lock().insert(id, blocks::BlockStore::load(id));
+    if let Some(term) = core.sessions.lock().get(&id).map(|s| s.term.clone()) {
+        ImmediateProcessor::new().advance(&mut *term.lock(), b"u@h:~$ ");
+    }
+}
+
+/// An IDLE reattach (a mark matched, nothing ran while away: no hook is
+/// re-delivered) — the premise is asserted.
+fn idle_reattach(core: &Arc<Core>, id: Uuid) {
+    let json = br#"{"v":2,"created":false,"pid":1,"inst":"i1","since_found":true,"since_bytes":0,"hooks":0,"gap":false,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":true}"#;
+    core.on_holder_event(id, 6, persist::HolderAt { abs: 0, alt: false }, &blocks::BlockEvent {
+        token: persist::test_htok(core, id),
+        verb: blocks::HookVerb::Holder { verb: "hattach".into(), json: json.to_vec() },
+        offset_in_chunk: 0,
+    });
+    assert_eq!(persist::test_attached(core, id), Some(false), "premise: the reattach was processed");
+    core.persist_end_replay(id, "complete");
+    // The output has been quiet since the attach (the splice rewrote the
+    // journal; the quiet clock follows it).
+    let len = core.journal(id).map(|j| j.lock().absolute_len()).unwrap_or(0);
+    core.test_comp_quiet(id, len);
+}
+
+/// J3: a normal reattach to the SAME holder instance whose shells were
+/// verified before keeps the hooks live: with NO hook re-delivered and
+/// before any command runs, `pulse-ctl run` is not refused and remote
+/// completion arms. An unverified identity (G2) still refuses.
+#[test]
+fn an_idle_reattach_keeps_automation_and_completion() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    idle_held(&core, id, true);
+    idle_reattach(&core, id);
+    let (tx, _rx) = sync_channel(16);
+    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: 0, self_session: None, proto: 15 });
+    assert_eq!(core.comp_arm(&client, id, "/etc", Instant::now()), completion::CompGate::Arm, "completion arms right after an idle reattach");
+    let run = ctl_run(&core, id);
+    assert!(!matches!(&run, CtlBody::Err { code, .. } if code == "hooks_unverified"), "run is not refused after an idle reattach: {run:?}");
+    // Control: the same reattach with an identity never verified stays
+    // unautomated until a hook arrives.
+    let other = Uuid::new_v4();
+    idle_held(&core, other, false);
+    idle_reattach(&core, other);
+    assert!(matches!(ctl_run(&core, other), CtlBody::Err { ref code, .. } if code == "hooks_unverified"), "unverified identity: refused");
+}
+
+/// J3: the first authenticated hook of a held spawn's shells records the
+/// verification in its checkpoint (what a later reattach restores).
+#[test]
+fn an_authenticated_hook_records_verified_identity() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    idle_held(&core, id, false);
+    idle_reattach(&core, id);
+    assert!(!persist::PersistFile::load(id).hooks_verified, "premise: never verified");
+    core.on_block_event(id, 5, blocks::BlockEvent {
+        token: "TOKOLD".into(),
+        verb: blocks::HookVerb::Pre { exit: Some(0), n: 1, cwd: "/".into(), native: None },
+        offset_in_chunk: 0,
+    });
+    assert!(persist::PersistFile::load(id).hooks_verified, "the checkpoint records the verified identity");
+    persist::PersistFile::delete(id);
+}
+
+/// J4: the exit's capture of the held shells (tokens read, then held at
+/// its contested point) never freezes an identity older than one a nested
+/// shell committed meanwhile.
+#[test]
+fn an_exit_capture_never_freezes_a_stale_identity() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 3);
+    persist::test_install_held(&core, id, 3);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUTER".into(), vec![], true);
+    let drain = session::exit_drain(id).expect("drain");
+    session::drain_settle(&drain, true);
+    let (at, go) = testpoint::pause_for("capture", id);
+    let c2 = core.clone();
+    let ender = std::thread::spawn(move || c2.on_exit(id, 3, Some(0)));
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: the exit read the tokens and reached its capture");
+    core.blocks.lock().get_mut(&id).map(|s| s.push_nested_token("ROOT".into()));
+    assert!(core.persist_sync_held(id), "premise: the newer identity was written");
+    go.send(()).expect("release");
+    ender.join().expect("exit");
+    assert_eq!(persist::PersistFile::load(id).nested_tokens, vec!["ROOT".to_string()], "the capture never wrote the older identity over ROOT");
+    persist::PersistFile::delete(id);
+}
+
+/// J4: two identity writers racing — shutdown's sync (snapshot taken, held
+/// at its contested point before its commit) and a nested shell
+/// registering (pushes its token and syncs) — the newer identity survives,
+/// in memory and on disk.
+#[test]
+fn a_stale_identity_snapshot_never_overwrites_a_newer_one() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 4);
+    add_journal(&core, id);
+    persist::test_install_held(&core, id, 4);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUTER".into(), vec![], true);
+    let (at, go) = testpoint::pause_for("sync-snapshot", id);
+    let c2 = core.clone();
+    let shutdown = std::thread::spawn(move || c2.flush_all());
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: the shutdown sync took its snapshot");
+    // The registration commits a newer identity meanwhile.
+    core.blocks.lock().get_mut(&id).map(|s| s.push_nested_token("ROOT".into()));
+    assert!(core.persist_sync_held(id), "premise: the registration's identity was written");
+    assert_eq!(persist::PersistFile::load(id).nested_tokens, vec!["ROOT".to_string()], "premise: ROOT on disk");
+    go.send(()).expect("release");
+    shutdown.join().expect("shutdown");
+    assert_eq!(persist::PersistFile::load(id).nested_tokens, vec!["ROOT".to_string()], "the older snapshot never overwrote ROOT on disk");
+    assert_eq!(persist::test_file(&core, id).nested_tokens, vec!["ROOT".to_string()], "nor in memory");
+    persist::PersistFile::delete(id);
 }
 
 
@@ -1026,8 +1183,8 @@ fn a_blocked_pty_write_never_stalls_hook_ingest() {
     let writer_a = add_session(&core, a, 7);
     add_session(&core, b, 3);
     core.nested_open.lock().insert(a);
-    core.blocks.lock().entry(a).or_insert_with(|| blocks::BlockStore::load(a)).restore_tokens("OUTER".into(), vec!["T1".into()]);
-    core.blocks.lock().entry(b).or_insert_with(|| blocks::BlockStore::load(b)).restore_tokens("BTOK".into(), vec![]);
+    core.blocks.lock().entry(a).or_insert_with(|| blocks::BlockStore::load(a)).restore_tokens("OUTER".into(), vec!["T1".into()], false);
+    core.blocks.lock().entry(b).or_insert_with(|| blocks::BlockStore::load(b)).restore_tokens("BTOK".into(), vec![], false);
     let tok = persist::test_start_upload(a, 7, "T1");
     let (inside, go) = testpoint::pause_for("upload-write", a);
     let (c1, t1) = (core.clone(), tok.clone());
@@ -1088,11 +1245,11 @@ fn an_allow_never_promotes_an_episode_other_than_the_one_asked_about() {
     add_typed_tab(&core, id, &opener);
     add_session(&core, id, 5);
     core.nested_open.lock().insert(id);
-    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["T1".into()]);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["T1".into()], false);
     persist::test_ask_about_episode(&core, id, "u@localhost", &key);
     // Another shell is in front now (its own token), identified as bash.
     if let Some(s) = core.blocks.lock().get_mut(&id) {
-        s.restore_tokens("OUT".into(), vec!["T2".into()]);
+        s.restore_tokens("OUT".into(), vec!["T2".into()], false);
     }
     persist::test_hooked_bash(id, "T2");
     assert!(core.persist_set_host_consent(id, true, Some("u@localhost"), None).is_ok(), "premise: the answer itself is valid");
