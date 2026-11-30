@@ -16,6 +16,15 @@
 use std::io::Write as _;
 use std::path::Path;
 
+/// TEST ONLY: run on the temp file right after it is created, before any
+/// byte is written.
+#[cfg(test)]
+pub(crate) static TEST_AFTER_CREATE: parking_lot::Mutex<Option<(std::path::PathBuf, CreateHook)>> = parking_lot::Mutex::new(None);
+
+/// TEST ONLY: what `TEST_AFTER_CREATE` runs on the just-created file.
+#[cfg(test)]
+pub(crate) type CreateHook = Box<dyn FnOnce(&std::fs::File) + Send>;
+
 #[cfg(test)]
 thread_local! {
     /// The steps of the last writes on this thread, in order (tests prove
@@ -30,16 +39,30 @@ fn step(_s: &'static str) {
 
 /// Write `data` to `path` durably; `private` = owner-only (secrets).
 pub(crate) fn write_durable(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
+    // G7: a temp name of its own for every write (never a leftover, never
+    // a concurrent writer's, never one pending deletion).
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".{}.{n}.tmp", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
-    // A leftover from a crash may carry another ACL: never reuse it.
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    // G7: a secret file is PRIVATE FROM CREATION — created with its
+    // protected owner-only security descriptor and no sharing, so no other
+    // account can ever hold a handle to it.
+    let mut f = if private { create_private(&tmp)? } else { std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)? };
     step("create");
+    #[cfg(test)]
+    {
+        let hook = {
+            let mut g = TEST_AFTER_CREATE.lock();
+            if g.as_ref().is_some_and(|(p, _)| p == path) { g.take() } else { None }
+        };
+        if let Some((_, hook)) = hook {
+            hook(&f);
+        }
+    }
     let res = (|| {
         if private {
-            owner_only(&tmp)?;
             step("owner-only");
         }
         f.write_all(data)?;
@@ -84,54 +107,72 @@ pub(crate) fn current_user_sid() -> std::io::Result<String> {
     }
 }
 
-/// Replace `path`'s DACL with a protected one: the current user and
-/// SYSTEM, full control; nobody else, nothing inherited.
+/// Create `path` (it must not exist) with a protected DACL — the current
+/// user and SYSTEM only, nothing inherited — and no sharing at all.
 #[cfg(windows)]
-fn owner_only(path: &Path) -> std::io::Result<()> {
-    use windows::core::{BOOL, HSTRING};
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
-    use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
-    };
-    use windows::Win32::Security::{
-        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    };
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::FromRawHandle as _;
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{LocalFree, GENERIC_WRITE, HLOCAL};
+    use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE};
     let sid = current_user_sid()?;
     let sddl = HSTRING::from(format!("D:P(A;;FA;;;SY)(A;;FA;;;{sid})"));
     let err = |e: windows::core::Error| std::io::Error::other(e.to_string());
     unsafe {
         let mut sd = PSECURITY_DESCRIPTOR::default();
         ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut sd, None).map_err(err)?;
-        let mut present = BOOL::default();
-        let mut defaulted = BOOL::default();
-        let mut dacl: *mut ACL = std::ptr::null_mut();
-        let got = GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted);
-        let rc = if got.is_ok() {
-            SetNamedSecurityInfoW(
-                &HSTRING::from(path.as_os_str()),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                Some(dacl as *const ACL),
-                None,
-            )
-        } else {
-            windows::Win32::Foundation::WIN32_ERROR(1)
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
         };
+        let h = CreateFileW(
+            &HSTRING::from(path.as_os_str()),
+            GENERIC_WRITE.0,
+            FILE_SHARE_MODE(0),
+            Some(&sa),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        );
         let _ = LocalFree(Some(HLOCAL(sd.0)));
-        got.map_err(err)?;
-        if rc.0 != 0 {
-            return Err(std::io::Error::from_raw_os_error(rc.0 as i32));
-        }
+        let h = h.map_err(err)?;
+        Ok(std::fs::File::from_raw_handle(h.0))
     }
-    Ok(())
 }
 
 #[cfg(not(windows))]
-fn owner_only(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// TEST ONLY: an open file's DACL as SDDL (through its own handle — a
+/// private file shares nothing, so it cannot be opened by name meanwhile).
+#[cfg(all(test, windows))]
+pub(crate) fn dacl_sddl_of(f: &std::fs::File) -> std::io::Result<String> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let rc = GetSecurityInfo(HANDLE(f.as_raw_handle()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, None, None, Some(&mut sd));
+        if rc.0 != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc.0 as i32));
+        }
+        let mut s = windows::core::PWSTR::null();
+        let conv = ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut s, None);
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        conv.map_err(|e| std::io::Error::other(e.to_string()))?;
+        let out = s.to_string().map_err(|e| std::io::Error::other(e.to_string()));
+        let _ = LocalFree(Some(HLOCAL(s.0.cast())));
+        out
+    }
 }
 
 /// TEST/diagnostic: `path`'s DACL as SDDL (`D:P(A;;FA;;;SY)…`).
@@ -196,12 +237,38 @@ mod tests {
             }
             assert_eq!(std::fs::read(&p).expect("read"), b"{\"a\":1}");
         }
-        // A leftover temp file (a crash mid-write) is never reused.
+        // A leftover temp file (a crash mid-write) is never written to.
         let tmp = p.with_file_name("order.json.tmp");
         std::fs::write(&tmp, b"stale").expect("tmp");
         write_durable(&p, b"{\"b\":2}", true).expect("write");
-        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&tmp).expect("left alone"), b"stale");
         assert_eq!(std::fs::read(&p).expect("read"), b"{\"b\":2}");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// G7: a secrets file is private FROM CREATION — its DACL, read right
+    /// after the create and before any byte is written, is already the
+    /// protected owner-only one (no window for another account's handle).
+    #[cfg(windows)]
+    #[test]
+    fn a_secret_file_is_private_from_its_creation() {
+        let p = dir().join("born-private.json");
+        let seen = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
+        let s2 = seen.clone();
+        *TEST_AFTER_CREATE.lock() = Some((
+            p.clone(),
+            Box::new(move |f: &std::fs::File| {
+                *s2.lock() = dacl_sddl_of(f).unwrap_or_else(|e| format!("unreadable: {e}"));
+            }),
+        ));
+        write_durable(&p, b"{}", true).expect("write");
+        let sddl = seen.lock().clone();
+        let me = current_user_sid().expect("sid");
+        assert!(sddl.starts_with("D:P"), "protected at creation: {sddl:?}");
+        for ace in sddl.split('(').skip(1) {
+            let who = ace.trim_end_matches(')').rsplit(';').next().unwrap_or("");
+            assert!(who == "SY" || who == me, "an ACE for {who} at creation: {sddl}");
+        }
     }
 
     /// D11: a secrets file grants the current user and SYSTEM only — no
