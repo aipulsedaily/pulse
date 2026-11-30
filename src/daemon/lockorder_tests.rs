@@ -297,3 +297,169 @@ fn a_drained_held_link_death_still_reconnects() {
     let st = core.state.lock().terminal(id).and_then(|t| t.persist.clone()).unwrap_or_default();
     assert!(!st.retry);
 }
+
+
+/// D4: an upload stream write requested while its remote shell was still
+/// in front, but reaching the writer after the shell RETIRED (the ssh fell
+/// back to the local shell), writes nothing — the ownership verdict is
+/// taken under the writer, after the retirement. The interleaving is
+/// enforced: the writer is held, the write is parked on it (asserted), the
+/// shell retires, then the writer is released.
+#[test]
+fn an_upload_never_writes_once_its_shell_retired() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let writer = add_session(&core, id, 7);
+    core.nested_open.lock().insert(id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).push_nested_token("T1".into());
+    let tok = persist::test_start_upload(id, 7, "T1");
+    // Control: while its shell is in front, the stream writes.
+    assert!(core.inband_write_owned(id, 7, &tok, b"#AAAA\r"), "control: the owning upload writes");
+    let w = writer.lock();
+    let c2 = core.clone();
+    let t2 = tok.clone();
+    let job = std::thread::spawn(move || c2.inband_write_owned(id, 7, &t2, b"#AAAA\r"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!job.is_finished(), "premise: the write is parked on the writer");
+    // The ssh ended: the local prompt's hook retires the depth-1 shell.
+    core.blocks.lock().get_mut(&id).map(|s| s.pop_nested_below(0));
+    drop(w);
+    assert!(!job.join().expect("job"), "a write decided after the shell retired must write nothing");
+    persist::test_end_upload(id);
+}
+
+/// D4: the episode's ssh client is gone (the tty belongs to the local
+/// shell again, before its prompt said so): nothing is written.
+#[test]
+fn an_upload_never_writes_once_its_ssh_is_gone() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_session(&core, id, 7);
+    core.nested_open.lock().insert(id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).push_nested_token("T1".into());
+    let tok = persist::test_start_upload(id, 7, "T1");
+    assert!(core.inband_write_owned(id, 7, &tok, b"#AAAA\r"), "control: unknown root = no evidence of a death");
+    // Premise: the shell's root is a real process with no ssh below it.
+    let me = std::process::id();
+    assert!(!persist::ssh_child_alive(Some(me)), "premise: no ssh below this process");
+    if let Some(s) = core.sessions.lock().get_mut(&id) {
+        s.root_pid = Some(me);
+    }
+    assert!(!core.inband_write_owned(id, 7, &tok, b"#AAAA\r"), "a dead ssh hands the tty back: nothing written");
+    persist::test_end_upload(id);
+}
+
+/// D4 (N3-4): an upload step whose payload can never be armed ends the
+/// upload at once (its input hold would otherwise swallow keystrokes for
+/// 150 s).
+#[test]
+fn an_upload_step_that_cannot_be_armed_ends_the_upload() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_session(&core, id, 7);
+    let _tok = persist::test_start_upload(id, 7, "T1");
+    persist::test_upload_to_arch(id);
+    let too_long = format!("echo {}", "x".repeat(bootstrap::NESTED_LINE_MAX * 2));
+    core.inband_inject(id, 1, &too_long, "T1".into());
+    assert!(!persist::test_upload_present(id), "the upload (and its input hold) ended");
+}
+
+/// D4 (N3-4): a late payload stopped before it ran releases its kill
+/// phase and the pending promotion (which holds the chain re-establish
+/// back) — on cancellation, and on the spawn's teardown.
+#[test]
+fn a_stopped_late_payload_releases_its_kill_phase_and_promotion() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_session(&core, id, 7);
+    persist::test_begin_kill_phase(id, 7);
+    core.test_arm_guarded(id, 7);
+    assert_eq!(persist::test_kill_phase_state(id), (true, true), "premise");
+    core.cancel_nesthook(id, "the user typed at the nested prompt");
+    assert_eq!(persist::test_kill_phase_state(id), (false, false), "released on cancel");
+    // Teardown of the spawn (no injection in flight at all).
+    persist::test_begin_kill_phase(id, 7);
+    core.inband_on_teardown(id, Some(7));
+    assert_eq!(persist::test_kill_phase_state(id), (false, false), "released on teardown");
+    // A stale teardown (an older spawn) leaves the live spawn's alone.
+    persist::test_begin_kill_phase(id, 7);
+    core.inband_on_teardown(id, Some(6));
+    assert_eq!(persist::test_kill_phase_state(id), (true, true), "a stale exit touches nothing");
+}
+
+
+/// A GUI client of protocol `proto` (full scope).
+fn gui_client(proto: u32) -> Arc<ClientConn> {
+    let (tx, _rx) = sync_channel(64);
+    Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto })
+}
+
+/// A pwsh tab whose typed ssh in front is `opener`.
+fn add_typed_tab(core: &Core, id: Uuid, opener: &str) {
+    add_ssh_terminal(core, id);
+    if let Some(t) = core.state.lock().terminal_mut(id) {
+        t.program = "pwsh.exe".into();
+        t.args.clear();
+        t.nested_chain = Some(crate::state::NestedChain { cmds: vec![opener.to_string()], ..Default::default() });
+    }
+}
+
+fn set_opener(core: &Core, id: Uuid, opener: &str) {
+    if let Some(t) = core.state.lock().terminal_mut(id) {
+        t.nested_chain = Some(crate::state::NestedChain { cmds: vec![opener.to_string()], ..Default::default() });
+    }
+}
+
+fn shown_nonce(core: &Core, id: Uuid) -> u64 {
+    core.state.lock().terminal(id).and_then(|t| t.persist.as_ref()).map_or(0, |p| p.ask_nonce)
+}
+
+/// D5: consent is bound to the TRANSPORT it was asked about, through the
+/// question's nonce — two transports sharing one destination string
+/// (`-p A u@localhost` / `-p B u@localhost`) never answer for each other;
+/// an answer to an earlier question, or after the episode was torn down,
+/// records nothing; only the pending question's own answer does, and only
+/// for its own transport.
+#[test]
+fn consent_binds_to_the_question_and_its_transport() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let (pa, pb) = (20000 + (id.as_u128() % 20000) as u32, 40000 + (id.as_u128() % 20000) as u32);
+    let (oa, ob) = (format!("ssh -p {pa} u@localhost"), format!("ssh -p {pb} u@localhost"));
+    let (ka, kb) = (
+        persist::host_key("ssh", &["-p".into(), pa.to_string(), "u@localhost".into()]),
+        persist::host_key("ssh", &["-p".into(), pb.to_string(), "u@localhost".into()]),
+    );
+    add_typed_tab(&core, id, &oa);
+    add_session(&core, id, 5);
+    core.persist_ask(id, "u@localhost", &ka, true);
+    let n1 = shown_nonce(&core, id);
+    assert_ne!(n1, 0, "the question carries a nonce");
+    // The tab is on the OTHER transport to the same destination now.
+    set_opener(&core, id, &ob);
+    assert!(core.persist_set_host_consent(id, true, Some("u@localhost"), Some(n1)).is_err(), "A's answer never lands on B");
+    assert_eq!((persist::consent_get(&ka), persist::consent_get(&kb)), (None, None), "nothing recorded");
+    assert_eq!(shown_nonce(&core, id), 0, "a question that no longer describes the ssh in front is withdrawn");
+    // B's own question; an answer carrying A's (earlier) nonce is refused.
+    core.persist_ask(id, "u@localhost", &kb, false);
+    let n2 = shown_nonce(&core, id);
+    assert_ne!(n2, n1);
+    assert!(core.persist_set_host_consent(id, true, Some("u@localhost"), Some(n1)).is_err(), "an earlier question's answer");
+    assert_eq!(persist::consent_get(&kb), None);
+    // The legacy (proto-15) answer names no question: refused, nothing recorded.
+    core.handle_message(&gui_client(15), C2D::PersistHostConsent { id, allow: true });
+    assert_eq!(persist::consent_get(&kb), None, "the legacy answer is refused");
+    // The real answer, through the GUI's own frame.
+    core.handle_message(&gui_client(16), C2D::PersistHostAnswer { id, allow: true, host: "u@localhost".into(), nonce: n2 });
+    assert_eq!(persist::consent_get(&kb), Some(true), "B's own answer is recorded for B");
+    assert_eq!(persist::consent_get(&ka), None, "and only for B");
+    assert_eq!(shown_nonce(&core, id), 0, "answered");
+    // Teardown withdraws a pending question: a late answer records nothing.
+    set_opener(&core, id, &oa);
+    core.persist_ask(id, "u@localhost", &ka, true);
+    let n3 = shown_nonce(&core, id);
+    core.inband_on_teardown(id, Some(5));
+    assert_eq!(shown_nonce(&core, id), 0, "the spawn's teardown withdraws its question");
+    assert!(core.persist_set_host_consent(id, false, Some("u@localhost"), Some(n3)).is_err());
+    assert_eq!(persist::consent_get(&ka), None);
+}

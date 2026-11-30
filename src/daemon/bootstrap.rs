@@ -1171,7 +1171,7 @@ pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
          mkdir -p \"$__pd\" 2>/dev/null\n\
          if __phome && pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"$__pd\" && __pt=$(mktemp \"$__pd/.up.XXXXXX\" 2>/dev/null); then\n\
          stty -echo 2>/dev/null; {ready}\n\
-         sed -n '/^{end}$/q;p' | base64 -d 2>/dev/null | gzip -dc > \"$__pt\" 2>/dev/null\n\
+         sed -n '/^{end}$/q;s/^#//;p' | base64 -d 2>/dev/null | gzip -dc > \"$__pt\" 2>/dev/null\n\
          stty echo 2>/dev/null\n\
          [ \"$(sha \"$__pt\")\" = \"{sha}\" ] && chmod 700 \"$__pt\" 2>/dev/null && \"$__pt\" self-check {sha} >/dev/null 2>&1 && mv -f \"$__pt\" \"$__pd/pulse-hold\" && __pr=1\n\
          rm -f \"$__pt\"\nfi\n\

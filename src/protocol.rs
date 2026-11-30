@@ -20,7 +20,7 @@ pub const MAX_FRAME: u32 = 32 * 1024 * 1024;
 /// This build's protocol generation — the single source for `DaemonInfo::
 /// proto` and `C2D::Hello2::proto`. History lives at the `proto:` field in
 /// `daemon::run` (src\daemon\mod.rs).
-pub const PROTO: u32 = 15;
+pub const PROTO: u32 = 16;
 
 /// Client -> Daemon
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,12 +234,19 @@ pub enum C2D {
     /// shell in a session holder (ShellCfg.remote_persist; default ON).
     /// APPENDED at the enum's end (the C2D tail; proto 14 -> 15).
     SetRemotePersist { id: Uuid, on: bool },
-    /// remote-persistence Phase 2 (proto 15): the user's once-per-host
-    /// answer for the typed `ssh host` in this tab. APPENDED. `host` is the
-    /// host the QUESTION named (the status's `ask_host`): an answer that
-    /// arrives after the tab moved on to another host is rejected, never
-    /// applied to whatever host is in front now.
-    PersistHostConsent { id: Uuid, allow: bool, host: String },
+    /// remote-persistence Phase 2, proto 15 (the LEGACY answer, as a proto-15
+    /// GUI sends it: no question nonce, so it cannot say which question it
+    /// answers). Kept at its index so such a frame still decodes; the
+    /// daemon REFUSES it — consent is never recorded from it.
+    PersistHostConsent { id: Uuid, allow: bool },
+    /// remote-persistence Phase 2 (proto 16): the user's answer to the
+    /// once-per-transport question for the typed `ssh host` in this tab.
+    /// APPENDED. `nonce` is the question's (the status's `ask_nonce`) and
+    /// `host` the destination it named: the daemon applies the answer only
+    /// to that very question, about the very transport (program + every
+    /// connection option) it asked about — never to a later question, a
+    /// torn-down episode or another transport to the same destination.
+    PersistHostAnswer { id: Uuid, allow: bool, host: String, nonce: u64 },
 }
 
 /// remote-completion: one directory entry as the remote shell reported it.
@@ -997,5 +1004,62 @@ mod ctl_tests {
         for bits in [SCOPE_READ, SCOPE_INPUT, SCOPE_MANAGE] {
             assert_eq!(SCOPE_FULL & bits, bits);
         }
+    }
+}
+
+
+/// Round 3 (D7): the consent answer across protocol generations. Frames
+/// are positional bincode, so a variant's INDEX is its identity on the
+/// wire: the proto-15 answer must keep decoding as the legacy variant (the
+/// daemon refuses it), whatever trailing fields that GUI generation sent,
+/// and the proto-16 answer must decode as itself.
+#[cfg(test)]
+mod mixed_version_fixture {
+    use super::*;
+
+    /// The proto-15 C2D tail, frozen as those GUIs encoded it.
+    #[derive(Serialize)]
+    enum Proto15Tail {
+        PersistHostConsent { id: Uuid, allow: bool },
+    }
+    #[derive(Serialize)]
+    enum Proto15TailR2 {
+        PersistHostConsent { id: Uuid, allow: bool, host: String },
+    }
+
+    fn index_of(msg: &C2D) -> u32 {
+        let b = bincode::serialize(msg).expect("encode");
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+
+    /// Re-index a one-variant frozen frame at `index` (bincode writes the
+    /// variant as a little-endian u32 first).
+    fn at_index(mut frame: Vec<u8>, index: u32) -> Vec<u8> {
+        frame[..4].copy_from_slice(&index.to_le_bytes());
+        frame
+    }
+
+    #[test]
+    fn a_proto_15_answer_decodes_as_the_refused_legacy_variant() {
+        let id = Uuid::new_v4();
+        let legacy = index_of(&C2D::PersistHostConsent { id, allow: true });
+        let answer = index_of(&C2D::PersistHostAnswer { id, allow: true, host: "h".into(), nonce: 9 });
+        assert_eq!(answer, legacy + 1, "the proto-16 answer is APPENDED right after the legacy one");
+        assert_eq!(legacy, 36, "the legacy answer keeps its proto-15 index");
+        for frame in [
+            at_index(bincode::serialize(&Proto15Tail::PersistHostConsent { id, allow: true }).expect("r1"), legacy),
+            at_index(bincode::serialize(&Proto15TailR2::PersistHostConsent { id, allow: true, host: "h".into() }).expect("r2"), legacy),
+        ] {
+            match bincode::deserialize::<C2D>(&frame) {
+                Ok(C2D::PersistHostConsent { id: got, allow: true }) => assert_eq!(got, id),
+                other => panic!("a proto-15 answer must decode as the legacy variant, got {other:?}"),
+            }
+        }
+        let frame = bincode::serialize(&C2D::PersistHostAnswer { id, allow: false, host: "u@h".into(), nonce: 77 }).expect("v16");
+        match bincode::deserialize::<C2D>(&frame) {
+            Ok(C2D::PersistHostAnswer { id: got, allow: false, host, nonce: 77 }) => assert_eq!((got, host.as_str()), (id, "u@h")),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(PROTO, 16, "the answer's shape changed: the generation moved");
     }
 }

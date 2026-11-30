@@ -248,7 +248,7 @@ impl Core {
                 }
                 Err((code, msg)) => self.ctl_err(client, req_id, code, msg),
             },
-            CtlRequest::PersistHost { id, allow, host } => match self.persist_set_host_consent(id, allow, host.as_deref()) {
+            CtlRequest::PersistHost { id, allow, host } => match self.persist_set_host_consent(id, allow, host.as_deref(), None) {
                 Ok(()) => self.ctl_reply(client, req_id, CtlBody::Done),
                 Err((code, msg)) => self.ctl_err(client, req_id, code, msg),
             },

@@ -4370,8 +4370,13 @@ impl Core {
                     }
                 });
             }
-            C2D::PersistHostConsent { id, allow, host } => {
-                if let Err((_, msg)) = self.persist_set_host_consent(id, allow, Some(&host)) {
+            C2D::PersistHostConsent { id, allow: _ } => {
+                // A proto-15 answer names no question: refused (the GUI of
+                // this build sends PersistHostAnswer).
+                log::info!("terminal {id}: a persistence answer without its question's nonce (an older app) — refused");
+            }
+            C2D::PersistHostAnswer { id, allow, host, nonce } => {
+                if let Err((_, msg)) = self.persist_set_host_consent(id, allow, Some(&host), Some(nonce)) {
                     log::debug!("terminal {id}: persistence answer ignored ({msg})");
                 }
             }
@@ -5364,6 +5369,15 @@ pub fn run() -> anyhow::Result<()> {
         port,
         token: token.clone(),
         pid: std::process::id(),
+        // 16 = REMOTE PERSISTENCE R3: C2D::PersistHostAnswer appended (the
+        //      answer carries its question's nonce; the proto-15
+        //      PersistHostConsent stays decodable and is refused) +
+        //      PersistStatus.ask_nonce / .retry appended (Snapshot wire
+        //      layout changed);
+        // 15 = REMOTE PERSISTENCE: C2D::SetRemotePersist +
+        //      PersistHostConsent appended; TerminalMeta.persist appended
+        //      after retry_next_s (Snapshot wire layout changed);
+        // 14 = (main) the remote-completion generation;
         // 13 = MANUAL SSH RETRY: C2D::RetryReconnect appended (dead-lane
         //      `Retry ▸` — user-initiated bounded reconnect supervision,
         //      no hooks_were_live gate; dead-relaunch fix b);

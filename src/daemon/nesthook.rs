@@ -780,10 +780,10 @@ impl Core {
         inj: bootstrap::NestedInjection,
         opener: &str,
         guard: Option<String>,
-    ) {
+    ) -> bool {
         if !inj.within_line_limit() {
             log::warn!("terminal {id}: promotion payload exceeds the line limit — not armed");
-            return;
+            return false;
         }
         // The whole episode, captured NOW (the caller has just validated it).
         let guard = match guard {
@@ -791,7 +791,7 @@ impl Core {
                 Some(g) => Some(g),
                 None => {
                     log::info!("terminal {id}: late payload not armed — its episode is not identifiable");
-                    return;
+                    return false;
                 }
             },
             None => None,
@@ -802,6 +802,15 @@ impl Core {
         e.guard = guard;
         self.nesthooks.lock().insert(id, e);
         log::info!("terminal {id}: nested payload armed (depth {depth}) — waiting for the nested prompt to settle");
+        true
+    }
+
+    /// TEST ONLY: a late payload (guarded) armed for terminal `id`.
+    #[cfg(test)]
+    pub(super) fn test_arm_guarded(&self, id: Uuid, gen: u64) {
+        let mut e = NestHook::new(1, bootstrap::nested_injection_with("true"), "ssh u@h", 0, Instant::now());
+        e.guard = Some(PayloadGuard { gen, depth: 1, token: "T1".into(), opener: "ssh u@h".into(), key: String::new() });
+        self.nesthooks.lock().insert(id, e);
     }
 
     /// Stop an injection, logged (only when one was in flight).
@@ -840,8 +849,13 @@ impl Core {
             match map.get(&id) {
                 None => return,
                 Some(e) if e.held.is_empty() => {
-                    if let Some(e) = map.remove(&id) {
+                    let removed = map.remove(&id);
+                    drop(map);
+                    if let Some(e) = removed {
                         log_stop(&e);
+                        if why.is_some() && e.guard.is_some() {
+                            self.persist_payload_stopped(id);
+                        }
                     }
                     return;
                 }
@@ -854,6 +868,9 @@ impl Core {
             return;
         };
         log_stop(&e);
+        if why.is_some() && e.guard.is_some() {
+            self.persist_payload_stopped(id);
+        }
         if e.held.is_empty() {
             return;
         }

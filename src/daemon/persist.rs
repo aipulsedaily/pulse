@@ -2298,7 +2298,7 @@ impl Core {
             None => {
                 typed_promotion_done(id);
                 log::info!("terminal {id}: typed ssh to {host} could be kept running while the PC is off — asking once");
-                self.persist_status(id, |s| s.ask_host = host.clone());
+                self.persist_ask(id, &host, &key, false);
             }
             Some(true) => match self.typed_episode(id, depth) {
                 Some(ep) => self.typed_promote(ep),
@@ -2483,14 +2483,13 @@ impl Core {
         match consent_get(&key) {
             Some(false) => {}
             None => {
-                if meta.persist.as_ref().is_none_or(|p| p.ask_host.is_empty()) {
+                if asked_get(id).is_none_or(|a| a.key != key) {
                     let host = crate::state::ssh_destination(&args).unwrap_or("").to_string();
                     log::info!("terminal {id}: typed ssh to {host} could be kept running while the PC is off — asking once");
-                    self.persist_status(id, |s| s.ask_host = host.clone());
                     // Right after the password answer, nothing else typed:
                     // the shell in front is still the login shell. An
                     // "Allow" may hook it until the next submitted line.
-                    ask_window_open(id);
+                    self.persist_ask(id, &host, &key, true);
                 }
             }
             Some(true) => {
@@ -2498,7 +2497,7 @@ impl Core {
                     return;
                 }
                 log::info!("terminal {id}: re-arming the hook injection after the password prompt (persistence allowed for this host)");
-                self.arm_nesthook_with(id, 1, bootstrap::nested_injection(&token), &opener, Some(token.clone()));
+                let _ = self.arm_nesthook_with(id, 1, bootstrap::nested_injection(&token), &opener, Some(token.clone()));
             }
         }
     }
@@ -2512,44 +2511,51 @@ impl Core {
     /// while the question is fresh (nothing submitted since it was asked);
     /// otherwise the answer is recorded and takes effect on the next typed
     /// ssh to that host — nothing is typed now.
-    pub(super) fn persist_set_host_consent(&self, id: Uuid, allow: bool, host: Option<&str>) -> Result<(), (&'static str, String)> {
+    pub(super) fn persist_set_host_consent(
+        &self,
+        id: Uuid,
+        allow: bool,
+        host: Option<&str>,
+        nonce: Option<u64>,
+    ) -> Result<(), (&'static str, String)> {
         let Some(meta) = self.state.lock().terminal(id).cloned() else {
             return Err(("not_found", format!("no terminal {id}")));
         };
-        let Some(opener) = meta.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()) else {
-            self.persist_status(id, |s| s.ask_host.clear());
-            return Err(("no_typed_ssh", "no typed ssh is running in this terminal".into()));
+        let current = meta
+            .nested_chain
+            .as_ref()
+            .and_then(|c| c.cmds.first())
+            .and_then(|o| tracker::typed_ssh_argv(o))
+            .map(|(p, a)| host_key(&p, &a));
+        let asked = asked_get(id);
+        let shown = meta.persist.as_ref().map_or(0, |p| p.ask_nonce);
+        let window = match consent_answer_verdict(asked.as_ref(), shown, nonce, host, current.as_deref()) {
+            Ok(window) => window,
+            Err(why) => {
+                log::info!("terminal {id}: persistence answer rejected — {why}");
+                // A question that no longer describes this tab's ssh is
+                // withdrawn (never left to be answered about another one).
+                if asked.as_ref().is_some_and(|a| Some(a.key.as_str()) != current.as_deref()) {
+                    self.persist_ask_forget(id);
+                }
+                return Err(("stale_answer", why));
+            }
         };
-        let Some((program, args)) = tracker::typed_ssh_argv(&opener) else {
-            return Err(("no_typed_ssh", "the running command is not a typed ssh login".into()));
-        };
-        let current = crate::state::ssh_destination(&args).unwrap_or("").to_string();
-        let asked = meta.persist.as_ref().map(|p| p.ask_host.clone()).unwrap_or_default();
-        if let Err(why) = consent_answer_verdict(host, &asked, &current) {
-            log::info!("terminal {id}: persistence answer rejected — {why}");
-            return Err(("stale_answer", why));
-        }
-        let key = host_key(&program, &args);
+        let Some(Asked { key, host: asked_host, .. }) = asked else { return Err(("stale_answer", "nothing asked".into())) };
+        let opener = meta.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()).unwrap_or_default();
         consent_set(&key, allow);
         log::info!("terminal {id}: typed-ssh persistence {} for this host", if allow { "allowed" } else { "declined" });
-        // The answer is per host: every tab asking about it has its answer.
-        let same_host: Vec<Uuid> = self
-            .state
-            .lock()
-            .terminals
-            .iter()
-            .filter(|t| {
-                t.nested_chain
-                    .as_ref()
-                    .and_then(|c| c.cmds.first())
-                    .and_then(|o| tracker::typed_ssh_argv(o))
-                    .is_some_and(|(p, a)| host_key(&p, &a) == key)
-            })
-            .map(|t| t.id)
+        // The answer is per transport: every tab asking about THAT one has
+        // its answer (a tab asking about another transport to the same
+        // destination keeps its own question).
+        let same_host: Vec<Uuid> = asked_all()
+            .into_iter()
+            .filter(|(_, a)| a.key == key)
+            .map(|(t, _)| t)
             .chain(std::iter::once(id))
             .collect();
         for t in same_host {
-            self.persist_status(t, |s| s.ask_host.clear());
+            self.persist_ask_forget(t);
         }
         if !allow {
             return Ok(());
@@ -2559,7 +2565,6 @@ impl Core {
             (nested.len() == 1).then(|| nested[0].clone())
         });
         let Some(token) = token else { return Ok(()) };
-        let window = ask_window_take(id);
         // (Read into a local: a lock guard in the match scrutinee would live
         // through the arms, and arming takes the same lock.)
         let armed = self.nesthooks.lock().contains_key(&id);
@@ -2577,11 +2582,11 @@ impl Core {
                 // the ordinary gate. Only while the question is fresh: the
                 // shell in front is still the login shell then.
                 log::info!("terminal {id}: hooking the typed ssh first (its shell was never identified)");
-                self.arm_nesthook_with(id, 1, bootstrap::nested_injection(&token), &opener, Some(token.clone()));
+                let _ = self.arm_nesthook_with(id, 1, bootstrap::nested_injection(&token), &opener, Some(token.clone()));
             }
             ConsentAct::RecordOnly => {
                 log::info!(
-                    "terminal {id}: persistence allowed for {current} — it takes effect on the next typed ssh there \
+                    "terminal {id}: persistence allowed for {asked_host} — it takes effect on the next typed ssh there \
                      (the shell in front now was never identified; nothing is typed into it)"
                 );
             }
@@ -2665,8 +2670,14 @@ impl Core {
             if !script.is_empty() {
                 log::info!("terminal {id}: ending {} queued remote session(s) of this host in-band first", kills.len());
                 KILL_PHASE.lock().get_or_insert_with(HashMap::new).insert(id, (ack, kills, ep.clone()));
-                self.arm_nesthook_with(id, ep.depth, bootstrap::nested_injection_with(&script), &opener, Some(ep.token.clone()));
-                return;
+                if self.arm_nesthook_with(id, ep.depth, bootstrap::nested_injection_with(&script), &opener, Some(ep.token.clone())) {
+                    return;
+                }
+                // Not armed: no kill phase is waiting for a "done" that can
+                // never come (the kills stay queued); promote without it.
+                if let Some(m) = KILL_PHASE.lock().as_mut() {
+                    m.remove(&id);
+                }
             }
         }
         let Episode { gen, depth, token, program, args, key, login_root, .. } = ep;
@@ -2733,7 +2744,16 @@ impl Core {
             rt.staged = None;
             rt.file_id = sid;
         }
-        self.arm_nesthook_with(id, depth, inj, &opener, Some(token));
+        if !self.arm_nesthook_with(id, depth, inj, &opener, Some(token)) {
+            // Never armed: nothing will attach — no runtime, no pending
+            // promotion, an honest note.
+            self.persist.lock().remove(&id);
+            typed_promotion_done(id);
+            self.persist_status(id, |s| {
+                s.held = false;
+                s.note = "not persistent this time: the session holder could not be started".into();
+            });
+        }
     }
 
     /// Phase 2: the OUTER shell's prompt returned — the typed episode (and
@@ -2769,6 +2789,7 @@ impl Core {
         });
         if self.persist.lock().get(&id).is_none_or(|r| r.typed.is_none()) {
             if typed_tab {
+                self.persist_ask_forget(id);
                 self.persist_status(id, clear_typed_status);
             }
             return false;
@@ -2798,6 +2819,7 @@ impl Core {
             map.remove(&id);
             ended
         };
+        self.persist_ask_forget(id);
         self.persist_status(id, clear_typed_status);
         ended
     }
@@ -3099,34 +3121,94 @@ fn typed_promotion_expire() {
         m.retain(|_, t| t.elapsed() < INBAND_MAX + Duration::from_secs(60));
     }
 }
-/// Tabs whose persistence question (about an UNHOOKED typed ssh) is fresh:
-/// asked right after the password answer, nothing submitted since.
-static ASK_WINDOW: Mutex<Option<HashSet<Uuid>>> = Mutex::new(None);
+/// A tab's pending persistence question: the transport it is about (the
+/// full `host_key` — program and every connection option, so `-p 2222`
+/// and `-p 2223` to one destination are two questions), the destination
+/// it names, its nonce (shown in the status; a GUI answer must carry it),
+/// and whether it is still FRESH (asked about an unhooked login shell,
+/// nothing submitted since: an "Allow" may hook that shell).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Asked {
+    pub nonce: u64,
+    pub key: String,
+    pub host: String,
+    pub window: bool,
+}
 
-fn ask_window_open(id: Uuid) {
-    ASK_WINDOW.lock().get_or_insert_with(HashSet::new).insert(id);
+static ASKED: Mutex<Option<HashMap<Uuid, Asked>>> = Mutex::new(None);
+
+fn asked_get(id: Uuid) -> Option<Asked> {
+    ASKED.lock().as_ref().and_then(|m| m.get(&id).cloned())
+}
+fn asked_all() -> Vec<(Uuid, Asked)> {
+    ASKED.lock().as_ref().map(|m| m.iter().map(|(k, v)| (*k, v.clone())).collect()).unwrap_or_default()
 }
 fn ask_window_close(id: Uuid) {
-    if let Some(s) = ASK_WINDOW.lock().as_mut() {
-        s.remove(&id);
+    if let Some(a) = ASKED.lock().as_mut().and_then(|m| m.get_mut(&id)) {
+        a.window = false;
     }
 }
-fn ask_window_take(id: Uuid) -> bool {
-    ASK_WINDOW.lock().as_mut().is_some_and(|s| s.remove(&id))
+/// A fresh, unguessable, non-zero question nonce.
+fn new_nonce() -> u64 {
+    let s = new_secret();
+    u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]).max(1)
 }
 
-/// Does a persistence answer apply to the tab's current typed ssh (pure)?
-/// `answered` = the host the question named (None: "the question this tab
-/// is asking"), `asked` = the tab's pending question, `current` = the ssh
-/// destination in front now.
-pub(crate) fn consent_answer_verdict(answered: Option<&str>, asked: &str, current: &str) -> Result<(), String> {
-    match answered {
-        Some(h) if h == current => Ok(()),
-        Some(h) => Err(format!("the answer is about {h}, but this tab is on {current} now")),
-        None if !asked.is_empty() && asked == current => Ok(()),
-        None if asked.is_empty() => Err(format!("this tab is not asking about {current}")),
-        None => Err(format!("the question was about {asked}, but this tab is on {current} now")),
+impl Core {
+    /// Ask the once-per-transport question in terminal `id`.
+    pub(super) fn persist_ask(&self, id: Uuid, host: &str, key: &str, window: bool) {
+        let nonce = new_nonce();
+        ASKED.lock().get_or_insert_with(HashMap::new).insert(
+            id,
+            Asked { nonce, key: key.to_string(), host: host.to_string(), window },
+        );
+        let host = host.to_string();
+        self.persist_status(id, |s| {
+            s.ask_host = host;
+            s.ask_nonce = nonce;
+        });
     }
+
+    /// Withdraw terminal `id`'s question (answered, torn down, or no longer
+    /// about the ssh in front): no answer can land on it any more.
+    pub(super) fn persist_ask_forget(&self, id: Uuid) {
+        let had = ASKED.lock().as_mut().and_then(|m| m.remove(&id)).is_some();
+        let shown = self.state.lock().terminal(id).and_then(|t| t.persist.as_ref()).is_some_and(|p| !p.ask_host.is_empty() || p.ask_nonce != 0);
+        if had || shown {
+            self.persist_status(id, |s| {
+                s.ask_host.clear();
+                s.ask_nonce = 0;
+            });
+        }
+    }
+}
+
+/// Does a persistence answer apply (pure)? `asked` = the tab's pending
+/// question, `shown` = the nonce its status shows, `nonce` = the one the
+/// answer carries (None: a `pulse-ctl` answer, about the question pending
+/// now), `host` = the destination the answer names, `current` = the
+/// transport of the tab's ssh in front now. Ok(fresh window).
+pub(crate) fn consent_answer_verdict(
+    asked: Option<&Asked>,
+    shown: u64,
+    nonce: Option<u64>,
+    host: Option<&str>,
+    current: Option<&str>,
+) -> Result<bool, String> {
+    let Some(a) = asked else { return Err("this tab is not asking".into()) };
+    if shown != a.nonce {
+        return Err("the question was withdrawn".into());
+    }
+    if nonce.is_some_and(|n| n != a.nonce) {
+        return Err("the answer is to an earlier question".into());
+    }
+    if let Some(h) = host.filter(|h| *h != a.host) {
+        return Err(format!("the answer is about {h}, but the question is about {}", a.host));
+    }
+    if current != Some(a.key.as_str()) {
+        return Err(format!("the question was about the ssh to {}, which is not the one in front now", a.host));
+    }
+    Ok(a.window)
 }
 
 /// What an "Allow" does to the episode in front (pure).
@@ -3444,6 +3526,45 @@ pub(super) fn test_end_upload(id: Uuid) {
     uploads().remove(&id);
 }
 
+/// TEST ONLY: is an upload of terminal `id` still in the table?
+#[cfg(test)]
+pub(super) fn test_upload_present(id: Uuid) -> bool {
+    uploads().contains_key(&id)
+}
+
+/// TEST ONLY: put terminal `id`'s upload back at its first step (waiting
+/// for the architecture answer).
+#[cfg(test)]
+pub(super) fn test_upload_to_arch(id: Uuid) {
+    if let Some(u) = uploads().get_mut(&id) {
+        u.phase = UpPhase::Arch;
+    }
+}
+
+/// TEST ONLY: a kill phase and a pending promotion for terminal `id`.
+#[cfg(test)]
+pub(super) fn test_begin_kill_phase(id: Uuid, gen: u64) {
+    let ep = Episode {
+        id,
+        gen,
+        depth: 1,
+        token: "T1".into(),
+        opener: "ssh u@h".into(),
+        program: "ssh".into(),
+        args: vec!["u@h".into()],
+        key: host_key("ssh", &["u@h".to_string()]),
+        login_root: false,
+    };
+    KILL_PHASE.lock().get_or_insert_with(HashMap::new).insert(id, ("a".repeat(16), vec![Uuid::new_v4()], ep));
+    typed_promotion_begin(id);
+}
+
+/// TEST ONLY: (kill phase present, promotion pending) for terminal `id`.
+#[cfg(test)]
+pub(super) fn test_kill_phase_state(id: Uuid) -> (bool, bool) {
+    (KILL_PHASE.lock().as_ref().is_some_and(|m| m.contains_key(&id)), typed_promotion_is_pending(id))
+}
+
 /// The upload table, locked.
 fn uploads() -> UploadsGuard {
     let mut g = UPLOADS.lock();
@@ -3469,7 +3590,7 @@ const INBAND_BATCH: usize = 4;
 /// typed episode's transport: once it is gone, the tty belongs to the
 /// local shell again (whatever Pulse has not yet seen of its prompt).
 /// Unknown root: no evidence either way — say yes.
-fn ssh_child_alive(root: Option<u32>) -> bool {
+pub(super) fn ssh_child_alive(root: Option<u32>) -> bool {
     let Some(root) = root else { return true };
     let procs = super::procinfo::snapshot_processes();
     ssh_below(root, &procs)
@@ -3579,7 +3700,7 @@ pub(crate) fn inband_lines(bytes: &[u8]) -> Vec<String> {
     let mut out: Vec<String> = b64
         .as_bytes()
         .chunks(INBAND_LINE)
-        .map(|c| format!("{}\r", String::from_utf8_lossy(c)))
+        .map(|c| format!("#{}\r", String::from_utf8_lossy(c)))
         .collect();
     out.push(format!("{}\r", bootstrap::INBAND_END));
     out
@@ -3634,7 +3755,7 @@ impl Core {
         self.inband_inject(id, depth, &script, token);
     }
 
-    fn inband_inject(&self, id: Uuid, depth: usize, script: &str, token: String) {
+    pub(super) fn inband_inject(&self, id: Uuid, depth: usize, script: &str, token: String) {
         // Its spawn only (the full episode is re-checked under the writer
         // lock right before the step is typed — see `PayloadGuard`).
         let ep_gen = uploads().get(&id).map(|u| u.ep.gen);
@@ -3648,7 +3769,23 @@ impl Core {
             .terminal(id)
             .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()))
             .unwrap_or_default();
-        self.arm_nesthook_with(id, depth, bootstrap::nested_injection_with(script), &opener, Some(token));
+        if !self.arm_nesthook_with(id, depth, bootstrap::nested_injection_with(script), &opener, Some(token)) {
+            // A step that is never typed never answers: the upload (and the
+            // input it holds) ends now, not at the 150 s timeout.
+            self.inband_finish(id, "an install step could not be typed", false, true);
+        }
+    }
+
+    /// A LATE payload (kill phase, promotion, upload step) was stopped
+    /// before it ran (cancelled, superseded with a reason, the user typed):
+    /// whatever was waiting for its answer is released now — the kill
+    /// phase (its kills stay queued) and the pending promotion that holds
+    /// the chain re-establish back.
+    pub(super) fn persist_payload_stopped(&self, id: Uuid) {
+        if KILL_PHASE.lock().as_mut().and_then(|m| m.remove(&id)).is_some() {
+            log::info!("terminal {id}: the in-band kill phase was stopped before it ran — its kills stay queued");
+        }
+        typed_promotion_done(id);
     }
 
     /// The injection carrying an upload step stood down (it will never
@@ -3795,10 +3932,20 @@ impl Core {
     /// in front. `unblock` / `deliver` only ever narrow that further (an
     /// upload that verified or failed has no `sed` left to release).
     fn inband_finish(&self, id: Uuid, why: &str, unblock: bool, deliver: bool) {
-        let Some(gen) = uploads().get(&id).map(|u| u.ep.gen) else { return };
+        let Some((gen, tok)) = uploads().get(&id).map(|u| (u.ep.gen, u.tok.clone())) else { return };
         let writer = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| s.writer.clone());
         let mut guard = writer.as_ref().map(|w| w.lock());
-        let Some(u) = uploads().remove(&id) else { return };
+        // Only the upload this was called for: one that replaced it while
+        // the writer was awaited is not ended by it.
+        let u = {
+            let mut map = uploads();
+            if map.get(&id).is_some_and(|u| u.tok == tok) {
+                map.remove(&id)
+            } else {
+                None
+            }
+        };
+        let Some(u) = u else { return };
         let owner = if guard.is_some() { self.inband_owner_locked(id, &u) } else { UpOwner::SpawnGone };
         if let (Some(w), UpOwner::Owns) = (guard.as_mut(), owner) {
             if unblock && matches!(u.phase, UpPhase::Sending(_)) {
@@ -3839,6 +3986,15 @@ impl Core {
     /// input is discarded (it was meant for a remote shell that is gone),
     /// and its stream worker stops at its next batch.
     pub(super) fn inband_on_teardown(&self, id: Uuid, gen: Option<u64>) {
+        // The typed lane's per-spawn state ends with the spawn (a stale
+        // exit of an older spawn never gets here with a successor live —
+        // on_exit returns first): its kill phase, pending promotion and
+        // open question.
+        let current = self.sessions.lock().get(&id).map(|s| s.gen);
+        if gen.is_none() || current.is_none() || current == gen {
+            self.persist_payload_stopped(id);
+            self.persist_ask_forget(id);
+        }
         let u = {
             let mut map = uploads();
             if map.get(&id).is_some_and(|u| gen.is_none_or(|g| u.ep.gen == g)) {
@@ -4043,10 +4199,16 @@ const HAND_AGAIN_MS: u64 = 10 * 60 * 1000;
 /// Which queued kills an interactive connection to `key`'s host carries
 /// in-band, and the queue to save afterwards (pure). Handed kills STAY in
 /// that queue: only an acknowledgement removes one.
+/// Most kills one in-band kill phase carries (its script is one line, and
+/// a nested payload line has a hard limit): more wait for the next phase,
+/// which the "done" of this one starts.
+pub(crate) const KILLS_PER_PAYLOAD: usize = 6;
+
 fn pending_hand(mut v: Vec<PendingKill>, key: &str, now: u64) -> (Vec<PendingKill>, Vec<Uuid>) {
     let ids = v
         .iter_mut()
         .filter(|p| p.interactive && host_key(&p.program, &p.args) == key && now.saturating_sub(p.handed_ms) >= HAND_AGAIN_MS)
+        .take(KILLS_PER_PAYLOAD)
         .map(|p| {
             p.handed_ms = now;
             p.id
@@ -4069,8 +4231,9 @@ fn pending_hand_interactive(key: &str) -> Vec<Uuid> {
     ids
 }
 
-/// Retry queued kills every 10 minutes (and drop them after 30 days — the
-/// holder's own idle reap covers a host that never comes back).
+/// Retry queued kills every 10 minutes. A kill stays queued until it is
+/// acknowledged ("killed") or verified absent — never dropped by age: the
+/// holder's idle reap does not end a session with a program running.
 fn pending_kill_pump() {
     {
         let mut next = PENDING_NEXT.lock();
@@ -4486,12 +4649,14 @@ mod tests {
     /// never identified once anything was submitted after the question.
     #[test]
     fn consent_answers_bind_to_their_host_and_question() {
-        assert!(consent_answer_verdict(Some("a"), "a", "a").is_ok());
-        assert!(consent_answer_verdict(Some("a"), "", "b").is_err(), "late answer for A while B is in front");
-        assert!(consent_answer_verdict(Some("a"), "a", "b").is_err());
-        assert!(consent_answer_verdict(None, "a", "a").is_ok(), "the pending question");
-        assert!(consent_answer_verdict(None, "a", "b").is_err(), "pending question about another host");
-        assert!(consent_answer_verdict(None, "", "a").is_err(), "nothing asked");
+        let q = Asked { nonce: 7, key: "ssh\u{1f}a".into(), host: "a".into(), window: true };
+        assert_eq!(consent_answer_verdict(Some(&q), 7, Some(7), Some("a"), Some("ssh\u{1f}a")), Ok(true));
+        assert!(consent_answer_verdict(None, 0, None, Some("a"), Some("ssh\u{1f}a")).is_err(), "nothing asked");
+        assert!(consent_answer_verdict(Some(&q), 7, Some(7), Some("b"), Some("ssh\u{1f}a")).is_err(), "about another host");
+        assert!(consent_answer_verdict(Some(&q), 7, Some(7), None, Some("ssh\u{1f}b")).is_err(), "another transport in front");
+        assert!(consent_answer_verdict(Some(&q), 7, Some(6), None, Some("ssh\u{1f}a")).is_err(), "an earlier question");
+        assert!(consent_answer_verdict(Some(&q), 0, None, None, Some("ssh\u{1f}a")).is_err(), "withdrawn");
+        assert_eq!(consent_answer_verdict(Some(&q), 7, None, None, Some("ssh\u{1f}a")), Ok(true), "ctl: the pending one");
         assert_eq!(late_consent_action(true, false, false), ConsentAct::Promote);
         assert_eq!(late_consent_action(false, true, false), ConsentAct::HookFirst);
         assert_eq!(late_consent_action(false, false, false), ConsentAct::RecordOnly, "stale question: type nothing");
@@ -4719,6 +4884,42 @@ mod tests {
         assert_eq!(kill_ack_target("killed", &ids), None);
     }
 
+    /// Round 3 (D9): one in-band kill phase carries at most
+    /// KILLS_PER_PAYLOAD kills — and that many, on the longest hashes a
+    /// checkpoint can name, always fits the nested payload's line limit (a
+    /// phase that cannot be armed would strand the promotion). The rest
+    /// are handed to the next phase.
+    #[test]
+    fn kill_phases_are_capped_to_what_one_payload_line_holds() {
+        let mk = |i: u8| PendingKill {
+            id: Uuid::new_v4(),
+            program: "ssh".into(),
+            args: vec!["u@h".into()],
+            hashes: vec![],
+            at_ms: i as u64,
+            tries: 0,
+            interactive: true,
+            next_ms: 0,
+            handed_ms: 0,
+        };
+        let key = host_key("ssh", &["u@h".to_string()]);
+        let v: Vec<PendingKill> = (0..15).map(mk).collect();
+        let (v, first) = pending_hand(v, &key, 1_000_000);
+        assert_eq!(first.len(), KILLS_PER_PAYLOAD, "one phase carries at most the cap");
+        let (v, second) = pending_hand(v, &key, 1_000_000);
+        assert_eq!(second.len(), KILLS_PER_PAYLOAD, "the next phase carries the next ones");
+        assert!(second.iter().all(|k| !first.contains(k)));
+        let (_, third) = pending_hand(v, &key, 1_000_000);
+        assert_eq!(third.len(), 15 - 2 * KILLS_PER_PAYLOAD);
+        let hashes = vec!["x86_64:0123456789ab-0123456789abcdef".to_string(), "aarch64:ba9876543210-fedcba9876543210".to_string()];
+        let script = bootstrap::typed_kill_script(&hashes, &first, &bootstrap::mint_token(), true);
+        assert!(!script.is_empty());
+        assert!(
+            bootstrap::nested_injection_with(&script).within_line_limit(),
+            "a full kill phase must always fit the payload line limit"
+        );
+    }
+
     /// Round 1 (#12): a watermark is durable only after a successful fsync
     /// with no rewrite of the file in between.
     #[test]
@@ -4794,14 +4995,15 @@ mod tests {
         let bin: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         let lines = inband_lines(&bin);
         assert_eq!(lines.last().map(String::as_str), Some("#pulse-up-end\r"));
-        assert!(lines.iter().all(|l| l.len() <= INBAND_LINE + 1 && l.ends_with('\r')));
+        assert!(lines.iter().all(|l| l.len() <= INBAND_LINE + 2 && l.ends_with('\r')));
         assert!(
             lines
                 .iter()
                 .all(|l| !l[..l.len() - 1].contains(['\r', '\n', '\x03', '\x04', '\x11', '\x13', '\x1a'])),
             "no tty control byte inside the stream"
         );
-        let b64: String = lines[..lines.len() - 1].iter().map(|l| l.trim_end_matches('\r')).collect();
+        assert!(lines.iter().all(|l| l.starts_with('#')), "every streamed line is a comment for any shell it may reach");
+        let b64: String = lines[..lines.len() - 1].iter().map(|l| l.trim_end_matches('\r').trim_start_matches('#')).collect();
         let packed = base64_decode_for_test(&b64);
         let mut out = Vec::new();
         flate2::read::GzDecoder::new(&packed[..]).read_to_end(&mut out).unwrap();

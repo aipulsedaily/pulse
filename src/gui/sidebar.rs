@@ -1250,14 +1250,15 @@ impl App {
                 }
                 // remote-persistence Phase 2: the once-per-host question for
                 // a typed `ssh host` in this tab, answered from the menu.
-                if self.persist_supported() {
-                    if let Some(host) = t.persist.as_ref().map(|p| p.ask_host.clone()).filter(|h| !h.is_empty()) {
+                if self.persist_answer_supported() {
+                    let asked = t.persist.as_ref().filter(|p| !p.ask_host.is_empty() && p.ask_nonce != 0);
+                    if let Some((host, nonce)) = asked.map(|p| (p.ask_host.clone(), p.ask_nonce)) {
                         if ui.button(format!("Keep sessions on {host} running when this PC is off")).clicked() {
-                            self.send(C2D::PersistHostConsent { id: t.id, allow: true, host: host.clone() });
+                            self.send(C2D::PersistHostAnswer { id: t.id, allow: true, host: host.clone(), nonce });
                             ui.close();
                         }
                         if ui.button(format!("Don't ask again for {host}")).clicked() {
-                            self.send(C2D::PersistHostConsent { id: t.id, allow: false, host: host.clone() });
+                            self.send(C2D::PersistHostAnswer { id: t.id, allow: false, host: host.clone(), nonce });
                             ui.close();
                         }
                     }

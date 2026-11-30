@@ -2088,6 +2088,14 @@ impl App {
         self.ipc.as_ref().is_some_and(|c| c.proto >= 15)
     }
 
+    /// remote-persistence R3: the daemon understands proto-16
+    /// `C2D::PersistHostAnswer` (the nonce-carrying answer) and the remote
+    /// session list verbs. A proto-15 daemon would not decode them; the
+    /// legacy answer is never sent (a proto-16 daemon refuses it anyway).
+    fn persist_answer_supported(&self) -> bool {
+        self.ipc.as_ref().is_some_and(|c| c.proto >= 16)
+    }
+
     /// Dead-relaunch fix b: the connected daemon understands proto-13
     /// C2D::RetryReconnect (same skew-window pattern as sleep/reconnect —
     /// an older daemon drops the connection on the unknown variant, so the
