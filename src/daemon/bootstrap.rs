@@ -896,11 +896,6 @@ pub struct HeldSpawn {
     pub hashes: Vec<String>,
     /// Idle-at-a-bare-prompt reap policy in days (0 = never).
     pub reap_days: u32,
-    /// No live session is believed to exist for this id (first launch, or
-    /// after Kill / an end): a holder still found under it is one Pulse
-    /// asked to end (a kill that did not get through) — end it, never
-    /// reattach it.
-    pub fresh: bool,
 }
 
 /// The trust check every exec of a holder binary passes first, in plain
@@ -918,13 +913,6 @@ pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"${1%/*}\" && pt \"$1\"; };
 /// shasum, openssl), first field only; empty when none exists.
 pub const SH_SHA256: &str = "sha() { ( sha256sum \"$1\" || shasum -a 256 \"$1\" || openssl dgst -sha256 -r \"$1\" ) 2>/dev/null | cut -c1-64; }; ";
 
-fn fresh_flag(held: &HeldSpawn) -> &'static str {
-    if held.fresh {
-        " --fresh"
-    } else {
-        ""
-    }
-}
 
 /// remote-persistence: the held bootstrap body. Same contract and charset as
 /// `ssh_bootstrap_body` (no single quotes, backslashes or `!`), with ONE
@@ -955,11 +943,10 @@ pub fn ssh_bootstrap_body_held(rc: &[u8], held: &HeldSpawn) -> String {
         format!(
             "if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then {SH_TRUST}\
              for h in {}; do if [ -x \"$h\" ] && hok \"$h\"; then export TC_RC=\"$f\" PULSE_HTOK={htok}; \
-             exec \"$h\" attach --id {} --create{} --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
+             exec \"$h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
              unset PULSE_HTOK; ",
             hashes.join(" "),
             held.id,
-            fresh_flag(held),
             held.reap_days
         )
     };
@@ -1000,12 +987,11 @@ pub fn ssh_pipe_command_held(rc: &[u8], held: &HeldSpawn) -> String {
         "f=$(mktemp); printf %s {b64} | base64 -d > \"$f\" 2>/dev/null; \
          if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then {SH_TRUST}\
          for h in {}; do if [ -x \"$h\" ] && hok \"$h\"; then export TC_RC=\"$f\" PULSE_HTOK={}; \
-         exec \"$h\" attach --pipe --id {} --create{} --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
+         exec \"$h\" attach --pipe --id {} --create --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
          rm -f -- \"$f\"; echo PULSE-NO-PIPE; exit 5",
         hashes.join(" "),
         held.htok,
         held.id,
-        fresh_flag(held),
         held.reap_days
     );
     debug_assert!(
@@ -1042,6 +1028,10 @@ pub fn ssh_remote_command_held(rc: &[u8], held: &HeldSpawn) -> String {
 pub struct TypedExtras {
     pub login_root: bool,
     pub kills: Vec<Uuid>,
+    /// One-shot token the in-band kills acknowledge under (`hnote` kind
+    /// `kill`, "killed <id>" / "absent <id>"): a queued kill is retired by
+    /// that acknowledgement only, never by having been handed over.
+    pub ack_tok: String,
 }
 
 pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtras) -> String {
@@ -1071,21 +1061,28 @@ pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtra
     // in a shell that BECAME root (sudo -i / su in front of the prompt): the
     // holder runs as the login user only.
     let root_ok = if extras.login_root { "1" } else { "" };
+    let ack = if safe(&extras.ack_tok) { extras.ack_tok.as_str() } else { "" };
     let kills: String = extras
         .kills
         .iter()
-        .map(|k| format!("\"$__h\" kill --id {k} >/dev/null 2>&1; "))
+        .filter(|_| !ack.is_empty())
+        .map(|k| {
+            format!(
+                "__r=$(\"$__h\" kill --id {k} 2>/dev/null); case \"$__r\" in *\"killed {k}\"*) {};; *\"absent {k}\"*) {};; esac; ",
+                inband_note(ack, "kill", &format!("killed {k}")),
+                inband_note(ack, "kill", &format!("absent {k}"))
+            )
+        })
         .collect();
     format!(
         "{SH_TRUST}__pr=$(mktemp 2>/dev/null)\n\
          if [ -n \"$__pr\" ] && [ -z \"$PULSE_HOLD_ID\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }}; then\n\
          cat > \"$__pr\" <<'__PULSE_RC_EOF__'\n{rc}__PULSE_RC_EOF__\n\
          for __h in {}; do if [ -x \"$__h\" ] && hok \"$__h\"; then {kills}export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
-         exec \"$__h\" attach --id {} --create{} --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
-         rm -f -- \"$__pr\"\nfi\nunset __pr __h\n",
+         exec \"$__h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
+         rm -f -- \"$__pr\"\nfi\nunset __pr __h __r\n",
         hashes.join(" "),
         held.id,
-        fresh_flag(held),
         held.reap_days
     )
 }

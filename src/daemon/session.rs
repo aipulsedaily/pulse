@@ -132,6 +132,9 @@ pub struct Session {
     /// effects) — holder verbs must never run against a session that is not
     /// in the map yet. None for every other spawn.
     pub publish_gate: Option<Gate>,
+    /// Opened when this generation's ingest has consumed all of its output
+    /// (reader EOF + channel drained) or died — see `on_exit`.
+    pub drained: Gate,
 }
 
 /// A one-shot "go" signal (see `Session::publish_gate`).
@@ -143,8 +146,8 @@ pub fn open_gate(g: &Gate) {
 }
 
 /// Wait for `g` (bounded: a launch that never publishes — the terminal was
-/// deleted mid-spawn — must not wedge the reader forever).
-fn wait_gate(g: &Gate, max: std::time::Duration) {
+/// deleted mid-spawn — must not wedge the reader forever). True = opened.
+pub fn wait_gate(g: &Gate, max: std::time::Duration) -> bool {
     let deadline = Instant::now() + max;
     let mut open = g.0.lock();
     while !*open {
@@ -152,6 +155,7 @@ fn wait_gate(g: &Gate, max: std::time::Duration) {
             break;
         }
     }
+    *open
 }
 
 /// Claude-Code SESSION-LINEAGE markers that must never reach a spawned
@@ -635,18 +639,19 @@ pub fn spawn(
     let panic_core = core.clone();
     let publish_gate: Option<Gate> = held_on.then(|| Arc::new((Mutex::new(false), parking_lot::Condvar::new())));
     let ingest_gate = publish_gate.clone();
+    // Raised once THIS generation's ingest thread has consumed everything
+    // the reader delivered (reader EOF, channel drained) — or died. on_exit
+    // classifies an exit only after it (the drain barrier).
+    let drained: Gate = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
+    let ingest_drained = drained.clone();
     std::thread::Builder::new()
         .name(format!("pty-ingest-{id}"))
         .spawn(move || {
             if let Some(g) = &ingest_gate {
-                wait_gate(g, std::time::Duration::from_secs(5));
+                let _ = wait_gate(g, std::time::Duration::from_secs(5));
             }
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let mut parser = ImmediateProcessor::new();
-                // remote-persistence: the stream's alt-screen state at each
-                // holder mark (the splice must leave a TUI's screen when the
-                // kept journal ends inside one). Held spawns only.
-                let mut alt_track = pulse_hold::ground::Ground::new();
                 let mut osc = OscScanner::new(ns);
                 let mut win32_scan = crate::win32_input::ModeScanner::new();
                 let mut block_scan = super::blocks::BlockScanner::new();
@@ -781,21 +786,20 @@ pub fn spawn(
                         // leaf. Benign race: an Attach between ingest and
                         // on_block_event sees the store a moment stale —
                         // harmless, block frames are idempotent upserts.
-                        // `fed` advances the alt-screen tracker (held spawns
-                        // only) in step.
-                        let mut fed = 0usize;
                         for ev in events {
                             let seg_end = ends.iter().copied().find(|&e| e >= ev.offset_in_chunk).unwrap_or(chunk.len());
                             ingest_to(seg_end, &mut done, &mut base);
                             let ev_abs = (base + ev.offset_in_chunk as i64).max(0) as u64;
                             if matches!(ev.verb, super::blocks::HookVerb::Holder { .. }) {
-                                if held_on {
-                                    alt_track.feed(&chunk[fed..ev.offset_in_chunk]);
-                                    fed = ev.offset_in_chunk;
-                                }
+                                // remote-persistence: the stream's screen mode
+                                // AT this verb (a checkpoint taken inside a
+                                // TUI must splice out of it). The mirror has
+                                // parsed exactly up to here — for every tab,
+                                // including a pwsh/cmd one whose typed ssh was
+                                // promoted long after it spawned.
                                 let at = super::persist::HolderAt {
                                     abs: ev_abs,
-                                    alt: alt_track.in_alt(),
+                                    alt: super::serialize::is_alt_screen(&ingest_term.lock()),
                                 };
                                 // (A splice's shift is picked up by the next
                                 // segment's ingest offset.)
@@ -852,9 +856,6 @@ pub fn spawn(
                             ingest_core.on_block_event(id, ev_abs, ev);
                         }
                         ingest_to(chunk.len(), &mut done, &mut base);
-                        if held_on {
-                            alt_track.feed(&chunk[fed..]);
-                        }
                     }
                     // Freshness stamp for the controller's idle_ms and the
                     // Shutdown drain — stamped AFTER ingest, and the in-flight
@@ -867,6 +868,10 @@ pub fn spawn(
                     });
                 }
             }));
+            // Everything this generation produced is ingested (or the thread
+            // died): release on_exit's drain barrier — BEFORE the panic path
+            // below calls on_exit from this very thread.
+            open_gate(&ingest_drained);
             // A panic here would otherwise silently freeze the terminal; surface
             // it as an exit so the GUI shows Dead and restore is possible.
             if let Err(e) = result {
@@ -911,6 +916,7 @@ pub fn spawn(
         in_flight,
         mute_fanout,
         publish_gate,
+        drained,
     })
 }
 

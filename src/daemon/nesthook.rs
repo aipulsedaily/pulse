@@ -873,6 +873,10 @@ impl Core {
             // No session: the notifications still apply (a dead terminal's
             // chain must not type into its successor's first line).
             self.cancel_reestablish(id, why);
+            // remote-persistence: typing while the link is down (the
+            // reconnect wait) is the user driving too — the reconnect's
+            // fresh shell must not get the chain typed after it.
+            super::persist::note_typed_while_down(id);
             return Ok(Delivery::NoSession);
         };
         let mut w = writer.lock();

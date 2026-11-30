@@ -12794,7 +12794,7 @@ fn case_held_ssh() -> anyhow::Result<()> {
 
     // ── 2. the holder is gone (server restarted) → today's fallback.
     let log3 = daemon_log_len();
-    ctl_send(&mut ctl, &mut rid, id, format!("pkill -9 -f 'pulse-hold attach.*--id {id}'\r").as_bytes())?;
+    ctl_send(&mut ctl, &mut rid, id, format!("pkill -9 -f 'pulse-hold attach.*--id {}'\r", hold_id_of(id)).as_bytes())?;
     await_log(log3, 90, "the held session was gone")?;
     await_log(log3, 60, "typing step 1/1: sudo su")?;
     await_screen(&mut ctl, &mut rid, id, 60, "the re-established root prompt", |l| last_nonblank(l).ends_with('#'))?;
@@ -12805,7 +12805,7 @@ fn case_held_ssh() -> anyhow::Result<()> {
     // user is driving — the chain re-establish must not type `sudo su`
     // onto (or after) what they typed.
     let log2b = daemon_log_len();
-    ctl_send(&mut ctl, &mut rid, id, format!("pkill -9 -f 'pulse-hold attach.*--id {id}'\r").as_bytes())?;
+    ctl_send(&mut ctl, &mut rid, id, format!("pkill -9 -f 'pulse-hold attach.*--id {}'\r", hold_id_of(id)).as_bytes())?;
     await_log(log2b, 30, "ssh reconnect attempt")?;
     let t2b = Instant::now();
     while t2b.elapsed() < Duration::from_secs(20) && !log_since(log2b).contains("the held session was gone") {
@@ -13001,6 +13001,17 @@ fn case_typed_held_ssh() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The remote session id of the LIVE holder incarnation of a checkpoint
+/// (`journals/<file id>.remote.json`): a new id per session, never reused.
+fn hold_id_of(file_id: Uuid) -> String {
+    let path = crate::state::journals_dir().join(format!("{file_id}.remote.json"));
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["hold_id"].as_str().map(str::to_string))
+        .unwrap_or_else(|| file_id.to_string())
+}
+
 /// The "N hook(s) re-delivered" count of the (last) REATTACHED log line.
 fn redelivered_hooks(log: &str) -> usize {
     log.lines()
@@ -13010,6 +13021,578 @@ fn redelivered_hooks(log: &str) -> usize {
         .and_then(|head| head.rsplit(' ').next())
         .and_then(|n| n.parse().ok())
         .unwrap_or(0)
+}
+
+// ───────────── remote persistence, review round 2: end-to-end invariants ─────────────
+
+use std::os::windows::process::CommandExt as _;
+const R2_DETACHED_PROCESS: u32 = 0x0000_0008;
+
+/// Stop the isolated daemon and start it again. `power_cut`: no Shutdown —
+/// its shells and their ssh are killed with it first (a PC that lost power);
+/// otherwise a graceful Shutdown (an update / restart). Returns a new
+/// connection to the restarted daemon.
+fn restart_isolated_daemon(c: Conn, power_cut: bool) -> anyhow::Result<Conn> {
+    let old: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
+    if power_cut {
+        drop(c);
+        let _ = kill_daemon_shell_ssh();
+        let _ = kill_daemon_ssh_children();
+        let kids: Vec<u32> = crate::daemon::procinfo::snapshot_processes()
+            .into_iter()
+            .filter(|(_, ppid, _)| *ppid == old.pid)
+            .map(|(pid, _, _)| pid)
+            .collect();
+        for pid in kids.into_iter().chain([old.pid]) {
+            terminate_pid(pid);
+        }
+    } else {
+        let mut c = c;
+        c.send(&C2D::Shutdown)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if c.recv().is_err() {
+                break;
+            }
+        }
+    }
+    let lock = crate::state::data_dir().join("daemon.lock");
+    for _ in 0..50 {
+        if !lock.exists() || std::fs::remove_file(&lock).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::process::Command::new(std::env::current_exe()?)
+        .arg("--daemon")
+        .creation_flags(R2_DETACHED_PROCESS)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        anyhow::ensure!(Instant::now() < deadline, "restarted daemon never came up");
+        std::thread::sleep(Duration::from_millis(200));
+        let fresh = std::fs::read(daemon_info_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<DaemonInfo>(&b).ok())
+            .is_some_and(|i| i.pid != old.pid);
+        if !fresh {
+            continue;
+        }
+        if let Ok(mut conn) = Conn::open() {
+            let _ = conn.first_snapshot()?;
+            return Ok(conn);
+        }
+    }
+}
+
+/// The tab's replay as a NEW client would get it (a long-lived connection's
+/// queue may still hold an older Replay frame).
+fn fresh_replay(id: Uuid) -> anyhow::Result<Vec<u8>> {
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    c.replay(id)
+}
+
+/// Keep a probe's evidence next to its data dir (diagnosis of a failure).
+fn save_probe_text(name: &str, text: &str) {
+    let _ = std::fs::write(crate::state::data_dir().join(name), text);
+}
+
+fn terminate_pid(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    // SAFETY: plain Win32 calls on a pid just listed; handle closed.
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(h, 1);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+/// Run `cmd` on the rig host over a side ssh (BatchMode) and return stdout.
+fn rig_ssh(rig: &[String], cmd: &str) -> anyhow::Result<String> {
+    let out = std::process::Command::new("ssh.exe")
+        .args(["-o", "BatchMode=yes", "-T"])
+        .args(rig)
+        .arg(cmd)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// (screen lines, alt screen?) of the daemon mirror.
+fn screen_alt(ctl: &mut Conn, rid: &mut u64, id: Uuid) -> anyhow::Result<(Vec<String>, bool)> {
+    *rid += 1;
+    match ctl.ctl(*rid, CtlRequest::ReadScreen { id }, 10)? {
+        CtlBody::Screen { lines, alt_screen, .. } => Ok((lines, alt_screen)),
+        other => anyhow::bail!("ReadScreen returned {other:?}"),
+    }
+}
+
+/// The root shell's hooks are accepted (its command opens AND closes a
+/// block) and it is still the shell `root_pid` — after whatever just happened.
+fn assert_root_hooked(c: &mut Conn, ctl: &mut Conn, rid: &mut u64, id: Uuid, root_pid: &str, tag: &str) -> anyhow::Result<()> {
+    await_screen(ctl, rid, id, 30, "the root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    // A reattach's splice resets attached clients: (re)attach, as the GUI
+    // does on Reset, so this connection sees the new blocks.
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    std::thread::sleep(Duration::from_millis(300));
+    let marker = format!("HK{tag}");
+    c.send(&C2D::Input { id, bytes: format!("echo {marker}=$$-$(whoami)\r").into_bytes() })?;
+    let recs = c.await_blocks(id, 23, |recs| recs.iter().any(|r| r.cmd.contains(&marker) && r.end_off.is_some()))?;
+    anyhow::ensure!(
+        recs.iter().any(|r| r.cmd.contains(&marker) && r.end_off.is_some()),
+        "{tag}: the root shell's hooks are rejected (no block for its command)"
+    );
+    let shot = screen_lines(ctl, rid, id)?;
+    let got = shot.iter().find_map(|l| l.strip_prefix(&format!("{marker}="))).unwrap_or("").trim().to_string();
+    anyhow::ensure!(got == format!("{root_pid}-root"), "{tag}: not the same root shell: {got} (was {root_pid})");
+    Ok(())
+}
+
+/// A pwsh tab with a PROMOTED typed ssh to the rig (consent given), `sudo su`
+/// hooked at depth 2. Returns (tab id, conn, ctl, rid, opener, root pid).
+fn typed_root_episode(name: &str) -> anyhow::Result<(Uuid, Conn, Conn, u64, String, String)> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with passwordless sudo)".into()));
+    };
+    let opener = format!("ssh {}", rig.join(" "));
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_probe_terminal(&mut c, name)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 9800u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    await_log(log0, 60, "nested shell hooked (depth 1")?;
+    std::thread::sleep(Duration::from_millis(800));
+    rid += 1;
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true }, 20)? {
+        CtlBody::Done => {}
+        other => anyhow::bail!("PersistHost returned {other:?}"),
+    }
+    await_log(log0, 120, "new held session")?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the promoted prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_millis(800));
+    let log1 = daemon_log_len();
+    c.send(&C2D::Input { id, bytes: b"sudo su\r".to_vec() })?;
+    await_log(log1, 30, "nested shell hooked (depth 2")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    std::thread::sleep(Duration::from_millis(400));
+    c.send(&C2D::Input { id, bytes: b"echo ROOTP=$$\r".to_vec() })?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 15, "ROOTP", |l| l.iter().any(|x| x.starts_with("ROOTP=")))?;
+    let root = shot.iter().find_map(|l| l.strip_prefix("ROOTP=")).unwrap_or("").trim().to_string();
+    Ok((id, c, ctl, rid, opener, root))
+}
+
+/// Round 2 (A1, A2; C "daemon and GUI restart while held", Pulse ssh lane):
+///   - a GUI restart (the client goes away and comes back) touches nothing;
+///   - a DAEMON restart reattaches the very same root shell, hooks accepted,
+///     remote completion alive;
+///   - a lost (corrupted) checkpoint never kills the session it lost: the
+///     relaunch starts a NEW incarnation and the old holder lives on as an
+///     orphan (Pulse cannot prove it owns it any more).
+fn case_held_restart() -> anyhow::Result<()> {
+    ensure_isolated_daemon("held_restart")?;
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG".into()));
+    };
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, "__probe_held_restart__", &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 9900u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    await_log(log0, 10, "new held session")?;
+    let log1 = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, b"sudo su\r")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    await_log(log1, 20, "nested shell hooked (depth 1")?;
+    std::thread::sleep(Duration::from_millis(500));
+    ctl_send(&mut ctl, &mut rid, id, b"echo ROOTP=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 15, "ROOTP", |l| l.iter().any(|x| x.starts_with("ROOTP=")))?;
+    let root = shot.iter().find_map(|l| l.strip_prefix("ROOTP=")).unwrap_or("").trim().to_string();
+    std::thread::sleep(Duration::from_millis(2800));
+
+    // GUI restart: every client gone, then back. Nothing happens remotely.
+    let log_g = daemon_log_len();
+    drop(c);
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    std::thread::sleep(Duration::from_millis(1000));
+    let g = log_since(log_g);
+    anyhow::ensure!(!g.contains(&format!("terminal {id} exited")) && !g.contains("REATTACHED"), "a GUI restart touched the session:\n{g}");
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "GUI")?;
+
+    // DAEMON restart (graceful): the same root shell comes back.
+    std::thread::sleep(Duration::from_millis(2800));
+    let log_r = daemon_log_len();
+    let mut c = restart_isolated_daemon(c, false)?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let after = await_log(log_r, 120, "REATTACHED to the held session")?;
+    anyhow::ensure!(!after.contains("new held session"), "the daemon restart started a new session:\n{after}");
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "DAEMON")?;
+    let (_, found, _, entries) = c.await_completion(id, "/etc", 30)?;
+    anyhow::ensure!(found && !entries.is_empty(), "remote completion is dead after the daemon restart");
+
+    // A LOST checkpoint (corrupted on disk), then a restart: Pulse cannot
+    // prove it owns that session any more — it must start a new one and
+    // leave the old one running (an orphan to list and end), never kill it.
+    let old_hold = hold_id_of(id);
+    std::thread::sleep(Duration::from_millis(1000));
+    let log_c = daemon_log_len();
+    let mut c = restart_isolated_daemon_with(c, || {
+        let p = crate::state::journals_dir().join(format!("{id}.remote.json"));
+        let _ = std::fs::write(p, b"{ not json");
+    })?;
+    let _ctl = Conn::open_ctl(&master_token()?, None)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    await_log(log_c, 120, "new held session")?;
+    let new_hold = hold_id_of(id);
+    anyhow::ensure!(new_hold != old_hold, "a lost checkpoint reused the old session id {old_hold}");
+    std::thread::sleep(Duration::from_secs(2));
+    let alive = rig_ssh(&rig, &format!("pgrep -f 'pulse-hold.*{old_hold}' >/dev/null && echo OLDALIVE"))?;
+    anyhow::ensure!(alive.contains("OLDALIVE"), "the session whose checkpoint was lost was killed (old id {old_hold})");
+    // Clean up the orphan on purpose (its own id).
+    let _ = rig_ssh(&rig, &format!("pkill -9 -f 'pulse-hold.*{old_hold}'"));
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// Like `restart_isolated_daemon` (graceful), with `between` run while the
+/// daemon is down.
+fn restart_isolated_daemon_with(c: Conn, between: impl FnOnce()) -> anyhow::Result<Conn> {
+    let old: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
+    let mut c = c;
+    c.send(&C2D::Shutdown)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if c.recv().is_err() {
+            break;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && crate::daemon::procinfo::snapshot_processes().iter().any(|(p, _, _)| *p == old.pid) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    between();
+    let lock = crate::state::data_dir().join("daemon.lock");
+    for _ in 0..50 {
+        if !lock.exists() || std::fs::remove_file(&lock).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::process::Command::new(std::env::current_exe()?)
+        .arg("--daemon")
+        .creation_flags(R2_DETACHED_PROCESS)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        anyhow::ensure!(Instant::now() < deadline, "restarted daemon never came up");
+        std::thread::sleep(Duration::from_millis(200));
+        let fresh = std::fs::read(daemon_info_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<DaemonInfo>(&b).ok())
+            .is_some_and(|i| i.pid != old.pid);
+        if fresh {
+            if let Ok(mut conn) = Conn::open() {
+                let _ = conn.first_snapshot()?;
+                return Ok(conn);
+            }
+        }
+    }
+}
+
+/// Round 2 (A1; C "daemon restart while held", typed lane): a PC that lost
+/// power — daemon, pwsh and ssh all gone at once — then a restart: the
+/// tab's typed ssh reattaches the SAME root shell (its checkpoint survived
+/// the boot reaper; nothing was killed blind), hooks accepted. Then a GUI
+/// restart on that lane touches nothing.
+fn case_typed_restart() -> anyhow::Result<()> {
+    ensure_isolated_daemon("typed_restart")?;
+    let (id, c, _ctl, mut rid, _opener, root) = typed_root_episode("__probe_typed_restart__")?;
+    std::thread::sleep(Duration::from_millis(2800));
+    let log_r = daemon_log_len();
+    let mut c = restart_isolated_daemon(c, true)?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let after = await_log(log_r, 150, "REATTACHED the typed ssh session")?;
+    anyhow::ensure!(!after.contains("new held session"), "the PC restart started a new typed session:\n{after}");
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "PCUT")?;
+    // GUI restart on the typed lane.
+    let log_g = daemon_log_len();
+    drop(c);
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    std::thread::sleep(Duration::from_millis(1000));
+    let g = log_since(log_g);
+    anyhow::ensure!(!g.contains("REATTACHED") && !g.contains("nested shell died"), "a GUI restart touched the typed session:\n{g}");
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "TGUI")?;
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// Round 2 (A3; C "disconnect before any checkpoint"): the link dies right
+/// after `sudo su` hooked — before any checkpoint could record its token.
+/// The reattached root shell's hooks are accepted and remote completion
+/// works, on BOTH lanes.
+fn case_held_no_checkpoint() -> anyhow::Result<()> {
+    // Typed lane.
+    let (id, mut c, mut ctl, mut rid, _opener, root) = typed_root_episode("__probe_typed_nockpt__")?;
+    let log2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+    await_log(log2, 90, "REATTACHED the typed ssh session")?;
+    std::thread::sleep(Duration::from_secs(3));
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "TNC")?;
+    let (_, found, _, entries) = c.await_completion(id, "/etc", 30)?;
+    anyhow::ensure!(found && !entries.is_empty(), "typed: remote completion is dead after a no-checkpoint reattach");
+    delete_terminal(&mut c, id);
+
+    // Pulse ssh lane.
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    let log0 = daemon_log_len();
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, "__probe_held_nockpt__", &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    await_log(log0, 10, "new held session")?;
+    std::thread::sleep(Duration::from_millis(2800)); // a checkpoint BEFORE the sudo su
+    let log1 = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, b"sudo su\r")?;
+    await_log(log1, 30, "nested shell hooked (depth 1")?;
+    ctl_send(&mut ctl, &mut rid, id, b"echo ROOTP=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 15, "ROOTP", |l| l.iter().any(|x| x.starts_with("ROOTP=")))?;
+    let root = shot.iter().find_map(|l| l.strip_prefix("ROOTP=")).unwrap_or("").trim().to_string();
+    // Completion learns the root shell, then the link dies at once.
+    let (_, found, _, _) = c.await_completion(id, "/etc", 30)?;
+    anyhow::ensure!(found, "completion never worked before the disconnect");
+    let log2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_ssh_children()? >= 1, "no ssh.exe to kill");
+    await_log(log2, 60, "REATTACHED to the held session")?;
+    std::thread::sleep(Duration::from_secs(3));
+    // The splice reset attached clients: attach again, as the GUI does.
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "PNC")?;
+    let (_, found, _, entries) = c.await_completion(id, "/etc", 30)?;
+    anyhow::ensure!(found && !entries.is_empty(), "ssh lane: remote completion is dead after the reattach");
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// Round 2 (A3; C "holder gone → replacement → reconnect", typed lane): the
+/// holder is killed on the host; the reconnect STARTS A NEW session (its
+/// shell carries this connection's token); `sudo su` in it; the link dies;
+/// the reattach accepts the new root shell's hooks — the stale creation
+/// token of the dead session must not be what gets restored.
+fn case_typed_holder_replaced() -> anyhow::Result<()> {
+    let (id, mut c, mut ctl, mut rid, _opener, _root) = typed_root_episode("__probe_typed_replaced__")?;
+    let log2 = daemon_log_len();
+    c.send(&C2D::Input { id, bytes: format!("pkill -9 -f 'pulse-hold.*{}'\r", hold_id_of(typed_sid_of(id)?)).into_bytes() })?;
+    await_log(log2, 120, "the held session was gone")?;
+    await_screen(&mut ctl, &mut rid, id, 60, "the replacement's prompt", |l| last_nonblank(l).ends_with('$') || last_nonblank(l).ends_with('#'))?;
+    // The chain re-establish may have re-typed `sudo su`; be at the login shell.
+    std::thread::sleep(Duration::from_secs(4));
+    if last_nonblank(&screen_lines(&mut ctl, &mut rid, id)?).ends_with('#') {
+        c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+        await_screen(&mut ctl, &mut rid, id, 15, "the login prompt", |l| last_nonblank(l).ends_with('$'))?;
+    }
+    let log3 = daemon_log_len();
+    c.send(&C2D::Input { id, bytes: b"sudo su\r".to_vec() })?;
+    await_log(log3, 30, "nested shell hooked (depth 2")?;
+    std::thread::sleep(Duration::from_millis(400));
+    c.send(&C2D::Input { id, bytes: b"echo ROOTQ=$$\r".to_vec() })?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 15, "ROOTQ", |l| l.iter().any(|x| x.starts_with("ROOTQ=")))?;
+    let root = shot.iter().find_map(|l| l.strip_prefix("ROOTQ=")).unwrap_or("").trim().to_string();
+    std::thread::sleep(Duration::from_millis(2800));
+    let log4 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+    await_log(log4, 90, "REATTACHED the typed ssh session")?;
+    std::thread::sleep(Duration::from_secs(3));
+    let late = log_since(log4);
+    anyhow::ensure!(!late.contains("block hook with wrong token rejected"), "the replacement's hooks are rejected after the reattach:\n{late}");
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "REPL")?;
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// The typed session's checkpoint file id for tab `id` (the one typed file).
+fn typed_sid_of(id: Uuid) -> anyhow::Result<Uuid> {
+    for e in std::fs::read_dir(crate::state::journals_dir())?.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let Some(stem) = n.strip_suffix(".remote.json") else { continue };
+        let Ok(sid) = Uuid::parse_str(stem) else { continue };
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(e.path())?).unwrap_or_default();
+        if v["owner"].as_str() == Some(&id.to_string()) {
+            return Ok(sid);
+        }
+    }
+    anyhow::bail!("no typed checkpoint owned by {id}")
+}
+
+/// Round 2 (A2; C "kill → restart with a delayed kill"): Kill sends the end
+/// of the session on a SLOW side lane; Restart starts a new session before
+/// that kill lands. The kill must end only the incarnation it was aimed at —
+/// the replacement lives on.
+fn case_held_kill_restart() -> anyhow::Result<()> {
+    ensure_isolated_daemon("held_kill_restart")?;
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    let delay = crate::state::data_dir().join("test-kill-delay-ms");
+    std::fs::write(&delay, b"8000")?;
+    let res = (|| -> anyhow::Result<()> {
+        let master = master_token()?;
+        let log0 = daemon_log_len();
+        let mut c = Conn::open()?;
+        let _ = c.first_snapshot()?;
+        let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+        let id = create_ssh_terminal(&mut c, "__probe_kill_restart__", &args)?;
+        c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+        let mut ctl = Conn::open_ctl(&master, None)?;
+        let mut rid = 9950u64;
+        await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+        await_log(log0, 10, "new held session")?;
+        let first = hold_id_of(id);
+        let log1 = daemon_log_len();
+        rid += 1;
+        let _ = ctl.ctl(rid, CtlRequest::Kill { id, force_self: false }, 20)?;
+        std::thread::sleep(Duration::from_millis(1500));
+        rid += 1;
+        let _ = ctl.ctl(rid, CtlRequest::Restart { id, force_self: false }, 20)?;
+        await_log(log1, 60, "new held session")?;
+        await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+        let second = hold_id_of(id);
+        anyhow::ensure!(second != first, "the restart reused the killed session's id {first}");
+        // The delayed kill lands now.
+        await_log(log1, 30, &format!("remote session {first} ended"))?;
+        std::thread::sleep(Duration::from_secs(2));
+        let since = log_since(log1);
+        anyhow::ensure!(
+            !since.contains(&format!("remote session {second}")) && since.matches(&format!("terminal {id} exited")).count() <= 1,
+            "the delayed kill reached the replacement:\n{since}"
+        );
+        ctl_send(&mut ctl, &mut rid, id, b"echo ALIVE=$((20+22))\r")?;
+        await_screen(&mut ctl, &mut rid, id, 15, "ALIVE=42", |l| l.iter().any(|x| x.starts_with("ALIVE=42")))?;
+        let alive = rig_ssh(&rig, &format!("pgrep -f 'pulse-hold.*{second}' >/dev/null && echo NEWALIVE"))?;
+        anyhow::ensure!(alive.contains("NEWALIVE"), "the replacement's holder is gone");
+        delete_terminal(&mut c, id);
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&delay);
+    res
+}
+
+/// Round 2 (A8; C "A → B → A typed history"): the link to held host A dies;
+/// the user (instead of the reconnect) visits host B — an unhooked password
+/// session — and leaves it, then returns to A. Reattaching A must not
+/// splice B's whole session out of the tab.
+fn case_typed_aba() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    // Host B: the rig's password-only account (never consented: stays unhooked).
+    let port = rig.iter().position(|a| a == "-p").and_then(|i| rig.get(i + 1)).cloned().unwrap_or_else(|| "22".into());
+    let kh = rig.iter().position(|a| a == "-o").and_then(|i| rig.get(i + 1)).cloned().unwrap_or_default();
+    let b_opener = format!(
+        "ssh -o {kh} -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -p {port} pwuser@127.0.0.1"
+    );
+    let (id, mut c, mut ctl, mut rid, opener, _root) = typed_root_episode("__probe_typed_aba__")?;
+    c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the login prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_millis(2800));
+    let log2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+    await_log(log2, 30, "nested shell died")?;
+    // The user takes the tab back before the replay and goes to host B.
+    c.send(&C2D::Input { id, bytes: format!("{b_opener}\r").into_bytes() })?;
+    await_screen(&mut ctl, &mut rid, id, 30, "B's password prompt", |l| last_nonblank(l).to_lowercase().contains("password"))?;
+    c.send(&C2D::Input { id, bytes: b"rig-pass-7731\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 30, "B's prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_millis(500));
+    c.send(&C2D::Input { id, bytes: b"echo BHOST=$((6*7))\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "BHOST=42", |l| l.iter().any(|x| x.starts_with("BHOST=42")))?;
+    c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the local prompt", |l| last_nonblank(l).trim_end().ends_with('>'))?;
+    std::thread::sleep(Duration::from_millis(800));
+    let log3 = daemon_log_len();
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    await_log(log3, 90, "REATTACHED the typed ssh session")?;
+    std::thread::sleep(Duration::from_secs(3));
+    let replay = strip_ansi(&String::from_utf8_lossy(&fresh_replay(id)?));
+    save_probe_text("typed_aba-replay.txt", &replay);
+    let b = replay.matches("BHOST=42").count();
+    anyhow::ensure!(b >= 1, "host B's session was spliced out of the tab when A reattached ({b} copies)");
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// Round 2 (A9; C "TUI checkpoint + detached exit", typed lane): the last
+/// checkpoint is taken INSIDE a full-screen program; the link dies; the
+/// program exits while detached; the reattach must leave the tab on the
+/// PRIMARY screen with the shell's output there (not painted into a stale
+/// alternate screen).
+fn case_typed_tui_detached_exit() -> anyhow::Result<()> {
+    let (id, mut c, mut ctl, mut rid, opener, _root) = typed_root_episode("__probe_typed_tui__")?;
+    c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the login prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_millis(800));
+    c.send(&C2D::Input {
+        id,
+        bytes: b"printf '\\033[?1049h'; echo INALT; sleep 6; printf '\\033[?1049l'; echo TUIDONE\r".to_vec(),
+    })?;
+    let t = Instant::now();
+    loop {
+        let (lines, alt) = screen_alt(&mut ctl, &mut rid, id)?;
+        if alt && lines.iter().any(|l| l.starts_with("INALT")) {
+            break;
+        }
+        anyhow::ensure!(t.elapsed() < Duration::from_secs(15), "never saw the alternate screen");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(2500)); // a quiet checkpoint INSIDE the TUI
+    let log2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+    await_log(log2, 30, "nested shell died")?;
+    // Take the tab back (no automatic replay) and reconnect after the TUI is gone.
+    c.send(&C2D::Input { id, bytes: vec![0x1b] })?;
+    std::thread::sleep(Duration::from_secs(5));
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    await_log(log2, 90, "REATTACHED the typed ssh session")?;
+    std::thread::sleep(Duration::from_secs(3));
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    c.send(&C2D::Input { id, bytes: b"echo AFTER=$((2+3))\r".to_vec() })?;
+    let t = Instant::now();
+    loop {
+        let (lines, alt) = screen_alt(&mut ctl, &mut rid, id)?;
+        if lines.iter().any(|l| l.starts_with("AFTER=5")) {
+            anyhow::ensure!(!alt, "the tab is still on the alternate screen after the TUI exited while detached");
+            break;
+        }
+        anyhow::ensure!(t.elapsed() < Duration::from_secs(20), "AFTER=5 never appeared (alt={alt})");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let replay = strip_ansi(&String::from_utf8_lossy(&fresh_replay(id)?));
+    save_probe_text("typed_tui-replay.txt", &replay);
+    anyhow::ensure!(replay.contains("TUIDONE") && replay.contains("AFTER=5"), "the replay lost the post-TUI output");
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
 }
 
 fn ctl_send(ctl: &mut Conn, rid: &mut u64, id: Uuid, bytes: &[u8]) -> anyhow::Result<()> {
@@ -13163,6 +13746,13 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("nested_exit_is_not_a_death", case_nested_exit_is_not_a_death),
         ("held_ssh", case_held_ssh),
         ("typed_held_ssh", case_typed_held_ssh),
+        ("held_restart", case_held_restart),
+        ("typed_restart", case_typed_restart),
+        ("held_no_checkpoint", case_held_no_checkpoint),
+        ("typed_holder_replaced", case_typed_holder_replaced),
+        ("held_kill_restart", case_held_kill_restart),
+        ("typed_aba", case_typed_aba),
+        ("typed_tui_detached_exit", case_typed_tui_detached_exit),
     ];
 
     let selected: Vec<_> = match case {

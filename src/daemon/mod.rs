@@ -999,6 +999,9 @@ impl Core {
         // the blocks lock by `classify_token`; the early returns above all
         // happen before any use of it).
         let scope: blocks::HookScope;
+        // remote-persistence: the hook tokens the OUTER shell's speaking is
+        // about to retire (captured under the lock, before the pop).
+        let mut retiring: Option<(String, Vec<String>)> = None;
         // (epoch, changed recs, store snapshot to persist) — built under the
         // leaf blocks lock, acted on after it is released.
         let outcome = {
@@ -1019,6 +1022,9 @@ impl Core {
             // A shell speaking proves every world INSIDE it is gone: drop
             // the deeper nested tokens so a dead shell's token can never
             // accept a hook again (`exit` out of `su - deploy`).
+            if scope.is_outer() && !store.tokens().1.is_empty() {
+                retiring = Some(store.tokens());
+            }
             let dropped = store.pop_nested_below(scope.depth());
             if dropped > 0 {
                 log::debug!(
@@ -1081,6 +1087,13 @@ impl Core {
                 blocks::HookVerb::Holder { .. } => None, // early-returned above
             }
         };
+        // remote-persistence: on a typed-ssh tab the outer (local) shell
+        // speaking means the link to the held session is gone — not its
+        // shells. Capture what they carry BEFORE the completion lane and the
+        // token store retire it here.
+        if let Some(tokens) = retiring {
+            self.persist_capture_held(id, tokens, true);
+        }
         // remote-completion: everything the lane learns from a hook, applied
         // with the blocks lock released (its own lock is a leaf too, and two
         // leaves are never held at once). The epoch/depth pair is what keys
@@ -1341,12 +1354,6 @@ impl Core {
     /// panic handler from a PREVIOUS process must not tear down a successor
     /// session that a fast relaunch already put in the map under the same id.
     pub fn on_exit(&self, id: Uuid, gen: u64, code: Option<u32>) {
-        // remote-persistence: a held spawn's exit is classified only once
-        // its final output (`hexit` / `hkick`) has been ingested — ssh can
-        // exit while those bytes are still on their way through the reader
-        // and ingest threads (and a kicked attach client's exit code alone
-        // says "elsewhere").
-        self.persist_exit_settle(id, gen, code);
         let removed;
         {
             let mut sessions = self.sessions.lock();
@@ -1364,7 +1371,21 @@ impl Core {
             .unwrap_or_default();
         // Session drop closes the ConPTY (cross-process) — do it OUTSIDE the
         // sessions mutex, like every other blockable per-session syscall.
+        let drained = removed.as_ref().map(|s| s.drained.clone());
         drop(removed);
+        // The DRAIN BARRIER: closing the ConPTY flushes conhost's last frames
+        // and ends the reader with EOF; nothing below runs until THIS
+        // generation's ingest has consumed all of it. A held session's
+        // `hexit` / `hkick` (the deliberate-end / taken-over verdicts) can
+        // therefore never arrive after the exit was classified — however
+        // long the ingest is busy. A pipeline that does not drain is said so
+        // and classified as "not proven ended", never as drained.
+        let drain_ok = drained.is_none_or(|d| session::wait_gate(&d, Duration::from_secs(10)));
+        if !drain_ok {
+            log::warn!("terminal {id}: its output pipeline did not drain within 10s of the exit — classifying without its final output");
+        }
+        // A kicked attach client's exit code alone also says "elsewhere".
+        self.persist_exit_settle(id, gen, code, drain_ok);
         log::info!("terminal {id} exited with {code:?}");
         let expected = self.expected_exits.lock().remove(&id);
         // Hook liveness of the DYING epoch, read before anything rotates it:
@@ -1391,6 +1412,12 @@ impl Core {
                 self.report_error(&format!("failed to save state on exit: {e}"));
             }
         }
+        // remote-persistence: a held session's shells outlive this process —
+        // capture what they carry before the local teardown below (the
+        // completion cache, the chain, the injections) forgets it.
+        if let Some(tokens) = self.blocks.lock().get(&id).map(|s| s.tokens()) {
+            self.persist_capture_held(id, tokens, false);
+        }
         self.maybe_schedule_reconnect(id, code, expected, hooks_were_live, &tail);
         // F2: a dying session ends any in-flight chain re-establish (the
         // relaunch re-arms from the persisted breadcrumb when one survives).
@@ -1404,19 +1431,14 @@ impl Core {
         // in scrollback forever — persistence should read as if the process
         // never went away.
         // Durable up to `abs` only if the fsync actually succeeded: the
-        // remote checkpoint is certified from this.
-        let mut abs = 0u64;
-        if let Ok(journal) = self.journal(id) {
-            let mut j = journal.lock();
-            if j.sync() {
-                abs = j.absolute_len();
-            }
-        }
+        // remote checkpoint is certified from this, in the same journal-lock
+        // hold (no splice can come between).
+        let abs = self.persist_certify(id);
         // remote-persistence: a held session whose LINK died is still
         // running remotely — its open block (claude) stays open and its CLI
         // key stays, so the reattach finds them; a deliberate end (`hexit`)
         // takes today's path below.
-        let held = self.persist_on_exit(id, gen, abs);
+        let held = self.persist_on_exit(id, gen);
         let remote_alive = matches!(held, persist::HeldExit::Alive | persist::HeldExit::Elsewhere);
         // Close a block the dying session left open (exit=None) and persist
         // the sidecar. Journal lock released first; blocks is a leaf.
@@ -5168,11 +5190,22 @@ unsafe extern "system" fn shutdown_wndproc(
 /// `split('.').next()`, not `file_stem()`: `<uuid>.blocks.json` needs the
 /// FIRST component. Names whose first component is not a uuid (daemon.log,
 /// readme.txt) are never orphans — unknown formats are left alone.
-fn is_orphan_artifact(name: &str, live: &HashSet<Uuid>) -> bool {
-    name.split('.')
+///
+/// remote-persistence: a typed ssh session's checkpoint is keyed by its own
+/// session id (`<sid>.remote.json`, never a terminal id). It belongs to the
+/// tab named in its `owner` field and lives exactly as long as that tab —
+/// reaping it while the tab lives would lose the secret of a held session
+/// at every daemon start. `owner_of` reads that field.
+fn is_orphan_artifact(name: &str, live: &HashSet<Uuid>, owner_of: impl Fn(&str) -> Option<Uuid>) -> bool {
+    let stray = name
+        .split('.')
         .next()
         .and_then(|stem| Uuid::parse_str(stem).ok())
-        .is_some_and(|id| !live.contains(&id))
+        .is_some_and(|id| !live.contains(&id));
+    if stray && name.ends_with(".remote.json") {
+        return !owner_of(name).is_some_and(|o| live.contains(&o));
+    }
+    stray
 }
 
 pub fn run() -> anyhow::Result<()> {
@@ -5364,10 +5397,11 @@ pub fn run() -> anyhow::Result<()> {
                 if !path.is_file() {
                     continue;
                 }
+                let owner_of = |_: &str| persist::remote_file_owner(&path);
                 let orphan = path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|name| is_orphan_artifact(name, &ids));
+                    .is_some_and(|name| is_orphan_artifact(name, &ids, owner_of));
                 if orphan && std::fs::remove_file(&path).is_ok() {
                     reaped += 1;
                 }
@@ -5439,18 +5473,19 @@ pub fn run() -> anyhow::Result<()> {
                     };
                     if let Some(f) = pending {
                         let res = f.sync_data();
-                        let rev_now = {
-                            let mut g = j.lock();
-                            g.finish_tick_sync(&res);
-                            g.revision()
-                        };
+                        let mut g = j.lock();
+                        g.finish_tick_sync(&res);
+                        let rev_now = g.revision();
                         // remote-persistence: the checkpoint may only name a
                         // mark the disk now holds (power-cut safety) — and a
                         // watermark taken before a splice/compaction rewrote
                         // the file says nothing about the bytes after it.
+                        // Committed WITH the journal lock still held: no
+                        // splice can land between this check and the commit.
                         if let Some(upto) = persist::durable_watermark(res.is_ok(), rev, rev_now, upto) {
                             flush_core.persist_on_durable(jid, upto);
                         }
+                        drop(g);
                     }
                 }
                 // P5 wait timeouts ride this existing tick (inv. 5: no new
@@ -5937,28 +5972,37 @@ mod sync_tests {
         let live_id = Uuid::new_v4();
         let dead_id = Uuid::new_v4();
         let live: HashSet<Uuid> = [live_id].into_iter().collect();
+        let no_owner = |_: &str| None;
         for ext in ["log", "blocks.json", "log.tmp", "probe.json", "frame", "frame.tmp"] {
             assert!(
-                is_orphan_artifact(&format!("{dead_id}.{ext}"), &live),
+                is_orphan_artifact(&format!("{dead_id}.{ext}"), &live, no_owner),
                 "unknown-uuid .{ext} is an orphan"
             );
             assert!(
-                !is_orphan_artifact(&format!("{live_id}.{ext}"), &live),
+                !is_orphan_artifact(&format!("{live_id}.{ext}"), &live, no_owner),
                 "live-uuid .{ext} must NEVER be reaped"
             );
         }
         // Bare uuid (no extension): still classified by the leading component.
-        assert!(is_orphan_artifact(&dead_id.to_string(), &live));
-        assert!(!is_orphan_artifact(&live_id.to_string(), &live));
+        assert!(is_orphan_artifact(&dead_id.to_string(), &live, no_owner));
+        assert!(!is_orphan_artifact(&live_id.to_string(), &live, no_owner));
         // Non-uuid stems are never orphans — unknown formats are left alone.
         for name in ["daemon.log", "daemon.log.old", "readme.txt", "state.json", "", ".hidden"] {
-            assert!(!is_orphan_artifact(name, &live), "{name:?} must not be reaped");
+            assert!(!is_orphan_artifact(name, &live, no_owner), "{name:?} must not be reaped");
         }
         // Empty live set (the F1 disaster shape — now also gated at the call
         // site on a healthy state load): predicate itself still classifies
         // uuid files as orphans, which is why the health gate must exist.
         let none: HashSet<Uuid> = HashSet::new();
-        assert!(is_orphan_artifact(&format!("{live_id}.log"), &none));
+        assert!(is_orphan_artifact(&format!("{live_id}.log"), &none, no_owner));
+        // remote-persistence (round 2, A1): a typed session's checkpoint is
+        // named by its SESSION id — it lives as long as its owning tab.
+        let sid = Uuid::new_v4();
+        let owned_by = |o: Uuid| move |_: &str| Some(o);
+        assert!(!is_orphan_artifact(&format!("{sid}.remote.json"), &live, owned_by(live_id)), "a live tab's typed checkpoint was reaped");
+        assert!(is_orphan_artifact(&format!("{sid}.remote.json"), &live, owned_by(dead_id)), "a deleted tab's typed checkpoint stays");
+        assert!(is_orphan_artifact(&format!("{sid}.remote.json"), &live, no_owner), "an unreadable checkpoint is an orphan");
+        assert!(is_orphan_artifact(&format!("{sid}.blocks.json"), &live, owned_by(live_id)), "owner exemption is for checkpoints only");
     }
 
     #[test]
