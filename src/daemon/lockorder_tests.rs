@@ -689,6 +689,7 @@ fn the_upload_stream_never_runs_ahead_of_the_hosts_acknowledgements() {
         verb: blocks::HookVerb::Holder { verb: "hnote".into(), json: br#"{"kind":"ack","text":""}"#.to_vec() },
         offset_in_chunk: 0,
     };
+    persist::test_upload_sent(id, Some(INBAND_ACK_EVERY * 5));
     core.on_holder_event(id, 7, persist::HolderAt { abs: 0, alt: false }, &ack("0000000000000000"));
     assert_eq!(persist::test_upload_acked(id), Some(0), "a foreign token acknowledges nothing");
     core.on_holder_event(id, 7, persist::HolderAt { abs: 0, alt: false }, &ack(&tok));
@@ -847,4 +848,45 @@ fn a_late_payload_is_never_typed_once_its_episode_is_gone() {
     let (written, left) = core.test_payload_write(id, 6, b"typed\r");
     assert!(!written && !left, "nothing typed, the injection and its held input gone");
     assert_eq!(persist::test_kill_phase_state(id), (false, false), "its kill phase and promotion released");
+}
+
+
+/// G13: the stream LOOP never runs more than INBAND_WINDOW lines ahead of
+/// what the host acknowledged — and acknowledgements count only lines
+/// actually sent (a flood of acks cannot open the window past them). The
+/// loop's blocking points are observed through its own report (no sleeps
+/// stand in for them).
+#[test]
+fn the_stream_loop_is_bounded_by_acknowledged_sent_lines() {
+    use persist::{INBAND_ACK_EVERY, INBAND_WINDOW};
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_session(&core, id, 7);
+    core.nested_open.lock().insert(id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).push_nested_token("T1".into());
+    let tok = persist::test_start_upload(id, 7, "T1");
+    let (tx, rx) = std::sync::mpsc::channel();
+    *persist::TEST_WINDOW_WAIT.lock() = Some(tx);
+    let lines: Vec<String> = (0..100).map(|_| "#A\r".to_string()).collect();
+    let c2 = core.clone();
+    let t2 = tok.clone();
+    let job = std::thread::spawn(move || c2.inband_stream_lines(id, 7, &t2, &lines));
+    let _ = rx.recv_timeout(Duration::from_secs(10)).expect("the loop blocks on the window");
+    assert_eq!(persist::test_upload_sent(id, None), Some(INBAND_WINDOW), "nothing past the window is written without acknowledgement");
+    // A flood of acknowledgements (far more than was sent).
+    let ack = blocks::BlockEvent {
+        token: tok.clone(),
+        verb: blocks::HookVerb::Holder { verb: "hnote".into(), json: br#"{"kind":"ack","text":""}"#.to_vec() },
+        offset_in_chunk: 0,
+    };
+    for _ in 0..12 {
+        core.on_holder_event(id, 7, persist::HolderAt { abs: 0, alt: false }, &ack);
+    }
+    assert_eq!(persist::test_upload_acked(id), Some(INBAND_WINDOW), "acks count only lines actually sent");
+    let _ = rx.recv_timeout(Duration::from_secs(10)).expect("the loop blocks again");
+    assert_eq!(persist::test_upload_sent(id, None), Some(2 * INBAND_WINDOW), "the window opened by exactly what was acknowledged");
+    let _ = INBAND_ACK_EVERY;
+    persist::test_end_upload(id);
+    assert!(!job.join().expect("job"), "an ended upload stops the loop");
+    *persist::TEST_WINDOW_WAIT.lock() = None;
 }

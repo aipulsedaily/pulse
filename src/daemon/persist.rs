@@ -3833,6 +3833,8 @@ struct Upload {
     /// most that much is still queued for the tty — and then reaches the
     /// LOCAL shell (as comment lines: nothing runs).
     acked: usize,
+    /// Stream lines actually written — acknowledgements never count past it.
+    sent: usize,
     /// The episode's transport as the upload found it: the Win32 ssh.exe
     /// processes below the tab's shell when it started. Liveness is judged
     /// against THESE only; none found (a WSL tab, a wrapper or MSYS ssh) =
@@ -3915,7 +3917,7 @@ pub(super) fn test_start_upload(id: Uuid, gen: u64, token: &str) -> String {
         key: host_key("ssh", &["u@h".to_string()]),
         login_root: false,
     };
-    uploads().insert(id, Upload { tok: tok.clone(), ep, phase: UpPhase::Sending("x86_64"), held: Vec::new(), started: Instant::now(), acked: 0, ssh_pids: Vec::new() });
+    uploads().insert(id, Upload { tok: tok.clone(), ep, phase: UpPhase::Sending("x86_64"), held: Vec::new(), started: Instant::now(), acked: 0, sent: 0, ssh_pids: Vec::new() });
     tok
 }
 
@@ -3995,11 +3997,27 @@ pub(super) fn test_vault_note(ids: &[Uuid]) -> u32 {
     vault_note(ids.iter().copied())
 }
 
+/// TEST ONLY: stream lines written for terminal `id`'s upload (and set it).
+#[cfg(test)]
+pub(super) fn test_upload_sent(id: Uuid, set: Option<usize>) -> Option<usize> {
+    let mut map = uploads();
+    let u = map.get_mut(&id)?;
+    if let Some(n) = set {
+        u.sent = n;
+    }
+    Some(u.sent)
+}
+
 /// TEST ONLY: stream lines the host acknowledged for terminal `id`.
 #[cfg(test)]
 pub(super) fn test_upload_acked(id: Uuid) -> Option<usize> {
     uploads().get(&id).map(|u| u.acked)
 }
+
+/// TEST ONLY: the stream reports here each time it blocks on the window
+/// (the index of the line it waits to write).
+#[cfg(test)]
+pub(super) static TEST_WINDOW_WAIT: Mutex<Option<std::sync::mpsc::Sender<usize>>> = Mutex::new(None);
 
 /// TEST ONLY: the last upload end's verdict and how many held bytes it had.
 #[cfg(test)]
@@ -4251,7 +4269,7 @@ impl Core {
             let ssh_pids = self.sessions.lock().get(&id).and_then(|s| s.root_pid).map(ssh_transport_pids).unwrap_or_default();
             map.insert(
                 id,
-                Upload { tok: tok.clone(), ep, phase: UpPhase::Arch, held: Vec::new(), started: Instant::now(), acked: 0, ssh_pids },
+                Upload { tok: tok.clone(), ep, phase: UpPhase::Arch, held: Vec::new(), started: Instant::now(), acked: 0, sent: 0, ssh_pids },
             );
         }
         log::info!("terminal {id}: this host has no key auth — installing the session holder through the ssh session (one-time)");
@@ -4313,7 +4331,9 @@ impl Core {
                 return false;
             }
             if matches!(u.phase, UpPhase::Sending(_)) && note.kind == "ack" {
-                u.acked += INBAND_ACK_EVERY;
+                // Never more than what was sent (a forged or repeated ack
+                // must not open the window past it).
+                u.acked = (u.acked + INBAND_ACK_EVERY).min(u.sent);
                 return true;
             }
             match (u.phase, note.kind.as_str()) {
@@ -4368,31 +4388,53 @@ impl Core {
             // back until more input follows (the host's reader otherwise
             // never sees the end line); on the host it is an empty line for
             // the shell after the reader quit — nothing runs.
-            for (i, batch) in lines.chunks(INBAND_BATCH).enumerate() {
-                // Flow control: never more than INBAND_WINDOW lines beyond
-                // what the host's reader acknowledged (no lock held while
-                // waiting; an upload that ends stops the wait).
-                let last = i * INBAND_BATCH + batch.len() - 1;
-                loop {
-                    match uploads().get(&id).filter(|u| u.tok == tok).map(|u| u.acked) {
-                        None => return,
-                        Some(acked) if inband_window_open(last, acked) => break,
-                        Some(_) => std::thread::sleep(Duration::from_millis(15)),
-                    }
-                }
-                if !core.inband_write_owned(id, gen, &tok, batch.concat().as_bytes()) {
-                    // Cancelled, or no longer its shell: nothing more is
-                    // written, and the upload ends NOW (its input hold must
-                    // not last to the timeout). Held input goes only to the
-                    // shell it was typed for — the verdict decides.
-                    core.inband_finish(id, "the upload lost its shell", false, true);
-                    return;
-                }
+            if !core.inband_stream_lines(id, gen, &tok, &lines) {
+                return;
             }
             if core.inband_write_owned(id, gen, &tok, b"\r") {
                 log::info!("terminal {id}: the holder stream is written ({} lines) — waiting for the host to verify it", lines.len());
             }
         });
+    }
+
+    /// The flow-controlled stream of an upload: batch by batch, never more
+    /// than INBAND_WINDOW lines beyond what the host acknowledged, every
+    /// write under the full ownership verdict. False = it stopped (the
+    /// upload ended, or lost its shell — then it is ended here).
+    pub(super) fn inband_stream_lines(&self, id: Uuid, gen: u64, tok: &str, lines: &[String]) -> bool {
+        for (i, batch) in lines.chunks(INBAND_BATCH).enumerate() {
+            let last = i * INBAND_BATCH + batch.len() - 1;
+            let mut told = false;
+            loop {
+                match uploads().get(&id).filter(|u| u.tok == tok).map(|u| u.acked) {
+                    None => return false,
+                    Some(acked) if inband_window_open(last, acked) => break,
+                    Some(_) => {
+                        #[cfg(test)]
+                        if !told {
+                            if let Some(tx) = TEST_WINDOW_WAIT.lock().as_ref() {
+                                let _ = tx.send(last);
+                            }
+                        }
+                        told = true;
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                }
+            }
+            let _ = told;
+            if !self.inband_write_owned(id, gen, tok, batch.concat().as_bytes()) {
+                // Cancelled, or no longer its shell: nothing more is
+                // written, and the upload ends NOW (its input hold must not
+                // last to the timeout). Held input goes only to the shell
+                // it was typed for — the verdict decides.
+                self.inband_finish(id, "the upload lost its shell", false, true);
+                return false;
+            }
+            if let Some(u) = uploads().get_mut(&id).filter(|u| u.tok == tok) {
+                u.sent = last + 1;
+            }
+        }
+        true
     }
 
     /// Verified on the host: record it and promote as with a side-lane
