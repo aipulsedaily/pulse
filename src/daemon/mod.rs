@@ -490,10 +490,12 @@ struct NestedLife {
 /// 11. leaf maps: `blocks` · `completion` · `comp_quiet` · `nested_open` ·
 ///     `cli_blocks` · `expected_exits` · `waiters` · … (and every other map
 ///     on `Core` not named above)
-/// 12. module statics: persist's `UPLOADS`, `KILL_PHASE`, `TYPED_DOWN`, the
-///     consent / promotion maps, `PENDING_LOCK` (the queue file), and
-///     `SAVED_SEQ` (serializes one checkpoint file's write — the only lock
-///     ever held across a file write, and nothing is acquired under it)
+/// 12. module statics: persist's `UPLOADS`, `KILL_PHASE`, `TYPED_DOWN`,
+///     `ASKED`, the promotion maps, `PENDING_LOCK` (the kill queue file),
+///     the small per-host stores `HOSTS` / `CONSENT` / `VAULT`, and
+///     `SAVED_SEQ` (serializes one checkpoint file's write). These are the
+///     only locks ever held across a (small, local) file write, and nothing
+///     is acquired under any of them
 ///
 /// Rules: no lock is held across an ssh subprocess or network I/O; the
 /// journal's fsync runs on a cloned handle with no lock held
@@ -3532,6 +3534,13 @@ impl Core {
     /// C2D::CreateTerminal arm and the controller's CreateTerminal (which
     /// must reply Created{id} — the legacy arm can't return it).
     fn create_terminal_inner(self: &Arc<Self>, spec: crate::state::NewTerminal) -> Uuid {
+        self.create_terminal_inner_with(spec, |_| {})
+    }
+
+    /// `create_terminal_inner` with `prep(id)` run after the terminal is
+    /// recorded and before its first launch (a recovered session's
+    /// checkpoint must exist when the launch plans its attach).
+    fn create_terminal_inner_with(self: &Arc<Self>, spec: crate::state::NewTerminal, prep: impl FnOnce(Uuid)) -> Uuid {
         let id = Uuid::new_v4();
         {
             let mut state = self.state.lock();
@@ -3567,11 +3576,51 @@ impl Core {
                 self.report_error(&format!("failed to save state: {e}"));
             }
         }
+        prep(id);
         // Worker-routed only when a remote-persistence delivery is due (a
         // fresh ssh terminal to a host that has no holder yet); every other
         // create launches inline exactly as before.
         self.probe_aware_launch(id, None);
         id
+    }
+
+    /// E2: the host's session list for one GUI client, after an optional
+    /// action (end / adopt) — off the connection thread (ssh side lane; no
+    /// lock is held across it).
+    fn remote_list_for(self: &Arc<Self>, client: &Arc<ClientConn>, id: Uuid, act: Option<(bool, String)>) {
+        let core = self.clone();
+        let client = client.clone();
+        let _ = std::thread::Builder::new().name(format!("remote-list-{id}")).spawn(move || {
+            let mut error = String::new();
+            match act {
+                Some((true, session)) => {
+                    if let Err((_, msg)) = core.persist_remote_end(id, &session) {
+                        error = format!("could not end it: {msg}");
+                    }
+                }
+                Some((false, session)) => {
+                    if let Err((_, msg)) = core.persist_remote_adopt(id, &session) {
+                        error = format!("could not attach it: {msg}");
+                    }
+                }
+                None => {
+                    // The user looked: the one-time orphan surface is done.
+                    core.persist_status(id, |s| s.orphans = 0);
+                }
+            }
+            let (host, sessions) = match core.persist_remote_sessions(id) {
+                Ok(v) => v,
+                Err((_, msg)) => {
+                    if error.is_empty() {
+                        error = msg;
+                    }
+                    (String::new(), Vec::new())
+                }
+            };
+            if let Some(f) = frame_bytes(&D2C::RemoteSessions { id, host, sessions, error }) {
+                client.enqueue(&f);
+            }
+        });
     }
 
     /// The full deletion sequence, state-FIRST (journal-resurrection incident
@@ -4375,6 +4424,9 @@ impl Core {
                 // this build sends PersistHostAnswer).
                 log::info!("terminal {id}: a persistence answer without its question's nonce (an older app) — refused");
             }
+            C2D::RemoteSessions { id } => self.remote_list_for(client, id, None),
+            C2D::RemoteEnd { id, session } => self.remote_list_for(client, id, Some((true, session))),
+            C2D::RemoteAdopt { id, session } => self.remote_list_for(client, id, Some((false, session))),
             C2D::PersistHostAnswer { id, allow, host, nonce } => {
                 if let Err((_, msg)) = self.persist_set_host_consent(id, allow, Some(&host), Some(nonce)) {
                     log::debug!("terminal {id}: persistence answer ignored ({msg})");

@@ -849,6 +849,12 @@ impl App {
                 "Pulse can keep your ssh session on {} running while this PC is off - right-click to choose",
                 p.ask_host
             )),
+            Some(p) if p.orphans > 0 => resp.on_hover_text(format!(
+                "{} earlier session{} of this PC still running on this host with no terminal - right-click > Sessions on this host to attach or end {}",
+                p.orphans,
+                if p.orphans == 1 { "" } else { "s" },
+                if p.orphans == 1 { "it" } else { "them" }
+            )),
             Some(p) if !p.note.is_empty() => resp.on_hover_text(&p.note),
             _ => resp,
         };
@@ -1018,10 +1024,17 @@ impl App {
         let persist = t.persist.as_ref();
         let held = persist.is_some_and(|p| p.held);
         let elsewhere = persist.is_some_and(|p| p.elsewhere);
+        // E1: Retry here (another device holds the session, or its end
+        // could not be confirmed) — a hover-revealed word on the second
+        // line, right after the state it answers.
+        let retry_here = dead && !t.reconnecting && persist.is_some_and(|p| p.retry) && self.persist_supported();
+        let orphans = persist.map_or(0, |p| p.orphans);
+        let mut retry_rect: Option<Rect> = None;
         if !compact {
             let sub = match presented {
                 PresentedStatus::Asleep => "asleep".to_string(),
                 PresentedStatus::Sleeping => "sleeping\u{2026}".to_string(),
+                PresentedStatus::Dead if retry_here && !elsewhere => "end not confirmed".to_string(),
                 PresentedStatus::Dead if elsewhere && !t.reconnecting => "attached elsewhere".to_string(),
                 // SSH auto-reconnect supervision in progress: the row says
                 // so through the between-attempt Dead transients AND the
@@ -1029,6 +1042,12 @@ impl App {
                 PresentedStatus::Dead if t.reconnecting => "reconnecting\u{2026}".to_string(),
                 PresentedStatus::Dead => "exited".to_string(),
                 PresentedStatus::Running if t.reconnecting => "reconnecting\u{2026}".to_string(),
+                // E3: the one-time surface of an orphan this PC left on
+                // the host (until the user opens the session list).
+                PresentedStatus::Running if orphans > 0 => format!(
+                    "{orphans} earlier session{} still running",
+                    if orphans == 1 { "" } else { "s" }
+                ),
                 PresentedStatus::Running if held && hover_t > 0.5 => {
                     let base = title.unwrap_or_else(|| self.idle_label(t.id));
                     format!("{base} \u{b7} persistent")
@@ -1038,13 +1057,23 @@ impl App {
                 }
             };
             let sub = middle_ellipsize(&sub, 34);
-            painter.text(
+            let sub_rect = painter.text(
                 Pos2::new(x0 + 16.0, line2_y),
                 Align2::LEFT_CENTER,
                 sub,
                 FontId::proportional(11.0),
                 TEXT_MUTED,
             );
+            if retry_here && hover_t > 0.02 && !dragging {
+                let r = painter.text(
+                    Pos2::new(sub_rect.max.x + 8.0, line2_y),
+                    Align2::LEFT_CENTER,
+                    "Retry here",
+                    FontId::proportional(11.0),
+                    ACCENT.gamma_multiply(hover_t.min(1.0)),
+                );
+                retry_rect = Some(r.expand(3.0));
+            }
         }
 
         // Right side: hover action cluster, else the burst badge / unread
@@ -1097,6 +1126,9 @@ impl App {
             } else if pos.is_some_and(|p| pencil_rect.contains(p)) {
                 self.start_rename(RenameTarget::Term(t.id), t.name.clone(), RenameHost::Row);
             } else if dead && pos.is_some_and(|p| restore_rect.contains(p)) {
+                self.send(C2D::RestartTerminal { id: t.id });
+            } else if retry_rect.is_some_and(|r| pos.is_some_and(|p| r.contains(p))) {
+                // Reattach HERE: the launch takes the session back.
                 self.send(C2D::RestartTerminal { id: t.id });
             } else {
                 self.select_terminal(t.id);
@@ -1247,6 +1279,27 @@ impl App {
                             self.send(C2D::SetRemotePersist { id: t.id, on: keep });
                         }
                     }
+                }
+                // E1 (compact rows have no second line): Retry here.
+                if t.status == TermStatus::Dead
+                    && t.persist.as_ref().is_some_and(|p| p.retry)
+                    && self.persist_supported()
+                    && ui.button("Retry here").clicked()
+                {
+                    self.send(C2D::RestartTerminal { id: t.id });
+                    ui.close();
+                }
+                // E2: every held session on this tab's host (orphans too).
+                if self.persist_answer_supported() && self.reaches_ssh_host(t) && ui.button("Sessions on this host").clicked() {
+                    self.modal = Some(Modal::RemoteSessions {
+                        id: t.id,
+                        host: String::new(),
+                        list: None,
+                        error: String::new(),
+                        confirm_end: None,
+                    });
+                    self.send(C2D::RemoteSessions { id: t.id });
+                    ui.close();
                 }
                 // remote-persistence Phase 2: the once-per-host question for
                 // a typed `ssh host` in this tab, answered from the menu.

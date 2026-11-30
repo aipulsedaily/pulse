@@ -2096,6 +2096,16 @@ impl App {
         self.ipc.as_ref().is_some_and(|c| c.proto >= 16)
     }
 
+    /// The terminal reaches an ssh host: a Pulse ssh terminal, or a tab
+    /// whose typed ssh is in front / was persistent.
+    fn reaches_ssh_host(&self, t: &crate::state::TerminalMeta) -> bool {
+        matches!(crate::state::shell_family(&t.kind, &t.program, &t.args), crate::state::ShellFamily::Ssh { .. })
+            || t.nested_chain.as_ref().and_then(|c| c.cmds.first()).is_some_and(|o| {
+                let w = o.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                w == "ssh" || w == "ssh.exe" || w.ends_with("\\ssh.exe") || w.ends_with("/ssh")
+            })
+    }
+
     /// Dead-relaunch fix b: the connected daemon understands proto-13
     /// C2D::RetryReconnect (same skew-window pattern as sleep/reconnect —
     /// an older daemon drops the connection on the unknown variant, so the
@@ -2790,6 +2800,19 @@ impl App {
             }
             match msg {
                 D2C::Snapshot { state } => self.apply_snapshot(state),
+                D2C::RemoteSessions { id, host, sessions, error } => {
+                    if let Some(Modal::RemoteSessions { id: mid, host: h, list, error: e, confirm_end }) = self.modal.as_mut() {
+                        if *mid == id {
+                            if !host.is_empty() {
+                                *h = host;
+                            }
+                            *list = Some(sessions);
+                            *e = error;
+                            *confirm_end = None;
+                        }
+                    }
+                    ctx.request_repaint();
+                }
                 D2C::Replay { id, bytes } => {
                     // Journal tail: replay it into the grid but don't count it as
                     // live activity (it's historical, delivered on attach).

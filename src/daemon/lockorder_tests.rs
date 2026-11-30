@@ -1,10 +1,13 @@
-//! Round 3 (D0): deterministic tests for every lock pair the daemon once
-//! acquired in both orders. Each test HOLDS one lock of the pair, runs the
-//! production path on another thread, ASSERTS the premise (that path is
-//! actually blocked on the held lock), and proves the other lock of the
-//! pair stays free the whole time — i.e. the path never waits on the held
-//! lock while holding the other one (which is the cycle a deadlock needs).
-//! No sleeps stand in for a premise: each wait is a bounded poll on the
+//! Round 3: deterministic production-path tests. First (D0) every lock
+//! pair the daemon once acquired in both orders: each test HOLDS one lock
+//! of the pair, runs the production path on another thread, ASSERTS the
+//! premise (that path is actually blocked on the held lock), and proves the
+//! other lock of the pair stays free the whole time — i.e. the path never
+//! waits on the held lock while holding the other one (the cycle a
+//! deadlock needs). Then the round's other invariants (D3 exit
+//! classification, D4 upload ownership, D5 consent binding, D10
+//! incarnations, E1-E3), each with its premise enforced and asserted. No
+//! sleep stands in for a premise: each wait is a bounded poll on the
 //! observable state.
 
 use super::*;
@@ -494,4 +497,81 @@ fn an_unsettled_incarnation_is_reused_until_it_settles() {
     assert_ne!(c, a, "a settled incarnation is never reused");
     assert!(g.secret.is_empty(), "a new incarnation gets its own secret");
     persist::PersistFile::delete(fid);
+}
+
+
+/// E1: "attached elsewhere" offers Retry on a Pulse ssh terminal (a
+/// restart reattaches here) — and never on a typed ssh, which lives in
+/// the user's own shell (Pulse never types it again). Through the real
+/// holder-verb path, with the spawn's own holder token.
+#[test]
+fn taken_over_sessions_offer_retry_only_where_pulse_can_reattach() {
+    for typed in [false, true] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        add_ssh_terminal(&core, id);
+        add_session(&core, id, 4);
+        persist::test_install_held(&core, id, 4);
+        if typed {
+            persist::test_make_typed(&core, id);
+        }
+        let ev = blocks::BlockEvent {
+            token: persist::test_htok(&core, id),
+            verb: blocks::HookVerb::Holder { verb: "hkick".into(), json: br#"{"by":"laptop"}"#.to_vec() },
+            offset_in_chunk: 0,
+        };
+        core.on_holder_event(id, 4, persist::HolderAt { abs: 0, alt: false }, &ev);
+        let st = core.state.lock().terminal(id).and_then(|t| t.persist.clone()).unwrap_or_default();
+        assert!(st.elsewhere, "premise: the takeover was taken (typed={typed})");
+        assert_eq!(st.retry, !typed, "Retry exactly where a restart reattaches (typed={typed})");
+        // A restart's new attach clears it.
+        if !typed {
+            core.persist_install(id, 5, persist::test_plan(id), 0);
+            let st = core.state.lock().terminal(id).and_then(|t| t.persist.clone()).unwrap_or_default();
+            assert!(!st.retry && !st.elsewhere, "the reattach ends the offer");
+        }
+    }
+}
+
+/// E2/E3: an orphan THIS PC made (checkpoint lost, secret kept) is
+/// adoptable — the new terminal's checkpoint names that very session as
+/// live with its own secret, so the launch reattaches IT (never a new
+/// incarnation); an orphan of another PC, one made over another transport,
+/// or one a terminal here owns, is not.
+#[test]
+fn only_this_pcs_orphans_are_adopted_and_into_their_own_session() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    let key = persist::host_key("ssh", &["u@h".to_string()]);
+    let (mine, foreign, other_transport) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    persist::vault_put(mine, &"cd".repeat(32), &key);
+    persist::vault_put(other_transport, &"ef".repeat(32), &persist::host_key("ssh", &["-p".into(), "2".into(), "u@h".into()]));
+    let (spec, mut file) = core.persist_adopt_plan(id, &mine.to_string()).expect("adoptable");
+    assert_eq!((spec.program.as_str(), spec.args.clone()), ("ssh", vec!["u@h".to_string()]), "the same transport");
+    assert_eq!(file.next_incarnation(Uuid::new_v4()), (mine, true), "the launch reattaches the orphan itself");
+    assert_eq!(file.secret, "cd".repeat(32));
+    assert!(core.persist_adopt_plan(id, &foreign.to_string()).is_err(), "another PC's session: end only");
+    assert!(core.persist_adopt_plan(id, &other_transport.to_string()).is_err(), "never across transports");
+    // Owned by a terminal here: open that one instead.
+    persist::PersistFile { v: 1, hold_id: Some(mine), secret: "cd".repeat(32), session_live: true, ..Default::default() }.save(id);
+    assert!(core.persist_adopt_plan(id, &mine.to_string()).is_err(), "owned sessions are not adopted twice");
+    persist::PersistFile::delete(id);
+    // The list marks exactly the adoptable one.
+    let lines = vec![
+        format!("{{\"id\":\"{mine}\",\"attached\":false}}"),
+        format!("{{\"id\":\"{foreign}\",\"attached\":false}}"),
+    ];
+    let list = persist::classify_sessions(&lines, &HashMap::new(), |s| persist::vault_secret(s, &key).is_some());
+    assert_eq!(list.iter().map(|s| s.adoptable).collect::<Vec<_>>(), vec![true, false]);
+}
+
+/// E3: an orphan is surfaced ONCE — a later scan of the same host does not
+/// raise it again.
+#[test]
+fn an_orphan_is_surfaced_once() {
+    test_data_dir();
+    let o = Uuid::new_v4();
+    assert_eq!(persist::test_vault_note(&[o]), 1);
+    assert_eq!(persist::test_vault_note(&[o]), 0, "already surfaced");
 }

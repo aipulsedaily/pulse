@@ -781,7 +781,11 @@ pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) 
 /// `local` maps every session id Pulse owns — a Pulse ssh terminal's own
 /// id, and each typed session's id — to the terminal that owns it. A
 /// `stale` line (a dead sidecar) is not a session.
-pub(crate) fn classify_sessions(lines: &[String], local: &HashMap<Uuid, Uuid>) -> Vec<crate::protocol::CtlRemoteSession> {
+pub(crate) fn classify_sessions(
+    lines: &[String],
+    local: &HashMap<Uuid, Uuid>,
+    adoptable: impl Fn(Uuid) -> bool,
+) -> Vec<crate::protocol::CtlRemoteSession> {
     lines
         .iter()
         .filter_map(|l| {
@@ -790,8 +794,10 @@ pub(crate) fn classify_sessions(lines: &[String], local: &HashMap<Uuid, Uuid>) -
                 return None;
             }
             let session = v["id"].as_str()?.to_string();
-            let owner = Uuid::parse_str(&session).ok().and_then(|u| local.get(&u).copied());
+            let sid = Uuid::parse_str(&session).ok();
+            let owner = sid.and_then(|u| local.get(&u).copied());
             Some(crate::protocol::CtlRemoteSession {
+                adoptable: owner.is_none() && sid.is_some_and(&adoptable),
                 orphan: owner.is_none(),
                 owner,
                 attached: v["attached"].as_bool().unwrap_or(false),
@@ -1194,6 +1200,8 @@ impl Core {
         file.v = 1;
         // Before the spawn: a crash after it still knows the id and secret.
         file.save(id);
+        // A copy of the secret outlives a lost checkpoint (orphan recovery).
+        vault_put(hold_id, &file.secret, &host_key(&meta.program, &meta.args));
         Some(PersistPlan {
             spawn: bootstrap::HeldSpawn {
                 id: hold_id,
@@ -1451,17 +1459,24 @@ impl Core {
                 let by: String = k.by.chars().filter(|c| !c.is_control()).take(64).collect();
                 let by = if by.is_empty() { "another device".to_string() } else { by };
                 log::info!("terminal {id}: the remote session was taken over by {by} — not reconnecting");
-                if self.persist.lock().get(&id).is_none_or(|r| r.typed.is_none()) {
+                let typed = self.persist.lock().get(&id).is_some_and(|r| r.typed.is_some());
+                if !typed {
                     self.mark_expected_exit(id);
                 }
                 if let Some(rt) = self.persist.lock().get_mut(&id) {
                     rt.kicked = Some(by.clone());
                 }
+                // Retry restarts a Pulse ssh terminal; a typed ssh lives in
+                // the user's own shell — Pulse never types it again.
                 self.persist_status(id, |s| {
                     s.held = false;
                     s.elsewhere = true;
-                    s.retry = true;
-                    s.note = format!("attached elsewhere ({by}) — Retry reattaches here");
+                    s.retry = !typed;
+                    s.note = if typed {
+                        format!("attached elsewhere ({by}) — run the ssh again here to take it back")
+                    } else {
+                        format!("attached elsewhere ({by}) — Retry reattaches here")
+                    };
                 });
                 0
             }
@@ -1535,6 +1550,7 @@ impl Core {
     }
 
     fn persist_on_attach(&self, id: Uuid, abs: u64, info: verbs::AttachInfo) -> i64 {
+        self.persist_orphan_scan(id);
         self.resolve_reconnect(id);
         self.probe_rt.clear_auth_dead(id);
         let mut killed_on_logout = false;
@@ -2733,6 +2749,7 @@ impl Core {
             }
         };
         file.save(sid);
+        vault_put(hold_id, &file.secret, &key);
         let entry = host_get(&key);
         let (hashes, _) = Self::usable_hashes(entry.as_ref(), &file);
         let spawn = bootstrap::HeldSpawn {
@@ -2874,7 +2891,97 @@ impl Core {
         let entry = host_get(&host_key(&program, &args));
         let (hashes, _) = Self::usable_hashes(entry.as_ref(), &file);
         let lines = remote_ls(&program, &args, &hashes).map_err(|e| ("remote", e))?;
-        Ok((host, classify_sessions(&lines, &local)))
+        let key = host_key(&program, &args);
+        let queued = pending_ids();
+        let list = classify_sessions(&lines, &local, |sid| !queued.contains(&sid) && vault_secret(sid, &key).is_some());
+        // Secrets of sessions the host no longer has are dropped.
+        let listed: HashSet<Uuid> = list.iter().filter_map(|s| Uuid::parse_str(&s.session).ok()).collect();
+        vault_prune(&key, &listed, now_ms());
+        Ok((host, list))
+    }
+
+    /// Every remote session id a local checkpoint names → its terminal.
+    fn local_sessions(&self) -> HashMap<Uuid, Uuid> {
+        let tabs: Vec<Uuid> = self.state.lock().terminals.iter().map(|t| t.id).collect();
+        let mut m: HashMap<Uuid, Uuid> = HashMap::new();
+        for t in tabs {
+            m.insert(PersistFile::load(t).hold_id_or(t), t);
+            for (sid, f) in PersistFile::typed_of(t) {
+                m.insert(f.hold_id_or(sid), t);
+            }
+        }
+        m
+    }
+
+    /// E3: once per host and run, after a held attach, look for sessions
+    /// THIS PC made that no terminal owns any more (a lost checkpoint) —
+    /// possibly a root shell with claude still in it, which nothing else
+    /// would ever show. Each one is surfaced once, on this tab, until the
+    /// user opens the host's session list. Background; nothing locked
+    /// across the ssh.
+    pub(super) fn persist_orphan_scan(&self, id: Uuid) {
+        let Ok(Transport { program, args, .. }) = self.remote_transport(id) else { return };
+        let key = host_key(&program, &args);
+        if !ORPHAN_SCANNED.lock().get_or_insert_with(HashSet::new).insert(key) {
+            return;
+        }
+        let _ = std::thread::Builder::new().name(format!("holder-orphans-{id}")).spawn(move || {
+            let Some(core) = SHUTDOWN_CORE.get() else { return };
+            let Ok((host, list)) = core.persist_remote_sessions(id) else { return };
+            let fresh = vault_note(list.iter().filter(|s| s.adoptable).filter_map(|s| Uuid::parse_str(&s.session).ok()));
+            if fresh > 0 {
+                log::info!("terminal {id}: {fresh} earlier session(s) of this PC still run on {host} with no terminal — surfaced once");
+                core.persist_status(id, |s| s.orphans = fresh);
+            }
+        });
+    }
+
+    /// E2: attach an orphan THIS PC made, in a new terminal: its secret
+    /// (kept apart from the lost checkpoint) goes into the new terminal's
+    /// checkpoint as a live session, and the launch reattaches it.
+    pub(super) fn persist_remote_adopt(self: &Arc<Self>, id: Uuid, session: &str) -> Result<Uuid, (&'static str, String)> {
+        let (spec, file) = self.persist_adopt_plan(id, session)?;
+        let sid = file.hold_id.unwrap_or_default();
+        let nid = self.create_terminal_inner_with(spec, move |nid| file.save(nid));
+        log::info!("terminal {nid}: recovering the orphaned session {sid}");
+        Ok(nid)
+    }
+
+    /// What adopting orphan `session` from terminal `id`'s host creates: the
+    /// new terminal (the same transport) and its checkpoint — the orphan's
+    /// own id and kept secret, as a LIVE session, so its first launch
+    /// reattaches exactly that session. Refused for a session a terminal
+    /// here owns, or one whose secret this PC does not have.
+    pub(super) fn persist_adopt_plan(
+        &self,
+        id: Uuid,
+        session: &str,
+    ) -> Result<(crate::state::NewTerminal, PersistFile), (&'static str, String)> {
+        let Ok(sid) = Uuid::parse_str(session) else {
+            return Err(("usage", "session must be a session id".into()));
+        };
+        let Transport { program, args, .. } = self.remote_transport(id)?;
+        let key = host_key(&program, &args);
+        if let Some(owner) = self.local_sessions().get(&sid) {
+            return Err(("owned", format!("it belongs to terminal {owner} here")));
+        }
+        let secret = vault_secret(sid, &key).ok_or((
+            "elsewhere",
+            "this session was made on another PC: it can be ended here, attached only where it was made".to_string(),
+        ))?;
+        let host = crate::state::ssh_destination(&args).unwrap_or("").to_string();
+        let folder = self.state.lock().terminal(id).and_then(|t| t.folder);
+        let spec = crate::state::NewTerminal {
+            name: format!("{host} (recovered)"),
+            folder,
+            kind: crate::state::TermKind::Shell,
+            program,
+            args,
+            cwd: Default::default(),
+            already_launched: false,
+            shell_cfg: None,
+        };
+        Ok((spec, PersistFile { v: 1, secret, hold_id: Some(sid), session_live: true, ..Default::default() }))
     }
 
     /// The ssh transport terminal `id` reaches a host with: its own command
@@ -3164,6 +3271,91 @@ pub(crate) struct Asked {
 }
 
 static ASKED: Mutex<Option<HashMap<Uuid, Asked>>> = Mutex::new(None);
+
+/// Host keys whose orphans were looked for in this run (E3).
+static ORPHAN_SCANNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// E2/E3: a copy of each incarnation's secret, kept apart from its
+/// checkpoint — so a session whose checkpoint was lost can still be
+/// attached from this PC (the holder never hands its secret out: any
+/// same-user process could take a root shell over otherwise). In the
+/// user-private data dir, like the checkpoints. Entries go when the host
+/// no longer lists the session, or after a year.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct VaultEntry {
+    secret: String,
+    key: String,
+    at_ms: u64,
+}
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Vault {
+    sessions: HashMap<Uuid, VaultEntry>,
+    /// Orphans already surfaced once (E3).
+    noted: Vec<Uuid>,
+}
+static VAULT: Mutex<Option<Vault>> = Mutex::new(None);
+const VAULT_MAX_AGE_MS: u64 = 365 * 24 * 3600 * 1000;
+
+fn vault_path() -> std::path::PathBuf {
+    crate::state::data_dir().join("holder-secrets.json")
+}
+
+/// `f` on the vault (loaded on first use); `save` writes it back. A leaf
+/// lock (like HOSTS / CONSENT): nothing is acquired under it.
+fn vault_with<R>(save: bool, f: impl FnOnce(&mut Vault) -> R) -> R {
+    let mut g = VAULT.lock();
+    let v = g.get_or_insert_with(|| {
+        std::fs::read(vault_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    });
+    let r = f(v);
+    if save {
+        if let Ok(data) = serde_json::to_vec(&*v) {
+            let tmp = vault_path().with_extension("json.tmp");
+            if std::fs::write(&tmp, data).is_ok() {
+                let _ = std::fs::rename(&tmp, vault_path());
+            }
+        }
+    }
+    r
+}
+
+pub(crate) fn vault_put(hold: Uuid, secret: &str, key: &str) {
+    if secret.is_empty() {
+        return;
+    }
+    vault_with(true, |v| {
+        v.sessions.insert(hold, VaultEntry { secret: secret.to_string(), key: key.to_string(), at_ms: now_ms() });
+    });
+}
+
+/// The kept secret of session `hold`, only for the transport that made it.
+pub(crate) fn vault_secret(hold: Uuid, key: &str) -> Option<String> {
+    vault_with(false, |v| v.sessions.get(&hold).filter(|e| e.key == key).map(|e| e.secret.clone()))
+}
+
+fn vault_prune(key: &str, listed: &HashSet<Uuid>, now: u64) {
+    vault_with(true, |v| {
+        v.sessions.retain(|id, e| (e.key != key || listed.contains(id)) && now.saturating_sub(e.at_ms) < VAULT_MAX_AGE_MS);
+        let live: HashSet<Uuid> = v.sessions.keys().copied().collect();
+        v.noted.retain(|id| live.contains(id));
+    });
+}
+
+/// Record `ids` as surfaced; how many were not before.
+fn vault_note(ids: impl Iterator<Item = Uuid>) -> u32 {
+    vault_with(true, |v| {
+        let mut fresh = 0;
+        for id in ids {
+            if !v.noted.contains(&id) {
+                v.noted.push(id);
+                fresh += 1;
+            }
+        }
+        fresh
+    })
+}
 
 fn asked_get(id: Uuid) -> Option<Asked> {
     ASKED.lock().as_ref().and_then(|m| m.get(&id).cloned())
@@ -3553,6 +3745,40 @@ pub(super) fn test_start_upload(id: Uuid, gen: u64, token: &str) -> String {
 #[cfg(test)]
 pub(super) fn test_end_upload(id: Uuid) {
     uploads().remove(&id);
+}
+
+/// TEST ONLY: the held runtime of terminal `id` is a typed episode's.
+#[cfg(test)]
+pub(super) fn test_make_typed(core: &super::Core, id: Uuid) {
+    if let Some(rt) = core.persist.lock().get_mut(&id) {
+        rt.typed = Some((1, host_key("ssh", &["u@h".to_string()])));
+    }
+}
+
+/// TEST ONLY: the holder token terminal `id`'s held runtime trusts.
+#[cfg(test)]
+pub(super) fn test_htok(core: &super::Core, id: Uuid) -> String {
+    core.persist.lock().get(&id).map(|r| r.htok.clone()).unwrap_or_default()
+}
+
+/// TEST ONLY: a held spawn plan for terminal `id`.
+#[cfg(test)]
+pub(super) fn test_plan(id: Uuid) -> PersistPlan {
+    PersistPlan {
+        spawn: bootstrap::HeldSpawn { id, htok: "0123456789abcdef".into(), since: None, hashes: vec![], reap_days: 0 },
+        secret: new_secret(),
+        file: PersistFile::default(),
+        program: "ssh".into(),
+        args: vec!["u@h".into()],
+        expect_reattach: false,
+        staged: Staged::default(),
+    }
+}
+
+/// TEST ONLY: surface `ids` (E3's once-only record).
+#[cfg(test)]
+pub(super) fn test_vault_note(ids: &[Uuid]) -> u32 {
+    vault_note(ids.iter().copied())
 }
 
 /// TEST ONLY: is an upload of terminal `id` still in the table?
@@ -4162,6 +4388,12 @@ static PENDING_NEXT: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn pending_path() -> std::path::PathBuf {
     crate::state::data_dir().join("holder-pending-kills.json")
+}
+
+/// The remote ids with a kill queued (their end is already in hand).
+fn pending_ids() -> HashSet<Uuid> {
+    let _g = PENDING_LOCK.lock();
+    pending_load().into_iter().map(|p| p.id).collect()
 }
 
 fn pending_load() -> Vec<PendingKill> {
@@ -5101,7 +5333,7 @@ mod tests {
             format!(r#"{{"id":"{typed}","attached":false,"detached_s":5,"fg_shell":false}}"#),
             format!(r#"{{"id":"{dead}","stale":true}}"#),
         ];
-        let s = classify_sessions(&lines, &local);
+        let s = classify_sessions(&lines, &local, |_| false);
         assert_eq!(s.len(), 3, "a stale sidecar is not a session");
         assert_eq!(s[2].owner, Some(tab), "a typed session belongs to its tab, not an orphan");
         assert!(!s[2].orphan);

@@ -247,6 +247,16 @@ pub enum C2D {
     /// connection option) it asked about — never to a later question, a
     /// torn-down episode or another transport to the same destination.
     PersistHostAnswer { id: Uuid, allow: bool, host: String, nonce: u64 },
+    /// remote-persistence R3 (proto 16): list the held sessions on the host
+    /// terminal `id` reaches (orphans included). Answered to this client
+    /// with `D2C::RemoteSessions`. APPENDED.
+    RemoteSessions { id: Uuid },
+    /// End one of them (orphans included); answered with the fresh list.
+    /// APPENDED.
+    RemoteEnd { id: Uuid, session: String },
+    /// Attach an ORPHAN this PC made (its checkpoint was lost, its secret
+    /// was kept) in a new terminal; answered with the fresh list. APPENDED.
+    RemoteAdopt { id: Uuid, session: String },
 }
 
 /// remote-completion: one directory entry as the remote shell reported it.
@@ -393,6 +403,16 @@ pub enum D2C {
         found: bool,
         trunc: bool,
         entries: Vec<CompEntry>,
+    },
+    /// remote-persistence R3 (proto 16): the held sessions on the host of
+    /// terminal `id` (reply to `C2D::RemoteSessions` / `RemoteEnd` /
+    /// `RemoteAdopt`, to the asking client only). `error` non-empty = the
+    /// list could not be read (or the action failed) and why. APPENDED.
+    RemoteSessions {
+        id: Uuid,
+        host: String,
+        sessions: Vec<CtlRemoteSession>,
+        error: String,
     },
 }
 
@@ -782,6 +802,11 @@ pub struct CtlRemoteSession {
     pub idle_prompt: bool,
     /// The holder's raw `ls` JSON, for scripts.
     pub raw: String,
+    /// An orphan this PC made (its checkpoint is gone, its secret was
+    /// kept): it can be attached here in a new terminal. Proto 16,
+    /// APPENDED.
+    #[serde(default)]
+    pub adoptable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

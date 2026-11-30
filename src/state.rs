@@ -745,6 +745,11 @@ pub struct PersistStatus {
     /// pipeline did not drain). The hover-revealed Retry does it.
     #[serde(default)]
     pub retry: bool,
+    /// Proto 16: earlier sessions of this PC still running on this tab's
+    /// host that no terminal owns any more (a lost checkpoint) — surfaced
+    /// once, until the user opens the host's session list. 0 = none.
+    #[serde(default)]
+    pub orphans: u32,
 }
 
 /// Derived presentation of (status, asleep) — NEVER persisted, NEVER on the

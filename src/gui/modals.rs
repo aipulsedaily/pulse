@@ -79,6 +79,26 @@ pub(super) enum Modal {
     /// local (Windows/WSL ~/.codex) or a remote ssh host. The pending lane
     /// waits in `App.pending_codex_hook`.
     CodexHookConsent,
+    /// E2: the held sessions on terminal `id`'s host (orphans included).
+    /// `list` None = asked, not answered yet. `confirm_end` = the session
+    /// whose End was clicked once (the second click ends it).
+    RemoteSessions {
+        id: Uuid,
+        host: String,
+        list: Option<Vec<crate::protocol::CtlRemoteSession>>,
+        error: String,
+        confirm_end: Option<String>,
+    },
+}
+
+/// "3h" / "12m" / "40s" — how long ago a session's last client left.
+fn ago(s: u64) -> String {
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m", s / 60),
+        3600..=172_799 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86_400),
+    }
 }
 
 impl App {
@@ -100,6 +120,98 @@ impl App {
         let mut actions: Vec<C2D> = Vec::new();
 
         match &mut modal {
+            Modal::RemoteSessions { id, host, list, error, confirm_end } => {
+                let tab = *id;
+                let title = if host.is_empty() { "Sessions on this host".to_string() } else { format!("Sessions on {host}") };
+                let mut select: Option<Uuid> = None;
+                let mr = show_dialog(ctx, &title, 460.0, |ui| {
+                    match list.as_ref() {
+                        None => {
+                            ui.label(RichText::new("Asking the host\u{2026}").size(13.0).color(TEXT_MUTED));
+                        }
+                        Some(v) if v.is_empty() => {
+                            ui.label(RichText::new("No sessions are running there.").size(13.0).color(TEXT_SECONDARY));
+                        }
+                        Some(v) => {
+                            for s in v {
+                                // One quiet line per session: who it belongs
+                                // to, its state; the actions show on hover.
+                                let who = match s.owner {
+                                    Some(o) if o == tab => "this terminal".to_string(),
+                                    Some(o) => self.state.terminal(o).map(|t| t.name.clone()).unwrap_or_else(|| "a terminal here".into()),
+                                    None if s.adoptable => "from this PC \u{b7} no terminal".to_string(),
+                                    None => "from another PC".to_string(),
+                                };
+                                let state = match (s.attached, s.detached_s) {
+                                    (true, _) => "attached".to_string(),
+                                    (false, Some(d)) => format!("detached {}", ago(d)),
+                                    (false, None) => "detached".to_string(),
+                                };
+                                let busy = if s.idle_prompt { "at a prompt" } else { "running something" };
+                                let row = ui.horizontal(|ui| {
+                                    ui.set_min_height(28.0);
+                                    ui.label(RichText::new(&who).size(13.0).color(TEXT));
+                                    ui.label(RichText::new(format!("{state} \u{b7} {busy}")).size(12.0).color(TEXT_MUTED));
+                                });
+                                let hovered = ui.rect_contains_pointer(row.response.rect.expand(2.0));
+                                let sure = confirm_end.as_deref() == Some(s.session.as_str());
+                                if hovered || sure {
+                                    let at = row.response.rect;
+                                    let mut actions_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(egui::Rect::from_min_max(egui::pos2(at.max.x - 200.0, at.min.y), at.max))
+                                            .layout(Layout::right_to_left(Align::Center)),
+                                    );
+                                    let end_label = if sure { "End it" } else { "End" };
+                                    let end_col = if sure { DANGER_HOVER } else { TEXT_MUTED };
+                                    if ghost_button_auto(&mut actions_ui, end_label, end_col).clicked() {
+                                        if sure {
+                                            actions.push(C2D::RemoteEnd { id: tab, session: s.session.clone() });
+                                            *confirm_end = None;
+                                        } else {
+                                            *confirm_end = Some(s.session.clone());
+                                        }
+                                    }
+                                    match s.owner {
+                                        Some(o) if o != tab => {
+                                            if ghost_button_auto(&mut actions_ui, "Open", TEXT_SECONDARY).clicked() {
+                                                select = Some(o);
+                                            }
+                                        }
+                                        None if s.adoptable => {
+                                            if ghost_button_auto(&mut actions_ui, "Attach", ACCENT).clicked() {
+                                                actions.push(C2D::RemoteAdopt { id: tab, session: s.session.clone() });
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !error.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(error.as_str()).size(12.0).color(TEXT_MUTED));
+                    }
+                    ui.add_space(16.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ghost_button_auto(ui, "Close", TEXT_SECONDARY).clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+                if mr.should_close() {
+                    keep = false;
+                }
+                if let Some(o) = select {
+                    self.select_terminal(o);
+                    keep = false;
+                }
+                if actions.iter().any(|a| matches!(a, C2D::RemoteEnd { .. } | C2D::RemoteAdopt { .. })) {
+                    // Busy until the host answers with the fresh list.
+                    *list = None;
+                }
+            }
             Modal::NewFolder(name) => {
                 let mr = show_dialog(ctx, "New folder", 440.0, |ui| {
                     let enter = dialog_input(ui, name, "Folder name");
