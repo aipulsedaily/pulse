@@ -861,11 +861,7 @@ impl Holder {
             });
             // Replies and kicks still draining wake the loop as soon as
             // their peer can take more (not on the next 50 ms tick).
-            for (c, _) in &self.draining {
-                if !c.out.is_empty() {
-                    fds.push(libc::pollfd { fd: c.fd(), events: libc::POLLOUT, revents: 0 });
-                }
-            }
+            fds.extend(draining_pollfds(self.draining.iter().map(|(c, _)| (c.fd(), !c.out.is_empty()))));
             let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) };
             if r < 0 && sys::errno().kind() != io::ErrorKind::Interrupted {
                 std::thread::sleep(Duration::from_millis(50));
@@ -1180,6 +1176,28 @@ pub fn write_atomic(p: &Path, data: &[u8]) {
     let tmp = p.with_extension("json.tmp");
     if std::fs::write(&tmp, data).is_ok() {
         let _ = std::fs::rename(&tmp, p);
+    }
+}
+
+/// The poll entries for connections still draining (a reply or a kick on
+/// its way out): each one with bytes pending wakes the loop as soon as its
+/// peer can take more (POLLOUT) — not on the next 50 ms tick. Pure.
+fn draining_pollfds(conns: impl Iterator<Item = (i32, bool)>) -> Vec<libc::pollfd> {
+    conns
+        .filter(|(_, pending)| *pending)
+        .map(|(fd, _)| libc::pollfd { fd, events: libc::POLLOUT, revents: 0 })
+        .collect()
+}
+
+#[cfg(test)]
+mod draining_tests {
+    /// F5 (draining POLLOUT): a draining connection with bytes pending is
+    /// polled for POLLOUT; one with nothing pending is not polled at all.
+    #[test]
+    fn draining_connections_with_pending_bytes_wake_on_pollout() {
+        let fds = super::draining_pollfds([(7, true), (8, false), (9, true)].into_iter());
+        let got: Vec<(i32, i16)> = fds.iter().map(|p| (p.fd, p.events)).collect();
+        assert_eq!(got, vec![(7, libc::POLLOUT), (9, libc::POLLOUT)]);
     }
 }
 
