@@ -1472,11 +1472,15 @@ impl Core {
         // Hook liveness of the DYING epoch, read before anything rotates it:
         // the ssh reconnect qualification (a hooked session proved its auth
         // completes without interaction).
+        // (A held spawn that ATTACHED proved the same: its attach client
+        // authenticated over this very link without interaction — hooks
+        // are no longer marked live by a reattach alone, G2.)
         let hooks_were_live = self
             .blocks
             .lock()
             .get(&id)
-            .is_some_and(|s| s.hooks_live);
+            .is_some_and(|s| s.hooks_live)
+            || self.persist_attached_spawn(id, gen);
         self.spawn_times
             .lock()
             .entry(id)

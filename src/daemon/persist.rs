@@ -1350,6 +1350,11 @@ impl Core {
         self.persist.lock().contains_key(&id)
     }
 
+    /// Spawn `gen` of terminal `id` is held and its holder attached.
+    pub(super) fn persist_attached_spawn(&self, id: Uuid, gen: u64) -> bool {
+        self.persist.lock().get(&id).is_some_and(|r| (r.gen == gen || r.gen == 0) && r.attached.is_some())
+    }
+
     /// The re-delivery window is open (no typing side effects).
     pub(super) fn persist_replaying(&self, id: Uuid) -> bool {
         self.persist.lock().get(&id).is_some_and(|r| r.replaying.is_some())

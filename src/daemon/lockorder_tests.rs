@@ -302,9 +302,12 @@ fn a_drained_held_link_death_still_reconnects() {
     let drain = session::exit_drain(id).expect("session");
     session::drain_settle(&drain, true);
     persist::test_install_held(&core, id, 3);
-    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).hooks_live = true;
+    // No hook was seen since the reattach (premise): the attach itself
+    // proved the link authenticates without interaction.
+    let live = core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).hooks_live;
+    assert!(!live, "premise: no live hook");
     core.on_exit(id, 3, Some(255));
-    assert!(core.reconnects.lock().contains_key(&id), "a drained link death reconnects");
+    assert!(core.reconnects.lock().contains_key(&id), "a drained link death of an attached held spawn reconnects");
     let st = core.state.lock().terminal(id).and_then(|t| t.persist.clone()).unwrap_or_default();
     assert!(!st.retry);
 }
