@@ -2757,10 +2757,12 @@ impl Core {
     /// `token`) of terminal `id` is armed with: the episode as it is NOW
     /// (callers have just validated it).
     pub(super) fn payload_guard(&self, id: Uuid, depth: usize, token: String, opener: &str) -> Option<super::nesthook::PayloadGuard> {
-        let gen = self.sessions.lock().get(&id).map(|s| s.gen)?;
+        let (gen, root) = self.sessions.lock().get(&id).map(|s| (s.gen, s.root_pid))?;
         let (program, args) = tracker::typed_ssh_argv(opener)?;
         Some(super::nesthook::PayloadGuard {
             gen,
+            // The transport evidence (a process-table walk) with no lock held.
+            ssh: ssh_transport_watch(root),
             depth,
             token,
             opener: opener.trim().to_string(),
@@ -2780,6 +2782,10 @@ impl Core {
             .terminal(id)
             .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()));
         guard_episode_verdict(g, now_gen, now_opener.as_deref(), consent_get(&g.key))?;
+        // J7: the same transport evidence an upload write needs.
+        if !transport_alive(&g.ssh) {
+            return Err("the episode's ssh client is gone".into());
+        }
         self.typed_episode_current(id, g.depth, &g.token)
     }
 
@@ -4331,11 +4337,21 @@ pub(super) fn test_upload_acked(id: Uuid) -> Option<usize> {
 /// TEST ONLY: the stream reports here each time it blocks on the window
 /// (the index of the line it waits to write).
 #[cfg(test)]
-pub(super) static TEST_WINDOW_WAIT: Mutex<Option<std::sync::mpsc::Sender<usize>>> = Mutex::new(None);
+pub(super) static TEST_WINDOW_WAIT: Mutex<Option<HashMap<Uuid, std::sync::mpsc::Sender<usize>>>> = Mutex::new(None);
 
-/// TEST ONLY: the last upload end's verdict and how many held bytes it had.
 #[cfg(test)]
-pub(super) static TEST_LAST_FINISH: Mutex<Option<(UpOwner, usize)>> = Mutex::new(None);
+type FinishRecord = (UpOwner, usize, bool);
+/// TEST ONLY: each terminal's last upload end — its verdict, how many held
+/// bytes it had, and whether they were released.
+#[cfg(test)]
+pub(super) static TEST_LAST_FINISH: Mutex<Option<HashMap<Uuid, FinishRecord>>> = Mutex::new(None);
+
+/// TEST ONLY: how terminal `id`'s last upload ended — its owner verdict, the
+/// held bytes it had, and whether they were released.
+#[cfg(test)]
+pub(super) fn test_last_finish(id: Uuid) -> Option<(UpOwner, usize, bool)> {
+    TEST_LAST_FINISH.lock().as_ref().and_then(|m| m.get(&id).copied())
+}
 
 /// TEST ONLY: `bytes` typed while terminal `id`'s upload held the input.
 #[cfg(test)]
@@ -4347,10 +4363,32 @@ pub(super) fn test_hold_input(id: Uuid, bytes: &[u8]) {
 
 /// TEST ONLY: the transport evidence terminal `id`'s upload started with.
 #[cfg(test)]
-pub(super) fn test_set_upload_pids(id: Uuid, pids: Vec<u32>) {
+pub(super) fn test_set_upload_dead(id: Uuid) {
     if let Some(u) = uploads().get_mut(&id) {
-        u.ssh_pids = pids.into_iter().map(|p| Arc::new(super::procinfo::ProcWatch::new(p))).collect();
+        u.ssh_pids = vec![Arc::new(super::procinfo::dead_watch())];
     }
+}
+
+/// TEST ONLY: terminal `id`'s upload started with no process evidence.
+#[cfg(test)]
+pub(super) fn test_upload_pids_empty(id: Uuid) -> bool {
+    uploads().get(&id).is_some_and(|u| u.ssh_pids.is_empty())
+}
+
+/// TEST ONLY: terminal `id`'s upload was verified by the host (its `up ok`
+/// note, through the real holder-verb path).
+#[cfg(test)]
+pub(super) fn test_upload_verified(core: &super::Core, id: Uuid, tok: &str) {
+    if let Some(u) = uploads().get_mut(&id) {
+        u.phase = UpPhase::Sending("x86_64");
+    }
+    let json = r#"{"kind":"up","text":"ok"}"#.to_string();
+    core.on_holder_event(
+        id,
+        7,
+        HolderAt { abs: 0, alt: false },
+        &super::blocks::BlockEvent { token: tok.into(), verb: super::blocks::HookVerb::Holder { verb: "hnote".into(), json: json.into_bytes() }, offset_in_chunk: 0 },
+    );
 }
 
 /// TEST ONLY: is an upload of terminal `id` still in the table?
@@ -4690,7 +4728,7 @@ impl Core {
             Ok(Some((depth, script, token))) => self.inband_inject(id, depth, &script, token),
             Ok(None) => self.inband_stream(id),
             Err(why) if why.is_empty() => self.inband_done(id),
-            Err(why) => self.inband_finish(id, &why, false, true),
+            Err(why) => self.inband_finish_as(id, &why, false, true, true),
         }
         true
     }
@@ -4735,14 +4773,28 @@ impl Core {
         for (i, batch) in lines.chunks(INBAND_BATCH).enumerate() {
             let last = i * INBAND_BATCH + batch.len() - 1;
             let mut told = false;
+            let mut waits = 0u32;
             loop {
-                match uploads().get(&id).filter(|u| u.tok == tok).map(|u| u.acked) {
+                // Read into a local: a scrutinee's guard would hold the
+                // upload table through the arm (its 15 ms wait, and the
+                // ownership check that takes the table again).
+                let acked = uploads().get(&id).filter(|u| u.tok == tok).map(|u| u.acked);
+                match acked {
                     None => return false,
                     Some(acked) if inband_window_open(last, acked) => break,
                     Some(acked) => {
+                        // J7: while it waits (a stalled or dead ssh sends no
+                        // acks) the upload's ownership is re-checked: a lost
+                        // shell or transport ends it now, not at the 150 s
+                        // timeout (a cmd tab has no prompt hook to say so).
+                        if waits % 16 == 15 && self.inband_owner_now(id, tok) != UpOwner::Owns {
+                            self.inband_finish(id, "the upload lost its shell", false, true);
+                            return false;
+                        }
+                        waits += 1;
                         #[cfg(test)]
                         if !told {
-                            if let Some(tx) = TEST_WINDOW_WAIT.lock().as_ref() {
+                            if let Some(tx) = TEST_WINDOW_WAIT.lock().as_ref().and_then(|m| m.get(&id)) {
                                 let _ = tx.send(last);
                             }
                         }
@@ -4784,7 +4836,7 @@ impl Core {
             }
         }
         log::info!("terminal {id}: the session holder was installed through the ssh session");
-        self.inband_finish(id, "", false, true);
+        self.inband_finish_as(id, "", false, true, true);
         self.persist_status(id, |s| s.note.clear());
         self.typed_arm(ep);
     }
@@ -4842,6 +4894,16 @@ impl Core {
         }
     }
 
+    /// The ownership verdict of terminal `id`'s upload `tok` now (no writer
+    /// needed: nothing is written on it).
+    fn inband_owner_now(&self, id: Uuid, tok: &str) -> UpOwner {
+        let u = uploads().get(&id).filter(|u| u.tok == tok).map(|u| (u.ep.gen, u.ep.depth, u.ep.token.clone(), u.ssh_pids.clone()));
+        match u {
+            Some((gen, depth, token, pids)) => self.upload_verdict(id, gen, depth, &token, &pids),
+            None => UpOwner::SpawnGone,
+        }
+    }
+
     fn inband_owner_locked(&self, id: Uuid, u: &Upload) -> UpOwner {
         self.upload_verdict(id, u.ep.gen, u.ep.depth, &u.ep.token, &u.ssh_pids)
     }
@@ -4856,6 +4918,17 @@ impl Core {
     /// in front. `unblock` / `deliver` only ever narrow that further (an
     /// upload that verified or failed has no `sed` left to release).
     fn inband_finish(&self, id: Uuid, why: &str, unblock: bool, deliver: bool) {
+        self.inband_finish_as(id, why, unblock, deliver, false);
+    }
+
+    /// `inband_finish`; `proven`: the remote shell itself just answered this
+    /// upload (its verification, its platform reply) — it is in front.
+    /// Otherwise (a timeout, a stood-down step, a refused write) held input
+    /// is released only on POSITIVE transport evidence (J7): an upload with
+    /// no process evidence (a WSL tab) after an ambiguous failure never
+    /// releases what the user typed for the remote shell — it may be the
+    /// local shell in front by now.
+    fn inband_finish_as(&self, id: Uuid, why: &str, unblock: bool, deliver: bool, proven: bool) {
         let Some((gen, tok)) = uploads().get(&id).map(|u| (u.ep.gen, u.tok.clone())) else { return };
         let writer = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| s.writer.clone());
         let spawn_live = writer.is_some();
@@ -4877,10 +4950,9 @@ impl Core {
         };
         let Some(u) = u else { return };
         let owner = if spawn_live { self.inband_owner_locked(id, &u) } else { UpOwner::SpawnGone };
-        #[cfg(test)]
-        {
-            *TEST_LAST_FINISH.lock() = Some((owner, u.held.len()));
-        }
+
+        let evidenced = proven || (!u.ssh_pids.is_empty() && transport_alive(&u.ssh_pids));
+        let deliver = deliver && evidenced;
         if let (Some(w), UpOwner::Owns) = (guard.as_mut(), owner) {
             if unblock && matches!(u.phase, UpPhase::Sending(_)) {
                 let _ = w.write_all(format!("\r{}{}\r", bootstrap::INBAND_END, bootstrap::INBAND_TAIL).as_bytes());
@@ -4892,6 +4964,10 @@ impl Core {
             let _ = w.flush();
         }
         let delivered = owner == UpOwner::Owns && deliver;
+        #[cfg(test)]
+        {
+            TEST_LAST_FINISH.lock().get_or_insert_with(HashMap::new).insert(id, (owner, u.held.len(), delivered && !u.held.is_empty()));
+        }
         if !u.held.is_empty() && !delivered {
             log::info!(
                 "terminal {id}: {} byte(s) typed for the remote shell during the holder install dropped — that shell is not in front ({owner:?})",
@@ -4952,6 +5028,31 @@ impl Core {
                 }
             });
         }
+    }
+
+    /// J7: an upload step's payload found its episode gone (its guard
+    /// failed under the writer): the upload ends now whatever it holds — the
+    /// held input was for that remote shell and is discarded. Never writes
+    /// (the caller holds the writer).
+    pub(super) fn inband_guard_failed(&self, id: Uuid, why: &str) {
+        let u = {
+            let mut map = uploads();
+            if map.get(&id).is_some_and(|u| matches!(u.phase, UpPhase::Arch | UpPhase::Ready(_))) {
+                map.remove(&id)
+            } else {
+                None
+            }
+        };
+        if let Some(u) = u {
+            log::info!(
+                "terminal {id}: in-band holder install stopped: {why} ({} held byte(s) discarded)",
+                u.held.len()
+            );
+            typed_promotion_done(id);
+            let why = why.to_string();
+            self.persist_status(id, |s| s.note = format!("not persistent: {why}"));
+        }
+        self.persist_payload_stopped(id);
     }
 
     /// The user typed at the prompt before an upload step's injection was
@@ -5574,6 +5675,7 @@ mod tests {
     fn late_payload_guard_checks_the_whole_episode() {
         let g = super::super::nesthook::PayloadGuard {
             gen: 3,
+            ssh: Vec::new(),
             depth: 1,
             token: "T1".into(),
             opener: "ssh u@a".into(),

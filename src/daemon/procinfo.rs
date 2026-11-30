@@ -258,6 +258,19 @@ impl ProcWatch {
     }
 }
 
+/// TEST ONLY: a watch on a process that has EXITED (watched while it ran,
+/// then waited for) — deterministic "the ssh is gone" evidence. (A made-up
+/// pid is not: Windows ignores a pid's low two bits, so 4242 may name a
+/// live process.)
+#[cfg(test)]
+pub fn dead_watch() -> ProcWatch {
+    let mut child = std::process::Command::new("cmd.exe").args(["/d", "/c", "exit 0"]).spawn().expect("child");
+    let w = ProcWatch::new(child.id());
+    let _ = child.wait();
+    assert!(!w.alive(), "premise: the watched process exited");
+    w
+}
+
 impl Drop for ProcWatch {
     fn drop(&mut self) {
         if let Some(h) = self.0 {

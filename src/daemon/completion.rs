@@ -858,7 +858,7 @@ impl Core {
     /// (whose shells never re-send `init`) keeps Tab completion.
     pub(super) fn comp_snapshot(&self, id: Uuid) -> Vec<(usize, String, bool)> {
         #[cfg(test)]
-        super::testpoint::hit("completion");
+        super::testpoint::hit_for("completion", id);
         let map = self.completion.lock();
         let Some(st) = map.get(&id) else { return Vec::new() };
         let mut v: Vec<(usize, String, bool)> = st

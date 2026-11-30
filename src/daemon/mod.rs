@@ -40,43 +40,38 @@ mod lockorder_tests;
 /// sleep standing in for "it is blocked there by now".
 #[cfg(test)]
 pub(crate) mod testpoint {
+    // Every point names its terminal — tests running in parallel never take
+    // (or block on) each other's points.
     use parking_lot::Mutex;
     use std::collections::HashMap;
     use std::sync::mpsc::{channel, Receiver, Sender};
 
     use uuid::Uuid;
 
-    /// A point is armed for any terminal (`None`) or for one terminal only —
-    /// tests running in parallel never take each other's points.
-    type Key = (&'static str, Option<Uuid>);
+    type Key = (&'static str, Uuid);
     static POINTS: Mutex<Option<HashMap<Key, Sender<()>>>> = Mutex::new(None);
+    type Pause = (Sender<()>, Receiver<()>);
+    static PAUSES: Mutex<Option<HashMap<Key, Pause>>> = Mutex::new(None);
 
-    pub fn arm(name: &'static str) -> Receiver<()> {
-        arm_key((name, None))
-    }
-
+    /// Tell (once) when terminal `id`'s path reaches `name`.
     pub fn arm_for(name: &'static str, id: Uuid) -> Receiver<()> {
-        arm_key((name, Some(id)))
-    }
-
-    fn arm_key(k: Key) -> Receiver<()> {
         let (tx, rx) = channel();
-        POINTS.lock().get_or_insert_with(HashMap::new).insert(k, tx);
+        POINTS.lock().get_or_insert_with(HashMap::new).insert((name, id), tx);
         rx
     }
 
-    pub fn hit(name: &'static str) {
-        hit_key((name, None));
+    /// Hold terminal `id`'s path AT `name` until the returned sender fires;
+    /// the receiver tells when it got there.
+    pub fn pause_for(name: &'static str, id: Uuid) -> (Receiver<()>, Sender<()>) {
+        let (rtx, rrx) = channel();
+        let (gtx, grx) = channel();
+        PAUSES.lock().get_or_insert_with(HashMap::new).insert((name, id), (rtx, grx));
+        (rrx, gtx)
     }
 
-    /// A point of terminal `id`: fires a point armed for `id`, else one
-    /// armed for any terminal.
+    /// Terminal `id`'s path is at `name`.
     pub fn hit_for(name: &'static str, id: Uuid) {
-        hit_key((name, Some(id)));
-        hit_key((name, None));
-    }
-
-    fn hit_key(k: Key) {
+        let k = (name, id);
         let tx = POINTS.lock().as_mut().and_then(|m| m.remove(&k));
         if let Some(tx) = tx {
             let _ = tx.send(());
@@ -86,26 +81,6 @@ pub(crate) mod testpoint {
             let _ = reached.send(());
             let _ = go.recv();
         }
-    }
-
-    type Pause = (Sender<()>, Receiver<()>);
-    static PAUSES: Mutex<Option<HashMap<Key, Pause>>> = Mutex::new(None);
-
-    /// Hold the production path AT `name` until the returned sender fires;
-    /// the receiver tells when it got there.
-    pub fn pause(name: &'static str) -> (Receiver<()>, Sender<()>) {
-        pause_key((name, None))
-    }
-
-    pub fn pause_for(name: &'static str, id: Uuid) -> (Receiver<()>, Sender<()>) {
-        pause_key((name, Some(id)))
-    }
-
-    fn pause_key(k: Key) -> (Receiver<()>, Sender<()>) {
-        let (rtx, rrx) = channel();
-        let (gtx, grx) = channel();
-        PAUSES.lock().get_or_insert_with(HashMap::new).insert(k, (rtx, grx));
-        (rrx, gtx)
     }
 }
 pub(crate) mod privfile;
@@ -843,7 +818,7 @@ impl Core {
         // the double-checked insert, so a delete (state first, then the map)
         // can never interleave between the check and the insert.
         #[cfg(test)]
-        testpoint::hit("journal-insert");
+        testpoint::hit_for("journal-insert", id);
         let state = self.state.lock();
         let mut journals = self.journals.lock();
         if let Some(existing) = journals.get(&id) {
@@ -4398,7 +4373,7 @@ impl Core {
                         self.sessions.lock().iter().map(|(sid, s)| (*sid, s.term.clone(), s.master.clone())).collect();
                     for (sid, term, master) in &handles {
                         #[cfg(test)]
-                        testpoint::hit("debug-master");
+                        testpoint::hit_for("debug-master", *sid);
                         let (term_cols, term_rows) = {
                             use alacritty_terminal::grid::Dimensions;
                             let t = term.lock();

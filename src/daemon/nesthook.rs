@@ -156,10 +156,14 @@ pub(super) struct NestHook {
 }
 
 /// The immutable episode a late payload was armed for (see `NestHook`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(super) struct PayloadGuard {
     /// The terminal's spawn generation at arm time.
     pub gen: u64,
+    /// J7: the episode's transport at arm time — the Win32 ssh.exe below the
+    /// tab's shell, watched by handle (none: a WSL tab, a wrapper ssh). One
+    /// of them must still run when the payload is typed.
+    pub ssh: Vec<std::sync::Arc<super::procinfo::ProcWatch>>,
     pub depth: usize,
     /// The hook token of the depth-`depth` shell.
     pub token: String,
@@ -818,7 +822,7 @@ impl Core {
     #[cfg(test)]
     pub(super) fn test_arm_guarded(&self, id: Uuid, gen: u64) {
         let mut e = NestHook::new(1, bootstrap::nested_injection_with("true"), "ssh u@h", 0, Instant::now());
-        e.guard = Some(PayloadGuard { gen, depth: 1, token: "T1".into(), opener: "ssh u@h".into(), key: String::new() });
+        e.guard = Some(PayloadGuard { gen, ssh: Vec::new(), depth: 1, token: "T1".into(), opener: "ssh u@h".into(), key: String::new() });
         self.nesthooks.lock().insert(id, e);
     }
 
@@ -829,7 +833,7 @@ impl Core {
     pub(super) fn test_payload_write(&self, id: Uuid, guard_gen: u64, held: &[u8]) -> (bool, bool) {
         let now = Instant::now();
         let mut e = NestHook::new(1, bootstrap::nested_injection_with("true"), "ssh u@h", 0, now);
-        e.guard = Some(PayloadGuard { gen: guard_gen, depth: 1, token: "T1".into(), opener: "ssh u@h".into(), key: String::new() });
+        e.guard = Some(PayloadGuard { gen: guard_gen, ssh: Vec::new(), depth: 1, token: "T1".into(), opener: "ssh u@h".into(), key: String::new() });
         e.phase = Phase::AwaitEcho { sent: now, last_len: 0, last_change: now, rtt: None };
         e.held = held.to_vec();
         self.nesthooks.lock().insert(id, e);
@@ -838,6 +842,31 @@ impl Core {
         let ok = self.write_nesthook_payload_locked(id, &mut **w, "test");
         drop(w);
         (ok, self.nesthooks.lock().contains_key(&id))
+    }
+
+    /// TEST ONLY: a late payload armed for the depth-1 shell carrying `T1` of
+    /// the typed episode `opener` (its REAL guard, transport evidence
+    /// included), its reader's echo back, holding `held` — then the
+    /// production send path. Returns whether the payload was typed.
+    #[cfg(test)]
+    pub(super) fn test_send_guarded_payload(&self, id: Uuid, opener: &str, held: &[u8]) -> bool {
+        let now = Instant::now();
+        let Some(guard) = self.payload_guard(id, 1, "T1".into(), opener) else { return false };
+        let mut e = NestHook::new(1, bootstrap::nested_injection_with("true"), opener, 0, now);
+        e.guard = Some(guard);
+        e.phase = Phase::AwaitEcho { sent: now, last_len: 0, last_change: now, rtt: None };
+        e.held = held.to_vec();
+        self.nesthooks.lock().insert(id, e);
+        self.send_nesthook_payload(id, "test");
+        self.nesthooks.lock().get(&id).is_some_and(|e| matches!(e.phase, Phase::AwaitInit { .. }))
+    }
+
+    /// TEST ONLY: the transport evidence of terminal `id`'s armed payload.
+    #[cfg(test)]
+    pub(super) fn test_payload_transport_dead(&self, id: Uuid) {
+        if let Some(g) = self.nesthooks.lock().get_mut(&id).and_then(|e| e.guard.as_mut()) {
+            g.ssh = vec![std::sync::Arc::new(super::procinfo::dead_watch())];
+        }
     }
 
     /// Stop an injection, logged (only when one was in flight).
@@ -1088,6 +1117,8 @@ impl Core {
             self.cancel_nesthook(id, "session gone before the payload could be written");
             return;
         };
+        #[cfg(test)]
+        super::testpoint::hit_for("payload-writer", id);
         let ok = {
             let mut w = writer.lock();
             self.write_nesthook_payload_locked(id, &mut **w, why)
@@ -1135,7 +1166,9 @@ impl Core {
             if let Err(why) = self.payload_guard_check(id, &g) {
                 let dropped = self.nesthooks.lock().remove(&id).map_or(0, |e| e.held.len());
                 log::info!("terminal {id}: late payload not typed — its shell is not in front any more ({why}); {dropped} held byte(s) discarded");
-                self.inband_abandoned_by_input(id);
+                // J7: an upload step's episode is gone — the upload ends NOW,
+                // held input or not (its input hold must not last 150 s).
+                self.inband_guard_failed(id, &why);
                 return false;
             }
         }
@@ -1335,7 +1368,7 @@ impl Core {
     pub(super) fn journal_len(&self, id: Uuid) -> Option<u64> {
         let j = self.journal(id).ok()?;
         #[cfg(test)]
-        super::testpoint::hit("journal");
+        super::testpoint::hit_for("journal", id);
         let len = j.lock().absolute_len();
         Some(len)
     }

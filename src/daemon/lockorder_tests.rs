@@ -174,7 +174,7 @@ fn certify_never_waits_on_completion_while_holding_the_journal() {
         let j = add_journal(&core, id);
         persist::test_install_held(&core, id, 1);
         let comp = core.completion.lock();
-        let reached = testpoint::arm("completion");
+        let reached = testpoint::arm_for("completion", id);
         let c2 = core.clone();
         let j2 = j.clone();
         let job = std::thread::spawn(move || if flush { c2.flush_journal(id, &j2) } else { c2.persist_certify(id) });
@@ -210,7 +210,7 @@ fn completion_arming_never_waits_on_the_journal_while_holding_completion() {
     let len = j.lock().absolute_len();
     core.test_comp_ready(id, len);
     let held = j.lock();
-    let reached = testpoint::arm("journal");
+    let reached = testpoint::arm_for("journal", id);
     let c2 = core.clone();
     let job = std::thread::spawn(move || c2.comp_arm(&client, id, "/etc", Instant::now()));
     let verdict = assert_never_holds_while_waiting("journal", "completion", &core.completion, job, reached, move || drop(held));
@@ -228,7 +228,7 @@ fn upload_writes_never_wait_on_the_writer_while_holding_sessions() {
     core.nested_open.lock().insert(id);
     let tok = persist::test_start_upload(id, 7, "T1");
     let w = writer.lock();
-    let reached = testpoint::arm("writer");
+    let reached = testpoint::arm_for("writer", id);
     let c2 = core.clone();
     let job = std::thread::spawn(move || c2.inband_write_owned(id, 7, &tok, b"\r"));
     assert_never_holds_while_waiting("writer", "sessions", &core.sessions, job, reached, move || drop(w));
@@ -377,8 +377,8 @@ fn an_upload_never_writes_once_its_ssh_is_gone() {
     // G5: an upload that started with NO Win32 ssh.exe below the shell (a
     // WSL tab, a wrapper or MSYS ssh) is not judged by process: it writes.
     assert!(core.inband_write_owned(id, 7, &tok, b"#AAAA\r"), "a WSL-family transport is never taken for dead");
-    // One that started over ssh.exe 4242, which is no longer there: dead.
-    persist::test_set_upload_pids(id, vec![4242]);
+    // One that started over an ssh.exe which is no longer there: dead.
+    persist::test_set_upload_dead(id);
     assert!(!core.inband_write_owned(id, 7, &tok, b"#AAAA\r"), "the episode's own ssh is gone: nothing written");
     persist::test_end_upload(id);
 }
@@ -1020,9 +1020,9 @@ fn held_input_is_never_released_into_another_shell() {
     if let Some(s) = core.sessions.lock().get_mut(&id) {
         s.root_pid = Some(me);
     }
-    persist::test_set_upload_pids(id, vec![4242]);
+    persist::test_set_upload_dead(id);
     core.inband_injection_stopped(id);
-    let last = *persist::TEST_LAST_FINISH.lock();
+    let last = persist::test_last_finish(id);
     assert_eq!(last.map(|l| l.1), Some(11), "premise: the upload ended holding the typed bytes");
     assert_ne!(last.map(|l| l.0), Some(persist::UpOwner::Owns), "a dead transport never owns the release of held input");
 }
@@ -1058,7 +1058,7 @@ fn the_stream_loop_is_bounded_by_acknowledged_sent_lines() {
     core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).push_nested_token("T1".into());
     let tok = persist::test_start_upload(id, 7, "T1");
     let (tx, rx) = std::sync::mpsc::channel();
-    *persist::TEST_WINDOW_WAIT.lock() = Some(tx);
+    persist::TEST_WINDOW_WAIT.lock().get_or_insert_with(HashMap::new).insert(id, tx);
     let lines: Vec<String> = (0..100).map(|_| "#A\r".to_string()).collect();
     let c2 = core.clone();
     let t2 = tok.clone();
@@ -1084,7 +1084,7 @@ fn the_stream_loop_is_bounded_by_acknowledged_sent_lines() {
     let _ = INBAND_ACK_EVERY;
     persist::test_end_upload(id);
     assert!(!job.join().expect("job"), "an ended upload stops the loop");
-    *persist::TEST_WINDOW_WAIT.lock() = None;
+    persist::TEST_WINDOW_WAIT.lock().get_or_insert_with(HashMap::new).remove(&id);
 }
 
 
@@ -1300,6 +1300,143 @@ fn a_stale_identity_snapshot_never_overwrites_a_newer_one() {
     persist::PersistFile::delete(id);
 }
 
+
+/// A typed tab whose depth-1 shell (T1) is in front of the episode
+/// `ssh -p <port> u@localhost`, persistence allowed for it.
+fn typed_episode(core: &Core, id: Uuid) -> String {
+    let port = 30000 + (id.as_u128() % 20000) as u32;
+    let opener = format!("ssh -p {port} u@localhost");
+    persist::consent_set(&persist::host_key("ssh", &["-p".into(), port.to_string(), "u@localhost".into()]), true);
+    add_typed_tab(core, id, &opener);
+    add_session(core, id, 5);
+    add_journal(core, id);
+    core.nested_open.lock().insert(id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["T1".into()], true);
+    opener
+}
+
+/// J7: a late payload whose episode is in front writes (control); one whose
+/// shell RETIRED after it was decided — held at the point right before it
+/// takes the writer — types nothing: the verdict is taken under the
+/// writer, after the retirement.
+#[test]
+fn a_late_payload_is_never_typed_after_its_shell_retired() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let opener = typed_episode(&core, id);
+    assert!(core.test_send_guarded_payload(id, &opener, b""), "control: the payload of a shell in front is typed");
+    let (at, go) = testpoint::pause_for("payload-writer", id);
+    let c2 = core.clone();
+    let o2 = opener.clone();
+    let job = std::thread::spawn(move || c2.test_send_guarded_payload(id, &o2, b"held\r"));
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: the payload was decided and reached its writer");
+    // The depth-1 shell retires (its token popped — what the local prompt's
+    // hook does first); the payload's entry itself is left in place, so
+    // only the writer-time verdict can stop it.
+    core.blocks.lock().get_mut(&id).map(|s| s.pop_nested_below(0));
+    assert!(core.nesthooks.lock().contains_key(&id), "premise: the payload is still armed");
+    go.send(()).expect("release");
+    assert!(!job.join().expect("job"), "a payload decided before the retirement types nothing after it");
+}
+
+/// J7: a late payload whose episode's ssh client is gone (it started over
+/// an ssh.exe that no longer runs) types nothing — the payload needs the
+/// same transport evidence an upload write does.
+#[test]
+fn a_late_payload_needs_its_transport() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let opener = typed_episode(&core, id);
+    assert!(core.test_send_guarded_payload(id, &opener, b""), "control: written with no process evidence (WSL-shaped)");
+    core.nesthooks.lock().remove(&id);
+    let c2 = core.clone();
+    let (at, go) = testpoint::pause_for("payload-writer", id);
+    let o2 = opener.clone();
+    let job = std::thread::spawn(move || c2.test_send_guarded_payload(id, &o2, b""));
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: armed");
+    core.test_payload_transport_dead(id);
+    go.send(()).expect("release");
+    assert!(!job.join().expect("job"), "the episode's ssh is gone: nothing typed");
+}
+
+/// J7: an upload step's payload whose episode is gone ends the upload AT
+/// ONCE even while it holds what the user typed (that input was for the
+/// remote shell: discarded) — never a 150 s input hold.
+#[test]
+fn a_failed_upload_step_ends_the_upload_even_holding_input() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 7);
+    let _tok = persist::test_start_upload(id, 7, "T1");
+    persist::test_upload_to_arch(id);
+    persist::test_hold_input(id, b"typed-for-remote\r");
+    // The guard names spawn 6: the terminal restarted (spawn 7 in front).
+    let (written, _) = core.test_payload_write(id, 6, b"");
+    assert!(!written, "premise: the step's guard failed");
+    assert!(!persist::test_upload_present(id), "the upload (and its input hold) ended at once");
+}
+
+/// J7: a WSL-family upload (no process evidence) that ends on an AMBIGUOUS
+/// failure (the link dropped, the local prompt not seen yet — its step
+/// stood down) never releases what the user typed for the remote shell
+/// into whatever shell is in front; an upload the remote shell itself
+/// verified does release it.
+#[test]
+fn ambiguous_wsl_failures_never_release_held_input() {
+    for (verified, expect_release) in [(false, false), (true, true)] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        add_ssh_terminal(&core, id);
+        add_session(&core, id, 7);
+        core.nested_open.lock().insert(id);
+        core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).push_nested_token("T1".into());
+        let tok = persist::test_start_upload(id, 7, "T1");
+        persist::test_hold_input(id, b"rm -rf build\r");
+        assert!(persist::test_upload_pids_empty(id), "premise: no process evidence (WSL-shaped)");
+        if verified {
+            persist::test_upload_verified(&core, id, &tok);
+        } else {
+            persist::test_upload_to_arch(id);
+            core.inband_injection_stopped(id);
+        }
+        let last = persist::test_last_finish(id);
+        assert_eq!(last.map(|l| (l.0, l.1)), Some((persist::UpOwner::Owns, 13)), "premise: the upload ended holding the typed bytes, its shell in front (verified={verified})");
+        assert_eq!(last.map(|l| l.2), Some(expect_release), "held input released only when the remote shell proved itself (verified={verified})");
+    }
+}
+
+/// J7: an ssh that dies while the stream waits at its window (no ack can
+/// come any more; a cmd tab has no prompt hook to say so) ends the upload
+/// from the wait itself — not at the 150 s timeout.
+#[test]
+fn an_ssh_death_during_the_window_wait_ends_the_upload() {
+    use persist::INBAND_WINDOW;
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_session(&core, id, 7);
+    core.nested_open.lock().insert(id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).push_nested_token("T1".into());
+    let tok = persist::test_start_upload(id, 7, "T1");
+    let (tx, rx) = std::sync::mpsc::channel();
+    persist::TEST_WINDOW_WAIT.lock().get_or_insert_with(HashMap::new).insert(id, tx);
+    let lines: Vec<String> = (0..100).map(|_| "#A ) <\r".to_string()).collect();
+    let (c2, t2) = (core.clone(), tok.clone());
+    let job = std::thread::spawn(move || c2.inband_stream_lines(id, 7, &t2, &lines));
+    let _ = rx.recv_timeout(Duration::from_secs(10)).expect("premise: the stream waits at its window");
+    assert_eq!(persist::test_upload_sent(id, None), Some(INBAND_WINDOW), "premise: the window is full");
+    // Its ssh dies (the evidence it started with is gone).
+    persist::test_set_upload_dead(id);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = job.join().expect("job");
+        let _ = done_tx.send(r);
+    });
+    let ended = done_rx.recv_timeout(Duration::from_secs(10)).expect("the stream noticed its dead transport while waiting");
+    assert!(!ended, "the stream stopped");
+    assert!(!persist::test_upload_present(id), "the upload ended (no 150 s input hold)");
+    persist::TEST_WINDOW_WAIT.lock().get_or_insert_with(HashMap::new).remove(&id);
+}
 
 /// G12: a question torn down at the contested point (after the answer read
 /// the tab's state, before it claimed the question) is never answered —
@@ -1576,7 +1713,7 @@ fn the_exit_capture_never_runs_with_blocks_held() {
     core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id));
     let drain = session::exit_drain(id).expect("drain");
     session::drain_settle(&drain, true);
-    let (reached, go) = testpoint::pause("capture");
+    let (reached, go) = testpoint::pause_for("capture", id);
     let c2 = core.clone();
     let job = std::thread::spawn(move || c2.on_exit(id, 3, Some(0)));
     reached.recv_timeout(Duration::from_secs(10)).expect("premise: the exit reached the capture");
@@ -1593,7 +1730,7 @@ fn a_journal_open_never_holds_the_map_while_waiting_for_state() {
     let core = test_core();
     let id = Uuid::new_v4();
     add_ssh_terminal(&core, id);
-    let (reached, go) = testpoint::pause("journal-insert");
+    let (reached, go) = testpoint::pause_for("journal-insert", id);
     let c2 = core.clone();
     let job = std::thread::spawn(move || c2.journal(id).is_ok());
     reached.recv_timeout(Duration::from_secs(10)).expect("premise: the open reached its insert");
@@ -1619,7 +1756,7 @@ fn the_debug_dump_never_holds_sessions_while_waiting_for_a_master() {
     add_session(&core, id, 2);
     let master = core.sessions.lock().get(&id).map(|s| s.master.clone()).expect("session");
     let m = master.lock();
-    let reached = testpoint::arm("debug-master");
+    let reached = testpoint::arm_for("debug-master", id);
     let c2 = core.clone();
     let job = std::thread::spawn(move || c2.handle_message(&gui_client(16), C2D::DebugDump));
     assert_never_holds_while_waiting("master", "sessions", &core.sessions, job, reached, move || drop(m));
