@@ -20,7 +20,9 @@ use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Verdict {
-    /// "" (no systemd/logind), "ok", "linger", "killed-on-logout".
+    /// "" (no systemd/logind), "ok", "linger", "killed-on-logout"; the
+    /// attach client reports "scope-failed" when linger is on but the scope
+    /// could not be registered.
     pub verdict: String,
     /// Launch the holder inside a user scope.
     pub use_scope: bool,

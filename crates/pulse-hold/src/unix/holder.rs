@@ -495,9 +495,22 @@ impl Holder {
             self.inq.extend_from_slice(&r);
         }
         self.detached_since = None;
-        // A fresh mark right after the image: the client's splice point for
-        // the NEXT reconnect is never older than this attach.
-        self.maybe_mark(true);
+        // A fresh mark right after the image, even when nothing new arrived
+        // since the last one (an idle session): it ends Pulse's re-delivery
+        // window at once instead of by timeout, and the client's splice
+        // point for the NEXT reconnect is never older than this attach.
+        if self.engine.mark_safe() {
+            let htok = self.active.as_ref().map(|a| a.htok.clone()).unwrap_or_default();
+            let m = if self.last_out.elapsed() >= MARK_IDLE {
+                self.engine.mark_idle(&htok)
+            } else {
+                self.engine.mark(&htok)
+            };
+            self.last_mark = Instant::now();
+            self.send_active(m);
+        } else {
+            self.maybe_mark(true);
+        }
     }
 
     fn begin_kill(&mut self) {

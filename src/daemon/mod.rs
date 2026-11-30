@@ -22,6 +22,7 @@ mod reconnect;
 use reconnect::Reconnect;
 mod nesthook;
 pub(crate) mod persist;
+pub(crate) mod pipelane;
 use nesthook::{NestHook, NestState};
 mod reestablish;
 use reestablish::Reestablish;
@@ -1517,6 +1518,7 @@ impl Core {
         if reconnect_attempt.is_none()
             && !remote_probe::probe_due(self, id)
             && !self.delivery_due(id)
+            && !self.pipe_lane_wanted(id)
         {
             run(self);
             return;
@@ -1540,7 +1542,7 @@ impl Core {
         let spawned = std::thread::Builder::new()
             .name(format!("probe-launch-{id}"))
             .spawn(move || {
-                let _ = catch_unwind(AssertUnwindSafe(|| run(&core)));
+                let _ = catch_unwind(AssertUnwindSafe(|| persist::with_pipe_lane(|| run(&core))));
                 core.probing.lock().remove(&id);
             });
         if spawned.is_err() {

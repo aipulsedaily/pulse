@@ -944,6 +944,47 @@ pub fn ssh_bootstrap_body_held(rc: &[u8], held: &HeldSpawn) -> String {
     )
 }
 
+/// Phase 5, the pipe lane's remote command (`ssh -T`, no tty): the same
+/// rc and holder search as [`ssh_bootstrap_body_held`], with the attach
+/// client speaking pipe frames. With no usable holder it prints a line that
+/// is not a frame and exits — pulse.exe then falls back to the tty lane
+/// (there is no tty here for a plain shell). Empty when nothing is usable.
+pub fn ssh_pipe_command_held(rc: &[u8], held: &HeldSpawn) -> String {
+    let b64 = base64_encode(rc);
+    let safe = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-');
+    let hashes: Vec<String> = held
+        .hashes
+        .iter()
+        .filter(|h| safe(h))
+        .map(|h| format!("\"$HOME/.pulse/rt/{h}/pulse-hold\""))
+        .collect();
+    let since = held
+        .since
+        .as_deref()
+        .filter(|s| safe(s))
+        .map(|s| format!(" --since {s}"))
+        .unwrap_or_default();
+    if hashes.is_empty() || !safe(&held.htok) {
+        return String::new();
+    }
+    let body = format!(
+        "f=$(mktemp); printf %s {b64} | base64 -d > \"$f\" 2>/dev/null; \
+         if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then \
+         for h in {}; do if [ -x \"$h\" ]; then export TC_RC=\"$f\" PULSE_HTOK={}; \
+         exec \"$h\" attach --pipe --id {} --create --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
+         rm -f -- \"$f\"; echo PULSE-NO-PIPE; exit 5",
+        hashes.join(" "),
+        held.htok,
+        held.id,
+        held.reap_days
+    );
+    debug_assert!(
+        !body.contains('\'') && !body.contains('!') && !body.contains('\\'),
+        "remote body must survive any login shell's single-quoting"
+    );
+    format!("sh -c '{body}'")
+}
+
 /// `ssh_remote_command` for a held session.
 pub fn ssh_remote_command_held(rc: &[u8], held: &HeldSpawn) -> String {
     let body = ssh_bootstrap_body_held(rc, held);

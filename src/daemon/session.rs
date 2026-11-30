@@ -297,13 +297,15 @@ pub fn spawn(
     held: Option<&super::bootstrap::HeldSpawn>,
 ) -> anyhow::Result<Session> {
     let id = meta.id;
-    let pty_system = portable_pty::native_pty_system();
-    let pair = pty_system.openpty(PtySize {
+    let size = PtySize {
         rows,
         cols,
         pixel_width: 0,
         pixel_height: 0,
-    })?;
+    };
+    // remote-persistence Phase 5: the pipe lane's command, when this held
+    // spawn may try it (tried below, before any ConPTY exists).
+    let mut pipe_try: Option<Vec<String>> = None;
 
     let (program, args) = meta.launch_command();
     let (mut resolved, mut full_args) = resolve_program(&program);
@@ -402,6 +404,14 @@ pub fn spawn(
                     Some(h) => super::bootstrap::ssh_remote_command_held(rc, h),
                     None => super::bootstrap::ssh_remote_command(rc),
                 });
+                if let (Some(rc), Some(h)) = (rc_bytes.as_deref(), held) {
+                    if core.pipe_lane_due(meta) {
+                        let body = super::bootstrap::ssh_pipe_command_held(rc, h);
+                        if !body.is_empty() {
+                            pipe_try = Some(super::persist::side_args(&meta.args, &core.pipe_lane_command(body)));
+                        }
+                    }
+                }
                 full_args = synth_ssh_args(&full_args, remote.as_deref());
             }
         }
@@ -473,8 +483,19 @@ pub fn spawn(
         cmd.cwd(&meta.cwd);
     }
 
-    let mut child = pair.slave.spawn_command(cmd)?;
-    drop(pair.slave);
+    // Phase 5: the pipe lane first (worker-routed launches only — the
+    // handshake waits on the network); any failure is the tty lane, now.
+    let piped = pipe_try.and_then(|args| core.pipe_lane_connect(id, &resolved, &args, held, size));
+    let (master, mut child): (Box<dyn portable_pty::MasterPty + Send>, Box<dyn portable_pty::Child + Send + Sync>) =
+        match piped {
+            Some(pc) => (pc.master, pc.child),
+            None => {
+                let pair = portable_pty::native_pty_system().openpty(size)?;
+                let child = pair.slave.spawn_command(cmd)?;
+                drop(pair.slave);
+                (pair.master, child)
+            }
+        };
 
     let root_pid = child.process_id();
     // The session's terminal infrastructure runs at High QoS: under a
@@ -497,9 +518,9 @@ pub fn spawn(
     }
     let killer = child.clone_killer();
     let gen = SPAWN_GEN.fetch_add(1, Ordering::Relaxed);
-    let mut reader = pair.master.try_clone_reader()?;
+    let mut reader = master.try_clone_reader()?;
     let writer: Arc<Mutex<Box<dyn Write + Send>>> =
-        Arc::new(Mutex::new(pair.master.take_writer()?));
+        Arc::new(Mutex::new(master.take_writer()?));
     let osc_cwd: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let reader_osc = osc_cwd.clone();
     // Per-session path namespace for the OSC cwd scanner: WSL shells report
@@ -825,7 +846,7 @@ pub fn spawn(
     );
     Ok(Session {
         writer,
-        master: Arc::new(Mutex::new(pair.master)),
+        master: Arc::new(Mutex::new(master)),
         killer,
         gen,
         term,

@@ -181,6 +181,21 @@ pub mod pipe {
     pub const REFUSED: u8 = 8;
     pub const HEADER: usize = 8;
 
+    /// The HELLO payload: what the tty lane gets through `hauth` and the
+    /// tty's size, here in the first frame (stdin of `ssh -T`: never on a
+    /// disk or in an argv).
+    #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+    #[serde(default)]
+    pub struct PipeHello {
+        /// The per-session secret, hex.
+        pub secret: String,
+        pub cols: u16,
+        pub rows: u16,
+        /// `TERM` for a session this attach creates (no pty request on
+        /// `ssh -T`, so sshd sets none).
+        pub term: String,
+    }
+
     pub fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
         let mut v = Vec::with_capacity(HEADER + payload.len());
         v.extend_from_slice(&[MAGIC, VERSION, kind, 0]);

@@ -179,7 +179,7 @@ fn read_secret(deadline: Instant) -> Option<[u8; 32]> {
     None
 }
 
-fn peer_label() -> String {
+pub(super) fn peer_label() -> String {
     // SSH_CONNECTION = "client_ip client_port server_ip server_port".
     std::env::var("SSH_CONNECTION")
         .ok()
@@ -191,7 +191,7 @@ fn peer_label() -> String {
 /// logind would otherwise kill it at logout and linger is on). Returns once
 /// its socket accepts: `Ok(true)` when THIS call created it, `Ok(false)`
 /// when a concurrent attach did first.
-fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, secret: [u8; 32]) -> io::Result<bool> {
+pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, secret: [u8; 32]) -> io::Result<bool> {
     let lockp = sys::cstr(&run.join(format!("{}.lock", a.id)).to_string_lossy());
     let lock = unsafe { libc::open(lockp.as_ptr(), libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC, 0o600) };
     if lock < 0 {
@@ -204,6 +204,7 @@ fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, secret: [u8; 3
             return Ok(false); // another attach created it meanwhile
         }
         let lg = logind::verdict();
+        let mut persist = lg.verdict.clone();
         let mut p = [0i32; 2];
         if unsafe { libc::pipe(p.as_mut_ptr()) } != 0 {
             return Err(sys::errno());
@@ -253,8 +254,24 @@ fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, secret: [u8; 3
                 let c: Vec<std::ffi::CString> = argv.iter().map(|s| sys::cstr(s)).collect();
                 let mut cp: Vec<*const libc::c_char> = c.iter().map(|s| s.as_ptr()).collect();
                 cp.push(std::ptr::null());
-                unsafe { libc::execvp(cp[0], cp.as_ptr()) };
-                // No systemd-run after all: plain double fork below.
+                // systemd-run in a grandchild, watched: when it cannot
+                // register the scope (no user bus — "Failed to connect to
+                // bus") it exits, and the holder still starts below as a
+                // plain double fork instead of the session silently not
+                // being held at all.
+                let g = unsafe { libc::fork() };
+                if g == 0 {
+                    unsafe {
+                        libc::execvp(cp[0], cp.as_ptr());
+                        libc::_exit(127);
+                    }
+                }
+                if g > 0 && scope_came_up(&sock, g) {
+                    unsafe { libc::_exit(0) };
+                }
+                // No systemd-run after all: plain double fork below — and
+                // honestly so: outside a scope, logind may end it at logout.
+                persist = "scope-failed".to_string();
             }
             let pid2 = unsafe { libc::fork() };
             if pid2 != 0 {
@@ -270,16 +287,16 @@ fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, secret: [u8; 3
                 secret,
                 reap_days: a.reap_days,
                 ring_mb: a.ring_mb,
-                persist: lg.verdict,
+                persist,
             });
         }
         unsafe { libc::close(rd) };
         let _ = sys::write_all_fd(wr, &secret);
         unsafe { libc::close(wr) };
-        if !lg.use_scope {
-            let mut st = 0;
-            unsafe { libc::waitpid(pid, &mut st, 0) };
-        }
+        // The child exits promptly on every path (a scope that came up, or
+        // the double fork's first half).
+        let mut st = 0;
+        unsafe { libc::waitpid(pid, &mut st, 0) };
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_secs(5) {
             if UnixStream::connect(&sock).is_ok() {
@@ -294,6 +311,25 @@ fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, secret: [u8; 3
         libc::close(lock);
     }
     result
+}
+
+/// Wait for a holder started under `systemd-run` (pid `g`) to come up:
+/// true once its socket accepts (or it is still starting after the wait —
+/// systemd-run is then busy being the holder); false when systemd-run
+/// exited first (it could not register the scope).
+fn scope_came_up(sock: &Path, g: i32) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(4) {
+        if UnixStream::connect(sock).is_ok() {
+            return true;
+        }
+        let mut st = 0;
+        if unsafe { libc::waitpid(g, &mut st, libc::WNOHANG) } == g {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 pub fn read_secret_fd(fd: i32) -> [u8; 32] {

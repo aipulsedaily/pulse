@@ -194,6 +194,9 @@ struct HostEntry {
     /// The side lane was refused for want of key auth: a typed ssh goes
     /// straight to the in-band upload.
     no_key_auth: bool,
+    /// Phase 5: when the pipe lane last failed its handshake here (the tty
+    /// lane is used until `PIPE_RETRY` has passed).
+    pipe_fail_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -1029,7 +1032,15 @@ impl Core {
             }
             (info.created, staged, cut, rt.file.clone(), rt.launch_off, typed)
         };
-        if killed_on_logout {
+        if info.persist == "scope-failed" {
+            // Linger is on, but the server's systemd user manager could not
+            // be reached (no user bus), so the holder runs outside a scope.
+            self.persist_status(id, |s| {
+                s.note = "the server's systemd user manager was unreachable (no user bus), so this session \
+                          may end when you log out there"
+                    .into();
+            });
+        } else if killed_on_logout {
             self.persist_status(id, |s| {
                 s.note = "this server ends background sessions at logout (systemd KillUserProcesses); \
                           to keep sessions running while you are away, run once on the server: \
@@ -1328,12 +1339,19 @@ impl Core {
             f.save(id);
         }
         let Some(meta) = meta else { return };
-        if !file.session_live || !Self::persist_eligible(&meta) {
+        // A typed ssh's promoted session belongs to this tab too: it ends
+        // with it (its own host and session id, not the tab's).
+        let typed = !file.typed_host.is_empty() && !file.typed_program.is_empty();
+        if !file.session_live || !(typed || Self::persist_eligible(&meta)) {
             return;
         }
-        let entry = host_get(&host_key(&meta.program, &meta.args));
+        let (program, args, id) = if typed {
+            (file.typed_program.clone(), file.typed_args.clone(), typed_session_id(id, &file.typed_host))
+        } else {
+            (meta.program.clone(), meta.args.clone(), id)
+        };
+        let entry = host_get(&host_key(&program, &args));
         let (hashes, _) = Self::usable_hashes(entry.as_ref(), &file);
-        let (program, args) = (meta.program.clone(), meta.args.clone());
         let _ = std::thread::Builder::new()
             .name(format!("holder-kill-{id}"))
             .spawn(move || match remote_kill(&program, &args, id, &hashes) {
@@ -1805,6 +1823,101 @@ fn typed_rearm_reset(id: Uuid) {
     if let Some(m) = REARMS.lock().as_mut() {
         m.remove(&id);
     }
+}
+
+// ──────────────── Phase 5: the pipe lane ────────────────
+
+/// After a failed pipe handshake a host rides the tty lane this long.
+const PIPE_RETRY: u64 = 6 * 3600 * 1000;
+
+thread_local! {
+    /// Set on the worker threads that run launches (`probe_aware_launch`):
+    /// only there may a spawn wait on a pipe handshake.
+    static PIPE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with pipe-lane handshakes allowed on this thread.
+pub(super) fn with_pipe_lane<R>(f: impl FnOnce() -> R) -> R {
+    PIPE_HERE.with(|c| c.set(true));
+    let r = f();
+    PIPE_HERE.with(|c| c.set(false));
+    r
+}
+
+/// The pipe lane is opt-in (`PULSE_PIPE_LANE=1` in the daemon's
+/// environment): the tty lane already meets every invariant, and switching
+/// the transport of every persistent terminal is a call for its reviewers.
+pub(super) fn pipe_lane_enabled() -> bool {
+    std::env::var("PULSE_PIPE_LANE").is_ok_and(|v| v == "1")
+}
+
+impl Core {
+    /// Would a launch of `id` try the pipe lane (so it must be worker-routed)?
+    pub(super) fn pipe_lane_wanted(&self, id: Uuid) -> bool {
+        pipe_lane_enabled()
+            && self
+                .state
+                .lock()
+                .terminal(id)
+                .is_some_and(|m| Self::persist_eligible(m) && pipe_host_ok(m))
+    }
+
+    /// In `session::spawn`: try the pipe lane for this held spawn now?
+    pub(super) fn pipe_lane_due(&self, meta: &TerminalMeta) -> bool {
+        pipe_lane_enabled() && PIPE_HERE.with(|c| c.get()) && pipe_host_ok(meta)
+    }
+
+    /// The remote command (a sandbox-only knob forces a handshake failure,
+    /// to prove the fallback).
+    pub(super) fn pipe_lane_command(&self, body: String) -> String {
+        if crate::state::data_dir_overridden() && std::env::var("PULSE_PIPE_FORCE_FAIL").is_ok_and(|v| v == "1") {
+            return "echo forced-pipe-failure".into();
+        }
+        body
+    }
+
+    /// Connect the pipe lane, or say why not (None = the tty lane, now).
+    pub(super) fn pipe_lane_connect(
+        &self,
+        id: Uuid,
+        program: &str,
+        args: &[String],
+        held: Option<&bootstrap::HeldSpawn>,
+        size: portable_pty::PtySize,
+    ) -> Option<super::pipelane::PipeConn> {
+        held?;
+        let secret = self.persist.lock().get(&id).map(|r| r.secret)?;
+        let hello = pulse_hold::wire::pipe::PipeHello {
+            secret: pulse_hold::hex(&secret),
+            cols: size.cols,
+            rows: size.rows,
+            term: "xterm-256color".into(),
+        };
+        let key = self.state.lock().terminal(id).map(|m| host_key(&m.program, &m.args))?;
+        match super::pipelane::connect(program, args, &hello, size, super::pipelane::HANDSHAKE) {
+            Ok(pc) => {
+                log::info!("terminal {id}: connected over the pipe lane (ssh -T, no ConPTY)");
+                if let Some(rt) = self.persist.lock().get_mut(&id) {
+                    // No tty, so no `hauth` to answer: the secret rode HELLO.
+                    rt.auth_answered = true;
+                }
+                Some(pc)
+            }
+            Err(why) => {
+                log::info!("terminal {id}: pipe lane unavailable ({why}) — using the tty lane");
+                host_put(&key, |e| e.pipe_fail_ms = now_ms());
+                None
+            }
+        }
+    }
+}
+
+/// The host has the current holder (key auth proven by the side lane) and
+/// no recent pipe failure.
+fn pipe_host_ok(meta: &TerminalMeta) -> bool {
+    let Some(e) = host_get(&host_key(&meta.program, &meta.args)) else { return false };
+    let delivered = bin_for_machine(&e.arch).is_some_and(|b| b.sha == e.sha && e.ok_ms > 0);
+    delivered && (e.pipe_fail_ms == 0 || now_ms().saturating_sub(e.pipe_fail_ms) >= PIPE_RETRY)
 }
 
 // ──────────────── Phase 2: in-band upload (no key auth) ────────────────
