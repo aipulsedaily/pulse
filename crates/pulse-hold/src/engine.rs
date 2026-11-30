@@ -449,6 +449,12 @@ impl Engine {
         if bytes.is_empty() {
             return;
         }
+        // TEST ONLY (harness S15, never in a shipped build): a panic inside
+        // the engine, to prove the holder contains it.
+        #[cfg(feature = "test-faults")]
+        if memchr::memmem::find(bytes, b"\x1b]7719;panic\x07").is_some() {
+            panic!("test fault: engine panic");
+        }
         let alts = self.ground.feed(bytes);
         // (index, 0 = alt enter | 1 = over-long string aborted), in order.
         let mut evs: Vec<(usize, u8)> = alts.into_iter().map(|i| (i, 0)).collect();
@@ -1261,14 +1267,23 @@ mod tests {
         }
         e.ingest(b"\x1b[?1049h\x1b[2Jtui");
         e.resize(40, 14);
-        for _ in 0..4 {
+        for _ in 0..20 {
             e.ingest(b"\x1b[Htui"); // keyframes while in alt, at the new size
         }
+        // A client checkpoint AFTER those keyframes: the image then replays
+        // from the alt keyframe — through its underlay.
+        let mark = e.mark("tok");
+        let mid = {
+            let hexs = std::str::from_utf8(&mark).unwrap().split(";hmark;").nth(1).unwrap().trim_end_matches('\x07');
+            serde_json::from_slice::<verbs::MarkInfo>(&crate::unhex(hexs).unwrap()).unwrap().m
+        };
         e.ingest(b"\x1b[?1049l");
-        let (_, img) = e.image(None);
+        let (meta, img) = e.image(Some(&Since { inst: "und1".into(), mark: mid }));
+        assert!(meta.since_found);
         let (lines, _) = render(&img, 40, 14);
         let mirror = e.screen_text();
         let want: Vec<&str> = mirror.lines().filter(|l| l.starts_with("primary")).collect();
+        assert!(!want.is_empty());
         for w in &want {
             assert!(lines.iter().any(|l| l == w), "{w:?} missing from the image");
         }
@@ -1277,6 +1292,8 @@ mod tests {
     /// Round 1 (#4): sizes from the wire are clamped before allocation.
     #[test]
     fn sizes_are_clamped() {
+        assert_eq!(clamp_size(65535, 65535), (MAX_COLS, MAX_ROWS));
+        assert_eq!(clamp_size(0, 1), (2, 2));
         let mut e = Engine::new(65535, 65535, "clamp".into(), Config::default());
         assert_eq!(e.size(), (MAX_COLS, MAX_ROWS));
         e.resize(0, 1);

@@ -64,6 +64,10 @@ pub struct AttachReq {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum C2H {
+    /// TEST ONLY (`test-proto-next`): a genuinely different wire — every
+    /// variant index shifts, as a real protocol change would.
+    #[cfg(feature = "test-proto-next")]
+    NextOnly,
     Attach(AttachReq),
     Input(Vec<u8>),
     Resize { cols: u16, rows: u16 },
@@ -83,6 +87,10 @@ pub enum C2H {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum H2C {
+    /// TEST ONLY (`test-proto-next`): a genuinely different wire — every
+    /// variant index shifts, as a real protocol change would.
+    #[cfg(feature = "test-proto-next")]
+    NextOnly,
     Output(Vec<u8>),
     Exit(i32),
     Reply(String),

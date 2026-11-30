@@ -609,8 +609,11 @@ mod tests {
         j.append(hattach);
         let from = before_hattach + hattach.len() as u64;
         j.append(b"IMAGE: line 3\r\nline 4\r\n");
+        let rev0 = j.revision();
         let at = j.splice(mark_end, from, b"\x1b[H\x1b[J").unwrap();
         assert_eq!(at, mark_end + 6);
+        // A rewrite voids every durability watermark taken before it.
+        assert!(j.revision() > rev0, "a splice bumps the journal revision");
         let all = j.delta_from(1000).unwrap();
         assert_eq!(
             all,

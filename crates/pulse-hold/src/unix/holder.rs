@@ -544,6 +544,8 @@ impl Holder {
                 self.retire(conn);
             }
             C2H::Input(_) | C2H::Resize { .. } | C2H::Detach => {}
+            #[cfg(feature = "test-proto-next")]
+            C2H::NextOnly => {}
         }
     }
 
@@ -977,6 +979,16 @@ pub fn holder_main(args: HoldArgs) -> ! {
         std::env::set_var("SSH_AUTH_SOCK", run.join(format!("{}.agent", args.id)));
     }
     let child = unsafe { libc::fork() };
+    // TEST ONLY (harness S15): a fork that fails, as under RLIMIT_NPROC.
+    #[cfg(feature = "test-faults")]
+    let child = if std::env::var_os("PULSE_HOLD_TEST_FORKFAIL").is_some() {
+        if child == 0 {
+            unsafe { libc::_exit(0) };
+        }
+        -1
+    } else {
+        child
+    };
     if child < 0 {
         // No session could start (RLIMIT_NPROC, EAGAIN): end here — never
         // carry on with pid -1, which signal/wait calls read as "every

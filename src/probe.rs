@@ -12908,6 +12908,12 @@ fn case_typed_held_ssh() -> anyhow::Result<()> {
     let shot = screen_lines(&mut ctl, &mut rid, id)?;
     let hooked = shot.iter().find_map(|l| l.strip_prefix("HOOKED=")).unwrap_or("").trim().to_string();
     anyhow::ensure!(hooked == format!("{root1}-root"), "not the same root shell after the typed reattach: {hooked} (was {root1})");
+    // The episode's part of the tab journal was spliced: what the user saw
+    // before the link died is in the scrollback ONCE, not once more for the
+    // holder's image.
+    let replay = strip_ansi(&String::from_utf8_lossy(&c.replay(id)?));
+    let seen = replay.matches(&format!("ROOT1={root1}")).count();
+    anyhow::ensure!(seen == 1, "`ROOT1={root1}` appears {seen} times after the typed reattach (the tab journal was not spliced)");
     // Remote Tab completion still works in it.
     let (_, found, _, entries) = c.await_completion(id, "/etc", 30)?;
     anyhow::ensure!(found && !entries.is_empty(), "remote completion is dead after the typed reattach");

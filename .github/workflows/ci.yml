@@ -132,7 +132,7 @@ jobs:
       - name: Holder harness (sshd container)
         run: |
           # S9 needs a genuinely incompatible build (the next protocol).
-          cargo build -p pulse-hold --profile hold --target x86_64-unknown-linux-musl --features test-proto-next
+          cargo build -p pulse-hold --profile hold --target x86_64-unknown-linux-musl --features test-proto-next,test-faults
           cp target/x86_64-unknown-linux-musl/hold/pulse-hold "$RUNNER_TEMP/pulse-hold-next"
           ssh-keygen -q -t ed25519 -N "" -f "$RUNNER_TEMP/rigkey"
           bash scripts/holder-harness/rig.sh up "$RUNNER_TEMP/rigkey.pub"

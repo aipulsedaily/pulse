@@ -36,3 +36,6 @@ libc = "0.2"
 # version-skewed attach really re-executes the live holder's own binary.
 # Never shipped (release builds use the default features).
 test-proto-next = []
+# TEST ONLY (harness S15): fault injection — an engine panic on a magic
+# sequence, a fork failure on PULSE_HOLD_TEST_FORKFAIL. Never shipped.
+test-faults = []

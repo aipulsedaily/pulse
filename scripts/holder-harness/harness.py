@@ -766,6 +766,83 @@ def s12_stale_sidecar():
     rsh(f"kill {pid}; rm -rf $HOME/.pulse/rt/{nsha[:12]}")
 
 
+def s15_faults():
+    """Fault containment (the test build, HOLD_BIN_NEXT, carries the
+    `test-faults` hooks): a panic in the engine does not end the session; a
+    failed fork() ends only the would-be holder (never signals the user's
+    other processes); geometry from the wire is clamped."""
+    if not HOLD_BIN_NEXT:
+        check(False, "S15 needs HOLD_BIN_NEXT (cargo build --features test-proto-next,test-faults)")
+        return
+    nsha, nbin = upload_bin(HOLD_BIN_NEXT)
+    L = Local("a0000000-0000-0000-0000-000000000015")
+    L.connect(bin_=nbin)
+    L.wait_text("$ ")
+    L.send("echo BEFORE=$$; printf '\\033]7719;panic\\007'; echo AFTER-PANIC=$$\r")
+    L.wait_text("AFTER-PANIC=", 20)
+    ls = rsh(f"{nbin} ls")
+    check(L.sid in ls and L.proc.poll() is None, "S15 an engine panic left the session (and its holder) running")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+    # fork() fails inside the holder: the attach falls back to a plain shell,
+    # and a sentinel process of the same user survives (no kill(-1)).
+    rsh("nohup sleep 300 >/dev/null 2>&1 & echo $! > /tmp/s15.pid")
+    sentinel = rsh("cat /tmp/s15.pid").strip()
+    F = Local("a0000000-0000-0000-0000-000000000016")
+    F.connect(bin_=f"env PULSE_HOLD_TEST_FORKFAIL=1 {nbin}", expect=False)
+    time.sleep(8)
+    out = bytes(F.stream).decode(errors="replace")
+    check("continuing without persistence" in out and F.info is None, f"S15 a failed fork degrades to a plain shell: {out[-160:]!r}")
+    alive = rsh(f"kill -0 {sentinel} && echo ALIVE || echo DEAD").strip()
+    check(alive == "ALIVE", "S15 the user's other processes were not signalled")
+    F.kill()
+    rsh(f"kill {sentinel}; rm -rf $HOME/.pulse/rt/{nsha[:12]}")
+    # Geometry clamp: an absurd --size never reaches the allocator.
+    G = Local("a0000000-0000-0000-0000-000000000017")
+    G.connect(size="60000x60000")
+    gls = [json.loads(x) for x in rsh(f"{BIN} ls").splitlines() if x.startswith("{") and G.sid in x]
+    check(gls and gls[0].get("size") == "1000x500", f"S15 geometry clamped: {gls[0].get('size') if gls else None}")
+    G.send("exit\r")
+    G.wait(lambda: G.proc.poll() is not None, 15, "exit")
+
+
+def s16_machines_and_ctl():
+    """A home shared by two machines: this machine's gc and ls never touch
+    the other machine's sessions, and their builds are protected. A ctl
+    client that sends its frame and half-closes still gets the reply. A
+    NEWER build's `kill` ends an older session (it re-execs that build)."""
+    other = rsh("d=$HOME/.pulse/run/ffffffffffffffff; mkdir -p $d && chmod 700 $d && "
+                "printf '{\"pid\":999999,\"proto\":1,\"build\":\"%s\"}' " + "0" * 64 + " > $d/a0000000-0000-0000-0000-0000000000ff.json && "
+                ": > $d/a0000000-0000-0000-0000-0000000000ff.sock && mkdir -p $HOME/.pulse/rt/000000000000 && "
+                "cp " + BIN + " $HOME/.pulse/rt/000000000000/pulse-hold && touch -d '2020-01-01' $HOME/.pulse/rt/000000000000/pulse-hold && "
+                # a NEWER unreferenced build: gc keeps the newest "other" one
+                # anyway, so the protected one must not be that one
+                "mkdir -p $HOME/.pulse/rt/111111111111 && cp " + BIN + " $HOME/.pulse/rt/111111111111/pulse-hold && "
+                + BIN + " gc; ls $d; ls $HOME/.pulse/rt; rm -rf $HOME/.pulse/rt/111111111111")
+    check("a0000000-0000-0000-0000-0000000000ff.json" in other and "a0000000-0000-0000-0000-0000000000ff.sock" in other,
+          f"S16 another machine's sidecar and socket survive this machine's gc: {other.strip()!r}")
+    check("000000000000" in other, "S16 a build another machine's session runs is protected by gc")
+    rsh("rm -rf $HOME/.pulse/run/ffffffffffffffff $HOME/.pulse/rt/000000000000")
+    L = Local("a0000000-0000-0000-0000-000000000018")
+    L.connect()
+    L.wait_text("$ ")
+    probe = ("import socket,struct,glob;s=socket.socket(socket.AF_UNIX);s.settimeout(5);"
+             f"s.connect(glob.glob('/home/*/.pulse/run/*/{L.sid}.sock')[0]);s.sendall(struct.pack('<II',4,3));"
+             "s.shutdown(socket.SHUT_WR)\n"
+             "try:\n d=s.recv(65536)\nexcept Exception:\n d=b''\n"
+             "print('REPLY' if d else 'NOREPLY')")
+    r = rsh(f"python3 -c \"{probe}\"")
+    check("REPLY" in r and "NOREPLY" not in r, f"S16 a half-closed ctl client still gets its reply: {r.strip()!r}")
+    if HOLD_BIN_NEXT:
+        nsha, nbin = upload_bin(HOLD_BIN_NEXT)
+        L.kill()
+        k = rsh(f"{nbin} kill --id {L.sid}; echo rc=$?")
+        check(f"killed {L.sid}" in k and "rc=0" in k, f"S16 a newer build's kill ends an older session: {k.strip()[:200]!r}")
+        rsh(f"rm -rf $HOME/.pulse/rt/{nsha[:12]}")
+    else:
+        L.send("exit\r")
+
+
 def exit_kill():
     """`kill` ends a session; a deliberate exit reports hexit with its code."""
     L = Local("a0000000-0000-0000-0000-00000000000a")
@@ -786,7 +863,8 @@ def exit_kill():
 
 
 SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5b": s5b_one_responder, "s10": s10_halfopen_query, "s11": s11_agent_socket, "s6": s6_security,
-        "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "s12": s12_stale_sidecar, "s13": s13_osc_flood, "s14": s14_query_then_disconnect, "exit": exit_kill}
+        "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "s12": s12_stale_sidecar, "s13": s13_osc_flood, "s14": s14_query_then_disconnect, "s15": s15_faults,
+        "s16": s16_machines_and_ctl, "exit": exit_kill}
 
 if __name__ == "__main__":
     upload()

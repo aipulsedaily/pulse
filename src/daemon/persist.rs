@@ -1829,29 +1829,20 @@ impl Core {
         if !self.nested_open.lock().contains(&id) {
             return Err("the ssh episode ended".into());
         }
-        let map = self.blocks.lock();
-        let Some(store) = map.get(&id) else { return Err("no hooks".into()) };
-        let (_, nested) = store.tokens();
-        if nested.len() != depth {
-            return Err(format!("now {} shell(s) deep, not {depth}", nested.len()));
-        }
-        if nested.get(depth - 1).map(String::as_str) != Some(token) {
-            return Err("a different shell".into());
-        }
-        // A block opened INSIDE the episode (claude, psql, a build) is
-        // running there: its prompt-shaped row is not a shell prompt.
+        // One lock at a time (state, then blocks — never nested).
         let opener = self
             .state
             .lock()
             .terminal(id)
             .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()))
             .unwrap_or_default();
-        if let Some(rec) = store.open.and_then(|i| store.recs.get(i)) {
-            if rec.cmd.trim() != opener.trim() {
-                return Err(format!("`{}` is running", rec.cmd.chars().take(40).collect::<String>()));
-            }
-        }
-        Ok(())
+        let (nested, open_cmd) = {
+            let map = self.blocks.lock();
+            let Some(store) = map.get(&id) else { return Err("no hooks".into()) };
+            let open = store.open.and_then(|i| store.recs.get(i)).map(|r| r.cmd.clone());
+            (store.tokens().1, open)
+        };
+        episode_verdict(depth, token, &nested, open_cmd.as_deref(), &opener)
     }
 
     /// A line was submitted in terminal `id`. A typed ssh to a password
@@ -2387,6 +2378,26 @@ struct Episode {
     args: Vec<String>,
     key: String,
     login_root: bool,
+}
+
+/// Is the shell a late payload was made for still the one in front (pure)?
+/// `nested` = the hook tokens by depth now, `open_cmd` = the command whose
+/// block is open, `opener` = the episode's opener.
+pub(crate) fn episode_verdict(depth: usize, token: &str, nested: &[String], open_cmd: Option<&str>, opener: &str) -> Result<(), String> {
+    if nested.len() != depth {
+        return Err(format!("now {} shell(s) deep, not {depth}", nested.len()));
+    }
+    if depth == 0 || nested.get(depth - 1).map(String::as_str) != Some(token) {
+        return Err("a different shell".into());
+    }
+    // A block opened INSIDE the episode (claude, psql, a build) is running
+    // there: its prompt-shaped row is not a shell prompt.
+    if let Some(cmd) = open_cmd {
+        if cmd.trim() != opener.trim() {
+            return Err(format!("`{}` is running", cmd.chars().take(40).collect::<String>()));
+        }
+    }
+    Ok(())
 }
 
 /// Per-terminal flags of the typed lane (small, process-lifetime maps).
@@ -3008,30 +3019,46 @@ fn pending_kill_pump() {
             let now = now_ms();
             v.retain(|p| now.saturating_sub(p.at_ms) < 30 * 86_400_000);
             let mut keep = Vec::new();
-            for mut p in v {
-                if p.interactive || p.next_ms > now {
+            for p in v {
+                if !pending_due(&p, now) {
                     keep.push(p);
                     continue;
                 }
-                match remote_kill(&p.program, &p.args, p.id, &p.hashes) {
+                let res = remote_kill(&p.program, &p.args, p.id, &p.hashes);
+                match &res {
                     Ok(()) => log::info!("queued remote session {} ended", p.id),
-                    Err(KillErr::NoKeyAuth) => {
-                        // Never again on a timer.
-                        p.interactive = true;
-                        keep.push(p);
-                    }
                     Err(KillErr::NoHolder) => {
-                        log::info!("queued remote session {}: no holder build known for the host — dropped", p.id);
+                        log::info!("queued remote session {}: no holder build known for the host — dropped", p.id)
                     }
-                    Err(KillErr::Failed(_)) => {
-                        p.tries += 1;
-                        p.next_ms = now + pending_backoff_ms(p.tries);
-                        keep.push(p);
-                    }
+                    Err(_) => {}
                 }
+                keep.extend(pending_after(p, res, now));
             }
             pending_save(&keep);
         });
+}
+
+/// May a queued kill be tried on the timer now? (pure) Never one the host
+/// refused for want of key auth: repeated failed logins get an IP banned.
+fn pending_due(p: &PendingKill, now: u64) -> bool {
+    !p.interactive && p.next_ms <= now
+}
+
+/// What a queued kill becomes after one try (pure): None = done (or
+/// pointless: no holder build known).
+fn pending_after(mut p: PendingKill, res: Result<(), KillErr>, now: u64) -> Option<PendingKill> {
+    match res {
+        Ok(()) | Err(KillErr::NoHolder) => None,
+        Err(KillErr::NoKeyAuth) => {
+            p.interactive = true; // never again on a timer
+            Some(p)
+        }
+        Err(KillErr::Failed(_)) => {
+            p.tries += 1;
+            p.next_ms = now + pending_backoff_ms(p.tries);
+            Some(p)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3220,11 +3247,30 @@ mod tests {
         );
         let inj = bootstrap::nested_injection_with(&script);
         assert!(inj.within_line_limit(), "promotion must fit the reader's line limit");
+        // #25: the reader line is scrubbed from the history BEFORE anything
+        // else runs (the promotion ends in exec).
+        let body = String::from_utf8(base64_decode_for_test(&inj.bash_b64)).unwrap();
+        assert!(body.starts_with("__tc_hscrub()"), "the history scrub runs first");
         let none = bootstrap::HeldSpawn { hashes: vec![], ..held };
         assert!(bootstrap::typed_promotion_script("t", &none, &bootstrap::TypedExtras::default()).is_empty());
         // M7 (refuted, pinned): a typed ssh with a remote command after the
         // destination is not a login and is never promoted.
         assert!(tracker::typed_ssh_argv("ssh -t host sudo -i").is_none());
+    }
+
+    /// Round 1 (#9): a late promotion/upload step types only into the very
+    /// shell it was made for — not one `sudo su` deeper, not a newer shell
+    /// at the same depth, not while a program runs in it.
+    #[test]
+    fn late_payloads_type_only_into_their_own_shell() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let opener = "ssh u@h";
+        assert!(episode_verdict(1, "T1", &t(&["T1"]), Some(opener), opener).is_ok());
+        assert!(episode_verdict(1, "T1", &t(&["T1"]), None, opener).is_ok());
+        assert!(episode_verdict(1, "T1", &t(&["T1", "R2"]), Some(opener), opener).is_err(), "sudo su in front");
+        assert!(episode_verdict(1, "T1", &t(&["T9"]), Some(opener), opener).is_err(), "another ssh episode");
+        assert!(episode_verdict(1, "T1", &t(&["T1"]), Some("claude"), opener).is_err(), "a program runs there");
+        assert!(episode_verdict(1, "T1", &t(&[]), None, opener).is_err(), "the episode ended");
     }
 
     /// Round 1 (#17): `hauth` — and only `hauth` — is accepted under the
@@ -3255,6 +3301,27 @@ mod tests {
         assert_eq!(pending_backoff_ms(0), 600_000);
         assert!(pending_backoff_ms(1) > pending_backoff_ms(0));
         assert_eq!(pending_backoff_ms(40), 6 * 3600 * 1000, "capped");
+        // The fail2ban rule: an auth refusal is NEVER retried on a timer.
+        let p = PendingKill {
+            program: "ssh".into(),
+            args: vec!["h".into()],
+            id,
+            hashes: vec![],
+            at_ms: 0,
+            tries: 0,
+            interactive: false,
+            next_ms: 0,
+        };
+        assert!(pending_due(&p, 1));
+        let refused = pending_after(p.clone(), Err(KillErr::NoKeyAuth), 1).unwrap();
+        assert!(refused.interactive);
+        for later in [1u64, 3_600_000, 30 * 86_400_000] {
+            assert!(!pending_due(&refused, later), "an auth refusal must never come due on a timer");
+        }
+        let failed = pending_after(p.clone(), Err(KillErr::Failed("timeout".into())), 1000).unwrap();
+        assert!(!pending_due(&failed, 1000) && pending_due(&failed, 1000 + pending_backoff_ms(1)), "backs off");
+        assert!(pending_after(p.clone(), Ok(()), 1).is_none());
+        assert!(pending_after(p, Err(KillErr::NoHolder), 1).is_none());
     }
 
     /// Round 1 (#12): a watermark is durable only after a successful fsync
