@@ -1054,3 +1054,27 @@ fn a_refused_stream_write_ends_the_upload() {
     assert!(!core.inband_stream_lines(id, 7, &tok, &lines), "the write was refused");
     assert!(!persist::test_upload_present(id), "the upload ended with the refused write");
 }
+
+
+/// G12: an Allow promotes exactly the episode its question was asked
+/// about. When another shell is in front by the time the answer lands
+/// (the depth-1 token changed), nothing is promoted — the answer is never
+/// applied to an episode re-discovered after the fact.
+#[test]
+fn an_allow_never_promotes_an_episode_other_than_the_one_asked_about() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let port = 30000 + (id.as_u128() % 20000) as u32;
+    let opener = format!("ssh -p {port} u@localhost");
+    let key = persist::host_key("ssh", &["-p".into(), port.to_string(), "u@localhost".into()]);
+    add_typed_tab(&core, id, &opener);
+    add_session(&core, id, 5);
+    core.nested_open.lock().insert(id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["T1".into()]);
+    persist::test_ask_about_episode(&core, id, "u@localhost", &key);
+    // Another shell is in front now (its own token), identified as bash.
+    core.blocks.lock().get_mut(&id).map(|s| s.restore_tokens("OUT".into(), vec!["T2".into()]));
+    persist::test_hooked_bash(id, "T2");
+    assert!(core.persist_set_host_consent(id, true, Some("u@localhost"), None).is_ok(), "premise: the answer itself is valid");
+    assert_eq!(persist::test_kill_phase_state(id).1, false, "no promotion of an episode the question was not about");
+}

@@ -2483,7 +2483,8 @@ impl Core {
             None => {
                 typed_promotion_done(id);
                 log::info!("terminal {id}: typed ssh to {host} could be kept running while the PC is off — asking once");
-                self.persist_ask(id, &host, &key, false);
+                let ep = self.typed_episode(id, depth);
+                self.persist_ask_about(id, &host, &key, false, ep);
             }
             Some(true) => match self.typed_episode(id, depth) {
                 Some(ep) => self.typed_promote(ep),
@@ -2730,8 +2731,12 @@ impl Core {
             let taken = if v.is_ok() { m.remove(&id) } else { None };
             (m.get(&id).cloned().or_else(|| taken.clone()), v.map(|w| (taken, w)))
         };
+        let mut asked_ep: Option<Episode> = None;
         let (key, asked_host, window) = match claimed {
-            Ok((Some(a), window)) => (a.key, a.host, window),
+            Ok((Some(a), window)) => {
+                asked_ep = a.ep;
+                (a.key, a.host, window)
+            }
             Ok((None, _)) => return Err(("stale_answer", "nothing asked".into())),
             // "Don't keep sessions on this host" needs no question: it can
             // only take persistence away — from the transport in front.
@@ -2778,10 +2783,17 @@ impl Core {
         let armed = self.nesthooks.lock().contains_key(&id);
         match late_consent_action(hooked_bash_is(id, &token), window, armed) {
             ConsentAct::Promote => {
-                // The depth-1 shell reported its hooks as bash: promote it.
-                if let Some(ep) = self.typed_episode(id, 1) {
-                    typed_promotion_begin(id);
-                    self.typed_promote(ep);
+                // The depth-1 shell reported its hooks as bash: promote THE
+                // episode the question was about (G12) — only if it is still
+                // the one in front; never one re-discovered now.
+                match asked_ep.filter(|ep| ep.token == token && self.typed_episode_check(id, ep).is_ok()) {
+                    Some(ep) => {
+                        typed_promotion_begin(id);
+                        self.typed_promote(ep);
+                    }
+                    None => log::info!(
+                        "terminal {id}: persistence allowed for {asked_host} — the episode it was asked about is not the one in front; nothing is typed now"
+                    ),
                 }
             }
             ConsentAct::HookFirst => {
@@ -3435,12 +3447,16 @@ fn typed_promotion_expire() {
 /// it names, its nonce (shown in the status; a GUI answer must carry it),
 /// and whether it is still FRESH (asked about an unhooked login shell,
 /// nothing submitted since: an "Allow" may hook that shell).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Asked {
     pub nonce: u64,
     pub key: String,
     pub host: String,
     pub window: bool,
+    /// G12: the episode the question was asked about, captured then (None
+    /// when its shell was not identified yet). An Allow promotes exactly
+    /// THIS episode — never one re-discovered later.
+    ep: Option<Episode>,
 }
 
 static ASKED: Mutex<Option<HashMap<Uuid, Asked>>> = Mutex::new(None);
@@ -3560,10 +3576,15 @@ fn new_nonce() -> u64 {
 impl Core {
     /// Ask the once-per-transport question in terminal `id`.
     pub(super) fn persist_ask(&self, id: Uuid, host: &str, key: &str, window: bool) {
+        self.persist_ask_about(id, host, key, window, None);
+    }
+
+    /// `persist_ask` about a captured episode (its shell identified).
+    fn persist_ask_about(&self, id: Uuid, host: &str, key: &str, window: bool, ep: Option<Episode>) {
         let nonce = new_nonce();
         ASKED.lock().get_or_insert_with(HashMap::new).insert(
             id,
-            Asked { nonce, key: key.to_string(), host: host.to_string(), window },
+            Asked { nonce, key: key.to_string(), host: host.to_string(), window, ep },
         );
         let host = host.to_string();
         self.persist_status(id, |s| {
@@ -4002,6 +4023,21 @@ pub(super) fn test_expect_reattach(core: &super::Core, id: Uuid) {
     if let Some(rt) = core.persist.lock().get_mut(&id) {
         rt.expect_reattach = true;
     }
+}
+
+/// TEST ONLY: terminal `id`'s depth-1 shell carrying `token` is hooked bash.
+#[cfg(test)]
+pub(super) fn test_hooked_bash(id: Uuid, token: &str) {
+    hooked_bash_set(id, token);
+}
+
+/// TEST ONLY: ask terminal `id`'s question about its depth-1 episode as it
+/// is now.
+#[cfg(test)]
+pub(super) fn test_ask_about_episode(core: &super::Core, id: Uuid, host: &str, key: &str) {
+    let ep = core.typed_episode(id, 1);
+    assert!(ep.is_some(), "premise: an episode to ask about");
+    core.persist_ask_about(id, host, key, false, ep);
 }
 
 /// TEST ONLY: what terminal `id`'s held runtime saw attach (Some(created)).
@@ -5319,7 +5355,7 @@ mod tests {
     /// never identified once anything was submitted after the question.
     #[test]
     fn consent_answers_bind_to_their_host_and_question() {
-        let q = Asked { nonce: 7, key: "ssh\u{1f}a".into(), host: "a".into(), window: true };
+        let q = Asked { nonce: 7, key: "ssh\u{1f}a".into(), host: "a".into(), window: true, ep: None };
         assert_eq!(consent_answer_verdict(Some(&q), 7, Some(7), Some("a"), Some("ssh\u{1f}a")), Ok(true));
         assert!(consent_answer_verdict(None, 0, None, Some("a"), Some("ssh\u{1f}a")).is_err(), "nothing asked");
         assert!(consent_answer_verdict(Some(&q), 7, Some(7), Some("b"), Some("ssh\u{1f}a")).is_err(), "about another host");
