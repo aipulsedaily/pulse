@@ -898,16 +898,38 @@ pub struct HeldSpawn {
     pub reap_days: u32,
 }
 
-/// The trust check every exec of a holder binary passes first, in plain
-/// POSIX sh with none of ' ! \ (the remote-body charset): `pt P` = P is
-/// ours, not a symlink, and not group/other-writable; `hok BIN` = that holds
-/// for ~/.pulse, ~/.pulse/rt, the build directory and the binary — and the
-/// home itself is not world-writable without the sticky bit (where another
-/// account could swap ~/.pulse). A binary is executed only after `hok`.
+/// The trust check every exec (and every install) of a holder binary passes
+/// first, in the SAME shell command as the exec, in plain POSIX sh with none
+/// of ' ! \ (the remote-body charset). No other account may be able to
+/// rename or replace any path component between the check and the exec:
+/// - `pt P`: P is ours, not a symlink, and not group/other-writable (the
+///   holder's own tree: ~/.pulse, ~/.pulse/rt, the build dir, the binary);
+/// - `__pdok D`: D is owned by root or by us, and not group/other-writable
+///   unless sticky (where only an entry's owner may rename it);
+/// - `__panc D`: `__pdok` holds for D and every ancestor up to `/`;
+/// - `__phome`: `__panc` holds for the PHYSICAL home (a symlinked `$HOME`
+///   is followed — the target is what runs) and for the directory holding
+///   the home entry itself (whoever can write there could re-point it);
+/// - `hok BIN` = `__phome` and the holder tree under it. A group-writable
+///   home without the sticky bit is refused like a world-writable one.
 pub const SH_TRUST: &str = "pt() { [ -L \"$1\" ] && return 1; [ -n \"$(find \"$1\" -prune -user \"$(id -u)\" 2>/dev/null)\" ] || return 1; \
 [ -n \"$(find \"$1\" -prune -perm -020 2>/dev/null)$(find \"$1\" -prune -perm -002 2>/dev/null)\" ] && return 1; return 0; }; \
-hok() { [ -n \"$(find \"$HOME\" -prune -perm -002 2>/dev/null)\" ] && [ -z \"$(find \"$HOME\" -prune -perm -1000 2>/dev/null)\" ] && return 1; \
-pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"${1%/*}\" && pt \"$1\"; }; ";
+__pdok() { [ -n \"$(find \"$1\" -prune -user 0 2>/dev/null)$(find \"$1\" -prune -user \"$(id -u)\" 2>/dev/null)\" ] || return 1; \
+[ -n \"$(find \"$1\" -prune -perm -1000 2>/dev/null)\" ] && return 0; \
+[ -n \"$(find \"$1\" -prune -perm -020 2>/dev/null)$(find \"$1\" -prune -perm -002 2>/dev/null)\" ] && return 1; return 0; }; \
+__panc() { __pa_=\"$1\"; while :; do __pdok \"$__pa_\" || return 1; [ \"$__pa_\" = / ] && return 0; \
+__pa_=\"${__pa_%/*}\"; [ -n \"$__pa_\" ] || __pa_=/; done; }; \
+__phome() { [ -n \"$HOME\" ] || return 1; __ph_=$(cd \"$HOME/\" 2>/dev/null && pwd -P) || return 1; __panc \"$__ph_\" || return 1; \
+__ph_=\"${HOME%/}\"; __ph_=\"${__ph_%/*}\"; [ -n \"$__ph_\" ] || __ph_=/; __ph_=$(cd \"$__ph_/\" 2>/dev/null && pwd -P) || return 1; __panc \"$__ph_\"; }; \
+hok() { __phome || return 1; pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"${1%/*}\" && pt \"$1\"; }; ";
+
+/// The holder runs at all (noexec home, wrong arch, a corrupt file): proven
+/// by a harmless run right before the `exec`, in the same command — a
+/// failed `exec` would end the login `sh` instead of falling through to
+/// the plain shell (no POSIX sh survives a failed exec).
+fn runs_check(h: &str) -> String {
+    format!("\"{h}\" version >/dev/null 2>&1")
+}
 
 /// sha256 of file `$1` with whatever the host has (coreutils, perl's
 /// shasum, openssl), first field only; empty when none exists.
@@ -937,12 +959,13 @@ pub fn ssh_bootstrap_body_held(rc: &[u8], held: &HeldSpawn) -> String {
         .map(|s| format!(" --since {s}"))
         .unwrap_or_default();
     let htok = if safe(&held.htok) { held.htok.as_str() } else { "" };
+    let runs = runs_check("$h");
     let held_branch = if hashes.is_empty() || htok.is_empty() {
         String::new()
     } else {
         format!(
             "if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then {SH_TRUST}\
-             for h in {}; do if [ -x \"$h\" ] && hok \"$h\"; then export TC_RC=\"$f\" PULSE_HTOK={htok}; \
+             for h in {}; do if [ -x \"$h\" ] && hok \"$h\" && {runs}; then export TC_RC=\"$f\" PULSE_HTOK={htok}; \
              exec \"$h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
              unset PULSE_HTOK; ",
             hashes.join(" "),
@@ -983,10 +1006,11 @@ pub fn ssh_pipe_command_held(rc: &[u8], held: &HeldSpawn) -> String {
     if hashes.is_empty() || !safe(&held.htok) {
         return String::new();
     }
+    let runs = runs_check("$h");
     let body = format!(
         "f=$(mktemp); printf %s {b64} | base64 -d > \"$f\" 2>/dev/null; \
          if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then {SH_TRUST}\
-         for h in {}; do if [ -x \"$h\" ] && hok \"$h\"; then export TC_RC=\"$f\" PULSE_HTOK={}; \
+         for h in {}; do if [ -x \"$h\" ] && hok \"$h\" && {runs}; then export TC_RC=\"$f\" PULSE_HTOK={}; \
          exec \"$h\" attach --pipe --id {} --create --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
          rm -f -- \"$f\"; echo PULSE-NO-PIPE; exit 5",
         hashes.join(" "),
@@ -1074,11 +1098,12 @@ pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtra
             )
         })
         .collect();
+    let runs = runs_check("$__h");
     format!(
         "{SH_TRUST}__pr=$(mktemp 2>/dev/null)\n\
          if [ -n \"$__pr\" ] && [ -z \"$PULSE_HOLD_ID\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }}; then\n\
          cat > \"$__pr\" <<'__PULSE_RC_EOF__'\n{rc}__PULSE_RC_EOF__\n\
-         for __h in {}; do if [ -x \"$__h\" ] && hok \"$__h\"; then {kills}export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
+         for __h in {}; do if [ -x \"$__h\" ] && hok \"$__h\" && {runs}; then {kills}export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
          exec \"$__h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
          rm -f -- \"$__pr\"\nfi\nunset __pr __h __r\n",
         hashes.join(" "),
@@ -1125,7 +1150,7 @@ pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
     format!(
         "{SH_TRUST}{SH_SHA256}umask 077; __pd=\"$HOME/.pulse/rt/{h12}\"; __pt=; __pr=0\n\
          mkdir -p \"$__pd\" 2>/dev/null\n\
-         if pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"$__pd\" && __pt=$(mktemp \"$__pd/.up.XXXXXX\" 2>/dev/null); then\n\
+         if __phome && pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"$__pd\" && __pt=$(mktemp \"$__pd/.up.XXXXXX\" 2>/dev/null); then\n\
          stty -echo 2>/dev/null; {ready}\n\
          sed -n '/^{end}$/q;p' | base64 -d 2>/dev/null | gzip -dc > \"$__pt\" 2>/dev/null\n\
          stty echo 2>/dev/null\n\

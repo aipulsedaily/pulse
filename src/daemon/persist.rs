@@ -491,6 +491,33 @@ fn classify_side_failure(out: &std::process::Output) -> DeliverErr {
     }
 }
 
+/// The side lane's run of an already-present holder (`self-check`): trust
+/// and hash checked in the SAME command, right before the run.
+pub(crate) fn have_check_body(h12: &str, sha: &str) -> String {
+    format!(
+        "{}{}h=\"$HOME/.pulse/rt/{h12}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && [ \"$(sha \"$h\")\" = {sha} ] || {{ echo FAIL untrusted; exit 9; }}; \
+         exec \"$h\" self-check {sha}",
+        bootstrap::SH_TRUST,
+        bootstrap::SH_SHA256,
+    )
+}
+
+/// The side lane's upload: into a directory verified ours and private all
+/// the way up (home included), to a temp file created exclusively there;
+/// hash-checked with the host's own tool BEFORE it is ever executed; only
+/// then self-checked and renamed into place. Stdin = the binary.
+pub(crate) fn upload_body(h12: &str, sha: &str) -> String {
+    format!(
+        "{trust}{sha_fn}umask 077; __phome || {{ echo FAIL unsafe-home; exit 9; }}; d=\"$HOME/.pulse/rt/{h12}\"; mkdir -p \"$d\" || exit 9; \
+         pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"$d\" || {{ echo FAIL unsafe-dir; exit 9; }}; \
+         t=$(mktemp \"$d/.up.XXXXXX\") || exit 9; \
+         cat > \"$t\" && [ \"$(sha \"$t\")\" = {sha} ] || {{ rm -f \"$t\"; echo FAIL sha-mismatch; exit 8; }}; \
+         chmod 700 \"$t\" && \"$t\" self-check {sha} && mv -f \"$t\" \"$d/pulse-hold\"; r=$?; rm -f \"$t\"; exit $r",
+        trust = bootstrap::SH_TRUST,
+        sha_fn = bootstrap::SH_SHA256,
+    )
+}
+
 /// Probe + (if needed) upload. Ok = the arch and the full sha now verified
 /// on the host.
 pub(crate) fn deliver(program: &str, meta_args: &[String]) -> Result<HolderBin, DeliverErr> {
@@ -539,8 +566,11 @@ pub(crate) fn deliver(program: &str, meta_args: &[String]) -> Result<HolderBin, 
     }
     if text.lines().any(|l| l.trim() == format!("HAVE {}", bin.h12())) {
         // Present, private and hash-verified: now it may run, to prove the
-        // home is not noexec and ~/.pulse is usable.
-        let body = format!("\"$HOME/.pulse/rt/{}/pulse-hold\" self-check {}", bin.h12(), bin.sha);
+        // home is not noexec and ~/.pulse is usable. This is a SEPARATE
+        // connection: trust and hash are checked again in it, right
+        // before the run (another account must not get a window between
+        // the probe and the exec).
+        let body = have_check_body(bin.h12(), bin.sha);
         let out = crate::ssh_transport::run_hidden(program, &side_args(meta_args, &sh_c(&body)), None, Duration::from_secs(25))
             .map_err(|e| DeliverErr::Transient(format!("ssh: {e}")))?;
         if out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("ok ") {
@@ -550,17 +580,7 @@ pub(crate) fn deliver(program: &str, meta_args: &[String]) -> Result<HolderBin, 
     // Upload into a directory verified ours and private, to a temp file
     // created exclusively there; hash-check it with the host's own tool
     // BEFORE it is ever executed; only then self-check and rename.
-    let body = format!(
-        "{trust}{sha_fn}umask 077; d=\"$HOME/.pulse/rt/{h}\"; mkdir -p \"$d\" || exit 9; \
-         pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"$d\" || {{ echo FAIL unsafe-dir; exit 9; }}; \
-         t=$(mktemp \"$d/.up.XXXXXX\") || exit 9; \
-         cat > \"$t\" && [ \"$(sha \"$t\")\" = {sha} ] || {{ rm -f \"$t\"; echo FAIL sha-mismatch; exit 8; }}; \
-         chmod 700 \"$t\" && \"$t\" self-check {sha} && mv -f \"$t\" \"$d/pulse-hold\"; r=$?; rm -f \"$t\"; exit $r",
-        trust = bootstrap::SH_TRUST,
-        sha_fn = bootstrap::SH_SHA256,
-        h = bin.h12(),
-        sha = bin.sha
-    );
+    let body = upload_body(bin.h12(), bin.sha);
     let mut args = side_args(meta_args, &sh_c(&body));
     args.insert(0, "Compression=yes".into());
     args.insert(0, "-o".into());

@@ -13759,6 +13759,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("held_kill_restart", case_held_kill_restart),
         ("typed_aba", case_typed_aba),
         ("typed_tui_detached_exit", case_typed_tui_detached_exit),
+        ("persist_trust_hostile", case_persist_trust_hostile),
     ];
 
     let selected: Vec<_> = match case {
@@ -13819,5 +13820,132 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
             skipped.join(", ")
         );
     }
+    Ok(())
+}
+
+// ───────────── review round 2 (side paths): A11 / A7 / A10 rig probes ─────────────
+
+/// Run `cmd` on the persistence rig (`TC_PERSIST_RIG`) as its login user,
+/// `stdin` fed in. Returns stdout + stderr.
+fn rig_run(rig: &[String], cmd: &str, stdin: &[u8]) -> anyhow::Result<String> {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("ssh.exe")
+        .args(["-o", "BatchMode=yes", "-T"])
+        .args(rig)
+        .arg(cmd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut i) = child.stdin.take() {
+        let _ = i.write_all(stdin);
+    }
+    let out = child.wait_with_output()?;
+    Ok(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// `script` run by `sh` on the rig — as root when `root`.
+fn rig_script(rig: &[String], script: &str, root: bool) -> anyhow::Result<String> {
+    let b64 = crate::daemon::bootstrap::base64_encode(script.as_bytes());
+    let sudo = if root { "sudo " } else { "" };
+    rig_run(rig, &format!("printf %s {b64} | base64 -d > /tmp/.pr2s.sh && {sudo}sh /tmp/.pr2s.sh; rm -f /tmp/.pr2s.sh"), b"")
+}
+
+/// REVIEW ROUND 2 — A11 (+ Opus-B L7): the holder trust predicate is the
+/// REAL generated shell, run on the rig against hostile layouts. Every
+/// exec/install path (held bootstrap, side-lane present-check, side-lane
+/// upload, in-band upload) must refuse a home (or any ancestor, or the dir
+/// holding a symlinked home) another account can write, must accept a
+/// symlinked home whose chain is safe, and a holder that cannot run must
+/// fall through to the plain shell instead of ending the login.
+fn case_persist_trust_hostile() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with passwordless sudo)".into()));
+    };
+    const H12: &str = "abc123def456";
+    // A separate test home (never the login home: sshd's StrictModes would
+    // refuse the login, and the rig must stay reachable).
+    const TH: &str = "/srv/th/tester";
+    let dummy = "#!/bin/sh\ncase \"$1\" in version) echo pulse-hold-dummy;; attach) echo ATTACHED-OK;; self-check) echo ok dummy;; *) exit 3;; esac\n";
+    let sha = pulse_hold::sha256_hex(dummy.as_bytes());
+    let reset = format!(
+        "mkdir -p {TH}; chown root:root /srv /srv/th; chmod 755 /srv /srv/th; chown tester:tester {TH}; chmod 755 {TH}; \
+         rm -rf /srv/links /srv/glinks; mkdir -p /srv/links /srv/glinks; chmod 755 /srv/links; chown root:mallory /srv/glinks; chmod 775 /srv/glinks; \
+         ln -s {TH} /srv/links/tlink; ln -s {TH} /srv/glinks/tlink; \
+         rm -rf {TH}/.pulse; mkdir -p {TH}/.pulse/rt/{H12}; \
+         printf %s {} | base64 -d > {TH}/.pulse/rt/{H12}/pulse-hold; \
+         chown -R tester:tester {TH}/.pulse; chmod 700 {TH}/.pulse {TH}/.pulse/rt {TH}/.pulse/rt/{H12} {TH}/.pulse/rt/{H12}/pulse-hold\n",
+        crate::daemon::bootstrap::base64_encode(dummy.as_bytes())
+    );
+    let held = crate::daemon::bootstrap::HeldSpawn {
+        id: Uuid::new_v4(),
+        htok: "feed0001".into(),
+        since: None,
+        hashes: vec![H12.into()],
+        reap_days: 0,
+    };
+    let body = crate::daemon::bootstrap::ssh_remote_command_held(b"echo RC-LOADED\n", &held);
+    let chown_build = format!("chown mallory {TH}/.pulse/rt/{H12}");
+    let garbage = format!("printf ELFgarbage > {TH}/.pulse/rt/{H12}/pulse-hold");
+    let (gw_home, ww_home) = (format!("chmod 775 {TH}"), format!("chmod 777 {TH}"));
+    // (label, root setup on top of the reset, HOME, expect the holder to run)
+    let cases: [(&str, &str, &str, bool); 8] = [
+        ("baseline", "", TH, true),
+        ("group-writable home", &gw_home, TH, false),
+        ("world-writable home", &ww_home, TH, false),
+        ("group-writable ancestor", "chmod 775 /srv/th", TH, false),
+        ("symlinked home, safe chain", "", "/srv/links/tlink", true),
+        ("symlinked home in a group-writable dir", "", "/srv/glinks/tlink", false),
+        ("build dir owned by another account", &chown_build, TH, false),
+        ("a holder that cannot run (L7)", &garbage, TH, false),
+    ];
+    let mut bad = Vec::new();
+    for (label, setup, home, want_attach) in cases {
+        rig_script(&rig, &format!("{reset}{setup}\n"), true)?;
+        let out = rig_run(&rig, &format!("env HOME={home} {body}"), b"echo PLAIN-SHELL\nexit\n")?;
+        let attached = out.contains("ATTACHED-OK");
+        let plain = out.contains("PLAIN-SHELL");
+        if attached != want_attach || plain == want_attach {
+            bad.push(format!(
+                "held bootstrap, {label}: attached={attached} plain={plain}: {}",
+                out.trim().chars().take(300).collect::<String>()
+            ));
+        }
+    }
+    // The side lane (present-check run, upload) and the in-band upload:
+    // hostile home vs safe.
+    for (label, setup, ok) in [("baseline", String::new(), true), ("group-writable home", gw_home.clone(), false)] {
+        rig_script(&rig, &format!("{reset}{setup}\n"), true)?;
+        let have = rig_run(&rig, &format!("env HOME={TH} sh -c '{}'", crate::daemon::persist::have_check_body(H12, &sha)), b"")?;
+        if have.contains("ok dummy") != ok {
+            bad.push(format!("side-lane present-check, {label}: {}", have.trim()));
+        }
+        let up = rig_run(
+            &rig,
+            &format!("env HOME={TH} sh -c '{}'", crate::daemon::persist::upload_body("fedcba987654", &sha)),
+            dummy.as_bytes(),
+        )?;
+        if up.contains("ok dummy") != ok {
+            bad.push(format!("side-lane upload, {label}: {}", up.trim()));
+        }
+        let lines = crate::daemon::persist::inband_lines(dummy.as_bytes()).join("\n").replace('\r', "");
+        let script = crate::daemon::bootstrap::inband_upload_script("feed0002", "0a1b2c3d4e5f", &sha);
+        let b64 = crate::daemon::bootstrap::base64_encode(script.as_bytes());
+        let ib = rig_run(
+            &rig,
+            &format!("printf %s {b64} | base64 -d > /tmp/.pr2ib.sh; env HOME={TH} bash /tmp/.pr2ib.sh; rm -f /tmp/.pr2ib.sh"),
+            format!("{lines}\n").as_bytes(),
+        )?;
+        let up_ok = pulse_hold::hex(br#"{"kind":"up","text":"ok"}"#);
+        if ib.contains(&up_ok) != ok {
+            bad.push(format!("in-band upload, {label}: {}", ib.trim().chars().take(300).collect::<String>()));
+        }
+    }
+    rig_script(&rig, "rm -rf /srv/th /srv/links /srv/glinks\n", true)?;
+    anyhow::ensure!(
+        bad.is_empty(),
+        "the trust predicate let a hostile layout through or refused a safe one:\n{}",
+        bad.join("\n")
+    );
     Ok(())
 }
