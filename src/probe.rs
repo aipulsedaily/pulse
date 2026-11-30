@@ -3889,7 +3889,7 @@ fn case_history_parity() -> anyhow::Result<()> {
 /// distro (P6 §12 discipline).
 fn case_history_parity_wsl() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let log0 = daemon_log_len();
     let master = master_token()?;
@@ -6509,11 +6509,19 @@ fn skip(reason: String) -> anyhow::Error {
 /// The distro the WSL probes run in: the Lxss default, else the first
 /// installed one (same enumerator the launcher uses — no `wsl -l` parse).
 fn wsl_probe_distro() -> Option<String> {
-    let ds = crate::gui::shells::wsl_distros();
-    ds.iter()
-        .find(|d| d.is_default)
-        .or_else(|| ds.first())
-        .map(|d| d.name.clone())
+    let name = std::env::var("TC_PROBE_WSL_DISTRO").ok()?;
+    if !wsl_probe_distro_ok(&name) {
+        eprintln!("[probe] refusing WSL distro {name:?}: only a disposable pulse-probe-* distro imported for the run is used");
+        return None;
+    }
+    crate::gui::shells::wsl_distros().into_iter().find(|d| d.name == name).map(|d| d.name)
+}
+
+/// H1: the WSL probes run ONLY in a distro named explicitly
+/// (`TC_PROBE_WSL_DISTRO`) and disposable by name — never the default
+/// distro, never a user's (Ubuntu, Ubuntu-24.04, docker-desktop, …).
+fn wsl_probe_distro_ok(name: &str) -> bool {
+    name.starts_with("pulse-probe-") && name.len() > "pulse-probe-".len()
 }
 
 /// Create a WslShell probe terminal (exactly the launcher's persisted shape:
@@ -6616,7 +6624,7 @@ fn attach_prompt_state(id: Uuid, cols: u16, rows: u16) -> anyhow::Result<(bool, 
 /// composer gate inputs (at_prompt + clean) on a cold attach.
 fn case_wsl_hooks() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let log0 = daemon_log_len();
     let master = master_token()?;
@@ -6699,7 +6707,7 @@ fn case_wsl_hooks() -> anyhow::Result<()> {
 /// a bracketed multi-line submit yields ONE block carrying both lines.
 fn case_wsl_composer_semantics() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let log0 = daemon_log_len();
     let master = master_token()?;
@@ -6818,7 +6826,7 @@ fn case_wsl_composer_semantics() -> anyhow::Result<()> {
 ///     left in bash history.
 fn case_wsl_nested_hooks() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let log0 = daemon_log_len();
     let master = master_token()?;
@@ -7817,7 +7825,7 @@ fn case_nested_completion() -> anyhow::Result<()> {
 ///     shell back, with no stale-token rejection anywhere.
 fn case_pwsh_typed_nested_hooks() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let opener = format!("wsl -d {distro}");
     anyhow::ensure!(
@@ -8091,7 +8099,7 @@ fn hook_shell_pids(log0: u64, id: Uuid) -> Vec<u32> {
 /// — full machinery recovered, zero re-arm code.
 fn case_wsl_nested_shell() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let log0 = daemon_log_len();
     let master = master_token()?;
@@ -8288,7 +8296,7 @@ fn case_wsl_nested_shell() -> anyhow::Result<()> {
 /// record, and a real round-trip still works.
 fn case_wsl_hostile_prompt_command() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let log0 = daemon_log_len();
     let master = master_token()?;
@@ -8402,7 +8410,7 @@ fn case_wsl_restore() -> anyhow::Result<()> {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let master = master_token()?;
     let old_info: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
@@ -8985,8 +8993,12 @@ fn run_wsl_sh(script: &str) -> anyhow::Result<String> {
     }
     let mnt = crate::daemon::bootstrap::wsl_mnt_path(&path)
         .ok_or_else(|| anyhow::anyhow!("temp dir not /mnt-translatable"))?;
+    let Some(distro) = wsl_probe_distro() else {
+        let _ = std::fs::remove_file(&path);
+        anyhow::bail!("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>) — never the default one");
+    };
     let out = std::process::Command::new("wsl.exe")
-        .args(["--", "sh", &mnt])
+        .args(["-d", distro.as_str(), "--", "sh", &mnt])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     let _ = std::fs::remove_file(&path);
@@ -9126,7 +9138,7 @@ fn ssh_cli_wait_store(
 /// unique to the codex adapter parameterization.)
 fn case_codex_beacon() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let sid = Uuid::new_v4();
     // Stage the fake codex in an ISOLATED temp dir (never ~/bin — must not
@@ -12203,7 +12215,7 @@ fn ssh_client_present() -> bool {
 /// needs no network or credentials.
 fn case_cmd_nested_episode() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let opener = format!("wsl -d {distro}");
     anyhow::ensure!(
@@ -12489,7 +12501,7 @@ fn case_nested_death_reinstate() -> anyhow::Result<()> {
 /// replayed. A session the user closed on purpose must never come back.
 fn case_nested_exit_is_not_a_death() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let opener = format!("wsl -d {distro}");
     let log0 = daemon_log_len();
@@ -14748,4 +14760,16 @@ fn case_typed_consent_binding() -> anyhow::Result<()> {
     ensure_no_new_panics(log0)?;
     delete_terminal(&mut c, id);
     Ok(())
+}
+
+#[cfg(test)]
+mod wsl_isolation_tests {
+    /// H1: no distro but an explicitly named disposable one is ever used.
+    #[test]
+    fn wsl_probes_never_use_a_users_distro() {
+        for bad in ["", "Ubuntu", "Ubuntu-24.04", "docker-desktop", "pulse-probe-", "my-pulse-probe-x"] {
+            assert!(!super::wsl_probe_distro_ok(bad), "{bad:?} must be refused");
+        }
+        assert!(super::wsl_probe_distro_ok("pulse-probe-wsl1"));
+    }
 }
