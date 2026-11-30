@@ -13551,6 +13551,102 @@ fn case_held_elsewhere_retry() -> anyhow::Result<()> {
     Ok(())
 }
 
+
+/// Round 3 (D0, field): the formerly deadlocking operations OVERLAPPED on
+/// a real held session for 40 s — Tab completion every 30 ms (completion
+/// lock + journal), a steady output flood (journal flush ticks and
+/// checkpoint certification), keystrokes (writer → sessions), a queued
+/// remote kill pumped in the background (its ssh) — while a third
+/// connection pings the daemon: every Pong must come back within 2 s.
+fn case_lockorder_soak() -> anyhow::Result<()> {
+    ensure_isolated_daemon("lockorder_soak")?;
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, "__probe_lock_soak__", &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 15700u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    await_log(log0, 10, "new held session")?;
+    // A kill queued for a session that does not exist: the pump runs its
+    // ssh in the background during the soak (verified absent, then gone).
+    let queue = crate::state::data_dir().join("holder-pending-kills.json");
+    let ghost = Uuid::new_v4();
+    let entry = serde_json::json!([{
+        "id": ghost.to_string(), "program": "ssh.exe", "args": rig.clone(), "hashes": [], "at_ms": 0,
+        "tries": 0, "interactive": false, "next_ms": 0, "handed_ms": 0
+    }]);
+    std::fs::write(&queue, serde_json::to_vec(&entry)?)?;
+    // Output flowing for the whole soak.
+    ctl_send(&mut ctl, &mut rid, id, b"for i in $(seq 1 400); do seq 1 300; sleep 0.1; done\r")?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tab = {
+        let stop = stop.clone();
+        std::thread::spawn(move || -> anyhow::Result<u32> {
+            let mut a = Conn::open()?;
+            let _ = a.first_snapshot()?;
+            let mut n = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                a.send(&C2D::RequestCompletion { id, dir: "/etc".into() })?;
+                n += 1;
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Ok(n)
+        })
+    };
+    let keys = {
+        let stop = stop.clone();
+        std::thread::spawn(move || -> anyhow::Result<u32> {
+            let mut k = Conn::open()?;
+            let _ = k.first_snapshot()?;
+            let mut n = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                k.send(&C2D::Input { id, bytes: b"x\x7f".to_vec() })?;
+                n += 1;
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Ok(n)
+        })
+    };
+    let mut p = Conn::open()?;
+    let _ = p.first_snapshot()?;
+    let t0 = Instant::now();
+    let mut worst = Duration::ZERO;
+    let mut pings = 0u32;
+    while t0.elapsed() < Duration::from_secs(40) {
+        let t = Instant::now();
+        p.send(&C2D::Ping)?;
+        let mut ok = false;
+        while t.elapsed() < Duration::from_secs(2) {
+            if let Ok(D2C::Pong) = p.recv() {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            anyhow::bail!("the daemon froze: no Pong within 2 s after {:?} of overlapping operations", t0.elapsed());
+        }
+        worst = worst.max(t.elapsed());
+        pings += 1;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let tabs = tab.join().map_err(|_| anyhow::anyhow!("tab thread"))??;
+    let typed = keys.join().map_err(|_| anyhow::anyhow!("keys thread"))??;
+    println!("[probe]   soak: {pings} pings (worst {worst:?}), {tabs} completion requests, {typed} keystroke frames");
+    let log = log_since(log0);
+    anyhow::ensure!(!log.contains("panicked"), "a panic during the soak:\n{log}");
+    ensure_no_new_panics(0)?;
+    ctl_send(&mut ctl, &mut rid, id, b"\x03")?;
+    delete_terminal(&mut c, id);
+    let _ = std::fs::remove_file(&queue);
+    Ok(())
+}
+
 /// Like `restart_isolated_daemon` (graceful), with `between` run while the
 /// daemon is down.
 fn restart_isolated_daemon_with(c: Conn, between: impl FnOnce()) -> anyhow::Result<Conn> {
@@ -14099,6 +14195,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("typed_nockpt_history", case_typed_nockpt_history),
         ("held_unconfirmed_retry", case_held_unconfirmed_retry),
         ("held_elsewhere_retry", case_held_elsewhere_retry),
+        ("lockorder_soak", case_lockorder_soak),
         ("typed_holder_replaced", case_typed_holder_replaced),
         ("held_kill_restart", case_held_kill_restart),
         ("typed_aba", case_typed_aba),
