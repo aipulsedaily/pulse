@@ -84,6 +84,10 @@ windows = { version = "0.62", features = [
     # Codex attribution: GetShortPathNameW reduces a space-containing tc.exe
     # path to its 8.3 form so the codex hook command round-trips `cmd /C`.
     "Win32_Storage_FileSystem",
+    # remote-persistence D11: holder secrets are written owner-only (an
+    # explicit protected DACL: the user and SYSTEM).
+    "Win32_Security",
+    "Win32_Security_Authorization",
     # Installer: GetLocalTime stamps pre-update backup dir names
     # (yyyyMMdd-HHmmss, local clock — matches what the settings Backups list
     # displays) without pulling a chrono/time dependency.

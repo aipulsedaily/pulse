@@ -178,10 +178,12 @@ jobs:
   # splice, ...) end to end: pulse.exe + an isolated daemon + the real ssh.exe
   # against a REAL sshd running the real holder. The daemon and the probes are
   # Windows-native (ConPTY), so this cannot be a Linux job; the sshd target is
-  # a disposable Alpine under WSL1 (hosted runners have no nested
-  # virtualization, so no WSL2). WSL1 shares the runner's loopback, so the
-  # target is 127.0.0.1:2313. The case list is scripts/persist-rig/cases.txt:
-  # every listed case must PASS - a FAIL or a SKIP fails the job.
+  # a disposable Alpine under WSL1 (no virtual machine to boot, and it shares
+  # the runner's loopback), so the target is 127.0.0.1:2313. The case list is
+  # scripts/persist-rig/cases.txt: every listed case must PASS - a FAIL or a
+  # SKIP fails the job. The build embeds both holders or fails
+  # (PULSE_REQUIRE_HOLDERS=1): a pulse.exe without them would skip nothing
+  # visibly but test nothing real.
   persist-probes:
     runs-on: windows-latest
     timeout-minutes: 60
@@ -212,6 +214,8 @@ jobs:
           wsl-version: 1
 
       - name: Build the holders and pulse
+        env:
+          PULSE_REQUIRE_HOLDERS: "1"
         run: |
           ./scripts/build-holder.ps1
           cargo build --bin pulse

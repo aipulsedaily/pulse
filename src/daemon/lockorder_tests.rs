@@ -556,6 +556,14 @@ fn only_this_pcs_orphans_are_adopted_and_into_their_own_session() {
     // Owned by a terminal here: open that one instead.
     persist::PersistFile { v: 1, hold_id: Some(mine), secret: "cd".repeat(32), session_live: true, ..Default::default() }.save(id);
     assert!(core.persist_adopt_plan(id, &mine.to_string()).is_err(), "owned sessions are not adopted twice");
+    // D11: the kept secrets (and a checkpoint) are owner-only on disk.
+    #[cfg(windows)]
+    for f in [crate::state::data_dir().join("holder-secrets.json"), crate::state::journals_dir().join(format!("{id}.remote.json"))] {
+        let sddl = privfile::dacl_sddl(&f).expect("dacl");
+        let me = privfile::current_user_sid().expect("sid");
+        assert!(sddl.starts_with("D:P"), "{sddl}");
+        assert!(sddl.split('(').skip(1).all(|a| { let w = a.trim_end_matches(')').rsplit(';').next().unwrap_or(""); w == "SY" || w == me }), "{sddl}");
+    }
     persist::PersistFile::delete(id);
     // The list marks exactly the adoptable one.
     let lines = vec![

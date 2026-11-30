@@ -329,13 +329,10 @@ impl PersistFile {
     fn write_file(&self, id: Uuid) {
         let Ok(data) = serde_json::to_vec(self) else { return };
         let path = file_path(id);
-        let tmp = path.with_extension("json.tmp");
+        // It holds the session secret: owner-only, and durable.
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(crate::state::journals_dir())?;
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&data)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &path)
+            super::privfile::write_durable(&path, &data, true)
         };
         if let Err(e) = write() {
             log::error!("remote checkpoint save failed for {id}: {e}");
@@ -430,9 +427,8 @@ fn host_put(key: &str, f: impl FnOnce(&mut HostEntry)) {
     let c = g.get_or_insert_with(HostCache::default);
     f(c.hosts.entry(key.to_string()).or_default());
     if let Ok(data) = serde_json::to_vec(&*c) {
-        let tmp = hosts_path().with_extension("json.tmp");
-        if std::fs::write(&tmp, data).is_ok() {
-            let _ = std::fs::rename(&tmp, hosts_path());
+        if let Err(e) = super::privfile::write_durable(&hosts_path(), &data, false) {
+            log::warn!("holder host cache not saved: {e}");
         }
     }
 }
@@ -3129,9 +3125,8 @@ pub(crate) fn consent_set(key: &str, allow: bool) {
     let c = g.get_or_insert_with(ConsentStore::default);
     c.hosts.insert(key.to_string(), allow);
     if let Ok(data) = serde_json::to_vec(&*c) {
-        let tmp = consent_path().with_extension("json.tmp");
-        if std::fs::write(&tmp, data).is_ok() {
-            let _ = std::fs::rename(&tmp, consent_path());
+        if let Err(e) = super::privfile::write_durable(&consent_path(), &data, false) {
+            log::warn!("persistence consent not saved: {e}");
         }
     }
 }
@@ -3312,9 +3307,10 @@ fn vault_with<R>(save: bool, f: impl FnOnce(&mut Vault) -> R) -> R {
     let r = f(v);
     if save {
         if let Ok(data) = serde_json::to_vec(&*v) {
-            let tmp = vault_path().with_extension("json.tmp");
-            if std::fs::write(&tmp, data).is_ok() {
-                let _ = std::fs::rename(&tmp, vault_path());
+            // Secrets: owner-only (an explicit protected DACL, whatever the
+            // data dir grants) and durable (a power cut never empties it).
+            if let Err(e) = super::privfile::write_durable(&vault_path(), &data, true) {
+                log::warn!("kept holder secrets not saved: {e}");
             }
         }
     }
@@ -4409,9 +4405,8 @@ fn pending_save(v: &[PendingKill]) {
         return;
     }
     if let Ok(data) = serde_json::to_vec(v) {
-        let tmp = pending_path().with_extension("json.tmp");
-        if std::fs::write(&tmp, data).is_ok() {
-            let _ = std::fs::rename(&tmp, pending_path());
+        if let Err(e) = super::privfile::write_durable(&pending_path(), &data, false) {
+            log::warn!("queued remote kills not saved: {e}");
         }
     }
 }

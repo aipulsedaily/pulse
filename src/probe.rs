@@ -13198,7 +13198,9 @@ fn typed_root_episode(name: &str) -> anyhow::Result<(Uuid, Conn, Conn, u64, Stri
 }
 
 /// Round 2 (A1, A2; C "daemon and GUI restart while held", Pulse ssh lane):
-///   - a GUI restart (the client goes away and comes back) touches nothing;
+///   - a GUI-CONNECTION restart (every GUI client connection closes and a
+///     new one attaches — what the daemon sees of a GUI restart; the GUI
+///     process itself is not run here) touches nothing;
 ///   - a DAEMON restart reattaches the very same root shell, hooks accepted,
 ///     remote completion alive;
 ///   - a lost (corrupted) checkpoint never kills the session it lost: the
@@ -13229,7 +13231,8 @@ fn case_held_restart() -> anyhow::Result<()> {
     let root = shot.iter().find_map(|l| l.strip_prefix("ROOTP=")).unwrap_or("").trim().to_string();
     std::thread::sleep(Duration::from_millis(2800));
 
-    // GUI restart: every client gone, then back. Nothing happens remotely.
+    // GUI-connection restart: every client connection gone, then back.
+    // Nothing happens remotely.
     let log_g = daemon_log_len();
     drop(c);
     std::thread::sleep(Duration::from_millis(1500));
@@ -13238,7 +13241,7 @@ fn case_held_restart() -> anyhow::Result<()> {
     c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
     std::thread::sleep(Duration::from_millis(1000));
     let g = log_since(log_g);
-    anyhow::ensure!(!g.contains(&format!("terminal {id} exited")) && !g.contains("REATTACHED"), "a GUI restart touched the session:\n{g}");
+    anyhow::ensure!(!g.contains(&format!("terminal {id} exited")) && !g.contains("REATTACHED"), "a GUI-connection restart touched the session:\n{g}");
     assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "GUI")?;
 
     // DAEMON restart (graceful): the same root shell comes back.
@@ -13263,7 +13266,7 @@ fn case_held_restart() -> anyhow::Result<()> {
         let p = crate::state::journals_dir().join(format!("{id}.remote.json"));
         let _ = std::fs::write(p, b"{ not json");
     })?;
-    let _ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
     c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
     await_log(log_c, 120, "new held session")?;
     let new_hold = hold_id_of(id);
@@ -13271,11 +13274,71 @@ fn case_held_restart() -> anyhow::Result<()> {
     std::thread::sleep(Duration::from_secs(2));
     let alive = rig_ssh(&rig, &format!("pgrep -f '[p]ulse-hold.*{old_hold}' >/dev/null && echo OLDALIVE"))?;
     anyhow::ensure!(alive.contains("OLDALIVE"), "the session whose checkpoint was lost was killed (old id {old_hold})");
-    // Clean up the orphan on purpose (its own id).
-    let _ = rig_ssh(&rig, &format!("pkill -9 -f '[p]ulse-hold.*{old_hold}'"));
+
+    // Round 3 (E3): the orphan is surfaced on the tab, once, honestly.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut surfaced = false;
+    while Instant::now() < deadline && !surfaced {
+        if let Ok(D2C::Snapshot { state }) = c.recv() {
+            surfaced = state.terminal(id).and_then(|t| t.persist.as_ref()).is_some_and(|p| p.orphans >= 1);
+        }
+    }
+    anyhow::ensure!(surfaced, "the orphan the lost checkpoint left was never surfaced on the tab");
+    // E2: the in-app list shows it as an orphan of THIS PC, attachable.
+    let list = remote_list(&mut c, C2D::RemoteSessions { id }, id, 60)?;
+    let orphan = list.iter().find(|s| s.session == old_hold);
+    anyhow::ensure!(
+        orphan.is_some_and(|s| s.orphan && s.adoptable),
+        "the list does not offer the lost session {old_hold} as an attachable orphan: {list:?}"
+    );
+    let before: std::collections::HashSet<Uuid> = Conn::open()?.first_snapshot()?.terminals.iter().map(|t| t.id).collect();
+    let _ = remote_list(&mut c, C2D::RemoteAdopt { id, session: old_hold.clone() }, id, 90)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut adopted: Option<Uuid> = None;
+    while Instant::now() < deadline && adopted.is_none() {
+        if let Ok(D2C::Snapshot { state }) = c.recv() {
+            adopted = state.terminals.iter().find(|t| !before.contains(&t.id) && t.name.ends_with("(recovered)")).map(|t| t.id);
+        }
+    }
+    let Some(nid) = adopted else { anyhow::bail!("attaching the orphan created no terminal") };
+    c.send(&C2D::Attach { id: nid, cols: 120, rows: 30 })?;
+    // It is the ORPHAN itself: the very root shell, not a new session.
+    await_screen(&mut ctl, &mut rid, nid, 60, "the recovered root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    ctl_send(&mut ctl, &mut rid, nid, b"echo ROOTQ=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, nid, 20, "ROOTQ", |l| l.iter().any(|x| x.starts_with("ROOTQ=")))?;
+    let got = shot.iter().find_map(|l| l.strip_prefix("ROOTQ=")).unwrap_or("").trim().to_string();
+    anyhow::ensure!(got == root, "the recovered terminal is not the orphan's root shell (pid {got}, orphan's {root})");
+    anyhow::ensure!(hold_id_of(nid) == old_hold, "the recovered terminal does not hold the orphan's id");
+    // Deleting it ends the orphan on its own id.
+    delete_terminal(&mut c, nid);
+    let gone = Instant::now() + Duration::from_secs(40);
+    let mut ended = false;
+    while Instant::now() < gone && !ended {
+        std::thread::sleep(Duration::from_millis(1000));
+        ended = !rig_ssh(&rig, &format!("pgrep -f '[p]ulse-hold.*{old_hold}' >/dev/null && echo OLDALIVE"))?.contains("OLDALIVE");
+    }
+    if !ended {
+        let _ = rig_ssh(&rig, &format!("pkill -9 -f '[p]ulse-hold.*{old_hold}'"));
+        anyhow::bail!("deleting the recovered terminal did not end the orphan {old_hold}");
+    }
     ensure_no_new_panics(0)?;
     delete_terminal(&mut c, id);
     Ok(())
+}
+
+/// Send an E2 list request / action and wait for the host's list.
+fn remote_list(c: &mut Conn, req: C2D, id: Uuid, secs: u64) -> anyhow::Result<Vec<crate::protocol::CtlRemoteSession>> {
+    c.send(&req)?;
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if let Ok(D2C::RemoteSessions { id: rid, sessions, error, .. }) = c.recv() {
+            if rid == id {
+                anyhow::ensure!(error.is_empty(), "the host's session list reported: {error}");
+                return Ok(sessions);
+            }
+        }
+    }
+    anyhow::bail!("no session list within {secs}s")
 }
 
 /// Like `restart_isolated_daemon` (graceful), with `between` run while the
@@ -13339,7 +13402,7 @@ fn case_typed_restart() -> anyhow::Result<()> {
     let after = await_log(log_r, 150, "REATTACHED the typed ssh session")?;
     anyhow::ensure!(!after.contains("new held session"), "the PC restart started a new typed session:\n{after}");
     assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "PCUT")?;
-    // GUI restart on the typed lane.
+    // GUI-connection restart on the typed lane.
     let log_g = daemon_log_len();
     drop(c);
     std::thread::sleep(Duration::from_millis(1500));
@@ -13348,7 +13411,7 @@ fn case_typed_restart() -> anyhow::Result<()> {
     c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
     std::thread::sleep(Duration::from_millis(1000));
     let g = log_since(log_g);
-    anyhow::ensure!(!g.contains("REATTACHED") && !g.contains("nested shell died"), "a GUI restart touched the typed session:\n{g}");
+    anyhow::ensure!(!g.contains("REATTACHED") && !g.contains("nested shell died"), "a GUI-connection restart touched the typed session:\n{g}");
     assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "TGUI")?;
     ensure_no_new_panics(0)?;
     delete_terminal(&mut c, id);

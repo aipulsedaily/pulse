@@ -33,6 +33,7 @@ pub(crate) mod tracker;
 mod waiters;
 #[cfg(test)]
 mod lockorder_tests;
+pub(crate) mod privfile;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
