@@ -12806,15 +12806,14 @@ fn case_held_ssh() -> anyhow::Result<()> {
     // onto (or after) what they typed.
     let log2b = daemon_log_len();
     ctl_send(&mut ctl, &mut rid, id, format!("pkill -9 -f 'pulse-hold attach.*--id {}'\r", hold_id_of(id)).as_bytes())?;
-    await_log(log2b, 30, "ssh reconnect attempt")?;
-    let t2b = Instant::now();
-    while t2b.elapsed() < Duration::from_secs(20) && !log_since(log2b).contains("the held session was gone") {
-        // Keys sent while the terminal is dead go nowhere; the connecting
-        // window (spawn → hattach) is a few hundred ms on a release build —
-        // keep typing densely enough to land in it.
-        let _ = ctl_send(&mut ctl, &mut rid, id, b"x");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // ONE key, typed while the link is down (the 2 s reconnect wait: no
+    // session at all) — the user is driving from that moment on.
+    await_log(log2b, 30, "auto-reconnect in")?;
+    anyhow::ensure!(
+        !log_since(log2b).contains("ssh reconnect attempt"),
+        "2b: the reconnect started before the key could be typed in the down window"
+    );
+    c.send(&C2D::Input { id, bytes: b"x".to_vec() })?;
     await_log(log2b, 30, "the held session was gone")?;
     std::thread::sleep(Duration::from_secs(5));
     let after2b = log_since(log2b);
@@ -13590,6 +13589,13 @@ fn case_typed_tui_detached_exit() -> anyhow::Result<()> {
     let replay = strip_ansi(&String::from_utf8_lossy(&fresh_replay(id)?));
     save_probe_text("typed_tui-replay.txt", &replay);
     anyhow::ensure!(replay.contains("TUIDONE") && replay.contains("AFTER=5"), "the replay lost the post-TUI output");
+    // The JOURNAL (what a restore replays) must be on the primary screen
+    // too — not still inside the dead TUI's screen the splice cut into.
+    let journal = std::fs::read(crate::state::journals_dir().join(format!("{id}.log")))?;
+    anyhow::ensure!(
+        !pulse_hold::engine::ends_in_alt(&journal),
+        "the tab's journal is left on the alternate screen after the reattach (a restore would paint into it)"
+    );
     ensure_no_new_panics(0)?;
     delete_terminal(&mut c, id);
     Ok(())
