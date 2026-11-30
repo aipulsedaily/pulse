@@ -12738,7 +12738,7 @@ fn case_held_ssh() -> anyhow::Result<()> {
 
     // ── 2. the holder is gone (server restarted) → today's fallback.
     let log3 = daemon_log_len();
-    ctl_send(&mut ctl, &mut rid, id, format!("pkill -9 -f 'pulse-hold attach --id {id}'\r").as_bytes())?;
+    ctl_send(&mut ctl, &mut rid, id, format!("pkill -9 -f 'pulse-hold attach.*--id {id}'\r").as_bytes())?;
     await_log(log3, 90, "the held session was gone")?;
     await_log(log3, 60, "typing step 1/1: sudo su")?;
     await_screen(&mut ctl, &mut rid, id, 60, "the re-established root prompt", |l| last_nonblank(l).ends_with('#'))?;
