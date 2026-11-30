@@ -146,9 +146,10 @@ pub fn decode(verb: &str, json: &[u8]) -> Option<Verb> {
 /// tty before the line (type-ahead after the client's flush) is ignored:
 /// the LAST prefix on the line counts.
 pub fn parse_secret_line(line: &[u8]) -> Option<([u8; 32], String)> {
-    let s = std::str::from_utf8(line).ok()?.trim();
-    let at = s.rfind(SECRET_PREFIX)?;
-    let rest = &s[at + SECRET_PREFIX.len()..];
+    // Found bytewise: type-ahead in front of it need not be UTF-8.
+    let at = memchr::memmem::rfind(line, SECRET_PREFIX.as_bytes())?;
+    let s = std::str::from_utf8(&line[at..]).ok()?.trim();
+    let rest = &s[SECRET_PREFIX.len()..];
     let (h, tok) = match rest.split_once(':') {
         Some((h, t)) => (h, t),
         None => (rest, ""),
@@ -211,6 +212,10 @@ mod tests {
         // Type-ahead in front of the line does not lose the secret.
         let typed = format!("ls -la{}", line.trim_end());
         assert_eq!(parse_secret_line(typed.as_bytes()).map(|x| x.0), Some(s));
+        // …even when it is not UTF-8 (a raw byte typed into the terminal).
+        let mut raw = b"\xff\xfe x".to_vec();
+        raw.extend_from_slice(line.trim_end().as_bytes());
+        assert_eq!(parse_secret_line(&raw).map(|x| x.0), Some(s));
         assert_eq!(parse_secret_line(b"PULSE-SECRET:00"), None);
         assert_eq!(parse_secret_line(b"hello"), None);
         let bad_tok = format!("{SECRET_PREFIX}{}:zz;rm", crate::hex(&s));

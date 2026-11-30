@@ -83,6 +83,8 @@ pub struct Config {
     pub scrollback: usize,
     /// Largest image sent in one attach (`IMAGE_CAP`).
     pub image_cap: usize,
+    /// Most ring bytes one image replays (`REPLAY_CAP`).
+    pub replay_cap: u64,
 }
 
 impl Default for Config {
@@ -93,6 +95,7 @@ impl Default for Config {
             mark_every: 16 << 10,
             scrollback: 10_000,
             image_cap: IMAGE_CAP,
+            replay_cap: REPLAY_CAP,
         }
     }
 }
@@ -150,6 +153,12 @@ pub struct Engine {
     cols: u16,
     rows: u16,
     inst: String,
+    /// The attached client reads this stream directly (the pipe lane): no
+    /// re-rendering ConPTY between us, so a mark needs only VT ground.
+    direct: bool,
+    /// Scratch replays performed (tests: an image parses the ring once).
+    #[cfg(test)]
+    replays: std::cell::Cell<u32>,
 }
 
 fn new_term(cols: u16, rows: u16, history: usize) -> (Term<EventProxy>, Receiver<Event>) {
@@ -163,6 +172,46 @@ fn new_term(cols: u16, rows: u16, history: usize) -> (Term<EventProxy>, Receiver
         EventProxy::new(tx),
     );
     (t, rx)
+}
+
+/// Parse `bytes[from..to]` into `t`, leaving out the `skips` ranges (OSC
+/// body bytes past `OSC_PARSE_CAP`: the parser stays inside that string
+/// either way, it just does not buffer them).
+fn advance_skipping(
+    p: &mut ImmediateProcessor,
+    t: &mut Term<EventProxy>,
+    bytes: &[u8],
+    from: usize,
+    to: usize,
+    skips: &[(usize, usize)],
+) {
+    let mut pos = from;
+    for &(a, b) in skips {
+        if b <= pos || a >= to {
+            continue;
+        }
+        if a > pos {
+            p.advance(t, &bytes[pos..a]);
+        }
+        pos = b.min(to);
+    }
+    if pos < to {
+        p.advance(t, &bytes[pos..to]);
+    }
+}
+
+/// A scratch terminal's parser fed the way the mirror is (`advance_skipping`
+/// against its own ground tracker).
+struct Scratch {
+    p: ImmediateProcessor,
+    g: Ground,
+}
+
+impl Scratch {
+    fn feed(&mut self, d: &mut Term<EventProxy>, s: &[u8]) {
+        self.g.feed(s);
+        advance_skipping(&mut self.p, d, s, 0, s.len(), self.g.skips());
+    }
 }
 
 /// Non-default modes, re-asserted after a keyframe's frame (the same set
@@ -361,7 +410,11 @@ impl Engine {
             cols,
             rows,
             inst,
+            direct: false,
+            #[cfg(test)]
+            replays: std::cell::Cell::new(0),
         };
+        e.ground.set_rows(rows);
         e.keyframes.push_back(Keyframe {
             off: 0,
             cols: e.cols,
@@ -431,7 +484,7 @@ impl Engine {
         if !self.ground.at_ground() {
             return false;
         }
-        if self.is_alt() {
+        if self.is_alt() || self.direct {
             return true;
         }
         let g = self.mirror.grid();
@@ -455,26 +508,21 @@ impl Engine {
         if memchr::memmem::find(bytes, b"\x1b]7719;panic\x07").is_some() {
             panic!("test fault: engine panic");
         }
+        // The mirror reads exactly the bytes the ring keeps and the client
+        // receives — nothing is ever injected into one and not the others.
         let alts = self.ground.feed(bytes);
-        // (index, 0 = alt enter | 1 = over-long string aborted), in order.
-        let mut evs: Vec<(usize, u8)> = alts.into_iter().map(|i| (i, 0)).collect();
-        evs.extend(self.ground.aborts().iter().map(|&i| (i, 1)));
-        evs.sort_unstable();
+        let skips = self.ground.skips().to_vec();
         let mut pos = 0;
-        for (idx, kind) in evs {
-            self.parser.advance(&mut self.mirror, &bytes[pos..idx]);
+        for idx in alts {
+            advance_skipping(&mut self.parser, &mut self.mirror, bytes, pos, idx, &skips);
             pos = idx;
-            if kind == 1 {
-                // The ground tracker gave up on an over-long string here:
-                // the mirror gives up too, so both read what follows alike.
-                self.parser.advance(&mut self.mirror, b"\x18");
-            } else if !self.is_alt() {
+            if !self.is_alt() {
                 // Everything before the switch's final byte still renders
                 // on the primary grid; snapshot it right before it goes.
                 self.underlay = (self.cols, self.rows, screen_state(&self.mirror, self.ground.margins()));
             }
         }
-        self.parser.advance(&mut self.mirror, &bytes[pos..]);
+        advance_skipping(&mut self.parser, &mut self.mirror, bytes, pos, bytes.len(), &skips);
         self.ring.extend(bytes);
         self.since_kf += bytes.len();
         self.since_mark += bytes.len();
@@ -554,6 +602,7 @@ impl Engine {
             return;
         }
         self.ground.reset_margins();
+        self.ground.set_rows(rows);
         self.cols = cols;
         self.rows = rows;
         self.mirror
@@ -566,40 +615,64 @@ impl Engine {
     /// the PTY only while no client is attached (exactly one responder —
     /// the attached terminal answers otherwise).
     pub fn take_replies(&mut self) -> Vec<u8> {
-        let mut reply = Vec::new();
+        self.take_reply_list().concat()
+    }
+
+    /// The same answers, one entry per query, in order (the holder tracks
+    /// each query until the attached terminal's matching reply retires it).
+    pub fn take_reply_list(&mut self) -> Vec<Vec<u8>> {
+        let mut replies = Vec::new();
         while let Ok(ev) = self.events.try_recv() {
             match ev {
-                Event::PtyWrite(s) => reply.extend_from_slice(s.as_bytes()),
+                Event::PtyWrite(s) => replies.push(s.into_bytes()),
                 Event::ColorRequest(index, fmt) => {
                     let (r, g, b) = crate::palette::query_rgb(index);
-                    reply.extend_from_slice(fmt(Rgb { r, g, b }).as_bytes());
+                    replies.push(fmt(Rgb { r, g, b }).into_bytes());
                 }
                 Event::TextAreaSizeRequest(fmt) => {
-                    reply.extend_from_slice(
+                    replies.push(
                         fmt(WindowSize {
                             num_cols: self.cols,
                             num_lines: self.rows,
                             cell_width: 8,
                             cell_height: 16,
                         })
-                        .as_bytes(),
+                        .into_bytes(),
                     );
                 }
                 _ => {}
             }
         }
-        reply
+        replies.retain(|r| !r.is_empty());
+        replies
+    }
+
+    /// Bytes that put a client's parser into the state the stream is in
+    /// now (see `Ground::reopen`): an attach completed while a long string
+    /// is still arriving ends its image with them.
+    pub fn reopen(&self) -> Vec<u8> {
+        self.ground.reopen()
+    }
+
+    /// The attached client reads the stream directly (pipe lane): marks
+    /// need only VT ground there (no ConPTY re-rendering to wait out).
+    pub fn set_direct_client(&mut self, direct: bool) {
+        self.direct = direct;
     }
 
     fn snapshot(&self) -> Keyframe {
         let margins = self.ground.margins();
-        let (under, bytes) = if self.is_alt() {
+        let (under, mut bytes) = if self.is_alt() {
             let mut v = b"\x1b[?1049h".to_vec();
             v.extend(screen_state(&self.mirror, margins));
             (Some(self.underlay.clone()), v)
         } else {
             (None, screen_state(&self.mirror, margins))
         };
+        // Taken off ground (only the hard ceiling does that, inside a string
+        // that never ends): a replay from here must read the rest of that
+        // string as the mirror does, not as text.
+        bytes.extend(self.ground.reopen());
         Keyframe {
             off: self.head(),
             cols: self.cols,
@@ -690,30 +763,45 @@ impl Engine {
     /// client with no local state) yields everything the ring can rebuild.
     pub fn image(&self, since: Option<&Since>) -> (ImageMeta, Vec<u8>) {
         let t0 = Instant::now();
-        let mut scrollback = self.cfg.scrollback;
-        loop {
-            let (mut meta, out) = self.image_with(since, scrollback);
-            if out.len() <= self.cfg.image_cap || scrollback == 0 {
-                meta.gap |= scrollback < self.cfg.scrollback;
-                meta.build_ms = t0.elapsed().as_millis() as u64;
-                return (meta, out);
+        // The ring is parsed ONCE; an image over the cap keeps less of the
+        // already-built history (and says so) instead of replaying again.
+        let (mut meta, mut d, kf_off, cut) = self.replay(since);
+        let (hooks, n, hooks_trimmed) = self.hooks_since(cut.unwrap_or(kf_off));
+        meta.hooks = n;
+        meta.gap |= hooks_trimmed;
+        let mut keep = self.cfg.scrollback;
+        let out = loop {
+            let out = self.assemble(&d, &meta, &hooks, keep < self.cfg.scrollback);
+            if out.len() <= self.cfg.image_cap || keep == 0 {
+                break out;
             }
             // Too big to send in one attach: keep less history and say so.
-            scrollback /= 2;
-        }
+            keep /= 2;
+            d.grid_mut().update_history(keep);
+        };
+        meta.gap |= keep < self.cfg.scrollback;
+        meta.build_ms = t0.elapsed().as_millis() as u64;
+        (meta, out)
     }
 
-    fn image_with(&self, since: Option<&Since>, scrollback: usize) -> (ImageMeta, Vec<u8>) {
-        let cut = since.and_then(|s| self.mark_offset(s));
+    /// The scratch terminal for an image: replayed from the right keyframe,
+    /// history cleared at the cut. Returns it with the meta known so far,
+    /// the keyframe offset and the cut it honoured.
+    fn replay(&self, since: Option<&Since>) -> (ImageMeta, Term<EventProxy>, u64, Option<u64>) {
+        #[cfg(test)]
+        self.replays.set(self.replays.get() + 1);
+        let scrollback = self.cfg.scrollback;
+        let found = since.and_then(|s| self.mark_offset(s));
+        let cut = found;
         // Asked for one of OUR marks that is no longer here: detached output
         // overflowed the ring — say so instead of pretending it is complete.
         let mut gap = cut.is_none()
             && since.is_some_and(|s| {
                 s.inst == self.inst && self.marks.front().is_none_or(|&(id, _)| s.mark < id)
             });
-        // Never replay more than REPLAY_CAP: the newest keyframe at least
+        // Never replay more than `replay_cap`: the newest keyframe at least
         // that far back (the scrollback is full long before it).
-        let floor = self.head().saturating_sub(REPLAY_CAP);
+        let floor = self.head().saturating_sub(self.cfg.replay_cap);
         let bounded = self.keyframes.iter().rev().find(|k| k.off <= floor);
         let mut kf = match cut {
             Some(c) => self.keyframes.iter().rev().find(|k| k.off <= c).unwrap_or(&self.keyframes[0]),
@@ -722,21 +810,29 @@ impl Engine {
         if let Some(b) = bounded {
             if b.off > kf.off {
                 if cut.is_some_and(|c| c < b.off) {
-                    gap = true; // the cut itself is older than what we replay
+                    // The mark is still ours and still here (the client's
+                    // splice point stays valid), but what lies between it
+                    // and the replay start is not in the image: a gap.
+                    gap = true;
                 }
                 kf = b;
             }
         }
         let cut = cut.filter(|&c| c >= kf.off);
-        let (mut d, _rx) = new_term(kf.cols, kf.rows, scrollback);
-        let mut p = ImmediateProcessor::new();
+        // One line more than the image keeps: a full history then proves
+        // lines scrolled out of it (an exact gap test — repaints that never
+        // scroll the primary grid count nothing).
+        let (mut d, _rx) = new_term(kf.cols, kf.rows, scrollback.saturating_add(1));
+        let mut sc = Scratch { p: ImmediateProcessor::new(), g: Ground::new() };
         if let Some((uc, ur, ub)) = &kf.under {
             // The primary screen under the TUI, at the size it was taken.
             d.resize(TermSize::new((*uc).max(2) as usize, (*ur).max(2) as usize));
-            p.advance(&mut d, ub);
+            sc.p.advance(&mut d, ub);
             d.resize(TermSize::new(kf.cols as usize, kf.rows as usize));
         }
-        p.advance(&mut d, &kf.bytes);
+        // (Through the tracker: a keyframe taken inside a string ends by
+        // reopening it.)
+        sc.feed(&mut d, &kf.bytes);
         // (offset, kind 0 = resize | 1 = cut, cols, rows), in stream order;
         // a cut at the same offset as a resize applies after it.
         let mut evs: Vec<(u64, u8, u16, u16)> = self
@@ -750,63 +846,62 @@ impl Engine {
         }
         evs.sort();
         let mut pos = kf.off;
-        // Lines that scrolled through the scratch after the cut: beyond the
-        // scrollback it keeps, the image silently elides them — say so.
-        let mut lines_after_cut: usize = 0;
-        let mut past_cut = cut.is_none();
         for (o, kind, c, r) in evs {
             if o > pos {
-                self.ring_range(pos, o, |s| {
-                    if past_cut {
-                        lines_after_cut += memchr::memchr_iter(b'\n', s).count();
-                    }
-                    p.advance(&mut d, s)
-                });
+                self.ring_range(pos, o, |s| sc.feed(&mut d, s));
                 pos = o;
-            }
-            if kind == 1 {
-                past_cut = true;
             }
             if kind == 0 {
                 d.resize(TermSize::new(c as usize, r as usize));
             } else if serialize::is_alt_screen(&d) {
                 // History lives on the primary grid: clear it there and
                 // come back to the TUI's frame.
-                p.advance(&mut d, b"\x1b[?1049l");
+                sc.p.advance(&mut d, b"\x1b[?1049l");
                 d.grid_mut().clear_history();
-                p.advance(&mut d, b"\x1b[?1049h");
+                sc.p.advance(&mut d, b"\x1b[?1049h");
             } else {
                 d.grid_mut().clear_history();
             }
         }
-        self.ring_range(pos, self.head(), |s| {
-            if past_cut {
-                lines_after_cut += memchr::memchr_iter(b'\n', s).count();
-            }
-            p.advance(&mut d, s)
-        });
-        if since.is_some() && lines_after_cut > scrollback + self.rows as usize {
-            gap = true;
-        }
+        self.ring_range(pos, self.head(), |s| sc.feed(&mut d, s));
         // Some resize that landed before the keyframe window may leave the
         // scratch at a stale size; the live geometry is authoritative.
         if (d.columns() as u16, d.screen_lines() as u16) != (self.cols, self.rows) {
             d.resize(TermSize::new(self.cols as usize, self.rows as usize));
         }
-        let alt = self.is_alt();
         if serialize::is_alt_screen(&d) {
-            p.advance(&mut d, b"\x1b[?1049l");
+            sc.p.advance(&mut d, b"\x1b[?1049l");
         }
+        // Lines scrolled out of the history the image keeps (only lines the
+        // PRIMARY grid scrolled after the cut are in it): elided output is
+        // reported, never silent.
+        if since.is_some() && d.grid().history_size() > scrollback {
+            gap = true;
+        }
+        d.grid_mut().update_history(scrollback);
+        let meta = ImageMeta {
+            since_found: found.is_some(),
+            since_bytes: found.map(|c| self.head() - c).unwrap_or(0),
+            hooks: 0,
+            gap,
+            alt: self.is_alt(),
+            build_ms: 0,
+        };
+        (meta, d, kf.off, cut)
+    }
+
+    /// The image bytes from a replayed scratch terminal.
+    fn assemble(&self, d: &Term<EventProxy>, meta: &ImageMeta, hooks: &[u8], trimmed: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 * 1024);
         out.extend_from_slice(b"\x1b[H\x1b[J");
-        if gap {
+        if meta.gap || trimmed {
             out.extend_from_slice(
                 "\x1b[0;2m── some output from while Pulse was away was not kept (the holder's buffer filled) ──\x1b[0m\r\n"
                     .as_bytes(),
             );
         }
-        out.extend(serialize::serialize_term(&d, None));
-        if alt {
+        out.extend(serialize::serialize_term(d, None));
+        if meta.alt {
             out.extend_from_slice(b"\x1b[?1049h");
             out.extend(screen_state(&self.mirror, self.ground.margins()));
         } else {
@@ -814,17 +909,8 @@ impl Engine {
             // after the image must render exactly as it would have.
             out.extend(self.trailer());
         }
-        let (hooks, n, trimmed) = self.hooks_since(cut.unwrap_or(kf.off));
-        out.extend(hooks);
-        let meta = ImageMeta {
-            since_found: cut.is_some(),
-            since_bytes: cut.map(|c| self.head() - c).unwrap_or(0),
-            hooks: n,
-            gap: gap || trimmed,
-            alt,
-            build_ms: 0,
-        };
-        (meta, out)
+        out.extend_from_slice(hooks);
+        out
     }
 
     /// After a primary-screen image: the scroll margins, origin mode and
@@ -1171,18 +1257,166 @@ mod tests {
         }
     }
 
-    /// Round 1 (#2): past STR_CAP the stray string is aborted — the stream
-    /// is at ground again, so marks (and with them checkpoints) resume.
+    /// Round 2 (Opus-B N2): a long legitimate string (an inline image) gets
+    /// no mark inside it, however long — the client would end the string at
+    /// the mark's ESC and print the rest of the payload as text.
     #[test]
-    fn overlong_osc_is_aborted_and_marks_resume() {
-        let mut e = Engine::new(80, 24, "cap2".into(), Config::default());
-        e.ingest(b"\x1b]0;stray");
-        assert!(!e.mark_safe());
-        let body = "x".repeat(crate::ground::STR_CAP + 100);
-        e.ingest(body.as_bytes());
-        e.ingest(b"\r\nprompt$ ");
-        assert!(e.at_ground() && e.mark_safe(), "an over-long string must not keep the stream off ground");
-        assert!(e.screen_text().contains("prompt$"), "the mirror reads what follows the abort");
+    fn long_strings_get_no_marks_inside() {
+        let cfg = Config { mark_every: 1024, ..Config::default() };
+        let mut e = Engine::new(80, 24, "img1".into(), cfg);
+        let mut client = Vec::new();
+        let (s, _) = e.ingest_with_mark(b"prompt$ imgcat x\r\n\x1b]1337;File=inline=1:", true, TOK);
+        client.extend(s);
+        for _ in 0..75 {
+            let (s, marked) = e.ingest_with_mark(&[b'A'; 4096], true, TOK);
+            assert!(!marked, "a mark inside the string");
+            client.extend(s);
+        }
+        let (s, marked) = e.ingest_with_mark(b"\x07\r\nafter the image\r\n", true, TOK);
+        client.extend(s);
+        assert!(marked, "marks resume after the terminator");
+        let (all, _) = render(&client, 80, 24);
+        assert!(!all.iter().any(|l| l.contains("AAAA")), "payload rendered as text");
+        assert!(all.iter().any(|l| l.contains("after the image")));
+    }
+
+    /// Round 2 (Neon-1 N6, Opus-B N2): the mirror, the ring and every image
+    /// read the stream alike — inside a stray string that never ends, after
+    /// its terminator, and across the hard ceiling's off-ground reset.
+    #[test]
+    fn image_agrees_with_the_mirror_around_stray_strings() {
+        for (ring_cap, ending) in [(48 << 20, &b""[..]), (48 << 20, &b"\x07prompt$ "[..]), (16 << 10, &b""[..]), (16 << 10, &b"\x07prompt$ "[..])] {
+            let cfg = Config { ring_cap, kf_every: 4 << 10, ..Config::default() };
+            let mut e = Engine::new(60, 12, "str1".into(), cfg);
+            e.ingest(b"before\r\n\x1b]0;stray title, never terminated ");
+            for i in 0..3000 {
+                e.ingest(format!("plain log line {i}\r\n").as_bytes());
+            }
+            e.ingest(ending);
+            let (_, img) = e.image(None);
+            let (_, screen) = render(&img, 60, 12);
+            assert_eq!(screen, e.screen_text(), "ring {ring_cap} ending {ending:?}");
+            if !ending.is_empty() {
+                assert!(screen.contains("prompt$"));
+            }
+        }
+    }
+
+    /// Apply `probe` to the engine's mirror AND to a terminal that replayed
+    /// the engine's image: the screens must stay identical (the image
+    /// carries every state output depends on, margins included).
+    fn image_then_probe_matches(e: &mut Engine, probe: &[u8]) -> (String, String) {
+        let (cols, rows) = e.size();
+        let (_, img) = e.image(None);
+        let (mut t, _rx) = new_term(cols, rows, 100);
+        let mut p = ImmediateProcessor::new();
+        p.advance(&mut t, &img);
+        p.advance(&mut t, probe);
+        e.ingest(probe);
+        (screen_text(&t), e.screen_text())
+    }
+
+    /// Round 2 (Neon-1 N2): DECSTBM forms the mirror ignores (empty region,
+    /// DECCARA, private, three params) must not change what the image
+    /// re-asserts — and margins an alt-screen app left set stay set, as on
+    /// the live terminal (alacritty and xterm keep them across ?1049l).
+    #[test]
+    fn image_reasserts_exactly_the_mirrors_margins() {
+        let probe = b"\x1b[12;1Hx\nx\nx\nx\nx\nx\nEND";
+        for setup in [
+            &b"\x1b[2;8r\x1b[8;5r"[..],
+            b"\x1b[2;8r\x1b[1;1;12;40;0$r",
+            b"\x1b[2;8r\x1b[3;6$r",
+            b"\x1b[2;8r\x1b[?5r",
+            b"\x1b[2;8r\x1b[3;4;5r",
+            b"\x1b[?1049h\x1b[1;10rTUI\x1b[?1049l",
+        ] {
+            let mut e = Engine::new(40, 12, "mrg1".into(), Config::default());
+            for i in 0..12 {
+                e.ingest(format!("row {i}\r\n").as_bytes());
+            }
+            e.ingest(setup);
+            let (img_view, mirror) = image_then_probe_matches(&mut e, probe);
+            assert_eq!(img_view, mirror, "setup {setup:?}");
+        }
+    }
+
+    /// Round 2 (Neon-1 N4): a mark older than the replay window is still
+    /// FOUND (the client's splice point stays valid) — the image reports the
+    /// part it could not replay as a gap instead of pretending no mark.
+    #[test]
+    fn replay_window_keeps_the_mark_found() {
+        let cfg = Config { mark_every: 256, kf_every: 4 << 10, replay_cap: 64 << 10, ..Config::default() };
+        let mut e = Engine::new(80, 24, "rcap".into(), cfg);
+        let mut c = Client::new();
+        for i in 0..100 {
+            pump(&mut e, Some(&mut c), format!("attached {i}\r\n").as_bytes());
+        }
+        let (mid, _) = c.last_mark.unwrap();
+        for i in 0..20_000 {
+            pump(&mut e, None, format!("detached line {i}\r\n").as_bytes());
+        }
+        let (meta, img) = e.image(Some(&Since { inst: "rcap".into(), mark: mid }));
+        assert!(meta.since_found, "the mark is in the ring: found");
+        assert!(meta.gap, "the unreplayed part is a gap");
+        assert!(meta.since_bytes > 64 << 10);
+        let (all, _) = render(&img, 80, 24);
+        assert!(all.iter().any(|l| l == "detached line 19999"));
+    }
+
+    /// Round 2 (Neon-1 N4): an image over the cap is cut down from ONE
+    /// replay of the ring, never re-parsed per halving step.
+    #[test]
+    fn an_oversized_image_parses_the_ring_once() {
+        let cfg = Config { image_cap: 64 << 10, ..Config::default() };
+        let mut e = Engine::new(160, 40, "once".into(), cfg);
+        for i in 0..3000 {
+            e.ingest(format!("{} {i}\r\n", "#".repeat(140)).as_bytes());
+        }
+        let (meta, img) = e.image(None);
+        assert!(img.len() <= 64 << 10 && meta.gap);
+        assert_eq!(e.replays.get(), 1, "the ring was replayed {} times", e.replays.get());
+    }
+
+    /// Round 2 (Neon-1 N7): repaints that never scroll the primary grid —
+    /// an Ink renderer's cursor-up redraws, a full-screen TUI — are not
+    /// lost history and never raise a false gap.
+    #[test]
+    fn repaints_are_not_a_gap() {
+        let cfg = Config { mark_every: 64, scrollback: 50, ..Config::default() };
+        for frame in [
+            "\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[G* thinking {i}\n  step {i}\n> composer",
+            "\x1b[H\x1b[2Jtop frame {i}\n\n\n\nmore\n",
+        ] {
+            let mut e = Engine::new(80, 24, "ink2".into(), cfg.clone());
+            let mut c = Client::new();
+            for i in 0..30 {
+                pump(&mut e, Some(&mut c), format!("attached {i}\r\n").as_bytes());
+            }
+            if frame.starts_with("\x1b[H") {
+                pump(&mut e, Some(&mut c), b"\x1b[?1049h");
+            } else {
+                pump(&mut e, Some(&mut c), b"* thinking\n  step\n> composer");
+            }
+            let (mid, _) = c.last_mark.unwrap();
+            for i in 0..3000 {
+                pump(&mut e, None, frame.replace("{i}", &i.to_string()).as_bytes());
+            }
+            let (meta, _) = e.image(Some(&Since { inst: "ink2".into(), mark: mid }));
+            assert!(!meta.gap, "{frame:?}: 3000 repaints are not elided history");
+        }
+    }
+
+    /// Each query's answer is a separate entry (the holder retires them one
+    /// by one as the attached terminal answers).
+    #[test]
+    fn replies_are_listed_per_query() {
+        let mut e = Engine::new(80, 24, "q2".into(), Config::default());
+        e.ingest(b"abc\x1b[6n\x1b[c");
+        let list = e.take_reply_list();
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(list[0], b"\x1b[1;4R");
+        assert!(list[1].starts_with(b"\x1b[?") && list[1].ends_with(b"c"));
     }
 
     /// Round 1 (#24): margins, origin mode and the pen survive both a

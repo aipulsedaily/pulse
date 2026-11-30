@@ -215,6 +215,18 @@ pub fn write_all_fd(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
 /// file nobody else can write, and its bytes hash to exactly `sha`. This is
 /// what a version-skewed attach re-execs (never `/proc/<pid>/exe`: a
 /// non-dumpable holder's exe link is unreadable to its own user).
+/// The 12-hex directory name a sidecar's `build` names — None unless it IS
+/// one (a corrupt or hostile sidecar must never be sliced inside a UTF-8
+/// character or turned into a path).
+pub fn build_dir_name(build: &str) -> Option<&str> {
+    build.get(..12).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// A build name for messages: its leading hex digits only (≤ 12).
+pub fn build_label(build: &str) -> String {
+    build.chars().take_while(char::is_ascii_hexdigit).take(12).collect()
+}
+
 pub fn verified_build(sha: &str) -> Option<PathBuf> {
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -264,4 +276,22 @@ pub fn now_s() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_dir_name, build_label};
+
+    /// A corrupt or hostile sidecar `build` never panics a slice and never
+    /// becomes a path.
+    #[test]
+    fn build_names_from_sidecars_are_checked() {
+        let sha = "0123456789abcdef".repeat(4);
+        assert_eq!(build_dir_name(&sha), Some("0123456789ab"));
+        assert_eq!(build_dir_name("0123456789a"), None, "too short");
+        assert_eq!(build_dir_name("../../../etc/x"), None);
+        assert_eq!(build_dir_name("éééééééééééé"), None, "not hex (and a slice at 12 bytes would split a char)");
+        assert_eq!(build_label("0123é456789abcdef"), "0123");
+        assert_eq!(build_label(&sha), "0123456789ab");
+    }
 }

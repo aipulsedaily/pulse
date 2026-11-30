@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use pulse_hold::engine::{Config, Engine};
+use pulse_hold::replies::{Pending, ReplyScan};
 use pulse_hold::verbs::{self, AttachInfo};
 use pulse_hold::wire::{self, AttachReq, FrameBuf, C2H, H2C};
 use pulse_hold::PROTO;
@@ -45,6 +46,14 @@ const GROUND_WAIT: Duration = Duration::from_millis(300);
 const QUERY_WAIT: Duration = Duration::from_secs(3);
 /// Output bytes between size-triggered marks (the engine's default).
 const MARK_EVERY_BYTES: usize = 16 << 10;
+/// A hung-up master is looked at again this often (a process may reopen
+/// the terminal — `exec >/dev/tty` — and must not write into a void).
+const HUP_RECHECK: Duration = Duration::from_millis(500);
+/// The final `hexit` waits behind an output backlog for as long as the
+/// client keeps taking bytes — up to this long without progress, and this
+/// long in all.
+const EXIT_STALL: Duration = Duration::from_secs(5);
+const EXIT_MAX: Duration = Duration::from_secs(30);
 
 pub struct HoldArgs {
     pub id: String,
@@ -160,6 +169,23 @@ impl Conn {
         }
     }
 
+    /// Final flush that lasts as long as the peer keeps taking bytes (a
+    /// slow link draining a burst), giving up after `stall` without any
+    /// progress or `max` in all.
+    fn flush_while_progressing(&mut self, stall: Duration, max: Duration) {
+        let t0 = Instant::now();
+        self.last_progress = Instant::now();
+        while !self.out.is_empty() && t0.elapsed() < max && self.last_progress.elapsed() < stall {
+            if !self.flush() {
+                return;
+            }
+            if !self.out.is_empty() {
+                let mut p = libc::pollfd { fd: self.fd(), events: libc::POLLOUT, revents: 0 };
+                unsafe { libc::poll(&mut p, 1, 50) };
+            }
+        }
+    }
+
     fn stalled(&self) -> bool {
         !self.out.is_empty() && self.last_progress.elapsed() >= STALL
     }
@@ -211,8 +237,9 @@ struct Holder {
     /// blocking the loop, closed when empty or after DRAIN_FOR.
     draining: Vec<(Conn, Instant)>,
     /// The master hung up while the leader lives (it closed its terminal):
-    /// stop polling it instead of spinning on POLLHUP.
-    master_hup: bool,
+    /// not polled until HUP_RECHECK has passed (instead of spinning on
+    /// POLLHUP), then looked at again — a process may have reopened it.
+    master_hup: Option<Instant>,
     /// When SIGKILL went to a leader that ignored the hangup.
     sigkilled: Option<Instant>,
     waiting: Option<PendingAttach>,
@@ -225,9 +252,16 @@ struct Holder {
     leader_exit: Option<(i32, Instant)>,
     killing: Option<Instant>,
     queries_answered: u64,
-    /// A query the attached client has not answered yet: (since, the reply
-    /// the mirror would give).
-    unanswered: Option<(Instant, Vec<u8>)>,
+    /// Queries the attached client has not answered yet, oldest first:
+    /// (when, the reply that settles it, the answer the mirror would give).
+    unanswered: Pending<Instant>,
+    /// The active client's input, scanned for the replies that settle them
+    /// (across frames; reset with every new client).
+    rscan: ReplyScan,
+    /// A mark was placed since the last QUIET (checkpoint-grade) one: an
+    /// idle mark is still owed once the stream goes quiet, even with no
+    /// new output (an idle reattach must still get a checkpoint).
+    idle_owed: bool,
     started: Instant,
     log: Option<std::fs::File>,
     log_bytes: u64,
@@ -336,10 +370,8 @@ impl Holder {
         // disconnect included): the holder is the responder now — answer
         // every one of them, exactly once. The departed client is closed,
         // so its late answer can never be a second one.
-        if let Some((_, r)) = self.unanswered.take() {
-            self.queries_answered += 1;
-            self.inq.extend_from_slice(&r);
-        }
+        self.answer_unsettled();
+        self.rscan = ReplyScan::default();
         if let Some(a) = self.active.take() {
             let _ = a.conn.stream.shutdown(std::net::Shutdown::Both);
             self.detached_since = Some(Instant::now());
@@ -353,14 +385,20 @@ impl Holder {
         self.draining.push((conn, Instant::now()));
     }
 
-    /// A mark is wanted by size or time (placement safety is separate).
+    /// A mark is wanted by size or time (placement safety is separate). With
+    /// no output since the last mark, only an owed IDLE mark is wanted.
     fn mark_wanted(&self, force_idle: bool) -> bool {
-        self.attached_live()
-            && self.engine.since_mark() > 0
-            && (self.engine.since_mark() >= MARK_EVERY_BYTES
-                || force_idle
-                || self.last_out.elapsed() >= MARK_IDLE
-                || self.last_mark.elapsed() >= MARK_STREAM)
+        if !self.attached_live() {
+            return false;
+        }
+        let quiet = self.last_out.elapsed() >= MARK_IDLE;
+        if self.engine.since_mark() == 0 {
+            return self.idle_owed && quiet;
+        }
+        self.engine.since_mark() >= MARK_EVERY_BYTES
+            || force_idle
+            || quiet
+            || self.last_mark.elapsed() >= MARK_STREAM
     }
 
     fn maybe_mark(&mut self, force_idle: bool) {
@@ -371,12 +409,24 @@ impl Holder {
         // Quiet for MARK_IDLE: nothing can be reordered across this mark by a
         // re-rendering client — the checkpoint-grade kind.
         let m = if self.last_out.elapsed() >= MARK_IDLE {
+            self.idle_owed = false;
             self.engine.mark_idle(&htok)
         } else {
+            self.idle_owed = true;
             self.engine.mark(&htok)
         };
         self.last_mark = Instant::now();
         self.send_active(m);
+    }
+
+    /// The holder is the responder now: answer every query no client
+    /// settled — each exactly once, in order.
+    fn answer_unsettled(&mut self) {
+        let (n, r) = self.unanswered.drain_answers();
+        if n > 0 {
+            self.queries_answered += n as u64;
+            self.inq.extend_from_slice(&r);
+        }
     }
 
     fn on_pty_output(&mut self, bytes: &[u8]) {
@@ -398,7 +448,10 @@ impl Holder {
             }
         };
         if marked {
+            // A mark right behind output is never checkpoint-grade: the
+            // quiet one is owed.
             self.last_mark = Instant::now();
+            self.idle_owed = true;
         }
         if self.active.is_some() {
             self.send_active(out);
@@ -412,24 +465,24 @@ impl Holder {
     /// in time — the holder answers instead and hands that client off, so
     /// the query it will never deliver can never be answered twice.
     fn answer_queries(&mut self) {
-        let replies = self.engine.take_replies();
+        let replies = self.engine.take_reply_list();
         if !replies.is_empty() {
             let stalled = self.active.as_ref().is_some_and(|a| a.conn.stalled());
-            if self.active.is_none() || stalled {
-                if stalled {
-                    self.log("client stalled with a terminal query pending — holder answers, client handed off");
-                    self.drop_active();
-                }
-                self.queries_answered += 1;
-                self.inq.extend_from_slice(&replies);
+            if stalled {
+                self.log("client stalled with a terminal query pending — holder answers, client handed off");
+                self.drop_active();
+            }
+            if self.active.is_none() {
+                self.queries_answered += replies.len() as u64;
+                self.inq.extend(replies.concat());
                 return;
             }
             // Attached: the client's terminal answers. Remember what we
-            // WOULD answer — every outstanding query, not just the first —
-            // in case it never does (Phase 4, below).
-            match &mut self.unanswered {
-                Some((_, r)) => r.extend_from_slice(&replies),
-                None => self.unanswered = Some((Instant::now(), replies)),
+            // WOULD answer, per query, until the client's own reply to THAT
+            // query arrives (Phase 4, below; settled in the input path).
+            let now = Instant::now();
+            for r in replies {
+                self.unanswered.push(now, r);
             }
         }
         // Phase 4: a client that sends nothing back within QUERY_WAIT of a
@@ -438,14 +491,20 @@ impl Holder {
         // must not hang on its DSR. Answer from the mirror and hand that
         // client off — closing it is what guarantees its terminal's late
         // answer can never arrive as a second one.
-        if self.unanswered.as_ref().is_some_and(|(t, _)| t.elapsed() >= QUERY_WAIT) {
-            if let Some((_, r)) = self.unanswered.take() {
-                self.log("terminal query unanswered by the client — holder answers, client handed off");
-                self.drop_active();
-                self.queries_answered += 1;
-                self.inq.extend_from_slice(&r);
-            }
+        if self.unanswered.oldest().is_some_and(|t| t.elapsed() >= QUERY_WAIT) {
+            self.log("terminal query unanswered by the client — holder answers, client handed off");
+            // drop_active answers every unsettled query, once.
+            self.drop_active();
         }
+    }
+
+    /// The active client's input: replies in it settle exactly the queries
+    /// they answer (keys, pastes and other input settle nothing).
+    fn note_client_input(&mut self, b: &[u8]) {
+        let (scan, pend) = (&mut self.rscan, &mut self.unanswered);
+        scan.feed(b, |k| {
+            pend.settle(&k);
+        });
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -563,7 +622,8 @@ impl Holder {
             // from a PC that lost power; if it is a live second device it is
             // told why it lost the session (`hkick`), and must not
             // auto-reconnect.
-            let by = if req.peer.is_empty() { "another client".to_string() } else { req.peer.clone() };
+            // The bounded label (the request's own field is unbounded).
+            let by = if conn.peer.is_empty() { "another client".to_string() } else { conn.peer.clone() };
             self.log(&format!("attach from {by} takes over from {}", old.conn.peer));
             let kick = verbs::osc(
                 &old.htok,
@@ -605,6 +665,11 @@ impl Holder {
                 (pulse_hold::engine::ImageMeta { gap: true, ..Default::default() }, b"\x1b[H\x1b[J".to_vec())
             }
         };
+        // A long string still arriving (the attach waited GROUND_WAIT for it
+        // to end): the client must read its remainder as the mirror does —
+        // as a string, not as text.
+        let mut body = body;
+        body.extend(self.engine.reopen());
         let (cols, rows) = self.engine.size();
         let info = AttachInfo {
             v: PROTO,
@@ -636,20 +701,21 @@ impl Holder {
             return;
         }
         self.repoint_agent(req.agent_sock.as_deref());
-        self.active = Some(Active { conn, htok: req.htok });
         // A query the replaced client never answered will not reach the new
         // one (the image carries no queries): answer it now, once.
-        if let Some((_, r)) = self.unanswered.take() {
-            self.queries_answered += 1;
-            self.inq.extend_from_slice(&r);
-        }
+        self.answer_unsettled();
+        self.rscan = ReplyScan::default();
+        self.engine.set_direct_client(req.pipe);
+        self.active = Some(Active { conn, htok: req.htok });
         self.detached_since = None;
         // A fresh mark right after the image, even when nothing new arrived
         // since the last one (an idle session): it ends Pulse's re-delivery
         // window at once instead of by timeout. NOT an idle (checkpoint)
         // mark: a re-rendering client may still be painting the image, so
-        // the checkpoint-grade mark waits for real quiet after it.
+        // the checkpoint-grade mark is OWED and follows real quiet — with or
+        // without new output.
         self.last_out = Instant::now();
+        self.idle_owed = true;
         if self.engine.mark_safe() {
             let htok = self.active.as_ref().map(|a| a.htok.clone()).unwrap_or_default();
             let m = self.engine.mark(&htok);
@@ -675,7 +741,10 @@ impl Holder {
             let osc = verbs::osc(&a.htok, verbs::HEXIT, &format!("{{\"code\":{code}}}"));
             let _ = a.conn.queue(&H2C::Output(osc));
             let _ = a.conn.queue(&H2C::Exit(code));
-            a.conn.flush_for(Duration::from_secs(1));
+            // `hexit` is what tells Pulse the session ended on purpose: it
+            // must not be cut off behind a burst a slow link is still
+            // draining (an EOF instead reads as a dropped link).
+            a.conn.flush_while_progressing(EXIT_STALL, EXIT_MAX);
         }
         cleanup(&self.run, &self.args.id);
         std::process::exit(0);
@@ -753,7 +822,8 @@ impl Holder {
 
             let mut fds: Vec<libc::pollfd> = Vec::new();
             fds.push(libc::pollfd { fd: self.listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-            let master_ix = if self.master >= 0 && !self.master_hup {
+            let hup_wait = self.master_hup.is_some_and(|t| t.elapsed() < HUP_RECHECK);
+            let master_ix = if self.master >= 0 && !hup_wait {
                 let mut ev = libc::POLLIN;
                 if !self.inq.is_empty() {
                     ev |= libc::POLLOUT;
@@ -782,6 +852,13 @@ impl Holder {
                 fds.push(libc::pollfd { fd: a.conn.fd(), events: ev, revents: 0 });
                 fds.len() - 1
             });
+            // Replies and kicks still draining wake the loop as soon as
+            // their peer can take more (not on the next 50 ms tick).
+            for (c, _) in &self.draining {
+                if !c.out.is_empty() {
+                    fds.push(libc::pollfd { fd: c.fd(), events: libc::POLLOUT, revents: 0 });
+                }
+            }
             let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) };
             if r < 0 && sys::errno().kind() != io::ErrorKind::Interrupted {
                 std::thread::sleep(Duration::from_millis(50));
@@ -819,18 +896,19 @@ impl Holder {
                 if rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                     let n = unsafe { libc::read(self.master, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                     if n > 0 {
+                        self.master_hup = None;
                         let chunk = buf[..n as usize].to_vec();
                         self.on_pty_output(&chunk);
                     } else if n == 0 || (n < 0 && sys::errno().raw_os_error() == Some(libc::EIO)) {
-                        // Every slave fd closed: nothing more will come. The
-                        // leader's exit is reaped above; until then the
-                        // master is not polled (it would report POLLHUP on
-                        // every turn).
+                        // Every slave fd closed. The leader's exit is reaped
+                        // above; until then the master is looked at only
+                        // every HUP_RECHECK (it reports POLLHUP on every
+                        // turn) — a process may reopen the terminal.
                         if self.leader_exit.is_some() {
                             unsafe { libc::close(self.master) };
                             self.master = -1;
                         } else {
-                            self.master_hup = true;
+                            self.master_hup = Some(Instant::now());
                         }
                     }
                 }
@@ -885,13 +963,10 @@ impl Holder {
                 for m in msgs {
                     match m {
                         C2H::Input(b) => {
-                            // A terminal's reply to a query is an escape
-                            // sequence: only input carrying one settles the
-                            // outstanding queries (a keystroke typed just
-                            // before a power cut proves nothing).
-                            if b.contains(&0x1b) {
-                                self.unanswered = None;
-                            }
+                            // Only the client's reply to a query settles
+                            // THAT query (an arrow key, Esc or a paste
+                            // settles nothing; replies may span frames).
+                            self.note_client_input(&b);
                             self.inq.extend(b);
                         }
                         C2H::Resize { cols, rows } => self.resize(cols, rows),
@@ -942,7 +1017,6 @@ pub fn holder_main(args: HoldArgs) -> ! {
         Ok(r) => r,
         Err(_) => unsafe { libc::_exit(4) },
     };
-    let log = log_open(&run, &args.id);
     // Same-uid processes must not ptrace the holder to lift the PTY master
     // or the session secret, and a crash must not leave a core with them.
     unsafe {
@@ -1039,6 +1113,9 @@ pub fn holder_main(args: HoldArgs) -> ! {
     let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
     let _ = listener.set_nonblocking(true);
     sys::set_cloexec(listener.as_raw_fd());
+    // Only now (the socket answers): a gc that finds this session's log
+    // finds a live session behind it, never a half-started one.
+    let log = log_open(&run, &args.id);
 
     let inst = pulse_hold::hex(&sys::random_bytes::<6>());
     let cfg = Config {
@@ -1054,7 +1131,7 @@ pub fn holder_main(args: HoldArgs) -> ! {
         listener,
         pending: Vec::new(),
         draining: Vec::new(),
-        master_hup: false,
+        master_hup: None,
         sigkilled: None,
         waiting: None,
         active: None,
@@ -1068,7 +1145,9 @@ pub fn holder_main(args: HoldArgs) -> ! {
         leader_exit: None,
         killing: None,
         queries_answered: 0,
-        unanswered: None,
+        unanswered: Pending::default(),
+        rscan: ReplyScan::default(),
+        idle_owed: false,
         started: Instant::now(),
         log,
         log_bytes: 0,

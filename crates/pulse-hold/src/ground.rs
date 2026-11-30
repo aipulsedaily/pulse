@@ -29,12 +29,19 @@ enum St {
 /// strings are never an alt-screen switch).
 const PARAM_CAP: usize = 32;
 
-/// A sequence or control-string body longer than this is treated as
-/// aborted (as CAN would): one stray `ESC ]` / `ESC P` / `ESC _` in a log
-/// must not keep the stream off ground — and with it keyframes, marks and
-/// ring eviction — for as long as plain output follows. Real terminals
-/// bound these bodies too.
-pub const STR_CAP: usize = 64 << 10;
+// No length cap on string bodies: a long legitimate OSC/DCS (an inline
+// image, an OSC 52 copy) is ONE string for every terminal that reads the
+// stream, so no mark or keyframe may ever land inside it, and the mirror
+// must read it exactly as the client does. The ring's memory is bounded by
+// the engine's hard ceiling, not by giving up on the string.
+
+/// OSC body bytes a holder-side PARSER is given at most (`skips` reports
+/// the rest). vte buffers an OSC body in full until its terminator; past
+/// this, the bytes cannot change the screen (a title, a colour, a clipboard
+/// payload), so the mirror and image replays leave them out — the parser
+/// stays inside the same string and ends it at the same byte, holding at
+/// most this much.
+pub const OSC_PARSE_CAP: usize = 64 << 10;
 
 #[derive(Debug, Default, Clone)]
 pub struct Ground {
@@ -46,15 +53,20 @@ pub struct Ground {
     /// Whether the stream so far leaves the terminal on the alternate
     /// screen (last alt-screen switch was an enter).
     alt: bool,
-    /// Bytes inside the current sequence/string body.
-    body: usize,
-    /// Indices (into the bytes of the last `feed`) where an over-long body
-    /// was aborted; the engine aborts its mirror there too (CAN).
-    aborts: Vec<usize>,
+    /// The byte after ESC that opened the current string (`]`, `P`, `X`,
+    /// `^`, `_`): what `reopen` replays.
+    opener: u8,
     /// DECSTBM scroll margins (1-based top, bottom) when set to anything
     /// but the full screen. The mirror keeps them privately; keyframes
     /// re-assert them from here.
     margins: Option<(u16, u16)>,
+    /// Screen height (0 = unknown).
+    rows: u16,
+    /// Body bytes of the current OSC so far.
+    osc_body: usize,
+    /// Ranges (into the bytes of the last `feed`) of OSC body bytes past
+    /// OSC_PARSE_CAP: never terminators, ESC, CAN or SUB.
+    skips: Vec<(usize, usize)>,
 }
 
 impl Ground {
@@ -75,21 +87,12 @@ impl Ground {
     /// renders onto the primary grid.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<usize> {
         let mut alts = Vec::new();
-        self.aborts.clear();
+        self.skips.clear();
         for (i, &b) in bytes.iter().enumerate() {
             // CAN / SUB abort any sequence (vte "anywhere" transitions).
             if (b == 0x18 || b == 0x1a) && self.st != St::Ground {
                 self.st = St::Ground;
                 continue;
-            }
-            if self.st != St::Ground {
-                self.body += 1;
-                if self.body > STR_CAP {
-                    // Too long to be anything real: abort it here and read
-                    // this byte as ground.
-                    self.st = St::Ground;
-                    self.aborts.push(i);
-                }
             }
             match self.st {
                 St::Ground => self.ground_byte(b),
@@ -127,7 +130,15 @@ impl Ground {
                 St::Osc => match b {
                     0x07 => self.st = St::Ground,
                     0x1b => self.st = St::StrEsc,
-                    _ => {}
+                    _ => {
+                        self.osc_body += 1;
+                        if self.osc_body > OSC_PARSE_CAP {
+                            match self.skips.last_mut() {
+                                Some(r) if r.1 == i => r.1 = i + 1,
+                                _ => self.skips.push((i, i + 1)),
+                            }
+                        }
+                    }
                 },
                 St::Str => {
                     if b == 0x1b {
@@ -152,12 +163,32 @@ impl Ground {
     fn enter_esc(&mut self) {
         self.st = St::Esc;
         self.utf8 = 0;
-        self.body = 0;
     }
 
-    /// Where the last `feed` aborted over-long bodies (indices into it).
-    pub fn aborts(&self) -> &[usize] {
-        &self.aborts
+    /// OSC body bytes of the last `feed` a parser is not given (see
+    /// `OSC_PARSE_CAP`), as ascending, disjoint ranges.
+    pub fn skips(&self) -> &[(usize, usize)] {
+        &self.skips
+    }
+
+    /// Bytes that put a parser at ground into the state this stream is in
+    /// now (inside a string, an escape or a CSI) — so a replay that starts
+    /// from a snapshot taken off ground, or a client handed an image while
+    /// a long string is still arriving, reads what follows exactly as the
+    /// mirror does. Empty at ground (and mid-UTF-8, which no parser state
+    /// can express).
+    pub fn reopen(&self) -> Vec<u8> {
+        match self.st {
+            St::Ground => Vec::new(),
+            St::Esc | St::EscInter => b"\x1b".to_vec(),
+            St::Csi => {
+                let mut v = b"\x1b[".to_vec();
+                v.extend_from_slice(&self.params);
+                v
+            }
+            St::Osc | St::Str => vec![0x1b, self.opener],
+            St::StrEsc => vec![0x1b, self.opener, 0x1b],
+        }
     }
 
     /// The DECSTBM margins in effect, if not the full screen.
@@ -170,19 +201,41 @@ impl Ground {
         self.margins = None;
     }
 
+    /// The screen height DECSTBM's default bottom and its validity check
+    /// depend on (the engine keeps it current).
+    pub fn set_rows(&mut self, rows: u16) {
+        self.rows = rows;
+    }
+
+    /// DECSTBM, read exactly as the mirror (vte + alacritty) reads it: only
+    /// a plain `CSI top ; bottom r` (a private marker or an intermediate —
+    /// `CSI … $ r` is DECCARA — makes it another sequence); the first two
+    /// parameters count (0 or missing = default); an empty region (`top >=
+    /// bottom`, bottom defaulting to the screen height) is ignored, leaving
+    /// the margins as they were.
     fn note_margins(&mut self) {
-        if self.params_overflow || self.params.first().is_some_and(|c| !c.is_ascii_digit() && *c != b';') {
+        if self.params_overflow || !self.params.iter().all(|c| c.is_ascii_digit() || *c == b';') {
             return;
         }
-        let mut it = self.params.split(|&c| c == b';');
-        let num = |p: Option<&[u8]>| {
-            p.and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| s.parse::<u16>().ok()).filter(|&v| v > 0)
+        let mut parts = self.params.split(|&c| c == b';');
+        let mut num = || {
+            parts
+                .next()
+                .and_then(|p| std::str::from_utf8(p).ok())
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&v| v > 0)
+                .map(|v| v.min(u16::MAX as u32) as u16)
         };
-        let top = num(it.next());
-        let bottom = num(it.next());
-        self.margins = match (top, bottom) {
-            (None, None) => None,
-            (t, b) => Some((t.unwrap_or(1), b.unwrap_or(u16::MAX))),
+        let top = num().unwrap_or(1);
+        let bottom = num();
+        let rows = if self.rows == 0 { u16::MAX } else { self.rows };
+        if top >= bottom.unwrap_or(rows) {
+            return;
+        }
+        self.margins = match bottom {
+            None if top == 1 => None,
+            Some(b) if top == 1 && b >= rows => None,
+            b => Some((top, b.unwrap_or(u16::MAX))),
         };
     }
 
@@ -211,8 +264,15 @@ impl Ground {
                 self.params_overflow = false;
                 St::Csi
             }
-            b']' => St::Osc,
-            b'P' | b'X' | b'^' | b'_' => St::Str,
+            b']' => {
+                self.opener = b;
+                self.osc_body = 0;
+                St::Osc
+            }
+            b'P' | b'X' | b'^' | b'_' => {
+                self.opener = b;
+                St::Str
+            }
             0x1b => St::Esc,
             0x20..=0x2f => St::EscInter,
             // Final byte of a two-byte escape (ESC 7, ESC =, ESC M, …) — or a
@@ -292,30 +352,81 @@ mod tests {
         }
     }
 
-    /// Round 1: a stray unterminated OSC/DCS/APC does not keep the stream
-    /// off ground forever; it is aborted after STR_CAP body bytes.
+    /// Round 2 (Opus-B N2): a long legitimate string (an inline image, an
+    /// OSC 52 copy) stays ONE string however long it is — the stream is off
+    /// ground until its terminator, so nothing is ever spliced into it.
     #[test]
-    fn overlong_strings_are_aborted() {
-        for opener in [&b"\x1b]0;t"[..], b"\x1bPq", b"\x1b_G"] {
+    fn long_strings_stay_strings_until_terminated() {
+        for (opener, end) in [(&b"\x1b]1337;File=x:"[..], &b"\x07"[..]), (b"\x1bPq", b"\x1b\\"), (b"\x1b_G", b"\x1b\\")] {
             let mut g = Ground::new();
             g.feed(opener);
-            assert!(!g.at_ground());
-            let body = vec![b'a'; super::STR_CAP + 10];
-            g.feed(&body);
-            assert!(g.at_ground(), "{opener:?} must be aborted after STR_CAP bytes");
-            assert_eq!(g.aborts().len(), 1);
+            for _ in 0..64 {
+                g.feed(&[b'A'; 16 << 10]);
+                assert!(!g.at_ground(), "{opener:?} must stay a string");
+            }
+            g.feed(end);
+            assert!(g.at_ground(), "{opener:?} ends at its terminator");
         }
-        // A real (short) OSC is untouched.
-        let mut g = Ground::new();
-        g.feed(b"\x1b]0;title\x07plain");
-        assert!(g.aborts().is_empty() && g.at_ground());
     }
 
+    /// Parsers are spared an OSC body past OSC_PARSE_CAP (vte would buffer
+    /// it whole) — but never its terminator, an ESC, CAN or SUB.
+    #[test]
+    fn osc_bodies_past_the_parse_cap_are_skipped() {
+        let cap = super::OSC_PARSE_CAP;
+        let mut g = Ground::new();
+        g.feed(b"\x1b]0;");
+        assert!(g.skips().is_empty());
+        g.feed(&vec![b'a'; cap + 100]);
+        assert_eq!(g.skips(), &[(cap - 2, cap + 100)], "past the cap (2 body bytes came first)");
+        g.feed(b"bb\x07after");
+        assert_eq!(g.skips(), &[(0, 2)], "the BEL itself is never skipped");
+        assert!(g.at_ground());
+        g.feed(b"\x1b]0;short\x07");
+        assert!(g.skips().is_empty(), "a new string starts counting again");
+    }
+
+    /// `reopen` puts a fresh parser into the same string/sequence state, so
+    /// a replay from an off-ground snapshot reads the rest as the mirror does.
+    #[test]
+    fn reopen_restores_the_parser_state() {
+        for (head, rest) in [
+            (&b"\x1b]0;tit"[..], &b"le\x07after"[..]),
+            (b"\x1bPqdata", b"more\x1b\\after"),
+            (b"\x1b[3", b"8;5;1mafter"),
+            (b"\x1b]0;t\x1b", b"\\after"),
+        ] {
+            let mut g = Ground::new();
+            g.feed(head);
+            let mut fresh = Ground::new();
+            fresh.feed(&g.reopen());
+            fresh.feed(rest);
+            let mut whole = Ground::new();
+            whole.feed(head);
+            whole.feed(rest);
+            assert_eq!(fresh.at_ground(), whole.at_ground(), "{head:?}");
+            assert!(fresh.at_ground());
+        }
+        assert!(Ground::new().reopen().is_empty());
+    }
+
+    /// Round 2 (Neon-1 N2): DECSTBM is tracked exactly as the mirror applies
+    /// it — an empty region, a private or intermediate form (DECCARA) or a
+    /// three-parameter one leaves the margins as they were.
     #[test]
     fn margins_and_numeric_alt_params() {
         let mut g = Ground::new();
         g.feed(b"\x1b[2;20r");
         assert_eq!(g.margins(), Some((2, 20)));
+        g.set_rows(24);
+        for ignored in [&b"\x1b[20;5r"[..], b"\x1b[7;7r", b"\x1b[1;1;24;80;0$r", b"\x1b[3;6$r", b"\x1b[?1r", b"\x1b[>4r", b"\x1b[30r"] {
+            g.feed(ignored);
+            assert_eq!(g.margins(), Some((2, 20)), "{ignored:?} must not change the margins");
+        }
+        g.feed(b"\x1b[3;9;5r");
+        assert_eq!(g.margins(), Some((3, 9)), "the first two parameters count");
+        g.feed(b"\x1b[1;24r");
+        assert_eq!(g.margins(), None, "the full screen");
         g.feed(b"\x1b[r");
         assert_eq!(g.margins(), None);
         g.feed(b"\x1b[3;10r\x1bc");

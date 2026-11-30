@@ -106,6 +106,10 @@ class Local:
         self.answer_dsr = False
         self.extra = ""
         self.err = bytearray()
+        self.cmd = "bash -l"
+        # Bytes typed into the terminal right away, before the attach
+        # client has even asked for the secret (B2).
+        self.typeahead = b""
 
     def journal(self):
         with self.lock:
@@ -150,11 +154,14 @@ class Local:
         self.info = None
         self.use_secret = secret or self.secret
         agent = f"SSH_AUTH_SOCK={self.agent} " if getattr(self, "agent", None) else ""
-        cmd = f"{agent}PULSE_HTOK={self.nonce} TERM=xterm-256color exec {bin_} attach {args} -- bash -l"
+        cmd = f"{agent}PULSE_HTOK={self.nonce} TERM=xterm-256color exec {bin_} attach {args} -- {self.cmd}"
         log(f"[{self.sid}] connect since={mid} size={size}")
         self.proc = subprocess.Popen(["ssh", "-tt", "-o", "BatchMode=yes", *SSH_ARGS, cmd],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, bufsize=0)
+        if self.typeahead:
+            self.proc.stdin.write(self.typeahead)
+            self.proc.stdin.flush()
         self.t0 = time.time()
         threading.Thread(target=self._pump, args=(self.proc,), daemon=True).start()
         threading.Thread(target=self._errpump, args=(self.proc,), daemon=True).start()
@@ -673,9 +680,13 @@ def s13_osc_flood():
     check(ring is not None, "S13 the holder survived the flood")
     check(peak_ring <= (5 << 20) and peak_rss < 96 * 1024, f"S13 peak ring {peak_ring} B, peak RSS {peak_rss} kB (4 MiB cap)")
     L.connect()
-    L.send("echo AFTER=$((40+2))\r")
+    # The stray string is still open — for the mirror, the image AND the
+    # client alike (a real terminal swallows everything until its BEL too):
+    # a BEL ends it, and the session answers.
+    L.send("printf '\\a'; echo AFTER=$((40+2))\r")
     L.wait_text("AFTER=42", 20)
     check(True, "S13 the session still answers after the flood")
+    check(render(L.journal(), 120, 35, True).rstrip() == L.screen().rstrip(), "S13 local screen == holder mirror after the stray string")
     L.send("exit\r")
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
 
@@ -734,7 +745,11 @@ def s9_skew():
           f"S9 the next-protocol client re-executed the holder's own build: {err.strip()[:200]!r}")
     check(p1 == p2, f"S9 same shell after a protocol-skewed attach ({p1} == {p2})")
     check(L.info.get("build") == SHA, "S9 the attach was handled by the live holder's build")
-    gc = rsh(f"{nbin} gc; ls $HOME/.pulse/rt/")
+    # A NEWER unreferenced build too (an old directory, a new binary): gc
+    # keeps the newest "other" build anyway, so without it the live build's
+    # survival would prove nothing.
+    gc = rsh(f"d=$HOME/.pulse/rt/222222222222; mkdir -p $d && cp {BIN} $d/pulse-hold && touch -d '2021-01-01' $d && "
+             f"{nbin} gc; ls $HOME/.pulse/rt/; rm -rf $d")
     check(H12 in gc, f"S9 gc by the next build keeps the live holder's binary: {gc.strip()!r}")
     L.send("exit\r")
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
@@ -815,9 +830,13 @@ def s16_machines_and_ctl():
                 "printf '{\"pid\":999999,\"proto\":1,\"build\":\"%s\"}' " + "0" * 64 + " > $d/a0000000-0000-0000-0000-0000000000ff.json && "
                 ": > $d/a0000000-0000-0000-0000-0000000000ff.sock && mkdir -p $HOME/.pulse/rt/000000000000 && "
                 "cp " + BIN + " $HOME/.pulse/rt/000000000000/pulse-hold && touch -d '2020-01-01' $HOME/.pulse/rt/000000000000/pulse-hold && "
+                # (directories dated old: gc leaves a just-made directory to
+                # an upload that may be setting it up)
+                "touch -d '2020-01-01' $HOME/.pulse/rt/000000000000 && "
                 # a NEWER unreferenced build: gc keeps the newest "other" one
                 # anyway, so the protected one must not be that one
                 "mkdir -p $HOME/.pulse/rt/111111111111 && cp " + BIN + " $HOME/.pulse/rt/111111111111/pulse-hold && "
+                "touch -d '2021-01-01' $HOME/.pulse/rt/111111111111 && "
                 + BIN + " gc; ls $d; ls $HOME/.pulse/rt; rm -rf $HOME/.pulse/rt/111111111111")
     check("a0000000-0000-0000-0000-0000000000ff.json" in other and "a0000000-0000-0000-0000-0000000000ff.sock" in other,
           f"S16 another machine's sidecar and socket survive this machine's gc: {other.strip()!r}")
@@ -862,9 +881,248 @@ def exit_kill():
     check(f"absent {K.sid}" in again and "rc=0" in again, f"KILL of a gone session is a verified absence: {again.strip()!r}")
 
 
+def holder_pid(sid):
+    return rsh(f"cat $HOME/.pulse/run/*/{sid}.json").split('"pid":')[1].split(",")[0].strip()
+
+
+def s17_query_matching():
+    """Round 2 (A6): two queries are out while attached. The client sends an
+    arrow key, then answers ONE of them (its reply split across two input
+    frames), then disconnects normally. The holder answers the other one
+    exactly once — and never the one the client answered."""
+    L = Local("a0000000-0000-0000-0000-000000000021")
+    L.connect()
+    L.wait_text("$ ")
+    L.send("rm -f /tmp/q17.txt; sleep 1; printf '\\033[6n\\033[c'; IFS= read -rs -d X -t 7 all; "
+           "printf '%s' \"$all\" | od -An -tx1 > /tmp/q17.txt\r")
+    time.sleep(1.6)        # both queries are out; this client answers only DA
+    L.send(b"\x1b[A")      # an arrow key settles nothing
+    time.sleep(0.3)
+    L.send(b"\x1b[?6")     # the DA reply, in two frames
+    time.sleep(0.3)
+    L.send(b"2;22c")
+    time.sleep(0.3)
+    L.kill()               # an ordinary disconnect, well before QUERY_WAIT
+    time.sleep(9)
+    got = bytes.fromhex("".join(rsh("cat /tmp/q17.txt").split()) or "")
+    cpr = len(re.findall(rb"\x1b\[\d+;\d+R", got))
+    da = len(re.findall(rb"\x1b\[\?[\d;]*c", got))
+    check(cpr == 1 and da == 1 and b"\x1b[A" in got,
+          f"S17 each query answered exactly once (CPR by the holder {cpr}, DA by the client {da}): {got!r}")
+    L.connect()
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def s18_idle_mark_after_reattach():
+    """Round 2 (A13/N1): reattaching to an IDLE session (nothing new to show)
+    still yields a checkpoint-grade (idle) mark once the stream is quiet."""
+    L = Local("a0000000-0000-0000-0000-000000000022")
+    L.connect()
+    L.wait_text("$ ")
+    time.sleep(1.5)
+    L.kill()
+    time.sleep(1)
+    L.connect()
+    time.sleep(2)
+    marks = [unhex(m.group(1)) for m in mark_re(L.tok).finditer(bytes(L.stream))]
+    check(any(m.get("idle") for m in marks), f"S18 an idle reattach gets an idle mark: {marks}")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def s19_long_string_attached():
+    """Round 2 (Opus-B N2): a long legitimate string (a 300 KB inline image)
+    while attached gets no holder mark inside it, and none of its payload
+    ever renders as text."""
+    L = Local("a0000000-0000-0000-0000-000000000023")
+    L.connect()
+    L.wait_text("$ ")
+    L.send("printf '\\033]1337;File=inline=1:'; head -c 300000 /dev/zero | tr '\\0' A; printf '\\007'; echo; echo LONG$((1+1))DONE\r")
+    L.wait_text("LONG2DONE", 30)
+    j = L.journal()
+    s = j.index(b"\x1b]1337;File")
+    e = j.index(b"\x07", s)
+    check(b"\x1b]7717" not in j[s:e], f"S19 no holder mark inside a 300 KB OSC ({j[s:e].count(b'hmark')} found)")
+    check("AAAA" not in render(j, 120, 35), "S19 the payload never renders as text")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def s20_typeahead_before_secret():
+    """Round 2 (B2): keys typed into the terminal before the attach client
+    even asked for the secret reach the session — once, in order."""
+    L = Local("a0000000-0000-0000-0000-000000000024")
+    L.typeahead = b"echo TA$((2+3))X\recho TB$((3+4))Y\r"
+    L.connect()
+    L.wait_text("TB7Y", 20)
+    t = L.text()
+    check(t.count("TA5X") == 1 and t.count("TB7Y") == 1 and t.index("TA5X") < t.index("TB7Y"),
+          f"S20 type-ahead before the secret ran once, in order: {t.count('TA5X')}/{t.count('TB7Y')}")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def s21_reopened_tty():
+    """Round 2 (B4): the session closes every handle on its terminal, then a
+    process reopens /dev/tty and writes: the output still reaches the client
+    (the hung-up master is looked at again)."""
+    L = Local("a0000000-0000-0000-0000-000000000025")
+    L.cmd = "sh -c 'exec </dev/null >/dev/null 2>/dev/null; sleep 2; echo REOPEN$((4+4)) >/dev/tty; sleep 20'"
+    L.connect()
+    try:
+        L.wait_text("REOPEN8", 12)
+        ok = True
+    except TimeoutError:
+        ok = False
+    check(ok, "S21 output written to a reopened terminal reaches the client")
+    L.kill()
+    rsh(f"{BIN} kill --id {L.sid}")
+
+
+def s22_exit_behind_backlog():
+    """Round 2 (B4/N11): a deliberate exit right after a burst, while the
+    client is stalled for longer than the old 1 s flush: `hexit` still
+    arrives (an EOF instead would read as a dropped link)."""
+    L = Local("a0000000-0000-0000-0000-000000000026")
+    L.connect()
+    L.wait_text("$ ")
+    hp = holder_pid(L.sid)
+    L.send("sleep 1; head -c 3000000 /dev/zero | tr '\\0' x | fold -w 100; exit 7\r")
+    time.sleep(0.5)
+    # ([a]ttach: the pattern must not match this very shell's command line)
+    stop = f"for p in $(pgrep -f '[a]ttach --id {L.sid}'); do [ $p != {hp} ] && kill -{{sig}} $p; done; true"
+    rsh(stop.replace("{sig}", "STOP"))
+    time.sleep(4)
+    rsh(stop.replace("{sig}", "CONT"))
+    L.wait(lambda: L.proc.poll() is not None, 90, "exit")
+    check(L.proc.returncode == 7 and b";hexit;" in L.journal(),
+          f"S22 hexit + rc after a stalled burst (rc {L.proc.returncode}, hexit {b';hexit;' in L.journal()})")
+
+
+def s23_gc_races():
+    """Round 2 (B4/N5): gc never sweeps a session whose creator holds its
+    lock (a holder starting up); it recognises the uploaders' `.up.` temps
+    (an upload in flight keeps its directory) and ages out abandoned ones."""
+    sid = "a0000000-0000-0000-0000-000000000027"
+    run = rsh("ls -d $HOME/.pulse/run/*/ | head -1").strip()
+    rsh(f"rm -f /tmp/s23.done; : > {run}{sid}.log; "
+        f"nohup python3 -c \"import fcntl,os,time;f=os.open('{run}{sid}.lock',os.O_RDWR|os.O_CREAT,0o600);"
+        f"fcntl.flock(f,fcntl.LOCK_EX);open('/tmp/s23.held','w').close();time.sleep(6)\" >/dev/null 2>&1 &")
+    time.sleep(1.5)
+    out = rsh(f"{BIN} gc >/dev/null; ls {run}")
+    check(f"{sid}.log" in out, "S23 gc leaves a session alone while its creator holds the lock")
+    time.sleep(6)
+    out = rsh(f"{BIN} gc >/dev/null; ls {run}")
+    check(f"{sid}.log" not in out, "S23 …and sweeps it once nobody holds the lock")
+    rt = "$HOME/.pulse/rt"
+    setup = (f"for b in 333333333333 444444444444; do mkdir -p {rt}/$b && cp {BIN} {rt}/$b/pulse-hold; done; "
+             f"touch -d '2020-01-01' {rt}/333333333333/pulse-hold; touch -d '2021-01-01' {rt}/444444444444/pulse-hold; "
+             f": > {rt}/333333333333/.up.AbC123; touch -d '2020-01-01' {rt}/333333333333 {rt}/444444444444")
+    out = rsh(f"{setup}; {BIN} gc >/dev/null; ls -a {rt}/333333333333 2>&1")
+    check("pulse-hold" in out and ".up.AbC123" in out, f"S23 an upload in flight (.up. temp) keeps its build directory: {out.split()!r}")
+    out = rsh(f"touch -d '2020-01-01' {rt}/333333333333/.up.AbC123 {rt}/333333333333; {BIN} gc >/dev/null; ls -a {rt}/333333333333 2>&1")
+    check(".up.AbC123" not in out, f"S23 an abandoned upload temp is aged out: {out.split()!r}")
+    rsh(f"rm -rf {rt}/333333333333 {rt}/444444444444")
+
+
+def pipe_frame(kind, payload):
+    return b"P\x01" + bytes([kind, 0]) + len(payload).to_bytes(4, "little") + payload
+
+
+def s24_pipe_lane():
+    """Round 2: the framed pipe lane end to end (`attach --pipe` over
+    `ssh -T`, exactly what pulse.exe speaks): READY first, HELLO carries the
+    secret and token, the session is created and runs commands, its exit
+    arrives as an EXIT frame with the code."""
+    sid = "a0000000-0000-0000-0000-000000000028"
+    secret = secrets.token_bytes(32)
+    tok = "beef" + secrets.token_hex(4)
+    p = subprocess.Popen(["ssh", "-T", "-o", "BatchMode=yes", *SSH_ARGS,
+                          f"PULSE_HTOK=feed{secrets.token_hex(4)} exec {BIN} attach --id {sid} --create --pipe -- bash -l"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    frames, buf, lock = [], bytearray(), threading.Lock()
+
+    def pump():
+        while True:
+            b = p.stdout.read1(65536) if hasattr(p.stdout, "read1") else p.stdout.read(65536)
+            if not b:
+                break
+            with lock:
+                buf.extend(b)
+                while len(buf) >= 8:
+                    n = int.from_bytes(buf[4:8], "little")
+                    if len(buf) < 8 + n:
+                        break
+                    frames.append((buf[2], bytes(buf[8:8 + n])))
+                    del buf[:8 + n]
+
+    threading.Thread(target=pump, daemon=True).start()
+
+    def wait(pred, t, what):
+        end = time.time() + t
+        while time.time() < end:
+            with lock:
+                if pred():
+                    return True
+            time.sleep(0.05)
+        raise TimeoutError(what)
+
+    def out():
+        return b"".join(f[1] for f in frames if f[0] == 4)
+
+    try:
+        wait(lambda: any(f[0] == 9 for f in frames), 20, "READY")
+        check(frames[0][0] == 9, f"S24 READY is the first frame: {frames[0][0]}")
+        hello = json.dumps({"secret": secret.hex(), "cols": 100, "rows": 30, "term": "xterm-256color", "htok": tok}).encode()
+        p.stdin.write(pipe_frame(1, hello))
+        p.stdin.flush()
+        wait(lambda: att_re(tok).search(out()) is not None, 20, "hattach over the pipe")
+        info = unhex(att_re(tok).search(out()).group(1))
+        check(info.get("created") is True, f"S24 the pipe lane created the session: {info}")
+        p.stdin.write(pipe_frame(2, b"echo PIPE$((6*7))\r"))
+        p.stdin.flush()
+        wait(lambda: b"PIPE42" in out(), 20, "PIPE42")
+        check(True, "S24 a command runs over the pipe lane")
+        p.stdin.write(pipe_frame(2, b"exit 9\r"))
+        p.stdin.flush()
+        wait(lambda: any(f[0] == 5 for f in frames), 20, "EXIT")
+        code = json.loads([f[1] for f in frames if f[0] == 5][0]).get("code")
+        check(code == 9, f"S24 the exit arrives as an EXIT frame with its code: {code}")
+    except TimeoutError as e:
+        check(False, f"S24 pipe lane: timed out waiting for {e}")
+    finally:
+        p.kill()
+        rsh(f"{BIN} kill --id {sid}")
+
+
+def s25_fresh_flag_ignored():
+    """Round 2 (A2): `--fresh` (what an older Pulse sends) no longer ends the
+    session that holds the id — a client cannot prove it owns it. It
+    reattaches the same shell."""
+    L = Local("a0000000-0000-0000-0000-000000000029")
+    L.connect()
+    L.wait_text("$ ")
+    L.send("echo FR1=$$\r")
+    L.wait_text("FR1=")
+    p1 = re.search(r"FR1=(\d+)", L.text()).group(1)
+    L.kill()
+    L.extra = " --fresh"
+    L.connect()
+    L.send("echo FR2=$$\r")
+    L.wait_text("FR2=")
+    p2 = re.search(r"FR2=(\d+)", L.text()).group(1)
+    check(L.info.get("created") is False and p1 == p2, f"S25 --fresh did not end the held session ({p1} == {p2}, created={L.info.get('created')})")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
 SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5b": s5b_one_responder, "s10": s10_halfopen_query, "s11": s11_agent_socket, "s6": s6_security,
         "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "s12": s12_stale_sidecar, "s13": s13_osc_flood, "s14": s14_query_then_disconnect, "s15": s15_faults,
-        "s16": s16_machines_and_ctl, "exit": exit_kill}
+        "s16": s16_machines_and_ctl, "s17": s17_query_matching, "s18": s18_idle_mark_after_reattach,
+        "s19": s19_long_string_attached, "s20": s20_typeahead_before_secret, "s21": s21_reopened_tty,
+        "s22": s22_exit_behind_backlog, "s23": s23_gc_races, "s24": s24_pipe_lane, "s25": s25_fresh_flag_ignored,
+        "exit": exit_kill}
 
 if __name__ == "__main__":
     upload()

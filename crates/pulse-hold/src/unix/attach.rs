@@ -27,10 +27,6 @@ pub struct AttachArgs {
     pub reap_days: u64,
     pub ring_mb: usize,
     pub pipe: bool,
-    /// Pulse believes no session lives under this id (first launch, or one
-    /// it ended): a holder still found here is one whose kill did not get
-    /// through — end it first, never reattach it.
-    pub fresh: bool,
     pub cmd: Vec<String>,
 }
 
@@ -43,7 +39,6 @@ pub fn parse(args: &[String]) -> Result<AttachArgs, String> {
         reap_days: 14,
         ring_mb: 48,
         pipe: false,
-        fresh: false,
         cmd: Vec::new(),
     };
     let mut i = 0;
@@ -64,7 +59,8 @@ pub fn parse(args: &[String]) -> Result<AttachArgs, String> {
             "--reap-days" => a.reap_days = val(&mut i)?.parse().map_err(|_| "bad --reap-days")?,
             "--ring-mb" => a.ring_mb = val(&mut i)?.parse().map_err(|_| "bad --ring-mb")?,
             "--pipe" => a.pipe = true,
-            "--fresh" => a.fresh = true,
+            // (`--fresh` from an older Pulse lands in the ignored arm below:
+            // ending a holder the client cannot prove it owns is gone.)
             "--" => {
                 a.cmd = args[i + 1..].to_vec();
                 break;
@@ -154,7 +150,7 @@ pub(super) fn maybe_reexec(run: &Path, id: &str) {
         eprintln!(
             "pulse-hold: holder {} runs build {} which is not installed; attaching with this build",
             sc.pid,
-            &sc.build[..sc.build.len().min(12)]
+            sys::build_label(&sc.build)
         );
         return;
     };
@@ -174,21 +170,51 @@ pub(super) fn maybe_reexec(run: &Path, id: &str) {
 }
 
 /// What `hauth` brings back: the session secret, this connection's holder
-/// token, and whatever arrived after the secret line in the same read
-/// (the user's first keystrokes — forwarded, never dropped).
+/// token, and every byte the user typed around it — before it (type-ahead
+/// into the reconnecting terminal) and right behind it — in order: the
+/// session's first input, forwarded once, never dropped.
 pub(super) struct Auth {
     pub secret: [u8; 32],
     pub htok: String,
     pub rest: Vec<u8>,
 }
 
-/// Read the secret line Pulse types after `hauth`. Lines that are not a
-/// secret line (keystrokes typed into a reconnecting terminal) are dropped;
-/// keystrokes in front of it on the same line are tolerated.
+/// Most type-ahead kept while waiting for the secret line.
+const TYPEAHEAD_CAP: usize = 256 << 10;
+
+/// Split what the terminal delivered at the first complete secret line:
+/// (secret, token, the bytes before the line's `SECRET_PREFIX` followed by
+/// the bytes after the line). `None` while no complete secret line is in.
+pub(super) fn split_secret(seen: &[u8]) -> Option<([u8; 32], String, Vec<u8>)> {
+    let mut line_start = 0;
+    for (i, &c) in seen.iter().enumerate() {
+        if c != b'\r' && c != b'\n' {
+            continue;
+        }
+        let line = &seen[line_start..i];
+        if let Some(at) = memchr::memmem::rfind(line, verbs::SECRET_PREFIX.as_bytes()) {
+            if let Some((secret, htok)) = verbs::parse_secret_line(&line[at..]) {
+                let mut user = seen[..line_start + at].to_vec();
+                let mut after = &seen[i + 1..];
+                // The line's own LF after its CR is not the user's.
+                if c == b'\r' && after.first() == Some(&b'\n') {
+                    after = &after[1..];
+                }
+                user.extend_from_slice(after);
+                return Some((secret, htok, user));
+            }
+        }
+        line_start = i + 1;
+    }
+    None
+}
+
+/// Read the secret line Pulse types after `hauth`, keeping everything else
+/// the terminal delivers meanwhile (see `Auth`).
 fn read_secret(deadline: Instant) -> Option<Auth> {
-    let mut line = Vec::new();
-    let mut b = [0u8; 256];
-    while Instant::now() < deadline {
+    let mut seen: Vec<u8> = Vec::new();
+    let mut b = [0u8; 4096];
+    while Instant::now() < deadline && seen.len() <= TYPEAHEAD_CAP {
         let left = deadline.saturating_duration_since(Instant::now());
         let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
         let r = unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(1000) as i32) };
@@ -202,21 +228,9 @@ fn read_secret(deadline: Instant) -> Option<Auth> {
         if n <= 0 {
             return None;
         }
-        let got = &b[..n as usize];
-        for (i, &c) in got.iter().enumerate() {
-            if c == b'\r' || c == b'\n' {
-                if let Some((secret, htok)) = verbs::parse_secret_line(&line) {
-                    let mut rest = got[i + 1..].to_vec();
-                    // The line's own LF after its CR is not the user's.
-                    if c == b'\r' && rest.first() == Some(&b'\n') {
-                        rest.remove(0);
-                    }
-                    return Some(Auth { secret, htok, rest });
-                }
-                line.clear();
-            } else if line.len() < 512 {
-                line.push(c);
-            }
+        seen.extend_from_slice(&b[..n as usize]);
+        if let Some((secret, htok, rest)) = split_secret(&seen) {
+            return Some(Auth { secret, htok, rest });
         }
     }
     None
@@ -234,22 +248,10 @@ pub(super) fn peer_label() -> String {
 /// logind would otherwise kill it at logout and linger is on). Returns once
 /// its socket accepts: `Ok(true)` when THIS call created it, `Ok(false)`
 /// when a concurrent attach did first.
-/// `--fresh`: end a holder still running under this id (bounded wait for
-/// its socket to go away).
-pub(super) fn end_stale(run: &Path, id: &str) {
-    let sock = run.join(format!("{id}.sock"));
-    let Ok(mut s) = UnixStream::connect(&sock) else { return };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-    if wire::write_frame(&mut s, &C2H::Kill).is_err() {
-        return;
-    }
-    let _ = wire::read_frame::<H2C>(&mut s);
-    let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(5) && UnixStream::connect(&sock).is_ok() {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
+///
+/// (There is no "end whatever holds this id first" here: an attach client
+/// can prove nothing about a holder it did not create, so it never ends
+/// one. Each holder incarnation gets its own id from Pulse.)
 pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, secret: [u8; 32]) -> io::Result<bool> {
     let lockp = sys::cstr(&run.join(format!("{}.lock", a.id)).to_string_lossy());
     let lock = unsafe { libc::open(lockp.as_ptr(), libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC, 0o600) };
@@ -453,9 +455,6 @@ pub fn cmd_attach(args: &[String]) -> i32 {
         }
     };
     maybe_reexec(&run, &a.id);
-    if a.fresh {
-        end_stale(&run, &a.id);
-    }
     if a.pipe {
         return super::pipe::run(&run, a);
     }
@@ -466,10 +465,10 @@ pub fn cmd_attach(args: &[String]) -> i32 {
     // The secret will sit in this process's memory: same-uid processes
     // must not be able to read it out (or core-dump it).
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    // Raw mode keeps what is already queued: keystrokes typed into the
+    // reconnecting terminal are the session's first input (read_secret
+    // separates them from the secret line and keeps their order).
     let tty = RawTty::enter();
-    // Keystrokes typed into a reconnecting terminal must not be read as the
-    // secret: drop what is queued, THEN ask.
-    unsafe { libc::tcflush(0, libc::TCIFLUSH) };
     let mut out = io::stdout();
     let _ = out.write_all(&verbs::osc(&nonce, verbs::HAUTH, "{}"));
     let _ = out.flush();
@@ -512,7 +511,7 @@ struct Link {
     cols: u16,
     rows: u16,
     created_here: bool,
-    /// Keystrokes that arrived right behind the secret line.
+    /// Keystrokes typed around the secret line (before and behind it).
     early: Vec<u8>,
 }
 
@@ -633,4 +632,29 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
     };
     tty.restore();
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_secret;
+    use pulse_hold::verbs::secret_line;
+
+    #[test]
+    fn type_ahead_around_the_secret_is_kept_in_order() {
+        let s = [7u8; 32];
+        let line = secret_line(&s, "abcd");
+        // Whole lines and a partial line typed before it, bytes after it.
+        let mut seen = b"ls\rcd /tmp\r\xffpar".to_vec();
+        seen.extend_from_slice(line.as_bytes());
+        seen.extend_from_slice(b"\nnext");
+        let (secret, tok, user) = split_secret(&seen).expect("secret line found");
+        assert_eq!((secret, tok.as_str()), (s, "abcd"));
+        assert_eq!(user, b"ls\rcd /tmp\r\xffparnext".to_vec());
+        // Not complete yet: nothing is split off.
+        assert!(split_secret(&seen[..seen.len() - 10 - line.len()]).is_none());
+        // A line longer than any fixed buffer still yields the secret.
+        let mut long = vec![b'x'; 4096];
+        long.extend_from_slice(line.as_bytes());
+        assert_eq!(split_secret(&long).map(|x| x.2.len()), Some(4096));
+    }
 }

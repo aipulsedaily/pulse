@@ -50,7 +50,7 @@ fn reexec_build(sc: &Sidecar) -> Option<String> {
         return Some("already re-executed".into());
     }
     let Some(bin) = sys::verified_build(&sc.build) else {
-        return Some(format!("build {} is not installed", &sc.build[..sc.build.len().min(12)]));
+        return Some(format!("build {} is not installed", sys::build_label(&sc.build)));
     };
     std::env::set_var("PULSE_HOLD_REEXEC", "1");
     let exe = sys::cstr(&bin.to_string_lossy());
@@ -186,7 +186,9 @@ pub fn cmd_screen(id: &str) -> i32 {
         Ok(r) => r,
         Err(_) => return 4,
     };
-    if let Some(sc) = sidecar(&run, id).filter(skewed) {
+    // Only a holder running NOW is followed to its build (a stale sidecar
+    // names nothing worth executing).
+    if let Some(sc) = sidecar(&run, id).filter(|sc| skewed(sc) && sidecar_live(&run, id, sc)) {
         let why = reexec_build(&sc).unwrap_or_default();
         eprintln!("pulse-hold screen: the session runs another build ({why})");
         return 3;
@@ -208,6 +210,23 @@ pub fn cmd_screen(id: &str) -> i32 {
 }
 
 fn gc_session_if_dead(run: &Path, id: &str) {
+    // A creator holds `<id>.lock` from before its holder exists until the
+    // socket answers: a session being started is never swept from under it.
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(run.join(format!("{id}.lock")))
+    else {
+        return;
+    };
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return;
+    }
     // Dead = no socket answers (this machine's run dir only — another
     // machine's sessions live in their own directory).
     if UnixStream::connect(run.join(format!("{id}.sock"))).is_err() {
@@ -215,6 +234,21 @@ fn gc_session_if_dead(run: &Path, id: &str) {
         let _ = std::fs::remove_file(run.join(format!("{id}.log")));
         let _ = std::fs::remove_file(run.join(format!("{id}.log.1")));
     }
+    // (The lock is released when `lock` closes.)
+}
+
+/// An upload's temporary file: the side lane's and the in-band uploader's
+/// `mktemp "$d/.up.XXXXXX"`, and the older `*.tmp*` form.
+fn is_upload_temp(name: &str) -> bool {
+    name.starts_with(".up.") || name.contains(".tmp")
+}
+
+/// Younger than the upload window (10 minutes), or of unknown age.
+fn young(md: &std::fs::Metadata) -> bool {
+    md.modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_none_or(|age| age < Duration::from_secs(600))
 }
 
 /// The builds (12-hex dir names under `~/.pulse/rt`) any session's sidecar
@@ -233,8 +267,8 @@ fn live_builds(run_root: &Path) -> Vec<String> {
                 let n = e.file_name().to_string_lossy().into_owned();
                 if let Some(id) = n.strip_suffix(".json") {
                     if let Some(sc) = sidecar(&d, id) {
-                        if sc.build.len() >= 12 {
-                            v.push(sc.build[..12].to_string());
+                        if let Some(name) = sys::build_dir_name(&sc.build) {
+                            v.push(name.to_string());
                         }
                     }
                 }
@@ -286,23 +320,28 @@ pub fn gc() -> Option<usize> {
             }
             let bin = p.join("pulse-hold");
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let in_use = me.as_ref().is_some_and(|m| m.starts_with(&p)) || live.contains(&name);
-            if in_use {
-                continue;
+            // Upload temps: one younger than the upload window is an upload
+            // in flight (its directory is never collected out from under the
+            // uploader); an older one is an interrupted upload's leftover.
+            let mut busy = false;
+            if let Ok(rd) = std::fs::read_dir(&p) {
+                for f in rd.flatten() {
+                    let fname = f.file_name().to_string_lossy().into_owned();
+                    let Ok(fmd) = std::fs::symlink_metadata(f.path()) else { continue };
+                    if !is_upload_temp(&fname) || fmd.uid() != sys::euid() {
+                        continue;
+                    }
+                    if young(&fmd) {
+                        busy = true;
+                    } else {
+                        let _ = std::fs::remove_file(f.path());
+                    }
+                }
             }
-            // An upload in flight (tmp file younger than 10 min) is never
-            // collected out from under the uploader.
-            let busy = std::fs::read_dir(&p).map(|rd| {
-                rd.flatten().any(|f| {
-                    f.file_name().to_string_lossy().contains(".tmp")
-                        && f.metadata()
-                            .and_then(|m| m.modified())
-                            .ok()
-                            .and_then(|t| t.elapsed().ok())
-                            .is_none_or(|age| age < Duration::from_secs(600))
-                })
-            });
-            if busy.unwrap_or(true) {
+            let in_use = me.as_ref().is_some_and(|m| m.starts_with(&p)) || live.contains(&name);
+            // A directory made in the last few minutes may be an upload in
+            // its mkdir → mktemp window: not yet.
+            if in_use || busy || young(&md) {
                 continue;
             }
             let mtime = std::fs::metadata(&bin).map(|m| m.mtime() as u64).unwrap_or(0);
