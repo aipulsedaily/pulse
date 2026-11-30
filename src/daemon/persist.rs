@@ -169,6 +169,11 @@ pub(crate) struct PersistFile {
     /// orphaning it (where a claude could be resumed twice). Kill/Delete
     /// target it like a live one.
     pub pending: bool,
+    /// The hook token the unsettled incarnation's shell was (or will be)
+    /// created with — recorded BEFORE its spawn, so a relaunch that reuses
+    /// the incarnation hands its rc the SAME token: if that session exists,
+    /// its shell carries this one; if it does not, the new shell gets it.
+    pub pending_token: String,
 }
 
 impl PersistFile {
@@ -193,6 +198,7 @@ impl PersistFile {
         let fresh = Uuid::new_v4();
         self.hold_id = Some(fresh);
         self.pending = true;
+        self.pending_token.clear();
         // Its own secret (minted by the caller).
         self.secret.clear();
         // A new session: nothing of the old incarnation applies to it.
@@ -243,7 +249,7 @@ pub(super) struct SaveJob {
 
 impl SaveJob {
     pub(super) fn run(self) {
-        self.file.save_ordered(self.fid, self.seq);
+        let _ = self.file.save_ordered(self.fid, self.seq);
     }
 }
 
@@ -313,32 +319,39 @@ impl PersistFile {
     }
 
     pub fn save(&self, id: Uuid) {
-        self.save_ordered(id, next_save_seq());
+        let _ = self.save_checked(id);
+    }
+
+    /// `save`, reporting whether the state reached the disk.
+    pub fn save_checked(&self, id: Uuid) -> std::io::Result<()> {
+        self.save_ordered(id, next_save_seq())
     }
 
     /// Write this state unless a NEWER one (`seq`) is already on disk. The
     /// per-file sequence check and the write share the SAVED_SEQ leaf.
-    pub fn save_ordered(&self, id: Uuid, seq: u64) {
+    pub fn save_ordered(&self, id: Uuid, seq: u64) -> std::io::Result<()> {
         let mut saved = SAVED_SEQ.lock();
         let last = saved.get_or_insert_with(HashMap::new).entry(id).or_insert(0);
         if *last > seq {
-            return;
+            return Ok(());
         }
         *last = seq;
-        self.write_file(id);
+        self.write_file(id)
     }
 
-    fn write_file(&self, id: Uuid) {
-        let Ok(data) = serde_json::to_vec(self) else { return };
+    fn write_file(&self, id: Uuid) -> std::io::Result<()> {
+        let data = serde_json::to_vec(self).map_err(std::io::Error::other)?;
         let path = file_path(id);
         // It holds the session secret: owner-only, and durable.
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(crate::state::journals_dir())?;
             super::privfile::write_durable(&path, &data, true)
         };
-        if let Err(e) = write() {
+        let res = write();
+        if let Err(e) = &res {
             log::error!("remote checkpoint save failed for {id}: {e}");
         }
+        res
     }
 
     pub fn delete(id: Uuid) {
@@ -834,6 +847,10 @@ pub(super) struct PersistPlan {
     /// verbatim if the holder reports `created:true` (or never answers and
     /// the plain shell's hooks arrive), dropped on a reattach.
     pub staged: Staged,
+    /// The hook token this launch's rc carries (see `PersistFile::pending_token`).
+    pub rc_token: String,
+    /// This launch reuses an unsettled incarnation (its shell may exist).
+    pub reused_pending: bool,
 }
 
 #[derive(Default)]
@@ -878,6 +895,8 @@ pub(super) struct PersistRt {
     /// point when no checkpoint exists.
     launch_off: u64,
     expect_reattach: bool,
+    /// See `PersistPlan::reused_pending`.
+    reused_pending: bool,
     staged: Option<Staged>,
     /// `Some(created)` once `hattach` arrived on this spawn.
     attached: Option<bool>,
@@ -1001,7 +1020,7 @@ pub(crate) fn kill_ack_target(text: &str, ids: &[Uuid]) -> Option<Uuid> {
 
 impl PersistRt {
     fn from_plan(id: Uuid, gen: u64, plan: PersistPlan, launch_off: u64) -> Self {
-        let PersistPlan { spawn, secret, file, program, args, expect_reattach, staged } = plan;
+        let PersistPlan { spawn, secret, file, program, args, expect_reattach, staged, reused_pending, .. } = plan;
         PersistRt {
             typed_new_token: String::new(),
             held_shells: None,
@@ -1020,6 +1039,7 @@ impl PersistRt {
             args,
             launch_off,
             expect_reattach,
+            reused_pending,
             staged: Some(staged),
             attached: None,
             inst: String::new(),
@@ -1194,7 +1214,9 @@ impl Core {
         // An old incarnation that may still run (a Kill that did not get
         // through) keeps its own id and its queued kill — this launch can
         // never reach it, nor it this one.
+        let had_pending = file.pending && file.hold_id.is_some() && file.secret_bytes().is_some() && !file.pending_token.is_empty();
         let (hold_id, expect_reattach) = file.next_incarnation(id);
+        let reused_pending = had_pending && !expect_reattach;
         let secret = match file.secret_bytes() {
             Some(s) => s,
             None => {
@@ -1203,9 +1225,29 @@ impl Core {
                 s
             }
         };
+        // This launch's hook token: an unsettled incarnation's own (its
+        // shell may exist and carry it); otherwise a fresh one — recorded
+        // as that incarnation's token when it is a new one.
+        let rc_token = if reused_pending {
+            file.pending_token.clone()
+        } else {
+            let t = bootstrap::mint_token();
+            if !expect_reattach {
+                file.pending_token = t.clone();
+            }
+            t
+        };
         file.v = 1;
-        // Before the spawn: a crash after it still knows the id and secret.
-        file.save(id);
+        // Before the spawn: a crash after it still knows the id, the secret
+        // and the creation token. Not durable = not held (an incarnation
+        // that might be created with an identity nobody recorded).
+        if let Err(e) = file.save_checked(id) {
+            self.persist_status(id, |s| {
+                s.held = false;
+                s.note = format!("not persistent this time: the session could not be recorded ({e})");
+            });
+            return None;
+        }
         // A copy of the secret outlives a lost checkpoint (orphan recovery).
         vault_put(hold_id, &file.secret, &host_key(&meta.program, &meta.args));
         Some(PersistPlan {
@@ -1222,6 +1264,8 @@ impl Core {
             args: meta.args.clone(),
             expect_reattach,
             staged: Staged::default(),
+            rc_token,
+            reused_pending,
         })
     }
 
@@ -1617,6 +1661,7 @@ impl Core {
             rt.file.inst = info.inst.clone();
             rt.file.session_live = true;
             rt.file.pending = false;
+            rt.file.pending_token.clear();
             // Server-supplied: only a hex build name is kept (and never
             // sliced inside a multi-byte character).
             if let Some(b) = info.build.get(..12).filter(|b| b.bytes().all(|c| c.is_ascii_hexdigit())) {
@@ -1632,15 +1677,29 @@ impl Core {
             // expect to reattach is new to this terminal (the pipe lane
             // created it a moment ago and fell back): its shell runs this
             // launch's rc and token — commit the staging as for `created`.
-            let fresh_to_us = !same_inst && !rt.expect_reattach && rt.typed.is_none();
-            let staged = rt.staged.take().filter(|_| info.created || fresh_to_us);
+            // (Never a reused unsettled incarnation: one that exists runs
+            // the shell ITS creation started — a reattach, see below.)
+            let fresh_to_us = !same_inst && !rt.expect_reattach && !rt.reused_pending && rt.typed.is_none();
+            // A reused unsettled incarnation that EXISTED: its shell carries
+            // the recorded creation token (= this launch's), so the token
+            // rotation applies; nothing a fresh shell would need is typed.
+            let reattach_pending = !info.created && rt.reused_pending;
+            let staged = rt.staged.take().and_then(|st| {
+                if info.created || fresh_to_us {
+                    Some(st)
+                } else if reattach_pending {
+                    Some(Staged { rotation: st.rotation, f2: None, notices: Vec::new() })
+                } else {
+                    None
+                }
+            });
             if !info.created {
                 rt.replaying = Some(Instant::now());
                 rt.connecting = None;
                 // No mark asked for, and this very instance's shells are
                 // known (their tokens were checkpointed): the re-delivered
                 // hooks are its whole past, already superseded.
-                rt.history_hooks_off = file_then.mark.is_none() && same_inst && !file_then.outer_token.is_empty();
+                rt.history_hooks_off = !info.since_found && same_inst && !file_then.outer_token.is_empty();
             }
             let fid = rt.file_id;
             deferred = Some(SaveJob { fid, file: rt.file.clone(), seq: next_save_seq() });
@@ -1692,6 +1751,12 @@ impl Core {
                 s.retry = false;
             });
             return 0;
+        }
+        // A reused unsettled incarnation that existed: its shell carries
+        // this launch's (= its recorded creation) token — only that
+        // rotation is committed (the staging carries nothing else here).
+        if let Some(st) = staged {
+            self.persist_commit_staged(id, st);
         }
         if let Some((depth, _)) = typed {
             // Phase 2 typed reattach. The shells inside the holder still
@@ -2832,6 +2897,8 @@ impl Core {
             args,
             expect_reattach,
             staged: Staged::default(),
+            rc_token: String::new(),
+            reused_pending: false,
         };
         self.persist_install(id, gen, plan, launch_off);
         if let Some(rt) = self.persist.lock().get_mut(&id) {
@@ -3088,7 +3155,7 @@ impl Core {
             let mut files = vec![(tab, PersistFile::load(tab))];
             files.extend(PersistFile::typed_of(tab));
             for (fid, mut f) in files {
-                if f.session_live && f.hold_id_or(fid) == sid {
+                if end_targets(&f) && f.hold_id_or(fid) == sid {
                     f.session_live = false;
                     f.pending = false;
                     f.mark = None;
@@ -3793,6 +3860,8 @@ pub(super) fn test_install_held(core: &super::Core, id: Uuid, gen: u64) {
         args: vec!["u@h".into()],
         expect_reattach: false,
         staged: Staged::default(),
+        rc_token: "0123456789abcdef".into(),
+        reused_pending: false,
     };
     let mut rt = PersistRt::from_plan(id, gen, plan, 0);
     rt.attached = Some(false);
@@ -3858,7 +3927,22 @@ pub(super) fn test_plan(id: Uuid) -> PersistPlan {
         args: vec!["u@h".into()],
         expect_reattach: false,
         staged: Staged::default(),
+        rc_token: "0123456789abcdef".into(),
+        reused_pending: false,
     }
+}
+
+/// TEST ONLY: the host behind `program args` has the current x86_64
+/// holder verified (no delivery is due: a plan needs no network).
+#[cfg(test)]
+pub(super) fn test_host_ok(program: &str, args: &[String]) -> bool {
+    let Some(b) = bin_for_machine("x86_64") else { return false };
+    host_put(&host_key(program, args), |e| {
+        e.arch = "x86_64".into();
+        e.sha = b.sha.into();
+        e.ok_ms = now_ms();
+    });
+    true
 }
 
 /// TEST ONLY: surface `ids` (E3's once-only record).
@@ -4818,6 +4902,8 @@ mod tests {
             args: vec!["h".into()],
             expect_reattach: false,
             staged: Staged::default(),
+            rc_token: String::new(),
+            reused_pending: false,
         };
         let rt = PersistRt::from_plan(Uuid::nil(), 1, plan, 0);
         let cmd = bootstrap::ssh_remote_command_held(rc, &held);
@@ -4882,6 +4968,8 @@ mod tests {
             args: vec!["h".into()],
             expect_reattach: false,
             staged: Staged::default(),
+            rc_token: String::new(),
+            reused_pending: false,
         };
         let rt = PersistRt::from_plan(a, 1, plan, 0);
         let extras = bootstrap::TypedExtras { login_root: false };

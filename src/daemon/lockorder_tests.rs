@@ -694,3 +694,55 @@ fn the_upload_stream_never_runs_ahead_of_the_hosts_acknowledgements() {
     assert!(script.contains("awk -v t=0123456789abcdef") && script.contains("NR % 8 == 0"), "the host's reader acknowledges");
     persist::test_end_upload(id);
 }
+
+
+/// G1: an unsettled incarnation reused by the next launch keeps its hook
+/// identity. Production path: plan → install → (link dies before hattach)
+/// → plan → install → hattach{created:false}. The second launch's rc
+/// carries the FIRST launch's recorded token, the reattach commits exactly
+/// that token, and nothing a fresh shell would need (the chain
+/// re-establish, notices) is typed into the live session.
+#[test]
+fn a_reused_unsettled_incarnation_keeps_its_creation_token() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_journal(&core, id);
+    let meta = core.state.lock().terminal(id).cloned().expect("meta");
+    if !persist::test_host_ok("ssh", &meta.args) {
+        eprintln!("no embedded holder in this test build — skipped");
+        return;
+    }
+    // Launch 1: a new incarnation, its token recorded before the spawn.
+    let mut p1 = core.persist_plan(id, &meta).expect("held");
+    assert!(!p1.expect_reattach && !p1.reused_pending);
+    let on_disk = persist::PersistFile::load(id);
+    assert!(on_disk.pending && on_disk.pending_token == p1.rc_token, "premise: recorded before the spawn");
+    let (hold1, tok1) = (p1.spawn.id, p1.rc_token.clone());
+    p1.staged.rotation = Some((tok1.clone(), 0));
+    core.persist_install(id, 1, p1, 0);
+    // The link dies before any hattach: the runtime goes, the file stays.
+    core.persist.lock().remove(&id);
+    // Launch 2 reuses it — with launch 1's token.
+    let mut p2 = core.persist_plan(id, &meta).expect("held");
+    assert_eq!((p2.spawn.id, p2.rc_token.as_str(), p2.reused_pending), (hold1, tok1.as_str(), true));
+    p2.staged.rotation = Some((p2.rc_token.clone(), 0));
+    p2.staged.f2 = Some((vec!["sudo su".into()], None));
+    p2.staged.notices = vec!["NOTICE".into()];
+    add_session(&core, id, 2);
+    core.persist_install(id, 2, p2, 0);
+    // The holder of launch 1 existed: a created:false attach.
+    let json = br#"{"v":2,"created":false,"pid":1,"inst":"i9","since_found":false,"since_bytes":0,"hooks":0,"gap":false,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":true}"#;
+    let ev = blocks::BlockEvent {
+        token: persist::test_htok(&core, id),
+        verb: blocks::HookVerb::Holder { verb: "hattach".into(), json: json.to_vec() },
+        offset_in_chunk: 0,
+    };
+    core.on_holder_event(id, 2, persist::HolderAt { abs: 0, alt: false }, &ev);
+    let (outer, _) = core.blocks.lock().get(&id).map(|s| s.tokens()).expect("store");
+    assert_eq!(outer, tok1, "the BlockStore accepts the live shell's creation token");
+    assert!(!core.reestablish.lock().contains_key(&id), "nothing of a fresh shell is typed into the live session");
+    let f = persist::PersistFile::load(id);
+    assert!(f.session_live && !f.pending && f.pending_token.is_empty(), "the attach settled it");
+    persist::PersistFile::delete(id);
+}

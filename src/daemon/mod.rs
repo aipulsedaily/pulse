@@ -1978,7 +1978,8 @@ impl Core {
             .map(|j| j.lock().absolute_len())
             .unwrap_or(0);
         let bootstrap_path = if hooked {
-            let token = bootstrap::mint_token();
+            // A held spawn's token was decided (and recorded) by its plan.
+            let token = held_plan.as_ref().map(|p| p.rc_token.clone()).unwrap_or_else(bootstrap::mint_token);
             let write_result = if is_wsl {
                 // v0.1.2 WSL welcome banner: fresh creates print the motd
                 // when the creating surface opted in at create time
