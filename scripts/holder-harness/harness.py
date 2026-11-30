@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""pulse-hold end-to-end harness (Linux side; CI runs it against an sshd
+container, locally it runs inside a disposable rig).
+
+`Local` emulates what the local Pulse daemon does for one persistent ssh
+terminal: it runs `ssh -tt … pulse-hold attach …`, answers `hauth` with the
+session secret, journals every byte, tracks the last holder mark it
+journaled, and on reattach passes `--since <inst>:<mark>` and SPLICES its
+journal exactly like the daemon: journal[:mark_end] + (leave alt if the kept
+stream is in it) + ESC[H ESC[J + everything after the new `hattach`.
+
+Environment:
+  SSH_ARGS   ssh flags + destination for the test user (passwordless sudo)
+  HOLD_BIN   local path of the pulse-hold binary to upload and run
+  AS_USER    command prefix that runs a shell command as another local user
+             on the TARGET, with {user} substituted (optional; S6 skips
+             without it), e.g. "docker exec -u {user} rig sh -c"
+Scenarios: python3 harness.py [s1 s2 s3 s5 s6 s7 s8 s9 exit] (default: all)
+"""
+import hashlib, json, os, re, secrets, shlex, socket, subprocess, sys, threading, time
+
+SSH_ARGS = shlex.split(os.environ.get("SSH_ARGS", ""))
+HOLD_BIN = os.environ["HOLD_BIN"]
+AS_USER = os.environ.get("AS_USER", "")
+SHA = hashlib.sha256(open(HOLD_BIN, "rb").read()).hexdigest()
+H12 = SHA[:12]
+BIN = f"$HOME/.pulse/rt/{H12}/pulse-hold"
+TOK = "harnesstok01"
+FAILS = []
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S ") + " ".join(str(x) for x in a), flush=True)
+
+
+def check(cond, what):
+    log(("PASS " if cond else "FAIL ") + what)
+    if not cond:
+        FAILS.append(what)
+
+
+def unhex(h):
+    return json.loads(bytes.fromhex(h.decode()).decode())
+
+
+def rsh(cmd, stdin=None, timeout=60):
+    """Run a command on the target as the test user (sh -c, any login shell)."""
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", *SSH_ARGS, "sh -c " + shlex.quote(cmd)],
+                       input=stdin, capture_output=True, timeout=timeout)
+    return (r.stdout + r.stderr).decode(errors="replace")
+
+
+def as_user(user, cmd):
+    if not AS_USER:
+        return None
+    pre = shlex.split(AS_USER.replace("{user}", user))
+    r = subprocess.run(pre + [cmd], capture_output=True, timeout=60)
+    return (r.stdout + r.stderr).decode(errors="replace")
+
+
+def upload():
+    data = open(HOLD_BIN, "rb").read()
+    cmd = (f"umask 077; d=$HOME/.pulse/rt/{H12}; mkdir -p $HOME/.pulse $d && chmod 700 $HOME/.pulse && "
+           f"cat > $d/pulse-hold.tmp.$$ && chmod 700 $d/pulse-hold.tmp.$$ && "
+           f"$d/pulse-hold.tmp.$$ self-check {SHA} && mv -f $d/pulse-hold.tmp.$$ $d/pulse-hold")
+    t0 = time.time()
+    out = rsh(cmd, stdin=data)
+    check(out.startswith("ok "), f"upload + self-check ({len(data)} B, {time.time()-t0:.2f}s): {out.strip()}")
+
+
+def mark_re(tok):
+    return re.compile(rb"\x1b\]7717;" + tok.encode() + rb";hmark;([0-9a-f]+)\x07")
+
+
+def att_re(tok):
+    return re.compile(rb"\x1b\]7717;" + tok.encode() + rb";hattach;([0-9a-f]+)\x07")
+
+
+AUTH_RE = re.compile(rb"\x1b\]7717;([0-9a-z]+);hauth;[0-9a-f]*\x07")
+ALT_RE = re.compile(rb"\x1b\[\?(?:[0-9;]*;)?(?:47|1047|1049)(?:;[0-9;]*)?([hl])")
+
+
+def ends_in_alt(b):
+    m = list(ALT_RE.finditer(b))
+    return bool(m) and m[-1].group(1) == b"h"
+
+
+class Local:
+    def __init__(self, sid):
+        self.sid = sid
+        self.secret = secrets.token_bytes(32)
+        self.base = bytearray()
+        self.after = bytearray()
+        self.stream = bytearray()
+        self.cut = False
+        self.lock = threading.Lock()
+        self.proc = None
+        self.info = None
+        self.inst = None
+        self.n = 0
+        self.tok = TOK
+
+    def journal(self):
+        with self.lock:
+            return bytes(self.base) + (bytes(self.after) if self.cut else b"")
+
+    def last_mark(self):
+        j = self.journal()
+        ms = list(mark_re(self.tok).finditer(j))
+        if not ms:
+            return None, None
+        m = ms[-1]
+        return unhex(m.group(1))["m"], m.end()
+
+    def connect(self, since=True, size="120x35", secret=None, bin_=BIN, expect=True):
+        self.n += 1
+        prev_tok = self.tok
+        self.tok = f"{TOK}{self.n:02d}"
+        args = f"--id {self.sid} --create --size {size}"
+        mid = None
+        if since and self.proc is not None and self.inst:
+            j = self.journal()
+            ms = list(mark_re(prev_tok).finditer(j))
+            if ms:
+                m = ms[-1]
+                mid = unhex(m.group(1))["m"]
+                kept = j[:m.end()]
+                self.base = bytearray(kept)
+                self.kept_alt = ends_in_alt(kept)
+                args += f" --since {self.inst}:{mid}"
+            else:
+                self.base = bytearray(j)
+                self.kept_alt = ends_in_alt(j)
+        else:
+            self.base = bytearray()
+            self.kept_alt = False
+        self.after = bytearray()
+        self.stream = bytearray()
+        self.cut = False
+        self.info = None
+        self.use_secret = secret or self.secret
+        cmd = f"PULSE_HTOK={self.tok} TERM=xterm-256color exec {bin_} attach {args} -- bash -l"
+        log(f"[{self.sid}] connect since={mid} size={size}")
+        self.proc = subprocess.Popen(["ssh", "-tt", "-o", "BatchMode=yes", *SSH_ARGS, cmd],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, bufsize=0)
+        self.t0 = time.time()
+        threading.Thread(target=self._pump, args=(self.proc,), daemon=True).start()
+        if expect:
+            self.wait(lambda: self.cut, 20, "hattach")
+            log(f"[{self.sid}] hattach {self.info} after {time.time()-self.t0:.2f}s")
+            self.inst = self.info.get("inst")
+        return mid
+
+    def _pump(self, proc):
+        fd = proc.stdout
+        answered = False
+        while True:
+            b = fd.read1(65536) if hasattr(fd, "read1") else fd.read(65536)
+            if not b:
+                break
+            with self.lock:
+                if proc is not self.proc:
+                    break
+                self.stream += b
+                if not answered and AUTH_RE.search(self.stream):
+                    answered = True
+                    proc.stdin.write(b"PULSE-SECRET:" + self.use_secret.hex().encode() + b"\r")
+                    proc.stdin.flush()
+                if not self.cut:
+                    m = att_re(self.tok).search(self.stream)
+                    if m:
+                        self.info = unhex(m.group(1))
+                        self.cut = True
+                        tail = bytes(self.stream[m.end():])
+                        if not self.info.get("created") and len(self.base):
+                            # The local clear at the splice point (a fresh
+                            # ConPTY swallows the holder's in-band one).
+                            self.after = bytearray((b"\x1b[?1049l" if self.kept_alt else b"") + b"\x1b[H\x1b[J" + tail)
+                        else:
+                            self.after = bytearray(tail)
+                else:
+                    self.after += b
+        self.rc = proc.wait()
+
+    def send(self, s):
+        self.proc.stdin.write(s.encode() if isinstance(s, str) else s)
+        self.proc.stdin.flush()
+
+    def text(self):
+        return re.sub(rb"\x1b\][^\x07]*\x07|\x1b\[[0-9;?]*[ -/]*[@-~]|\r", b"", self.journal()).decode(errors="replace")
+
+    def wait(self, pred, timeout, what):
+        t = time.time()
+        while time.time() - t < timeout:
+            if pred():
+                return True
+            time.sleep(0.05)
+        raise TimeoutError(what)
+
+    def wait_text(self, s, timeout=20):
+        return self.wait(lambda: s in self.text(), timeout, s)
+
+    def kill(self):
+        self.proc.kill()
+        self.proc.wait()
+
+    def screen(self):
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", *SSH_ARGS,
+                            "sh -c " + shlex.quote(f"{BIN} screen --id {self.sid}")],
+                           input=(self.secret.hex() + "\n").encode(), capture_output=True, timeout=30)
+        return r.stdout.decode(errors="replace")
+
+
+def render(data, cols, rows, screen=False):
+    p = f"/tmp/harness-render-{os.getpid()}.bin"
+    open(p, "wb").write(data)
+    r = subprocess.run([HOLD_BIN, "render", p, str(cols), str(rows)] + (["--screen"] if screen else []),
+                       capture_output=True)
+    return r.stdout.decode(errors="replace")
+
+
+def lines_check(text, n, prefix="line"):
+    nums = [int(x) for x in re.findall(rf"^{prefix} (\d+)$", text, re.M)]
+    return len(nums), len(nums) - len(set(nums)), len(set(range(1, n + 1)) - set(nums)), nums == sorted(nums)
+
+
+class Relay:
+    """TCP relay that can FREEZE (both sockets stay open, nothing moves): what
+    sshd sees when a PC loses power."""
+
+    def __init__(self, target):
+        self.frozen = threading.Event()
+        self.ls = socket.socket()
+        self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.ls.bind(("127.0.0.1", 0))
+        self.port = self.ls.getsockname()[1]
+        self.ls.listen(4)
+        self.target = target
+        self.keep = []
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            c, _ = self.ls.accept()
+            u = socket.create_connection(self.target)
+            self.keep += [c, u]
+            for a, b in ((c, u), (u, c)):
+                threading.Thread(target=self._pipe, args=(a, b), daemon=True).start()
+
+    def _pipe(self, a, b):
+        while True:
+            if self.frozen.is_set():
+                time.sleep(0.2)
+                continue
+            try:
+                d = a.recv(65536)
+            except OSError:
+                return
+            if not d or self.frozen.is_set():
+                return
+            try:
+                b.sendall(d)
+            except OSError:
+                return
+
+
+def target_hostport():
+    """(host, port) of the target sshd from SSH_ARGS (-p PORT user@host)."""
+    port = 22
+    host = SSH_ARGS[-1].split("@")[-1]
+    for i, a in enumerate(SSH_ARGS):
+        if a == "-p":
+            port = int(SSH_ARGS[i + 1])
+    return host, port
+
+
+def s1_seam():
+    """sudo su + long loop, client killed mid-stream, reattach --since: every
+    line exactly once, same root shell."""
+    L = Local("a0000000-0000-0000-0000-000000000001")
+    L.connect()
+    L.wait_text("$ ")
+    L.send("sudo su\r")
+    L.wait_text("# ")
+    L.send("echo ROOTPID=$$ ME=$(whoami)\r")
+    L.wait_text("ME=root")
+    rootpid = re.search(r"ROOTPID=(\d+) ME=root", L.text()).group(1)
+    N = 3000
+    L.send(f"for i in $(seq 1 {N}); do echo \"line $i\"; sleep 0.004; done; echo LOOP; echo DONE\r")
+    time.sleep(4)
+    L.kill()
+    log("[s1] client killed; detached 8s")
+    time.sleep(8)
+    L.connect()
+    L.wait(lambda: "\nLOOP\nDONE" in L.text(), 120, "loop done")
+    time.sleep(0.5)
+    txt = render(L.journal(), 120, 35)
+    cnt, dup, miss, ordered = lines_check(txt, N)
+    check(cnt == N and dup == 0 and miss == 0 and ordered, f"S1 spliced journal: {cnt} lines, dups={dup}, missing={miss}, ordered={ordered}")
+    check(render(L.journal(), 120, 35, True).rstrip() == L.screen().rstrip(), "S1 local screen == holder mirror")
+    L.send("echo STILL=$$\r")
+    L.wait_text("STILL=")
+    check(f"STILL={rootpid}" in L.text(), f"S1 same root shell after reattach (pid {rootpid})")
+    L.send("exit\r")
+    time.sleep(0.3)
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def s2_tui_powerloss():
+    """Full-screen TUI under sudo su; power-loss (relay frozen, client killed,
+    sshd keeps a silent live TCP); reattach at a different size."""
+    relay = Relay(target_hostport())
+    global SSH_ARGS
+    saved = SSH_ARGS
+    SSH_ARGS = [a for a in saved]
+    host = SSH_ARGS[-1]
+    for i, a in enumerate(SSH_ARGS):
+        if a == "-p":
+            SSH_ARGS[i + 1] = str(relay.port)
+    if "-p" not in SSH_ARGS:
+        SSH_ARGS = ["-p", str(relay.port)] + SSH_ARGS
+    SSH_ARGS[-1] = host.split("@")[0] + "@127.0.0.1" if "@" in host else "127.0.0.1"
+    L = Local("a0000000-0000-0000-0000-000000000002")
+    try:
+        L.connect()
+    finally:
+        SSH_ARGS = saved
+    L.wait_text("$ ")
+    L.send("sudo su\r")
+    L.wait_text("# ")
+    anim = ("printf '\\033[?1049h\\033[?25l'; n=0; while :; do [ -e /tmp/anim.pause ] && { sleep 0.1; continue; }; n=$((n+1)); "
+            "for r in $(seq 1 20); do printf '\\033[%d;%dHrow %02d frame %06d\\033[K' $r $((r*2)) $r $n; done; "
+            "printf '\\033[24;1Huser %s frames %s\\033[K' $(whoami) $n; echo $n > /tmp/anim.frame; sleep 0.2; done")
+    rsh(f"cat > /tmp/anim.sh <<'EOF'\n{anim}\nEOF")
+    L.send("bash /tmp/anim.sh\r")
+    L.wait_text("frames 5")
+    f0 = int(rsh("cat /tmp/anim.frame").strip() or 0)
+    relay.frozen.set()
+    L.kill()
+    log("[s2] power loss simulated (relay frozen, client killed); 20s away")
+    time.sleep(20)
+    f1 = int(rsh("cat /tmp/anim.frame").strip() or 0)
+    check(f1 > f0 + 20, f"S2 TUI kept running while detached (frame {f0} -> {f1})")
+    L.connect(size="100x30")
+    time.sleep(1.5)
+    rsh("sudo touch /tmp/anim.pause")
+    time.sleep(1.0)
+    local = render(L.journal(), 100, 30, True)
+    check(local.rstrip() == L.screen().rstrip(), "S2 reattach at 100x30: local screen == holder mirror")
+    rsh("sudo rm -f /tmp/anim.pause")
+    L.send("\x03")
+    L.wait_text("# ", 10)
+    L.send("exit\r")
+    time.sleep(0.3)
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "ssh exit")
+    check(L.proc.returncode in (0, 130), f"S2 exit propagated (rc {L.proc.returncode})")
+    gone = rsh(f"ls $HOME/.pulse/run/ | grep {L.sid} | grep -c -E 'sock|json' || true").strip()
+    check(gone == "0", "S2 holder socket/sidecar removed after exit")
+
+
+def s3_bytes():
+    """Pulse's integration sequences pass the holder byte-exact (marks only at
+    ground)."""
+    parts = []
+    for i in range(1500):
+        hexj = json.dumps({"e": i % 3, "n": i, "d": f"/root/dir{i}"}).encode().hex()
+        parts.append(f"\x1b]133;A\x07root@rig:~# \x1b]133;B\x07cmd {i} héllo ✓ 日本\x1b[1;3{i%8}m c\x1b[0m\n"
+                     f"\x1b]7717;hooktok;pre;{hexj}\x07\x1b]9;9;/root/dir{i}\x07\x1b]133;D;0\x07")
+    payload = "".join(parts)
+    rsh("cat > /tmp/hooks.payload", stdin=payload.encode())
+    L = Local("a0000000-0000-0000-0000-000000000003")
+    L.connect()
+    L.wait_text("$ ")
+    L.send("printf BEGIN-; cat /tmp/hooks.payload; printf END-\r")
+    L.wait_text("END-", 60)
+    time.sleep(0.5)
+    j = L.journal()
+    seg = j[j.rindex(b"BEGIN-") + 6: j.rindex(b"END-")]
+    nmarks = len(mark_re(L.tok).findall(seg))
+    stripped = mark_re(L.tok).sub(b"", seg)
+    expect = payload.encode().replace(b"\n", b"\r\n")
+    check(stripped == expect, f"S3 {len(expect)} B through the holder byte-identical (after removing {nmarks} marks)")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def s5_dsr():
+    """A VT query issued while detached is answered by the holder (exactly one
+    responder)."""
+    L = Local("a0000000-0000-0000-0000-000000000005")
+    L.connect()
+    L.wait_text("$ ")
+    L.send("rm -f /tmp/dsr.txt; (sleep 3; printf '\\033[6n'; IFS= read -rs -d R -t 4 r; echo \"DSR=${r#*[} rc=$?\" > /tmp/dsr.txt)\r")
+    time.sleep(0.8)
+    L.kill()
+    time.sleep(9)
+    out = rsh("cat /tmp/dsr.txt").strip()
+    check(re.match(r"DSR=\d+;\d+ rc=0", out) is not None, f"S5 detached DSR answered by the holder: {out!r}")
+    L.connect()
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def s6_security():
+    """Another account cannot reach the session (dir, binary, socket)."""
+    L = Local("a0000000-0000-0000-0000-000000000006")
+    L.connect()
+    L.wait_text("$ ")
+    home = rsh("echo $HOME").strip()
+    perms = rsh("stat -c '%a %n' $HOME/.pulse $HOME/.pulse/run $HOME/.pulse/run/*.sock 2>&1 | head -5")
+    check(all(int(l.split()[0], 8) & 0o077 == 0 for l in perms.strip().splitlines()), f"S6 perms: {perms.strip()!r}")
+    out = as_user("mallory", f"ls {home}/.pulse/run 2>&1; python3 -c \"import socket;s=socket.socket(socket.AF_UNIX);s.connect('{home}/.pulse/run/{L.sid}.sock')\" 2>&1 | tail -1")
+    if out is None:
+        log("SKIP S6 cross-user checks (AS_USER not set)")
+    else:
+        check(out.count("ermission denied") >= 2, f"S6 mallory denied: {out.strip()!r}")
+    # Wrong secret from the right uid: refused (falls back to a plain shell,
+    # never into the held session).
+    M = Local(L.sid)
+    M.connect(secret=b"\x00" * 32, expect=False)
+    time.sleep(4)
+    check(M.info is None and b"continuing without persistence" in bytes(M.stream),
+          "S6 wrong secret refused: no hattach, degraded to a plain shell")
+    M.kill()
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def s7_ink():
+    """claude-style primary-screen renderer across a detach; then a fresh
+    client with no local state."""
+    ink = ("n=0; prev=0; while :; do [ -e /tmp/ink.pause ] && { sleep 0.1; continue; }; n=$((n+1)); "
+           "if [ $prev -gt 0 ]; then i=0; while [ $i -lt $prev ]; do printf '\\033[2K\\033[1A'; i=$((i+1)); done; printf '\\033[2K\\033[G'; fi; "
+           "if [ $((n % 10)) -eq 0 ]; then printf 'static line %d: tool output\\n' $((n/10)); fi; "
+           "printf '\\033[36m* Thinking... frame %d\\033[0m\\n  step %d (%s)\\n\\033[7m> composer\\033[0m' $n $n \"$(whoami)\"; prev=2; sleep 0.05; done")
+    rsh(f"rm -f /tmp/ink.pause; cat > /tmp/ink.sh <<'EOF'\n{ink}\nEOF")
+    L = Local("a0000000-0000-0000-0000-000000000007")
+    L.connect()
+    L.wait_text("$ ")
+    L.send("sudo su\r")
+    L.wait_text("# ")
+    L.send("bash /tmp/ink.sh\r")
+    L.wait_text("static line 3")
+    L.kill()
+    log("[s7] detached 12s")
+    time.sleep(12)
+    L.connect()
+    time.sleep(1)
+    rsh("sudo touch /tmp/ink.pause")
+    time.sleep(1)
+    txt = render(L.journal(), 120, 35)
+    nums = [int(x) for x in re.findall(r"^static line (\d+):", txt, re.M)]
+    top = max(nums or [0])
+    check(nums == list(range(1, top + 1)) and top > 10, f"S7 {top} static lines, each exactly once, contiguous")
+    check(render(L.journal(), 120, 35, True).rstrip() == L.screen().rstrip(), "S7 local screen == holder mirror")
+    F = Local(L.sid)
+    F.secret = L.secret
+    F.connect(since=False)
+    time.sleep(1.5)
+    ftxt = render(F.journal(), 120, 35)
+    fnums = [int(x) for x in re.findall(r"^static line (\d+):", ftxt, re.M)]
+    check(fnums == nums, f"S7 fresh client (no --since) gets the same {len(fnums)} static lines")
+    L.wait(lambda: L.proc.poll() is not None, 10, "kicked client exits")
+    check(L.proc.returncode == 4, f"S7 the previous client was kicked (rc {L.proc.returncode})")
+    check(b";hkick;" in L.journal() or b"hkick" in bytes(L.stream), "S7 kicked client received hkick")
+    rsh("sudo rm -f /tmp/ink.pause")
+    F.send("\x03")
+    # sudo's own pty (use_pty) drops input typed ahead of the root shell's
+    # exit: wait for each prompt before typing the next line.
+    F.wait(lambda: F.text().rstrip().endswith("#"), 10, "root prompt")
+    F.send("exit\r")
+    F.wait(lambda: F.text().rstrip().endswith("$"), 10, "user prompt")
+    F.send("exit\r")
+    F.wait(lambda: F.proc.poll() is not None, 15, "exit")
+
+
+def s8_flood():
+    """A large detached flood: fast reattach, honest cap."""
+    L = Local("a0000000-0000-0000-0000-000000000008")
+    L.connect()
+    L.wait_text("$ ")
+    L.send("sleep 2; seq 1 1500000; echo FLOODDONE\r")
+    time.sleep(1)
+    L.kill()
+    time.sleep(10)
+    t0 = time.time()
+    L.connect()
+    dt = time.time() - t0
+    L.wait_text("FLOODDONE", 30)
+    check(dt < 5, f"S8 reattach after ~10 MB detached took {dt:.2f}s (build {L.info.get('build_ms')} ms)")
+    txt = render(L.journal(), 120, 35)
+    nums = [int(x) for x in re.findall(r"^(\d+)$", txt, re.M)]
+    check(nums and nums[-1] == 1500000 and nums == list(range(nums[0], 1500001)), f"S8 contiguous tail kept ({len(nums)} lines)")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def s9_skew():
+    """Version skew: the old binary deleted, a different build attaches through
+    /proc/<pid>/exe, same shell."""
+    L = Local("a0000000-0000-0000-0000-000000000009")
+    L.connect()
+    L.wait_text("$ ")
+    L.send("echo SKEW1=$$\r")
+    L.wait_text("SKEW1=")
+    p1 = re.search(r"SKEW1=(\d+)", L.text()).group(1)
+    # A "different build": the same binary with one trailing byte appended
+    # (a different sha256, so the sidecar says another build).
+    alt = f"$HOME/.pulse/rt/{H12}x/pulse-hold"
+    rsh(f"mkdir -p $HOME/.pulse/rt/{H12}x && cp {BIN} {alt} && printf x >> {alt} && chmod 700 {alt} && mv {BIN} {BIN}.moved")
+    L.kill()
+    L.connect(bin_=alt)
+    L.send("echo SKEW2=$$\r")
+    L.wait_text("SKEW2=")
+    p2 = re.search(r"SKEW2=(\d+)", L.text()).group(1)
+    check(p1 == p2, f"S9 re-exec through /proc/<pid>/exe, same shell ({p1} == {p2})")
+    rsh(f"mv {BIN}.moved {BIN}; rm -rf $HOME/.pulse/rt/{H12}x")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def exit_kill():
+    """`kill` ends a session; a deliberate exit reports hexit with its code."""
+    L = Local("a0000000-0000-0000-0000-00000000000a")
+    L.connect()
+    L.wait_text("$ ")
+    L.send("exit 7\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+    check(b";hexit;" in L.journal() and L.proc.returncode == 7, f"EXIT hexit + rc propagated (rc {L.proc.returncode})")
+    K = Local("a0000000-0000-0000-0000-00000000000b")
+    K.connect()
+    K.wait_text("$ ")
+    K.kill()
+    out = rsh(f"{BIN} kill --id {K.sid}; sleep 1; {BIN} ls")
+    check(K.sid not in out.split("ok", 1)[-1], f"KILL ends a detached session: {out.strip()[:200]!r}")
+
+
+SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s6": s6_security,
+        "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "exit": exit_kill}
+
+if __name__ == "__main__":
+    upload()
+    names = sys.argv[1:] or list(SCEN)
+    for n in names:
+        log(f"===== {n} =====")
+        try:
+            SCEN[n]()
+        except Exception as e:  # noqa: BLE001
+            check(False, f"{n} raised {type(e).__name__}: {e}")
+    log("remote state:\n" + rsh(f"{BIN} ls; ls -la $HOME/.pulse/run"))
+    log(f"{len(FAILS)} failure(s)" + (": " + "; ".join(FAILS) if FAILS else ""))
+    sys.exit(1 if FAILS else 0)

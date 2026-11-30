@@ -1,0 +1,8 @@
+# Cross-linking the static pulse-hold binaries (musl) with the linker that
+# ships inside the Rust toolchain: no gcc/musl-gcc needed on Windows or on
+# the CI runner. Only these two targets are affected.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"

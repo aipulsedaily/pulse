@@ -2722,9 +2722,11 @@ dependencies = [
  "open",
  "parking_lot",
  "portable-pty",
+ "pulse-hold",
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "simplelog",
  "socket2",
  "toml_edit",
@@ -2733,6 +2735,19 @@ dependencies = [
  "windows",
  "winreg 0.55.0",
  "winresource",
+]
+
+[[package]]
+name = "pulse-hold"
+version = "0.1.22"
+dependencies = [
+ "alacritty_terminal",
+ "bincode",
+ "libc",
+ "memchr",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

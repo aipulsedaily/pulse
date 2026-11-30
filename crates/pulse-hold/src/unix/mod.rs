@@ -1,0 +1,42 @@
+//! Linux side of `pulse-hold`: the holder process, the attach client and the
+//! side-lane commands.
+//!
+//! Subcommands:
+//!   attach --id <id> [--create] [--since <inst>:<mark>] [--size CxR]
+//!          [--reap-days N] [--ring-mb N] [--pipe] -- <cmd…>
+//!                    (env PULSE_HTOK = this connection's holder token)
+//!   ls                every session, one JSON line each (stale ones gc'd)
+//!   kill --id <id>    end a session (closes its PTY: hangs up everything)
+//!   gc                stale sessions + old content-addressed versions
+//!   self-check <sha>  verify this binary + `~/.pulse` (delivery uses it)
+//!   version | logind | screen --id <id> | render <file> <cols> <rows>
+
+mod attach;
+mod ctl;
+mod holder;
+mod logind;
+mod pipe;
+mod sys;
+
+pub fn main() -> i32 {
+    let args: Vec<String> = std::env::args().collect();
+    let sub = args.get(1).map(String::as_str).unwrap_or("");
+    let rest = &args[2.min(args.len())..];
+    let flag = |k: &str| rest.iter().position(|a| a == k).and_then(|i| rest.get(i + 1)).cloned();
+    match sub {
+        "attach" => attach::cmd_attach(rest),
+        "ls" => ctl::cmd_ls(),
+        "kill" => ctl::cmd_kill(&flag("--id").unwrap_or_default()),
+        "gc" => ctl::cmd_gc(),
+        "screen" => ctl::cmd_screen(&flag("--id").unwrap_or_default()),
+        "self-check" => ctl::cmd_self_check(rest.first().map(String::as_str).unwrap_or("")),
+        "version" | "--version" => ctl::cmd_version(),
+        "logind" => ctl::cmd_logind(),
+        "render" => ctl::cmd_render(rest),
+        "__hold" => ctl::cmd_hold(rest),
+        _ => {
+            eprintln!("usage: pulse-hold attach|ls|kill|gc|self-check|version|logind|screen|render");
+            2
+        }
+    }
+}

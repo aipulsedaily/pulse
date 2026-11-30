@@ -1,0 +1,1038 @@
+//! The holder's terminal engine: a screen-only mirror of the PTY, a bounded
+//! byte ring with keyframes, the marks Pulse quotes back, and the reattach
+//! image builder. Pure (no IO), so it is unit-tested on every platform.
+//!
+//! # The splice contract
+//!
+//! While a client is attached the holder stamps `hmark` OSCs into the stream
+//! at VT ground state, and every byte the client receives is also in the
+//! ring at the same offset. The local daemon journals what it receives and
+//! remembers the last mark it made durable. On reattach it sends that mark;
+//! the image is then
+//!
+//!   1. a scratch terminal replayed from the nearest keyframe at or before
+//!      the mark, with its scrollback CLEARED at the mark — so its history
+//!      holds exactly the lines that scrolled off after the mark, and its
+//!      screen holds everything still visible;
+//!   2. serialized with Pulse's own `serialize_term` (primary grid), plus the
+//!      live mirror's alternate-screen frame when a TUI is up;
+//!   3. followed by the integration hook OSCs (7717, 133, 9;9, 7) seen after
+//!      the mark, re-delivered in order.
+//!
+//! The local side keeps its journal up to the mark, erases the screen there
+//! (a fresh ConPTY swallows an in-band clear, so the erase must be local),
+//! and appends the image: no line is lost and none is duplicated.
+//!
+//! # Memory
+//!
+//! The mirror keeps NO scrollback (it answers queries, knows the live screen
+//! and feeds keyframes); history lives in the ring and is only materialized,
+//! transiently, in the scratch terminal of an attach. Ring cap, keyframe
+//! spacing and the image's scrollback are `Config`.
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Instant;
+
+use alacritty_terminal::event::{Event, WindowSize};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::test::TermSize;
+use alacritty_terminal::term::{self, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color, Rgb};
+
+use crate::daemon::serialize;
+use crate::daemon::session::EventProxy;
+use crate::daemon::ImmediateProcessor;
+use crate::ground::Ground;
+use crate::verbs;
+use crate::wire::Since;
+
+/// Engine tunables. `Default` is the shipped configuration.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Ring capacity in bytes: detached output beyond this is dropped
+    /// (oldest first, at keyframe granularity) and the image says so.
+    pub ring_cap: usize,
+    /// Output bytes between keyframes.
+    pub kf_every: usize,
+    /// Output bytes between size-triggered marks.
+    pub mark_every: usize,
+    /// Scrollback lines an image can carry ("the last 10,000 lines of
+    /// detached output").
+    pub scrollback: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            ring_cap: 48 << 20,
+            kf_every: 1 << 20,
+            mark_every: 16 << 10,
+            scrollback: 10_000,
+        }
+    }
+}
+
+/// A replay starting point: the mirror's state at `off`, as bytes a blank
+/// terminal of `cols`×`rows` turns into that state.
+#[derive(Debug, Clone)]
+struct Keyframe {
+    off: u64,
+    cols: u16,
+    rows: u16,
+    bytes: Vec<u8>,
+}
+
+/// What an attach produced, besides the bytes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImageMeta {
+    pub since_found: bool,
+    pub since_bytes: u64,
+    pub hooks: u32,
+    pub gap: bool,
+    pub alt: bool,
+    pub build_ms: u64,
+}
+
+pub struct Engine {
+    cfg: Config,
+    mirror: Term<EventProxy>,
+    parser: ImmediateProcessor,
+    events: Receiver<Event>,
+    ground: Ground,
+    ring: VecDeque<u8>,
+    /// Absolute stream offset of `ring[0]` (bytes ever dropped).
+    ring_start: u64,
+    /// (mark id, absolute offset just past the mark), ascending.
+    marks: VecDeque<(u64, u64)>,
+    next_mark: u64,
+    /// Geometry changes: (absolute offset, cols, rows), ascending.
+    resizes: VecDeque<(u64, u16, u16)>,
+    keyframes: VecDeque<Keyframe>,
+    since_kf: usize,
+    since_mark: usize,
+    /// The primary screen captured right before the last alt-screen enter
+    /// (the primary grid is unreachable while a TUI is up).
+    underlay: Vec<u8>,
+    cols: u16,
+    rows: u16,
+    inst: String,
+}
+
+fn new_term(cols: u16, rows: u16, history: usize) -> (Term<EventProxy>, Receiver<Event>) {
+    let (tx, rx) = mpsc::channel();
+    let t = Term::new(
+        term::Config {
+            scrolling_history: history,
+            ..term::Config::default()
+        },
+        &TermSize::new(cols.max(2) as usize, rows.max(2) as usize),
+        EventProxy::new(tx),
+    );
+    (t, rx)
+}
+
+/// Non-default modes, re-asserted after a keyframe's frame (the same set
+/// `serialize_term` re-asserts).
+fn mode_trailer(term: &Term<EventProxy>) -> Vec<u8> {
+    let mode = *term.mode();
+    let mut out = Vec::new();
+    let pairs: [(TermMode, &str); 11] = [
+        (TermMode::APP_CURSOR, "\x1b[?1h"),
+        (TermMode::APP_KEYPAD, "\x1b="),
+        (TermMode::BRACKETED_PASTE, "\x1b[?2004h"),
+        (TermMode::MOUSE_REPORT_CLICK, "\x1b[?1000h"),
+        (TermMode::MOUSE_DRAG, "\x1b[?1002h"),
+        (TermMode::MOUSE_MOTION, "\x1b[?1003h"),
+        (TermMode::SGR_MOUSE, "\x1b[?1006h"),
+        (TermMode::UTF8_MOUSE, "\x1b[?1005h"),
+        (TermMode::ALTERNATE_SCROLL, "\x1b[?1007h"),
+        (TermMode::FOCUS_IN_OUT, "\x1b[?1004h"),
+        (TermMode::ORIGIN, "\x1b[?6h"),
+    ];
+    for (m, s) in pairs {
+        if mode.contains(m) {
+            out.extend_from_slice(s.as_bytes());
+        }
+    }
+    if mode.contains(TermMode::INSERT) {
+        out.extend_from_slice(b"\x1b[4h");
+    }
+    out
+}
+
+fn color_sgr(c: Color, bg: bool, out: &mut String) {
+    match c {
+        Color::Named(n) => {
+            let idx = n as usize;
+            if idx < 8 {
+                out.push_str(&format!(";{}", if bg { 40 } else { 30 } + idx));
+            } else if idx < 16 {
+                out.push_str(&format!(";{}", if bg { 100 } else { 90 } + idx - 8));
+            }
+            // Foreground/Background/the dim variants: the reset already
+            // selected the default.
+        }
+        Color::Indexed(i) => out.push_str(&format!(";{};5;{i}", if bg { 48 } else { 38 })),
+        Color::Spec(Rgb { r, g, b }) => {
+            out.push_str(&format!(";{};2;{r};{g};{b}", if bg { 48 } else { 38 }))
+        }
+    }
+}
+
+/// The cursor's current pen (the attributes new text is drawn with).
+fn pen_sgr(term: &Term<EventProxy>) -> Vec<u8> {
+    let t = &term.grid().cursor.template;
+    let mut s = String::from("\x1b[0");
+    let f = t.flags;
+    for (flag, code) in [
+        (Flags::BOLD, ";1"),
+        (Flags::DIM, ";2"),
+        (Flags::ITALIC, ";3"),
+        (Flags::UNDERLINE, ";4"),
+        (Flags::INVERSE, ";7"),
+        (Flags::HIDDEN, ";8"),
+        (Flags::STRIKEOUT, ";9"),
+    ] {
+        if f.contains(flag) {
+            s.push_str(code);
+        }
+    }
+    color_sgr(t.fg, false, &mut s);
+    color_sgr(t.bg, true, &mut s);
+    s.push('m');
+    s.into_bytes()
+}
+
+/// The visible grid as exact bytes for a blank terminal of the same size:
+/// absolute rows, cursor, wrap/visibility (`capture_alt_frame`), then the
+/// input modes and the pen. With no scrollback on the mirror this is the
+/// whole screen state that matters for replaying what follows.
+fn screen_state(term: &Term<EventProxy>) -> Vec<u8> {
+    let mut v = serialize::capture_alt_frame(term);
+    v.extend(mode_trailer(term));
+    v.extend(pen_sgr(term));
+    v
+}
+
+/// Streaming OSC collector for hook re-delivery: OSC bodies terminated by BEL
+/// or ST, across slice boundaries.
+#[derive(Default)]
+struct OscCollect {
+    st: u8, // 0 ground, 1 esc, 2 in-osc, 3 in-osc after esc
+    body: Vec<u8>,
+    overflow: bool,
+}
+
+impl OscCollect {
+    fn feed(&mut self, bytes: &[u8], mut done: impl FnMut(&[u8])) {
+        for &b in bytes {
+            match self.st {
+                0 => {
+                    if b == 0x1b {
+                        self.st = 1;
+                    }
+                }
+                1 => {
+                    if b == b']' {
+                        self.st = 2;
+                        self.body.clear();
+                        self.overflow = false;
+                    } else if b != 0x1b {
+                        self.st = 0;
+                    }
+                }
+                2 => match b {
+                    0x07 => {
+                        if !self.overflow {
+                            done(&self.body);
+                        }
+                        self.st = 0;
+                    }
+                    0x1b => self.st = 3,
+                    0x18 | 0x1a => self.st = 0,
+                    _ => {
+                        if self.body.len() < 64 * 1024 {
+                            self.body.push(b);
+                        } else {
+                            self.overflow = true;
+                        }
+                    }
+                },
+                _ => {
+                    if b == b'\\' && !self.overflow {
+                        done(&self.body);
+                    }
+                    self.st = if b == b']' { 2 } else if b == 0x1b { 1 } else { 0 };
+                    if self.st == 2 {
+                        self.body.clear();
+                        self.overflow = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Is this OSC body one of Pulse's integration hooks worth re-delivering?
+/// The holder's own verbs are never re-delivered (they described a
+/// connection that is gone).
+fn is_redeliverable(body: &[u8]) -> bool {
+    if let Some(rest) = body.strip_prefix(b"7717;") {
+        // `<token>;<verb>;…` — skip holder verbs.
+        let mut parts = rest.splitn(3, |&c| c == b';');
+        let _tok = parts.next();
+        let verb = parts.next().unwrap_or(b"");
+        return !std::str::from_utf8(verb).is_ok_and(verbs::is_holder_verb);
+    }
+    body.starts_with(b"133;") || body.starts_with(b"9;9;") || body.starts_with(b"7;")
+}
+
+impl Engine {
+    pub fn new(cols: u16, rows: u16, inst: String, cfg: Config) -> Self {
+        let (mirror, events) = new_term(cols, rows, 0);
+        let mut e = Self {
+            cfg,
+            mirror,
+            parser: ImmediateProcessor::new(),
+            events,
+            ground: Ground::new(),
+            ring: VecDeque::new(),
+            ring_start: 0,
+            marks: VecDeque::new(),
+            next_mark: 1,
+            resizes: VecDeque::new(),
+            keyframes: VecDeque::new(),
+            since_kf: 0,
+            since_mark: 0,
+            underlay: Vec::new(),
+            cols: cols.max(2),
+            rows: rows.max(2),
+            inst,
+        };
+        e.keyframes.push_back(Keyframe {
+            off: 0,
+            cols: e.cols,
+            rows: e.rows,
+            bytes: Vec::new(),
+        });
+        e
+    }
+
+    pub fn inst(&self) -> &str {
+        &self.inst
+    }
+
+    /// Absolute offset of the next byte.
+    pub fn head(&self) -> u64 {
+        self.ring_start + self.ring.len() as u64
+    }
+
+    pub fn ring_len(&self) -> usize {
+        self.ring.len()
+    }
+
+    pub fn ring_start(&self) -> u64 {
+        self.ring_start
+    }
+
+    pub fn keyframes(&self) -> usize {
+        self.keyframes.len()
+    }
+
+    pub fn marks(&self) -> usize {
+        self.marks.len()
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
+    pub fn is_alt(&self) -> bool {
+        serialize::is_alt_screen(&self.mirror)
+    }
+
+    pub fn at_ground(&self) -> bool {
+        self.ground.at_ground()
+    }
+
+    /// Output bytes since the last mark.
+    pub fn since_mark(&self) -> usize {
+        self.since_mark
+    }
+
+    /// A size-triggered mark is due (the caller only marks while attached).
+    pub fn mark_due(&self) -> bool {
+        self.since_mark >= self.cfg.mark_every && self.mark_safe()
+    }
+
+    /// A mark may be placed now: VT ground, AND the screen the client shows
+    /// must equal ours at this point. Through Windows ConPTY that is not a
+    /// given right after a line feed scrolled the screen: conhost defers
+    /// emitting the scroll until something is painted on the new bottom row
+    /// (field-proven — the spliced journal lost exactly the one line that
+    /// scroll would have pushed into history). So a mark never lands while
+    /// the primary screen's cursor sits on a blank bottom row: the client
+    /// may still be one (or more) scrolls behind there.
+    pub fn mark_safe(&self) -> bool {
+        if !self.ground.at_ground() {
+            return false;
+        }
+        if self.is_alt() {
+            return true;
+        }
+        let g = self.mirror.grid();
+        let cur = g.cursor.point;
+        let bottom = g.screen_lines() as i32 - 1;
+        if cur.line.0 != bottom {
+            return true;
+        }
+        let row = &g[Line(bottom)];
+        (0..g.columns()).any(|c| row[Column(c)].c != ' ')
+    }
+
+    /// PTY output: mirror + ring + keyframe/eviction bookkeeping.
+    pub fn ingest(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let alts = self.ground.feed(bytes);
+        let mut pos = 0;
+        for idx in alts {
+            // Everything before the switch's final byte still renders on
+            // the primary grid; snapshot it right before it disappears.
+            self.parser.advance(&mut self.mirror, &bytes[pos..idx]);
+            pos = idx;
+            if !self.is_alt() {
+                self.underlay = screen_state(&self.mirror);
+            }
+        }
+        self.parser.advance(&mut self.mirror, &bytes[pos..]);
+        self.ring.extend(bytes);
+        self.since_kf += bytes.len();
+        self.since_mark += bytes.len();
+        if self.since_kf >= self.cfg.kf_every && self.ground.at_ground() {
+            self.take_keyframe();
+        }
+        self.evict();
+    }
+
+    /// Ingest PTY output and, when `want` (the caller's size/time policy),
+    /// place a mark where it is safe: after the whole chunk, or — the common
+    /// streaming shape, which ends every write with a line feed onto a blank
+    /// bottom row — just before the trailing CR/LF run. Returns the
+    /// client-bound bytes (the output with the mark spliced in) and whether
+    /// a mark was placed.
+    pub fn ingest_with_mark(&mut self, bytes: &[u8], want: bool, htok: &str) -> (Vec<u8>, bool) {
+        let tail = bytes.iter().rev().take_while(|&&b| b == b'\n' || b == b'\r').count();
+        if want && tail > 0 && tail < bytes.len() {
+            let (head, nl) = bytes.split_at(bytes.len() - tail);
+            self.ingest(head);
+            let mut out = head.to_vec();
+            let marked = self.mark_safe();
+            if marked {
+                out.extend(self.mark(htok));
+            }
+            self.ingest(nl);
+            out.extend_from_slice(nl);
+            return (out, marked);
+        }
+        self.ingest(bytes);
+        let mut out = bytes.to_vec();
+        let marked = want && self.mark_safe();
+        if marked {
+            out.extend(self.mark(htok));
+        }
+        (out, marked)
+    }
+
+    /// Stamp a mark into the stream (ring included) and return its bytes for
+    /// the attached client. Callers ensure `mark_safe()`.
+    pub fn mark(&mut self, htok: &str) -> Vec<u8> {
+        let id = self.next_mark;
+        self.next_mark += 1;
+        let osc = verbs::osc(htok, verbs::HMARK, &format!("{{\"m\":{id}}}"));
+        // A mark is an OSC: the mirror ignores it, the ground stays ground.
+        self.ground.feed(&osc);
+        self.ring.extend(&osc);
+        self.marks.push_back((id, self.head()));
+        self.since_mark = 0;
+        osc
+    }
+
+    /// Bytes that are part of the client stream but not PTY output (the
+    /// attach verbs): kept in the ring so ring offsets keep matching what
+    /// the client journaled.
+    pub fn append_meta(&mut self, bytes: &[u8]) {
+        self.ground.feed(bytes);
+        self.ring.extend(bytes);
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let (cols, rows) = (cols.max(2), rows.max(2));
+        if (cols, rows) == (self.cols, self.rows) {
+            return;
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.mirror
+            .resize(TermSize::new(cols as usize, rows as usize));
+        self.resizes.push_back((self.head(), cols, rows));
+    }
+
+    /// Answers to the VT queries the application issued (DSR, DA, OSC color,
+    /// text-area size), in order. ALWAYS drains: the caller writes them to
+    /// the PTY only while no client is attached (exactly one responder —
+    /// the attached terminal answers otherwise).
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        let mut reply = Vec::new();
+        while let Ok(ev) = self.events.try_recv() {
+            match ev {
+                Event::PtyWrite(s) => reply.extend_from_slice(s.as_bytes()),
+                Event::ColorRequest(index, fmt) => {
+                    let (r, g, b) = crate::palette::query_rgb(index);
+                    reply.extend_from_slice(fmt(Rgb { r, g, b }).as_bytes());
+                }
+                Event::TextAreaSizeRequest(fmt) => {
+                    reply.extend_from_slice(
+                        fmt(WindowSize {
+                            num_cols: self.cols,
+                            num_lines: self.rows,
+                            cell_width: 8,
+                            cell_height: 16,
+                        })
+                        .as_bytes(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        reply
+    }
+
+    fn take_keyframe(&mut self) {
+        let bytes = if self.is_alt() {
+            let mut v = self.underlay.clone();
+            v.extend_from_slice(b"\x1b[?1049h");
+            v.extend(screen_state(&self.mirror));
+            v
+        } else {
+            screen_state(&self.mirror)
+        };
+        self.keyframes.push_back(Keyframe {
+            off: self.head(),
+            cols: self.cols,
+            rows: self.rows,
+            bytes,
+        });
+        self.since_kf = 0;
+    }
+
+    fn evict(&mut self) {
+        while self.ring.len() > self.cfg.ring_cap && self.keyframes.len() >= 2 {
+            let next = self.keyframes[1].off;
+            let drop_n = (next - self.ring_start) as usize;
+            self.ring.drain(..drop_n);
+            self.ring_start = next;
+            self.keyframes.pop_front();
+        }
+        while self.marks.front().is_some_and(|&(_, off)| off < self.ring_start) {
+            self.marks.pop_front();
+        }
+        while self.resizes.front().is_some_and(|&(off, _, _)| off <= self.ring_start) {
+            self.resizes.pop_front();
+        }
+    }
+
+    /// Call `f` with the ring bytes in absolute range [from, to), in order.
+    fn ring_range(&self, from: u64, to: u64, mut f: impl FnMut(&[u8])) {
+        let from = from.max(self.ring_start);
+        let to = to.min(self.head());
+        if to <= from {
+            return;
+        }
+        let a = (from - self.ring_start) as usize;
+        let b = (to - self.ring_start) as usize;
+        let (s1, s2) = self.ring.as_slices();
+        if a < s1.len() {
+            f(&s1[a..b.min(s1.len())]);
+        }
+        if b > s1.len() {
+            f(&s2[a.saturating_sub(s1.len())..b - s1.len()]);
+        }
+    }
+
+    /// The raw ring bytes from `from` to the head (the creating attach gets
+    /// everything the fresh shell printed before it connected).
+    pub fn raw_since(&self, from: u64) -> Vec<u8> {
+        let mut v = Vec::new();
+        self.ring_range(from, self.head(), |s| v.extend_from_slice(s));
+        v
+    }
+
+    /// The mark's absolute offset, if `since` names a mark of THIS holder
+    /// instance still in the ring.
+    pub fn mark_offset(&self, since: &Since) -> Option<u64> {
+        if since.inst != self.inst {
+            return None;
+        }
+        let i = self.marks.binary_search_by_key(&since.mark, |&(id, _)| id).ok()?;
+        Some(self.marks[i].1)
+    }
+
+    /// Build the reattach image (see the module docs). `since = None` (a
+    /// client with no local state) yields everything the ring can rebuild.
+    pub fn image(&self, since: Option<&Since>) -> (ImageMeta, Vec<u8>) {
+        let t0 = Instant::now();
+        let cut = since.and_then(|s| self.mark_offset(s));
+        // Asked for one of OUR marks that is no longer here: detached output
+        // overflowed the ring — say so instead of pretending it is complete.
+        let gap = cut.is_none()
+            && since.is_some_and(|s| {
+                s.inst == self.inst && self.marks.front().is_none_or(|&(id, _)| s.mark < id)
+            });
+        let kf = match cut {
+            Some(c) => self
+                .keyframes
+                .iter()
+                .rev()
+                .find(|k| k.off <= c)
+                .unwrap_or(&self.keyframes[0]),
+            None => &self.keyframes[0],
+        };
+        let (mut d, _rx) = new_term(kf.cols, kf.rows, self.cfg.scrollback);
+        let mut p = ImmediateProcessor::new();
+        p.advance(&mut d, &kf.bytes);
+        // (offset, kind 0 = resize | 1 = cut, cols, rows), in stream order;
+        // a cut at the same offset as a resize applies after it.
+        let mut evs: Vec<(u64, u8, u16, u16)> = self
+            .resizes
+            .iter()
+            .filter(|&&(o, _, _)| o > kf.off)
+            .map(|&(o, c, r)| (o, 0, c, r))
+            .collect();
+        if let Some(c) = cut {
+            evs.push((c, 1, 0, 0));
+        }
+        evs.sort();
+        let mut pos = kf.off;
+        for (o, kind, c, r) in evs {
+            if o > pos {
+                self.ring_range(pos, o, |s| p.advance(&mut d, s));
+                pos = o;
+            }
+            if kind == 0 {
+                d.resize(TermSize::new(c as usize, r as usize));
+            } else if serialize::is_alt_screen(&d) {
+                // History lives on the primary grid: clear it there and
+                // come back to the TUI's frame.
+                p.advance(&mut d, b"\x1b[?1049l");
+                d.grid_mut().clear_history();
+                p.advance(&mut d, b"\x1b[?1049h");
+            } else {
+                d.grid_mut().clear_history();
+            }
+        }
+        self.ring_range(pos, self.head(), |s| p.advance(&mut d, s));
+        // Some resize that landed before the keyframe window may leave the
+        // scratch at a stale size; the live geometry is authoritative.
+        if (d.columns() as u16, d.screen_lines() as u16) != (self.cols, self.rows) {
+            d.resize(TermSize::new(self.cols as usize, self.rows as usize));
+        }
+        let alt = self.is_alt();
+        if serialize::is_alt_screen(&d) {
+            p.advance(&mut d, b"\x1b[?1049l");
+        }
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.extend_from_slice(b"\x1b[H\x1b[J");
+        if gap {
+            out.extend_from_slice(
+                "\x1b[0;2m── some output from while Pulse was away was not kept (the holder's buffer filled) ──\x1b[0m\r\n"
+                    .as_bytes(),
+            );
+        }
+        out.extend(serialize::serialize_term(&d, None));
+        if alt {
+            out.extend_from_slice(b"\x1b[?1049h");
+            out.extend(serialize::capture_alt_frame(&self.mirror));
+        }
+        let (hooks, n) = self.hooks_since(cut.unwrap_or(self.ring_start));
+        out.extend(hooks);
+        let meta = ImageMeta {
+            since_found: cut.is_some(),
+            since_bytes: cut.map(|c| self.head() - c).unwrap_or(0),
+            hooks: n,
+            gap,
+            alt,
+            build_ms: t0.elapsed().as_millis() as u64,
+        };
+        (meta, out)
+    }
+
+    /// Integration-hook OSCs seen at or after `from`, in stream order.
+    pub fn hooks_since(&self, from: u64) -> (Vec<u8>, u32) {
+        let mut col = OscCollect::default();
+        let mut out = Vec::new();
+        let mut n = 0u32;
+        self.ring_range(from, self.head(), |s| {
+            col.feed(s, |body| {
+                if is_redeliverable(body) {
+                    out.extend_from_slice(b"\x1b]");
+                    out.extend_from_slice(body);
+                    out.push(0x07);
+                    n += 1;
+                }
+            })
+        });
+        (out, n)
+    }
+
+    /// The mirror's visible screen as plain text (trailing blanks trimmed).
+    pub fn screen_text(&self) -> String {
+        screen_text(&self.mirror)
+    }
+
+    /// The pid-independent state summary `ls` reports.
+    pub fn summary(&self) -> (u16, u16, bool, u64, usize) {
+        (self.cols, self.rows, self.is_alt(), self.head(), self.marks.len())
+    }
+}
+
+pub fn screen_text(t: &Term<EventProxy>) -> String {
+    let g = t.grid();
+    let mut s = String::new();
+    for l in 0..g.screen_lines() as i32 {
+        let row = &g[Line(l)];
+        let mut line: String = (0..g.columns()).map(|c| row[Column(c)].c).collect();
+        line.truncate(line.trim_end().len());
+        s.push_str(&line);
+        s.push('\n');
+    }
+    s
+}
+
+/// Render a byte stream through a fresh terminal: (scrollback + screen
+/// lines, screen lines). The harness and the tests compare a client's view
+/// with the holder's through this.
+pub fn render(bytes: &[u8], cols: u16, rows: u16) -> (Vec<String>, String) {
+    let (mut t, _rx) = new_term(cols, rows, 1_000_000);
+    let mut p = ImmediateProcessor::new();
+    p.advance(&mut t, bytes);
+    let g = t.grid();
+    let mut all = Vec::new();
+    for l in -(g.history_size() as i32)..g.screen_lines() as i32 {
+        let row = &g[Line(l)];
+        let mut line: String = (0..g.columns()).map(|c| row[Column(c)].c).collect();
+        line.truncate(line.trim_end().len());
+        all.push(line);
+    }
+    (all, screen_text(&t))
+}
+
+/// The local side of the splice, as a pure function (the daemon does the
+/// same on its journal file): keep `journal[..mark_end]`, leave the alt
+/// screen if the kept stream is inside one, erase the visible screen, then
+/// everything the new connection delivered after its `hattach`.
+pub fn splice(journal_to_mark: &[u8], kept_in_alt: bool, after_hattach: &[u8]) -> Vec<u8> {
+    let mut v = journal_to_mark.to_vec();
+    v.extend_from_slice(&splice_prefix(kept_in_alt));
+    v.extend_from_slice(after_hattach);
+    v
+}
+
+/// Does this stream leave its terminal on the alternate screen? (The local
+/// side tracks the same thing incrementally with a `Ground` per session.)
+pub fn ends_in_alt(stream: &[u8]) -> bool {
+    let mut g = Ground::new();
+    g.feed(stream);
+    g.in_alt()
+}
+
+/// The bytes the LOCAL side inserts at the splice point.
+pub fn splice_prefix(kept_in_alt: bool) -> Vec<u8> {
+    let mut v = Vec::new();
+    if kept_in_alt {
+        v.extend_from_slice(b"\x1b[?1049l");
+    }
+    v.extend_from_slice(b"\x1b[H\x1b[J");
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOK: &str = "htok0001";
+
+    /// A client: journals everything it receives and remembers its marks.
+    struct Client {
+        journal: Vec<u8>,
+        /// (mark id, journal offset just past it)
+        last_mark: Option<(u64, usize)>,
+    }
+
+    impl Client {
+        fn new() -> Self {
+            Self { journal: Vec::new(), last_mark: None }
+        }
+        fn recv(&mut self, bytes: &[u8]) {
+            self.journal.extend_from_slice(bytes);
+            // Find marks in what we have.
+            let pat = format!("\x1b]7717;{TOK};hmark;");
+            let mut i = 0;
+            while let Some(k) = memchr::memmem::find(&self.journal[i..], pat.as_bytes()) {
+                let s = i + k;
+                let e = s + self.journal[s..].iter().position(|&b| b == 7).unwrap() + 1;
+                let hexs = std::str::from_utf8(&self.journal[s + pat.len()..e - 1]).unwrap();
+                let json = crate::unhex(hexs).unwrap();
+                let m: verbs::MarkInfo = serde_json::from_slice(&json).unwrap();
+                self.last_mark = Some((m.m, e));
+                i = e;
+            }
+        }
+    }
+
+    /// Feed `out` through the engine as the holder would while attached:
+    /// output, then marks when due.
+    fn pump(e: &mut Engine, c: Option<&mut Client>, out: &[u8]) {
+        // The holder's own policy: marks only while attached, by size.
+        let want = c.is_some() && e.since_mark() + out.len() >= e.cfg.mark_every;
+        let (sent, _) = e.ingest_with_mark(out, want, TOK);
+        if let Some(c) = c {
+            c.recv(&sent);
+        }
+    }
+
+    fn reattach(e: &Engine, c: &Client) -> Vec<u8> {
+        let (mid, end) = c.last_mark.expect("a mark was journaled");
+        let since = Since { inst: e.inst().into(), mark: mid };
+        let (meta, img) = e.image(Some(&since));
+        assert!(meta.since_found);
+        // Pulse journaled up to (at least) the mark; anything after it is
+        // superseded — including bytes a power cut left half-written.
+        let kept = &c.journal[..end];
+        splice(kept, ends_in_alt(kept), &img)
+    }
+
+    fn numbered(text: &[String], prefix: &str) -> Vec<u64> {
+        text.iter()
+            .filter_map(|l| l.strip_prefix(prefix))
+            .filter_map(|n| n.trim().parse().ok())
+            .collect()
+    }
+
+    /// INVARIANT 3 (holder half): output produced while detached reaches the
+    /// spliced journal with no gaps and no duplicates.
+    #[test]
+    fn detached_output_splices_gaplessly() {
+        let mut e = Engine::new(80, 24, "ab01".into(), Config { mark_every: 256, ..Default::default() });
+        let mut c = Client::new();
+        for i in 1..=300 {
+            pump(&mut e, Some(&mut c), format!("line {i}\r\n").as_bytes());
+        }
+        // The link dies: the client got some bytes past its last mark that
+        // the splice must supersede (and that a power cut may have mangled).
+        c.journal.extend_from_slice(b"line 301\r\nline 30");
+        // Detached: the holder keeps running.
+        for i in 301..=1200 {
+            pump(&mut e, None, format!("line {i}\r\n").as_bytes());
+        }
+        let spliced = reattach(&e, &c);
+        let (all, screen) = render(&spliced, 80, 24);
+        let nums = numbered(&all, "line ");
+        assert_eq!(nums, (1..=1200).collect::<Vec<_>>(), "every line exactly once, in order");
+        assert_eq!(screen, e.screen_text(), "local screen == holder mirror");
+    }
+
+    /// The same through a keyframe/eviction-heavy configuration: the cut is
+    /// replayed from the nearest keyframe, not from byte 0.
+    #[test]
+    fn splice_is_exact_from_a_keyframe() {
+        let cfg = Config { ring_cap: 64 << 10, kf_every: 8 << 10, mark_every: 512, scrollback: 10_000 };
+        let mut e = Engine::new(100, 30, "cd02".into(), cfg);
+        let mut c = Client::new();
+        for i in 1..=4000 {
+            pump(&mut e, Some(&mut c), format!("\x1b[3{}mrow {i}\x1b[0m\r\n", i % 8).as_bytes());
+        }
+        assert!(e.ring_start() > 0, "test setup: the ring must have evicted");
+        assert!(e.keyframes() > 1);
+        for i in 4001..=4300 {
+            pump(&mut e, None, format!("row {i}\r\n").as_bytes());
+        }
+        let spliced = reattach(&e, &c);
+        let (all, screen) = render(&spliced, 100, 30);
+        assert_eq!(numbered(&all, "row "), (1..=4300).collect::<Vec<_>>());
+        assert_eq!(screen, e.screen_text());
+    }
+
+    /// A claude-style primary-screen renderer (erase the previous frame with
+    /// ESC[2K ESC[1A, static lines accumulating above) across a detach: each
+    /// static line exactly once, only the live frame visible.
+    #[test]
+    fn ink_renderer_reattaches_exactly() {
+        let mut e = Engine::new(80, 24, "ef03".into(), Config { mark_every: 300, ..Default::default() });
+        let mut c = Client::new();
+        let mut prev = 0;
+        let mut frame = |n: u32, e: &mut Engine, c: Option<&mut Client>| {
+            let mut s = String::new();
+            for _ in 0..prev {
+                s.push_str("\x1b[2K\x1b[1A");
+            }
+            if prev > 0 {
+                s.push_str("\x1b[2K\x1b[G");
+            }
+            if n.is_multiple_of(10) {
+                s.push_str(&format!("static line {}\r\n", n / 10));
+            }
+            s.push_str(&format!("\x1b[36m* Thinking {n}\x1b[0m\r\n  step {n}\r\n\x1b[7m> composer\x1b[0m"));
+            prev = 2;
+            pump(e, c, s.as_bytes());
+        };
+        for n in 1..=200 {
+            frame(n, &mut e, Some(&mut c));
+        }
+        for n in 201..=700 {
+            frame(n, &mut e, None);
+        }
+        let spliced = reattach(&e, &c);
+        let (all, screen) = render(&spliced, 80, 24);
+        assert_eq!(numbered(&all, "static line "), (1..=70).collect::<Vec<_>>());
+        assert_eq!(screen, e.screen_text());
+        // A client with NO local state (new machine) gets the same static
+        // history from the ring.
+        let (meta, fresh) = e.image(None);
+        assert!(!meta.since_found && !meta.gap);
+        let (all, screen2) = render(&fresh, 80, 24);
+        assert_eq!(numbered(&all, "static line "), (1..=70).collect::<Vec<_>>());
+        assert_eq!(screen2, e.screen_text());
+    }
+
+    /// A full-screen TUI on the alternate screen, reattached at a different
+    /// size: the image re-creates the primary underlay AND the live frame.
+    #[test]
+    fn alt_screen_tui_reattaches_at_a_new_size() {
+        let mut e = Engine::new(120, 35, "aa04".into(), Config { mark_every: 200, ..Default::default() });
+        let mut c = Client::new();
+        pump(&mut e, Some(&mut c), b"root@rig:~# top\r\n");
+        pump(&mut e, Some(&mut c), b"\x1b[?1049h\x1b[?25l");
+        for f in 0..50 {
+            pump(
+                &mut e,
+                Some(&mut c),
+                format!("\x1b[1;1Hframe {f:04}\x1b[K\x1b[5;10Hcpu {}%\x1b[K", f % 100).as_bytes(),
+            );
+        }
+        for f in 50..400 {
+            pump(&mut e, None, format!("\x1b[1;1Hframe {f:04}\x1b[K\x1b[5;10Hcpu {}%\x1b[K", f % 100).as_bytes());
+        }
+        e.resize(100, 30);
+        pump(&mut e, None, b"\x1b[1;1Hframe 0400\x1b[K");
+        let spliced = reattach(&e, &c);
+        let (_, screen) = render(&spliced, 100, 30);
+        assert_eq!(screen, e.screen_text(), "rendered at 100x30 == holder mirror");
+        assert!(screen.starts_with("frame 0400"));
+        // Leaving the TUI reveals the primary underlay.
+        let mut tail = spliced.clone();
+        tail.extend_from_slice(b"\x1b[?1049l");
+        let (all, _) = render(&tail, 100, 30);
+        assert!(all.iter().any(|l| l.contains("root@rig:~# top")), "primary underlay survives");
+    }
+
+    /// Hooks fired while detached are re-delivered after the image, in
+    /// order; the holder's own verbs never are.
+    #[test]
+    fn hooks_fired_while_detached_are_redelivered() {
+        let mut e = Engine::new(80, 24, "bb05".into(), Config { mark_every: 64, ..Default::default() });
+        let mut c = Client::new();
+        pump(&mut e, Some(&mut c), b"\x1b]7717;shelltok;pre;7b7d\x07$ ");
+        pump(&mut e, Some(&mut c), &[b'x'; 80]);
+        assert!(c.last_mark.is_some());
+        let det = b"\x1b]7717;shelltok;exec;7b7d\x07DETACHED-WORK\r\n\x1b]7717;shelltok;pre;7b2265223a307d\x07\x1b]9;9;/tmp\x07\x1b]133;A\x1b\\$ ";
+        pump(&mut e, None, det);
+        let spliced = reattach(&e, &c);
+        let img = &spliced[c.last_mark.unwrap().1..];
+        let exec = memchr::memmem::find(img, b"7717;shelltok;exec").unwrap();
+        let pre = memchr::memmem::find(img, b"7717;shelltok;pre;7b2265223a307d").unwrap();
+        let cwd = memchr::memmem::find(img, b"\x1b]9;9;/tmp\x07").unwrap();
+        let a = memchr::memmem::find(img, b"\x1b]133;A\x07").unwrap();
+        let work = memchr::memmem::find(img, b"DETACHED-WORK").unwrap();
+        assert!(work < exec && exec < pre && pre < cwd && cwd < a, "image first, hooks in order");
+        assert!(memchr::memmem::find(img, b";hmark;").is_none(), "holder verbs are never re-delivered");
+    }
+
+    /// Detached output beyond the ring: the image says so instead of
+    /// pretending to be complete.
+    #[test]
+    fn ring_overflow_is_reported_honestly() {
+        let cfg = Config { ring_cap: 16 << 10, kf_every: 4 << 10, mark_every: 256, scrollback: 10_000 };
+        let mut e = Engine::new(80, 24, "cc06".into(), cfg);
+        let mut c = Client::new();
+        for i in 0..200 {
+            pump(&mut e, Some(&mut c), format!("a{i}\r\n").as_bytes());
+        }
+        for i in 0..20_000 {
+            pump(&mut e, None, format!("detached {i}\r\n").as_bytes());
+        }
+        let (mid, _) = c.last_mark.unwrap();
+        let (meta, img) = e.image(Some(&Since { inst: "cc06".into(), mark: mid }));
+        assert!(meta.gap && !meta.since_found);
+        assert!(memchr::memmem::find(&img, "was not kept".as_bytes()).is_some());
+        // A mark of ANOTHER holder instance is "unknown", not a gap.
+        let (meta, _) = e.image(Some(&Since { inst: "ffff".into(), mark: mid }));
+        assert!(!meta.gap && !meta.since_found);
+    }
+
+    /// Exactly one responder: the mirror produces DSR answers (the holder
+    /// writes them only while detached).
+    #[test]
+    fn mirror_answers_dsr() {
+        let mut e = Engine::new(80, 24, "dd07".into(), Config::default());
+        e.ingest(b"abc\x1b[6n");
+        assert_eq!(e.take_replies(), b"\x1b[1;4R");
+        assert!(e.take_replies().is_empty(), "drained");
+    }
+
+    /// Marks are only ever placed at VT ground: a mark due mid-sequence
+    /// waits.
+    #[test]
+    fn marks_wait_for_ground() {
+        let mut e = Engine::new(80, 24, "ee08".into(), Config { mark_every: 4, ..Default::default() });
+        e.ingest(b"hello \x1b]0;tit");
+        assert!(!e.mark_due(), "inside an OSC");
+        e.ingest(b"le\x07");
+        assert!(e.mark_due());
+        e.ingest("日".as_bytes().split_at(1).0);
+        assert!(!e.mark_due(), "mid-UTF-8");
+    }
+
+    /// ConPTY defers the scroll a bottom-row line feed causes until the new
+    /// row is painted — a mark there would splice against a client screen
+    /// one line behind ours (the field-found lost line). Never mark there.
+    #[test]
+    fn no_mark_on_a_freshly_scrolled_blank_bottom_row() {
+        let mut e = Engine::new(20, 3, "ff09".into(), Config { mark_every: 1, ..Default::default() });
+        e.ingest(b"a\r\n");
+        assert!(e.mark_safe(), "not on the bottom row yet");
+        e.ingest(b"b\r\nc\r\n");
+        assert!(!e.mark_safe(), "a fresh blank bottom row after a scroll");
+        e.ingest(b"line 4");
+        assert!(e.mark_safe(), "painted: both sides agree");
+        e.ingest(b"\r\n");
+        let (out, marked) = e.ingest_with_mark(b"line 5\r\n", true, TOK);
+        assert!(marked, "placed before the trailing newline");
+        let m = memchr::memmem::find(&out, b";hmark;").unwrap();
+        assert!(out[..m].ends_with(b"line 5\x1b]7717;htok0001"), "{:?}", String::from_utf8_lossy(&out));
+        assert!(out.ends_with(b"\x07\r\n"));
+        e.ingest(b"\x1b[?1049h\r\n\r\n\r\n");
+        assert!(e.mark_safe(), "the alt screen has no scrollback to disagree about");
+    }
+
+    /// The local splice leaves an alternate screen the kept journal is in.
+    #[test]
+    fn splice_prefix_leaves_alt() {
+        assert_eq!(splice_prefix(false), b"\x1b[H\x1b[J");
+        assert_eq!(splice_prefix(true), b"\x1b[?1049l\x1b[H\x1b[J");
+    }
+}
