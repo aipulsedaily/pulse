@@ -1121,7 +1121,7 @@ mod mixed_version_fixture {
         let old: Result<(Proto15Status, u8), _> = bincode::deserialize(&frame);
         let misread = old.map(|(s, tail)| (s.held, s.elsewhere, s.note.len() + s.ask_host.len(), tail)).map_or(true, |(.., tail)| tail != 7);
         assert!(misread, "a proto-15 reader misreads a proto-16 status");
-        assert!(gui_proto_verdict(15).is_err() && gui_proto_verdict(0).is_err());
+        assert!(gui_proto_verdict(15).is_err() && gui_proto_verdict(12).is_err());
         assert!(gui_proto_verdict(PROTO).is_ok());
     }
 }

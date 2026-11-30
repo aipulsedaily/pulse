@@ -5139,7 +5139,9 @@ fn handle_client(core: Arc<Core>, stream: TcpStream, token: &str) {
     // (its layout grew). Refuse it at once with an honest message, in the
     // one frame every generation decodes, instead of letting it fail on
     // the first Snapshot that carries a persistence status.
-    if scope == SCOPE_FULL && self_session.is_none() {
+    // (A legacy Hello names no protocol — pre-12 GUIs, and the probes'
+    // deliberate compat connection: it cannot be judged here.)
+    if scope == SCOPE_FULL && self_session.is_none() && proto != 0 {
         if let Err(msg) = crate::protocol::gui_proto_verdict(proto) {
             log::warn!("client rejected: {msg}");
             if let Some(f) = frame_bytes(&D2C::Error { message: msg }) {
