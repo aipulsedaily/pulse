@@ -1043,7 +1043,7 @@ impl Core {
     }
 
     /// Run the gate and, on Arm, type the trigger line.
-    fn comp_arm(
+    pub(super) fn comp_arm(
         &self,
         client: &Arc<ClientConn>,
         id: Uuid,
@@ -1076,6 +1076,10 @@ impl Core {
             );
         let at_prompt = !alt && self.cursor_row_is_prompt(id);
         let quiet_for = self.comp_quiet_for(id, now);
+        // Read OUTSIDE the completion lock (global order: journal before
+        // completion — never a journal inside it; the flush tick holds a
+        // journal while it commits a checkpoint).
+        let last_len = self.journal_len(id).unwrap_or(0);
         let verdict = {
             let mut map = self.completion.lock();
             let st = map.entry(id).or_default();
@@ -1097,7 +1101,7 @@ impl Core {
                     dir: dir.to_string(),
                     phase: ReqPhase::AwaitEcho {
                         sent: now,
-                        last_len: self.journal_len(id).unwrap_or(0),
+                        last_len,
                         last_change: now,
                         rtt: None,
                     },

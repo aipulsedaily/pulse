@@ -229,6 +229,11 @@ impl Ground {
         let top = num().unwrap_or(1);
         let bottom = num();
         let rows = if self.rows == 0 { u16::MAX } else { self.rows };
+        // As the terminal does: the region is judged on the bottom AS SENT
+        // (alacritty clamps it to the screen only after accepting it — a
+        // `12;20r` on 12 rows is a one-line region at the last row). The
+        // raw values are kept and re-sent as is, so the image's terminal
+        // clamps them exactly as the mirror did.
         if top >= bottom.unwrap_or(rows) {
             return;
         }

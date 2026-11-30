@@ -132,9 +132,62 @@ pub struct Session {
     /// effects) — holder verbs must never run against a session that is not
     /// in the map yet. None for every other spawn.
     pub publish_gate: Option<Gate>,
-    /// Opened when this generation's ingest has consumed all of its output
-    /// (reader EOF + channel drained) or died — see `on_exit`.
-    pub drained: Gate,
+    /// Settles when this generation's output pipeline is done: `Drained`
+    /// (reader EOF, everything ingested) or `Failed` (the reader or the
+    /// ingest died — its final output may be lost). See `on_exit`.
+    pub drained: Drain,
+}
+
+/// How a session's output pipeline ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainState {
+    Pending,
+    Drained,
+    Failed,
+}
+
+pub type Drain = Arc<(Mutex<DrainState>, parking_lot::Condvar)>;
+
+pub fn new_drain() -> Drain {
+    Arc::new((Mutex::new(DrainState::Pending), parking_lot::Condvar::new()))
+}
+
+/// Settle the drain: `ok` = everything was ingested. A failure already
+/// recorded (the reader died) stays a failure.
+pub fn drain_settle(d: &Drain, ok: bool) {
+    let mut s = d.0.lock();
+    if *s != DrainState::Failed {
+        *s = if ok { DrainState::Drained } else { DrainState::Failed };
+    }
+    d.1.notify_all();
+}
+
+/// The pipeline broke (its final output may never arrive).
+pub fn drain_fail(d: &Drain) {
+    *d.0.lock() = DrainState::Failed;
+    d.1.notify_all();
+}
+
+/// How long an exit waits for its pipeline to drain (short under test, so
+/// a test can enforce the timeout premise without a 10 s wait).
+pub fn drain_max() -> std::time::Duration {
+    if cfg!(test) {
+        std::time::Duration::from_millis(300)
+    } else {
+        std::time::Duration::from_secs(10)
+    }
+}
+
+/// Wait (bounded) for the drain to settle; `Pending` = it did not in time.
+pub fn wait_drain(d: &Drain, max: std::time::Duration) -> DrainState {
+    let deadline = Instant::now() + max;
+    let mut s = d.0.lock();
+    while *s == DrainState::Pending {
+        if d.1.wait_until(&mut s, deadline).timed_out() {
+            break;
+        }
+    }
+    *s
 }
 
 /// A one-shot "go" signal (see `Session::publish_gate`).
@@ -603,6 +656,9 @@ pub fn spawn(
     // one thing that cannot be amortized (reads happen at conhost's write
     // granularity no matter what).
     let reader_panic_core = core.clone();
+    // How this generation's output pipeline ended (see `on_exit`).
+    let drained = new_drain();
+    let reader_drained = drained.clone();
     std::thread::Builder::new()
         .name(format!("pty-read-{id}"))
         .spawn(move || {
@@ -631,6 +687,11 @@ pub fn spawn(
             // surface it as an exit so the GUI shows Dead and restore works.
             if let Err(e) = result {
                 log::error!("pty-read-{id} panicked: {:?}", panic_payload(&e));
+                // The pipeline is broken (its final output may never come):
+                // say so, and let the ingest drain what it has — the sender
+                // goes NOW, not after on_exit (which waits on that drain).
+                drain_fail(&reader_drained);
+                drop(chunk_tx);
                 reader_panic_core.on_exit(id, gen, None);
             }
         })?;
@@ -645,7 +706,6 @@ pub fn spawn(
     // Raised once THIS generation's ingest thread has consumed everything
     // the reader delivered (reader EOF, channel drained) — or died. on_exit
     // classifies an exit only after it (the drain barrier).
-    let drained: Gate = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
     let ingest_drained = drained.clone();
     std::thread::Builder::new()
         .name(format!("pty-ingest-{id}"))
@@ -874,7 +934,7 @@ pub fn spawn(
             // Everything this generation produced is ingested (or the thread
             // died): release on_exit's drain barrier — BEFORE the panic path
             // below calls on_exit from this very thread.
-            open_gate(&ingest_drained);
+            drain_settle(&ingest_drained, result.is_ok());
             // A panic here would otherwise silently freeze the terminal; surface
             // it as an exit so the GUI shows Dead and restore is possible.
             if let Err(e) = result {

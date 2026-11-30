@@ -53,6 +53,13 @@ pub struct Journal {
     /// (splice, compaction): a durability watermark taken before a rewrite
     /// says nothing about the bytes after it.
     revision: u64,
+    /// TEST ONLY: the next certify reports its fsync as failed.
+    #[cfg(test)]
+    pub(crate) fail_sync_for_test: bool,
+    /// TEST ONLY: a rewrite (splice/compaction) lands while the certify's
+    /// fsync runs with no lock held.
+    #[cfg(test)]
+    pub(crate) rewrite_during_sync_for_test: bool,
 }
 
 fn journal_path(id: Uuid) -> PathBuf {
@@ -67,7 +74,7 @@ impl Journal {
 
     /// `open` with an explicit path — the id→path mapping factored out so
     /// unit tests can run against a temp file instead of the data dir.
-    fn open_path(path: PathBuf, base: u64) -> anyhow::Result<Self> {
+    pub(crate) fn open_path(path: PathBuf, base: u64) -> anyhow::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let len = file.metadata()?.len();
         Ok(Self {
@@ -81,6 +88,10 @@ impl Journal {
             last_append: Instant::now(),
             last_sync: Instant::now(),
             revision: 0,
+            #[cfg(test)]
+            fail_sync_for_test: false,
+            #[cfg(test)]
+            rewrite_during_sync_for_test: false,
         })
     }
 
@@ -140,6 +151,15 @@ impl Journal {
 
     /// Force the OS to flush this journal to disk.
     /// The rewrite counter (see `revision`).
+    /// TEST ONLY: perform the rewrite `rewrite_during_sync_for_test` asked
+    /// for (as a splice would: the revision moves).
+    #[cfg(test)]
+    pub(crate) fn test_rewrite_now(&mut self) {
+        if std::mem::take(&mut self.rewrite_during_sync_for_test) {
+            self.revision += 1;
+        }
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -187,14 +207,26 @@ impl Journal {
     /// swaps `self.file`, leaving the dup pointing at the pre-compaction
     /// file — harmless (compact() sync_all'd the replacement before the
     /// rename). Callers pass the result to `finish_tick_sync`.
+    #[cfg(test)]
     pub fn begin_tick_sync(&mut self) -> Option<File> {
+        self.begin_sync(false)
+    }
+
+    /// Is anything appended that no fsync covers yet?
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// `begin_tick_sync`, optionally without the burst/age gate (`now`: the
+    /// caller needs the bytes durable at once — an exit, a link death).
+    pub fn begin_sync(&mut self, now_please: bool) -> Option<File> {
         if !self.dirty {
             return None;
         }
         let now = Instant::now();
         let burst_ended = now.duration_since(self.last_append) >= std::time::Duration::from_millis(500);
         let aged = now.duration_since(self.last_sync) >= std::time::Duration::from_secs(2);
-        if !(burst_ended || aged) {
+        if !(now_please || burst_ended || aged) {
             return None;
         }
         match self.file.try_clone() {

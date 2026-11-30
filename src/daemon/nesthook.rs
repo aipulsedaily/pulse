@@ -745,6 +745,10 @@ impl Core {
                 }
             }
         };
+        // remote-persistence: the new token goes into a held session's
+        // checkpoint BEFORE it is typed — a power cut right after the shell
+        // got it must not leave a checkpoint that rejects its hooks.
+        self.persist_sync_held(id);
         let len = self
             .journal(id)
             .map(|j| j.lock().absolute_len())

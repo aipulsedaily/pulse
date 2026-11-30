@@ -195,6 +195,36 @@ impl PersistFile {
     }
 }
 
+/// A probe's switch: `<data dir>/<name>` exists — honoured ONLY when the
+/// data dir is an isolated one (`TC_DATA_DIR`), never in a user's install.
+pub(crate) fn probe_flag(name: &str) -> bool {
+    crate::state::data_dir_overridden() && crate::state::data_dir().join(name).exists()
+}
+
+/// Global order of checkpoint-file writes: a save of a NEWER state never
+/// loses to a slower save of an older one (writes happen outside locks).
+static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Per-file: the newest sequence on disk. A LEAF held only around one
+/// file write — nothing is acquired while holding it.
+static SAVED_SEQ: Mutex<Option<HashMap<Uuid, u64>>> = Mutex::new(None);
+
+fn next_save_seq() -> u64 {
+    SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A checkpoint-file write taken under the persist lock, run after it.
+pub(super) struct SaveJob {
+    fid: Uuid,
+    file: PersistFile,
+    seq: u64,
+}
+
+impl SaveJob {
+    pub(super) fn run(self) {
+        self.file.save_ordered(self.fid, self.seq);
+    }
+}
+
 /// The `owner` of a `<sid>.remote.json` checkpoint (boot reaper).
 pub(crate) fn remote_file_owner(path: &std::path::Path) -> Option<Uuid> {
     let f: PersistFile = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
@@ -206,6 +236,7 @@ pub(crate) fn remote_file_owner(path: &std::path::Path) -> Option<Uuid> {
 fn clear_typed_status(s: &mut crate::state::PersistStatus) {
     s.held = false;
     s.elsewhere = false;
+    s.retry = false;
     s.ask_host.clear();
     s.note.clear();
 }
@@ -258,6 +289,22 @@ impl PersistFile {
     }
 
     pub fn save(&self, id: Uuid) {
+        self.save_ordered(id, next_save_seq());
+    }
+
+    /// Write this state unless a NEWER one (`seq`) is already on disk. The
+    /// per-file sequence check and the write share the SAVED_SEQ leaf.
+    pub fn save_ordered(&self, id: Uuid, seq: u64) {
+        let mut saved = SAVED_SEQ.lock();
+        let last = saved.get_or_insert_with(HashMap::new).entry(id).or_insert(0);
+        if *last > seq {
+            return;
+        }
+        *last = seq;
+        self.write_file(id);
+    }
+
+    fn write_file(&self, id: Uuid) {
         let Ok(data) = serde_json::to_vec(self) else { return };
         let path = file_path(id);
         let tmp = path.with_extension("json.tmp");
@@ -847,13 +894,39 @@ pub(crate) struct HeldShells {
     pub cli_block: Option<(u32, u64)>,
 }
 
-/// The certify transaction: `sync` the journal (Some(durable length) on
-/// success) and `commit` the checkpoint for exactly that length — ALL inside
-/// one hold of the journal lock, so no splice or compaction can rewrite the
-/// file between the fsync and the commit. A failed fsync commits nothing.
-pub(crate) fn certify_with<J>(journal: &Mutex<J>, sync: impl FnOnce(&mut J) -> Option<u64>, commit: impl FnOnce(u64)) -> u64 {
+/// The certify transaction (shared by the flush tick, the exit and the
+/// typed link-death paths):
+/// 1. under the journal lock, take a dup'd handle and the length/revision
+///    it covers — the fsync itself runs with NO lock held (it can take a
+///    saturated disk's worth of time);
+/// 2. re-take the journal lock: only if the fsync succeeded AND no splice
+///    or compaction rewrote the file meanwhile (same revision) is `upto`
+///    durable, and `commit` runs INSIDE that same hold — nothing can
+///    rewrite the file between the check and the commit.
+///
+/// `commit` must take nothing but leaf locks below the journal (persist).
+/// Returns the certified length (0 = nothing certified). `now_please`: sync
+/// even if the burst/age gate would wait.
+pub(crate) fn certify_journal(journal: &Mutex<super::journal::Journal>, now_please: bool, commit: impl FnOnce(u64)) -> u64 {
+    let (pending, upto, rev, clean) = {
+        let mut g = journal.lock();
+        let clean = !g.is_dirty();
+        (g.begin_sync(now_please), g.absolute_len(), g.revision(), clean)
+    };
+    let res = match pending {
+        Some(f) => f.sync_data(),
+        // Nothing unsynced: everything up to `upto` is already on disk. A
+        // dirty journal the gate held back certifies nothing this time.
+        None if clean => Ok(()),
+        None => return 0,
+    };
     let mut g = journal.lock();
-    let Some(upto) = sync(&mut g) else { return 0 };
+    #[cfg(test)]
+    let res = if g.fail_sync_for_test { Err(std::io::Error::other("injected fsync failure")) } else { res };
+    #[cfg(test)]
+    g.test_rewrite_now();
+    g.finish_tick_sync(&res);
+    let Some(upto) = durable_watermark(res.is_ok(), rev, g.revision(), upto) else { return 0 };
     commit(upto);
     drop(g);
     upto
@@ -1126,7 +1199,8 @@ impl Core {
         self.persist_status(id, |s| {
             s.held = false;
             s.elsewhere = false;
-            if s.note.starts_with("not persistent") || s.note.starts_with("attached elsewhere") {
+            s.retry = false;
+            if s.note.starts_with("not persistent") || s.note.starts_with("attached elsewhere") || s.note.starts_with(UNCONFIRMED_NOTE) {
                 s.note.clear();
             }
         });
@@ -1366,6 +1440,7 @@ impl Core {
                 self.persist_status(id, |s| {
                     s.held = false;
                     s.elsewhere = true;
+                    s.retry = true;
                     s.note = format!("attached elsewhere ({by}) — Retry reattaches here");
                 });
                 0
@@ -1444,7 +1519,7 @@ impl Core {
         self.probe_rt.clear_auth_dead(id);
         let mut killed_on_logout = false;
         let rev = self.journal(id).map(|j| j.lock().revision()).unwrap_or(0);
-        let (created, staged, cut, file, launch_off, typed) = {
+        let (created, staged, cut, file, launch_off, typed, same_inst) = {
             let mut map = self.persist.lock();
             let Some(rt) = map.get_mut(&id) else { return 0 };
             rt.attached = Some(info.created);
@@ -1506,7 +1581,7 @@ impl Core {
             let fid = rt.file_id;
             rt.file.save(fid);
             let file = if typed.is_some() && !info.created { file_then } else { rt.file.clone() };
-            (info.created || fresh_to_us, staged, cut, file, rt.launch_off, typed)
+            (info.created || fresh_to_us, staged, cut, file, rt.launch_off, typed, same_inst)
         };
         if info.persist == "scope-failed" {
             // Linger is on, but the server's systemd user manager could not
@@ -1547,6 +1622,7 @@ impl Core {
             self.persist_status(id, |s| {
                 s.held = true;
                 s.elsewhere = false;
+                s.retry = false;
             });
             return 0;
         }
@@ -1595,7 +1671,11 @@ impl Core {
             // nothing but this episode and reconnects to its host.
             let start = file
                 .typed_start
-                .filter(|(_, r)| *r == rev && file.inst == info.inst && !info.gap && !info.since_found)
+                // ...and only when the holder PROVES the image rebuilds the
+                // session from its first byte (`complete`): without a mark,
+                // `gap` says nothing about history scrolled out of the
+                // image, an evicted ring start or the replay window.
+                .filter(|(_, r)| *r == rev && file.inst == info.inst && !info.gap && !info.since_found && info.complete)
                 .map(|(o, _)| (o, false));
             let delta = match cut.or(start) {
                 Some((c, c_alt)) if self.typed_splice_allowed(id, c, &file) => self.persist_splice(id, c, abs, c_alt, true),
@@ -1610,6 +1690,7 @@ impl Core {
             self.persist_status(id, |s| {
                 s.held = true;
                 s.elsewhere = false;
+                s.retry = false;
             });
             return delta;
         }
@@ -1623,7 +1704,10 @@ impl Core {
             info.build_ms,
             if info.gap { ", some detached output was not kept" } else { "" }
         );
-        let same_inst_tokens = cut.is_some() && !file.outer_token.is_empty();
+        // The checkpoint's tokens belong to THIS holder instance whenever
+        // it is the same instance — with or without a usable splice point
+        // (a gapped image, a mark gone from the ring, no checkpoint mark).
+        let same_inst_tokens = same_inst && !file.outer_token.is_empty();
         let epoch = {
             let mut map = self.blocks.lock();
             let store = map.entry(id).or_insert_with(|| blocks::BlockStore::load(id));
@@ -1662,7 +1746,8 @@ impl Core {
         self.persist_status(id, |s| {
             s.held = true;
             s.elsewhere = false;
-            if s.note.starts_with("attached elsewhere") || s.note.starts_with("not persistent") {
+            s.retry = false;
+            if s.note.starts_with("attached elsewhere") || s.note.starts_with("not persistent") || s.note.starts_with(UNCONFIRMED_NOTE) {
                 s.note.clear();
             }
         });
@@ -1838,31 +1923,20 @@ impl Core {
     /// rewrite the file in between. The candidate is chosen and committed
     /// under ONE persist-lock hold, on the runtime it was chosen from.
     /// (Lock order: journal → persist / blocks / completion — never back.)
-    pub(super) fn persist_on_durable(&self, id: Uuid, upto: u64) {
-        // The live shells' state, read first (its own leaf locks); used only
-        // while no capture froze it.
-        let live = HeldShells {
-            comp: self.comp_snapshot(id),
-            nested_open: self.nested_open.lock().contains(&id),
-            cli_block: self.cli_blocks.lock().get(&id).copied(),
-            ..self
-                .blocks
-                .lock()
-                .get(&id)
-                .map(|s| {
-                    let (outer, nested) = s.tokens();
-                    HeldShells { outer, nested, ..Default::default() }
-                })
-                .unwrap_or_default()
-        };
-        let mut map = self.persist.lock();
-        let Some(rt) = map.get_mut(&id) else { return };
-        if rt.replaying.is_some() || rt.attached.is_none() || rt.hexit.is_some() {
-            return;
+    pub(super) fn persist_on_durable(&self, id: Uuid, upto: u64, live: HeldShells) -> Option<SaveJob> {
+        // Probe hook (isolated data dirs only): no checkpoint is ever taken
+        // — the premise of the no-checkpoint probes, enforced, not hoped for.
+        if probe_flag("test-no-checkpoint") {
+            return None;
         }
-        let Some(m) = checkpoint_candidate(rt.last_mark.as_ref(), upto, rt.file.mark) else { return };
+        let mut map = self.persist.lock();
+        let rt = map.get_mut(&id)?;
+        if rt.replaying.is_some() || rt.attached.is_none() || rt.hexit.is_some() {
+            return None;
+        }
+        let m = checkpoint_candidate(rt.last_mark.as_ref(), upto, rt.file.mark)?;
         if m.inst != rt.inst {
-            return; // a mark of another holder instance never names this one's bytes
+            return None; // a mark of another holder instance never names this one's bytes
         }
         let shells = rt.held_shells.clone().unwrap_or(live);
         rt.file.inst = m.inst;
@@ -1874,16 +1948,91 @@ impl Core {
         rt.file.nested_open = shells.nested_open;
         rt.file.cli_block = shells.cli_block;
         rt.file.comp_shells = shells.comp;
-        let fid = rt.file_id;
-        rt.file.save(fid);
+        // The disk write happens after every lock is released (its order
+        // against other saves of this file is kept by the sequence number).
+        Some(SaveJob { fid: rt.file_id, file: rt.file.clone(), seq: next_save_seq() })
+    }
+
+    /// The held shells' identity just CHANGED (a nested shell's hook token
+    /// registered — before Pulse types it — or the completion lane proved a
+    /// shell): write it into the checkpoint now, mark or no mark. A power
+    /// cut, a Shutdown or a reboot a moment later must still find it — the
+    /// shells carry that token whether or not a quiet mark ever reached the
+    /// disk. (Frozen captures are left alone: they are newer.)
+    pub(super) fn persist_sync_held(&self, id: Uuid) {
+        let Some(live) = self.persist_live_shells(id) else { return };
+        let job = {
+            let mut map = self.persist.lock();
+            let Some(rt) = map.get_mut(&id) else { return };
+            if rt.held_shells.is_some() {
+                return;
+            }
+            let same = rt.file.outer_token == live.outer
+                && rt.file.nested_tokens == live.nested
+                && rt.file.comp_shells == live.comp
+                && rt.file.nested_open == live.nested_open
+                && rt.file.cli_block == live.cli_block;
+            if same {
+                return;
+            }
+            rt.file.outer_token = live.outer;
+            rt.file.nested_tokens = live.nested;
+            rt.file.comp_shells = live.comp;
+            rt.file.nested_open = live.nested_open;
+            rt.file.cli_block = live.cli_block;
+            SaveJob { fid: rt.file_id, file: rt.file.clone(), seq: next_save_seq() }
+        };
+        job.run();
+    }
+
+    /// The live held shells' state of a terminal whose held runtime could
+    /// take a checkpoint — read with NO journal lock held (its leaf locks
+    /// — blocks, completion, nested_open, cli_blocks — rank below the
+    /// journal and are never taken inside it). None: nothing to certify.
+    pub(super) fn persist_live_shells(&self, id: Uuid) -> Option<HeldShells> {
+        if !self.persist.lock().get(&id).is_some_and(|r| r.attached.is_some() && r.hexit.is_none()) {
+            return None;
+        }
+        let (outer, nested) = self.blocks.lock().get(&id).map(|s| s.tokens()).unwrap_or_default();
+        Some(HeldShells {
+            outer,
+            nested,
+            comp: self.comp_snapshot(id),
+            nested_open: self.nested_open.lock().contains(&id),
+            cli_block: self.cli_blocks.lock().get(&id).copied(),
+        })
     }
 
     /// fsync the journal and commit the checkpoint it certifies, as ONE
-    /// transaction (the journal lock is held throughout). Returns the
-    /// durable length (0 when the fsync failed: nothing is certified).
+    /// transaction (`certify_journal`). Returns the durable length (0 when
+    /// nothing was certified). The checkpoint file is written last, with no
+    /// lock held.
     pub(super) fn persist_certify(&self, id: Uuid) -> u64 {
         let Ok(journal) = self.journal(id) else { return 0 };
-        certify_with(&journal, |j| j.sync().then(|| j.absolute_len()), |upto| self.persist_on_durable(id, upto))
+        self.certify_and_checkpoint(id, &journal, true)
+    }
+
+    /// The flush tick's per-journal step: the same transaction, gated by
+    /// the journal's burst/age rule.
+    pub(super) fn flush_journal(&self, id: Uuid, journal: &Mutex<super::journal::Journal>) -> u64 {
+        self.certify_and_checkpoint(id, journal, false)
+    }
+
+    /// LOCK ORDER (see `Core`): the held shells' state is read FIRST, with
+    /// no journal held; under the journal only the persist lock is taken;
+    /// the checkpoint file is written after every lock is released.
+    pub(super) fn certify_and_checkpoint(&self, id: Uuid, journal: &Mutex<super::journal::Journal>, now_please: bool) -> u64 {
+        let live = self.persist_live_shells(id);
+        let mut job = None;
+        let upto = certify_journal(journal, now_please, |upto| {
+            if let Some(live) = live {
+                job = self.persist_on_durable(id, upto, live);
+            }
+        });
+        if let Some(job) = job {
+            job.run();
+        }
+        upto
     }
 
     /// Daemon-authored bytes into a tab's stream (journal + mirror + attached
@@ -1988,10 +2137,31 @@ impl Core {
                 self.persist_status(id, |s| {
                     s.held = false;
                     s.elsewhere = true;
+                    s.retry = true;
                     s.note = "attached elsewhere — Retry reattaches here".into();
                 });
             }
         }
+    }
+
+    /// A held spawn exited and its output pipeline did NOT drain (timeout,
+    /// reader or ingest death): whether it ended on purpose is unknown.
+    /// True when that applies (an attached held runtime of this spawn with
+    /// no verdict of its own): the caller must not reconnect on its own.
+    pub(super) fn persist_unconfirmed_exit(&self, id: Uuid, gen: u64) -> bool {
+        let applies = self.persist.lock().get(&id).is_some_and(|r| {
+            (r.gen == gen || r.gen == 0) && r.attached.is_some() && r.typed.is_none() && r.hexit.is_none() && r.kicked.is_none()
+        });
+        if applies {
+            log::info!("terminal {id}: the held session's end could not be confirmed — not reconnecting on its own (Retry reattaches if it is still there)");
+            self.persist_status(id, |s| {
+                s.held = false;
+                s.elsewhere = false;
+                s.retry = true;
+                s.note = UNCONFIRMED_NOTE.into();
+            });
+        }
+        applies
     }
 
     /// on_exit's question: what kind of exit was this? Called with the
@@ -3169,6 +3339,7 @@ impl Core {
                 self.persist_status(id, |s| {
                     s.held = false;
                     s.elsewhere = true;
+                    s.retry = true;
                     s.note = format!("attached elsewhere ({by}) — Retry reattaches here");
                 });
                 Some(super::pipelane::finished(4, size))
@@ -3230,6 +3401,49 @@ impl std::ops::DerefMut for UploadsGuard {
     }
 }
 
+/// TEST ONLY: an attached held runtime for `id` (spawn `gen`).
+#[cfg(test)]
+pub(super) fn test_install_held(core: &super::Core, id: Uuid, gen: u64) {
+    let plan = PersistPlan {
+        spawn: bootstrap::HeldSpawn { id, htok: "0123456789abcdef".into(), since: None, hashes: vec![], reap_days: 0 },
+        secret: new_secret(),
+        file: PersistFile::default(),
+        program: "ssh".into(),
+        args: vec!["u@h".into()],
+        expect_reattach: false,
+        staged: Staged::default(),
+    };
+    let mut rt = PersistRt::from_plan(id, gen, plan, 0);
+    rt.attached = Some(false);
+    rt.inst = "i1".into();
+    core.persist.lock().insert(id, rt);
+}
+
+/// TEST ONLY: an in-band upload of spawn `gen` streaming for the depth-1
+/// shell carrying `token`. Returns its upload token.
+#[cfg(test)]
+pub(super) fn test_start_upload(id: Uuid, gen: u64, token: &str) -> String {
+    let tok = "fedcba9876543210".to_string();
+    let ep = Episode {
+        id,
+        gen,
+        depth: 1,
+        token: token.into(),
+        opener: "ssh u@h".into(),
+        program: "ssh".into(),
+        args: vec!["u@h".into()],
+        key: host_key("ssh", &["u@h".to_string()]),
+        login_root: false,
+    };
+    uploads().insert(id, Upload { tok: tok.clone(), ep, phase: UpPhase::Sending("x86_64"), held: Vec::new(), started: Instant::now() });
+    tok
+}
+
+#[cfg(test)]
+pub(super) fn test_end_upload(id: Uuid) {
+    uploads().remove(&id);
+}
+
 /// The upload table, locked.
 fn uploads() -> UploadsGuard {
     let mut g = UPLOADS.lock();
@@ -3240,10 +3454,46 @@ fn uploads() -> UploadsGuard {
 /// The whole exchange (two injections + ~0.6 MB through the tty, measured
 /// at ~22 KB/s through ConPTY) gets this long before it is abandoned.
 const INBAND_MAX: Duration = Duration::from_secs(150);
+
+/// The status note of a held session whose exit could not be classified.
+pub(crate) const UNCONFIRMED_NOTE: &str = "the remote session's end could not be confirmed — Retry reattaches if it is still running";
 /// Base64 characters per line (well under any tty's canonical limit).
 const INBAND_LINE: usize = 1000;
 /// Lines per PTY write (the writer lock is released between them).
-const INBAND_BATCH: usize = 16;
+/// Lines per write of the in-band stream. Small: every write is preceded by
+/// the ownership + ssh-alive check, and what was already handed to conhost
+/// and ssh when ssh dies can no longer be recalled — one batch bounds that.
+const INBAND_BATCH: usize = 4;
+
+/// Does the tab's shell (`root`) still have an ssh client below it? The
+/// typed episode's transport: once it is gone, the tty belongs to the
+/// local shell again (whatever Pulse has not yet seen of its prompt).
+/// Unknown root: no evidence either way — say yes.
+fn ssh_child_alive(root: Option<u32>) -> bool {
+    let Some(root) = root else { return true };
+    let procs = super::procinfo::snapshot_processes();
+    ssh_below(root, &procs)
+}
+
+/// Pure: is there an ssh.exe in `root`'s process subtree?
+pub(crate) fn ssh_below(root: u32, procs: &[(u32, u32, String)]) -> bool {
+    let mut frontier = vec![root];
+    let mut seen: HashSet<u32> = HashSet::new();
+    while let Some(p) = frontier.pop() {
+        if !seen.insert(p) {
+            continue;
+        }
+        for (pid, ppid, exe) in procs {
+            if *ppid == p && *pid != p {
+                if exe.eq_ignore_ascii_case("ssh.exe") {
+                    return true;
+                }
+                frontier.push(*pid);
+            }
+        }
+    }
+    false
+}
 
 /// Who an upload may still write to (pure). An upload belongs to ONE spawn
 /// of the terminal (`ep_gen`) and, inside it, to ONE remote shell (the
@@ -3464,37 +3714,22 @@ impl Core {
         let _ = std::thread::Builder::new().name(format!("holder-inband-{id}")).spawn(move || {
             let lines = inband_lines(bin.bytes);
             let Some(core) = SHUTDOWN_CORE.get() else { return };
+            // Every write — each batch and the final Enter — passes the SAME
+            // full ownership verdict under the writer lock of the upload's
+            // own spawn (`inband_write_owned`): its spawn, its shell (token
+            // and depth), its upload, and its ssh still running. The final
+            // Enter: the console input path holds a last carriage return
+            // back until more input follows (the host's reader otherwise
+            // never sees the end line); on the host it is an empty line for
+            // the shell after the reader quit — nothing runs.
             for batch in lines.chunks(INBAND_BATCH) {
-                // Only the writer of the spawn the upload belongs to: a
-                // restarted tab's new shell under the same id is never it.
-                let Some(writer) = core.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| s.writer.clone()) else {
-                    return;
-                };
-                let mut w = writer.lock();
-                let owns = core.sessions.lock().get(&id).is_some_and(|s| s.gen == gen)
-                    && uploads().get(&id).is_some_and(|u| u.tok == tok && u.ep.gen == gen && matches!(u.phase, UpPhase::Sending(_)));
-                if !owns {
-                    return; // cancelled — nothing more is written
-                }
-                let joined = batch.concat();
-                if w.write_all(joined.as_bytes()).and_then(|_| w.flush()).is_err() {
-                    return;
+                if !core.inband_write_owned(id, gen, &tok, batch.concat().as_bytes()) {
+                    return; // cancelled, or no longer its shell — nothing more is written
                 }
             }
-            // One more Enter behind the end line, under the same ownership
-            // check: the console input path holds a final carriage return
-            // back until more input follows (field-found: the host's reader
-            // never saw the end line until the 150 s timeout typed again).
-            // On the host it is an empty line for the shell after the reader
-            // quit — nothing runs.
-            if let Some(writer) = core.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| s.writer.clone()) {
-                let mut w = writer.lock();
-                let owns = uploads().get(&id).is_some_and(|u| u.tok == tok && u.ep.gen == gen && matches!(u.phase, UpPhase::Sending(_)));
-                if owns {
-                    let _ = w.write_all(b"\r").and_then(|_| w.flush());
-                }
+            if core.inband_write_owned(id, gen, &tok, b"\r") {
+                log::info!("terminal {id}: the holder stream is written ({} lines) — waiting for the host to verify it", lines.len());
             }
-            log::info!("terminal {id}: the holder stream is written ({} lines) — waiting for the host to verify it", lines.len());
         });
     }
 
@@ -3516,6 +3751,33 @@ impl Core {
     /// The ownership verdict of terminal `id`'s upload — called with the
     /// writer of the spawn it belongs to held (so nothing can change it
     /// between this verdict and the write it gates).
+    /// One write of an upload stream, only while the upload OWNS the tty:
+    /// taken under the writer lock of its spawn (lock order: writer, then
+    /// the leaves the verdict reads — the sessions guard used to find the
+    /// writer is gone before the writer is taken), with the full verdict —
+    /// its spawn, its remote shell in front (token and depth), the upload
+    /// itself still streaming — and the episode's ssh client still alive (a
+    /// dead ssh hands the tty back to the LOCAL shell before its prompt
+    /// tells Pulse so). False = nothing written, stop.
+    pub(super) fn inband_write_owned(&self, id: Uuid, gen: u64, tok: &str, bytes: &[u8]) -> bool {
+        let found = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| (s.writer.clone(), s.root_pid));
+        let Some((writer, root_pid)) = found else { return false };
+        let mut w = writer.lock();
+        // The upload map is a leaf: copy out, release, then judge.
+        let ep = uploads()
+            .get(&id)
+            .filter(|u| u.tok == tok && u.ep.gen == gen && matches!(u.phase, UpPhase::Sending(_)))
+            .map(|u| (u.ep.gen, u.ep.depth, u.ep.token.clone()));
+        let Some((ep_gen, depth, token)) = ep else { return false };
+        let session_gen = self.sessions.lock().get(&id).map(|s| s.gen);
+        let nested_open = self.nested_open.lock().contains(&id);
+        let nested = self.blocks.lock().get(&id).map(|s| s.tokens().1).unwrap_or_default();
+        if upload_owner(session_gen, ep_gen, nested_open, &nested, depth, &token) != UpOwner::Owns || !ssh_child_alive(root_pid) {
+            return false;
+        }
+        w.write_all(bytes).and_then(|_| w.flush()).is_ok()
+    }
+
     fn inband_owner_locked(&self, id: Uuid, u: &Upload) -> UpOwner {
         let session_gen = self.sessions.lock().get(&id).map(|s| s.gen);
         let nested_open = self.nested_open.lock().contains(&id);
@@ -3821,29 +4083,13 @@ fn pending_kill_pump() {
     if !pending_path().exists() {
         return; // nothing queued: no thread
     }
+    if PUMP_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return; // the previous run is still on its way
+    }
     let _ = std::thread::Builder::new()
         .name("holder-pending-kills".into())
         .spawn(|| {
-            let _g = PENDING_LOCK.lock();
-            let mut v = pending_load();
-            let now = now_ms();
-            let n0 = v.len();
-            v.retain(|p| now.saturating_sub(p.at_ms) < 30 * 86_400_000);
-            let mut keep = Vec::new();
-            let mut changed = n0 != v.len();
-            for mut p in v {
-                if !pending_due(&p, now) {
-                    keep.push(p);
-                    continue;
-                }
-                changed = true;
-                // The builds the host is known to have NOW (a later delivery
-                // may have put one there since the kill was queued).
-                let entry = host_get(&host_key(&p.program, &p.args));
-                let (fresh, _) = super::Core::usable_hashes(entry.as_ref(), &PersistFile::default());
-                if !fresh.is_empty() {
-                    p.hashes = fresh;
-                }
+            pending_pump_run(|p| {
                 let res = remote_kill(&p.program, &p.args, p.id, &p.hashes);
                 match &res {
                     Ok(()) => log::info!("queued remote session {} ended", p.id),
@@ -3852,12 +4098,68 @@ fn pending_kill_pump() {
                     }
                     Err(_) => {}
                 }
-                keep.extend(pending_after(p, res, now));
-            }
-            if changed {
-                pending_save(&keep);
-            }
+                res
+            });
+            PUMP_RUNNING.store(false, std::sync::atomic::Ordering::Release);
         });
+}
+
+static PUMP_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One run of the queue: choose the due kills UNDER `PENDING_LOCK`, run
+/// them (`kill`: blocking ssh, up to 25 s each) with NO lock held, merge
+/// the outcomes back under the lock. Nothing else in Pulse ever waits on
+/// an ssh because of the queue. A kill stays queued until it is
+/// acknowledged or verified absent — never dropped for age (the holder
+/// never reaps a session with something running in it).
+fn pending_pump_run(kill: impl Fn(&PendingKill) -> Result<(), KillErr>) {
+    let now = now_ms();
+    let due: Vec<PendingKill> = {
+        let _g = PENDING_LOCK.lock();
+        pending_load().into_iter().filter(|p| pending_due(p, now)).collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+    let mut outcomes = Vec::new();
+    for mut p in due {
+        // The builds the host is known to have NOW (a later delivery may
+        // have put one there since the kill was queued).
+        let entry = host_get(&host_key(&p.program, &p.args));
+        let (fresh, _) = super::Core::usable_hashes(entry.as_ref(), &PersistFile::default());
+        if !fresh.is_empty() {
+            p.hashes = fresh;
+        }
+        let res = kill(&p);
+        outcomes.push((p.id, pending_after(p, res, now)));
+    }
+    let _g = PENDING_LOCK.lock();
+    let mut v = pending_load();
+    if pending_merge(&mut v, outcomes) {
+        pending_save(&v);
+    }
+}
+
+/// Fold a run's outcomes into the queue as it is NOW (pure): an entry
+/// acknowledged, removed or re-handed meanwhile keeps that newer state;
+/// None = done (removed). True = the queue changed.
+fn pending_merge(v: &mut Vec<PendingKill>, outcomes: Vec<(Uuid, Option<PendingKill>)>) -> bool {
+    let mut changed = false;
+    for (id, out) in outcomes {
+        let Some(pos) = v.iter().position(|p| p.id == id) else { continue };
+        changed = true;
+        match out {
+            None => {
+                v.remove(pos);
+            }
+            Some(mut p) => {
+                p.handed_ms = p.handed_ms.max(v[pos].handed_ms);
+                p.interactive |= v[pos].interactive;
+                v[pos] = p;
+            }
+        }
+    }
+    changed
 }
 
 /// May a queued kill be tried on the timer now? (pure) Never one the host
@@ -4266,21 +4568,94 @@ mod tests {
         assert!(pending_after(p, Err(KillErr::NoHolder), 1).is_some(), "NoHolder is not proof the session ended");
     }
 
-    /// Round 2 (A5): the checkpoint commit happens INSIDE the journal-lock
-    /// hold that certified it (a splice — which needs that lock — can never
-    /// land between them), and a failed fsync certifies nothing.
+    /// Round 2/3 (A5, F2), on a REAL journal through the production
+    /// `certify_journal`: the commit runs INSIDE the journal-lock hold that
+    /// certified it, for exactly the synced length; a failed fsync commits
+    /// nothing; a rewrite landing while the fsync ran (no lock held then)
+    /// commits nothing either.
     #[test]
     fn certify_commits_inside_the_journal_lock_only_on_success() {
-        let journal = Mutex::new(41u64);
+        let dir = std::env::temp_dir().join(format!("pulse-certify-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |name: &str| {
+            let mut j = super::super::journal::Journal::open_path(dir.join(name), 0).unwrap();
+            let _ = j.append(b"0123456789");
+            Mutex::new(j)
+        };
+        let journal = open("a.log");
         let seen = std::cell::Cell::new(None);
-        let n = certify_with(&journal, |len| Some(*len), |upto| {
+        let n = certify_journal(&journal, true, |upto| {
             assert!(journal.try_lock().is_none(), "the commit ran with the journal unlocked — a splice could interleave");
             seen.set(Some(upto));
         });
-        assert_eq!((n, seen.get()), (41, Some(41)));
+        assert_eq!((n, seen.get()), (10, Some(10)));
+        assert!(!journal.lock().is_dirty(), "the fsync covered the bytes");
+        // Injected fsync failure.
+        let failing = open("b.log");
+        failing.lock().fail_sync_for_test = true;
         let committed = std::cell::Cell::new(false);
-        assert_eq!(certify_with(&journal, |_| None, |_| committed.set(true)), 0);
+        assert_eq!(certify_journal(&failing, true, |_| committed.set(true)), 0);
         assert!(!committed.get(), "a failed fsync certified a checkpoint");
+        assert!(failing.lock().is_dirty(), "a failed fsync leaves the bytes to retry");
+        // A rewrite between the unlocked fsync and the commit.
+        let rewritten = open("c.log");
+        rewritten.lock().rewrite_during_sync_for_test = true;
+        let committed = std::cell::Cell::new(false);
+        assert_eq!(certify_journal(&rewritten, true, |_| committed.set(true)), 0);
+        assert!(!committed.get(), "a watermark from before a rewrite certified a checkpoint");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 3 (D0c, D9): the queue runs its kills (blocking ssh, up to
+    /// 25 s each) with `PENDING_LOCK` FREE — anything else touching the
+    /// queue meanwhile (an in-band acknowledgement on an ingest thread, a
+    /// promotion handing kills over, a new kill) never waits on an ssh —
+    /// and a run folds its outcomes into the queue as it is THEN (an
+    /// acknowledgement that landed meanwhile wins). Nothing is dropped for
+    /// age.
+    #[test]
+    fn the_kill_queue_never_holds_its_lock_across_an_ssh() {
+        super::super::lockorder_tests::test_data_dir();
+        let _ = std::fs::remove_file(pending_path());
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let old = now_ms().saturating_sub(40 * 86_400_000); // 40 days queued
+        pending_kill_add("ssh", &["u@h1".to_string()], a, &[], false);
+        pending_kill_add("ssh", &["u@h2".to_string()], b, &[], false);
+        {
+            let _g = PENDING_LOCK.lock();
+            let mut v = pending_load();
+            for p in v.iter_mut() {
+                p.next_ms = 0; // due now
+                p.at_ms = old;
+            }
+            pending_save(&v);
+        }
+        let ran = std::sync::atomic::AtomicUsize::new(0);
+        pending_pump_run(|p| {
+            if ran.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0 {
+                return Err(KillErr::Failed("timeout".into()));
+            }
+            // Inside the first "ssh": the queue's lock is free, and an ack
+            // for the OTHER kill (as an ingest thread would) goes through.
+            let other = if p.id == a { b } else { a };
+            let t = std::thread::spawn(move || pending_ack(other));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !t.is_finished() {
+                assert!(Instant::now() < deadline, "an acknowledgement waited on the queue while a kill's ssh ran");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let _ = t.join();
+            Err(KillErr::Failed("timeout".into()))
+        });
+        assert!(ran.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+        let v = pending_load();
+        // Whichever kill ran first acknowledged the other; the one that ran
+        // failed and stays queued (backed off) — not dropped for being 40
+        // days old, and not resurrected over the acknowledgement.
+        assert_eq!(v.len(), 1, "queue after the run: {:?}", v.iter().map(|p| p.id).collect::<Vec<_>>());
+        assert!(v[0].tries == 1 && v[0].next_ms > now_ms(), "the failed kill stays, backing off");
+        let _ = std::fs::remove_file(pending_path());
     }
 
     /// Round 2 (A2): every new session gets a NEW remote id — after a Kill,

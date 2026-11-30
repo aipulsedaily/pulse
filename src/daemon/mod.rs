@@ -31,6 +31,8 @@ pub mod serialize;
 mod session;
 pub(crate) mod tracker;
 mod waiters;
+#[cfg(test)]
+mod lockorder_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -469,6 +471,36 @@ struct NestedLife {
     established: bool,
 }
 
+/// # Lock order (global, outermost first)
+///
+/// A thread holding a lock may only acquire locks LISTED AFTER it. Locks on
+/// one line are siblings: never two of them at once.
+///
+///  1. `Session.writer` — the terminal's PTY writer (every byte typed into a
+///     terminal, by the user or by Pulse, is serialized on it)
+///  2. `Session.master`
+///  3. `snapshot_order`
+///  4. `state`
+///  5. `sessions`
+///  6. the terminal's `Journal` (`journals` map entries)
+///  7. `Session.term` · `Session.preface` · `Session.prompt` · `Session.osc_cwd`
+///  8. `clients` → `ClientConn.attached`
+///  9. `persist`
+/// 10. `nesthooks` · `reestablish` · `nested_life` · `nested_retry`
+/// 11. leaf maps: `blocks` · `completion` · `comp_quiet` · `nested_open` ·
+///     `cli_blocks` · `expected_exits` · `waiters` · … (and every other map
+///     on `Core` not named above)
+/// 12. module statics: persist's `UPLOADS`, `KILL_PHASE`, `TYPED_DOWN`, the
+///     consent / promotion maps, `PENDING_LOCK` (the queue file), and
+///     `SAVED_SEQ` (serializes one checkpoint file's write — the only lock
+///     ever held across a file write, and nothing is acquired under it)
+///
+/// Rules: no lock is held across an ssh subprocess or network I/O; the
+/// journal's fsync runs on a cloned handle with no lock held
+/// (`persist::certify_journal`); checkpoint files are written after the
+/// persist lock is released (`persist::SaveJob`). The deterministic tests in
+/// `lockorder_tests` hold one lock of each formerly inverted pair and prove
+/// the production path never waits on it while holding the other.
 pub struct Core {
     state: Mutex<SharedState>,
     sessions: Mutex<HashMap<Uuid, Session>>,
@@ -1107,8 +1139,14 @@ impl Core {
             if is_pre {
                 self.comp_on_pre(id, epoch, depth);
             }
+            let learned = init_shell.is_some() || comp_payload.is_some();
             if let Some((dir, trunc, list)) = comp_payload {
                 self.comp_on_listing(id, epoch, depth, &dir, trunc, &list);
+            }
+            // remote-persistence: what the completion lane learned about a
+            // held session's shells goes into its checkpoint now.
+            if learned {
+                self.persist_sync_held(id);
             }
         }
         // ANY token-checked hook (init/exec/pre) proves the link is
@@ -1383,14 +1421,27 @@ impl Core {
         // therefore never arrive after the exit was classified — however
         // long the ingest is busy. A pipeline that does not drain is said so
         // and classified as "not proven ended", never as drained.
-        let drain_ok = drained.is_none_or(|d| session::wait_gate(&d, Duration::from_secs(10)));
+        let outcome = drained.map_or(session::DrainState::Drained, |d| session::wait_drain(&d, session::drain_max()));
+        let drain_ok = outcome == session::DrainState::Drained;
         if !drain_ok {
-            log::warn!("terminal {id}: its output pipeline did not drain within 10s of the exit — classifying without its final output");
+            log::warn!(
+                "terminal {id}: its output pipeline {} — its final output was not all seen",
+                if outcome == session::DrainState::Failed { "failed" } else { "did not drain within 10s of the exit" }
+            );
         }
         // A kicked attach client's exit code alone also says "elsewhere".
         self.persist_exit_settle(id, gen, code, drain_ok);
+        // A HELD session whose final output was not all seen may have been
+        // ended on purpose (its `hexit` can be what is missing): that is
+        // never a reason to recreate it automatically — the user decides
+        // (Retry reattaches if it is still there).
+        let unconfirmed = !drain_ok && self.persist_unconfirmed_exit(id, gen);
+        if unconfirmed {
+            // Not even a supervision already running may recreate it.
+            self.cancel_reconnect(id);
+        }
         log::info!("terminal {id} exited with {code:?}");
-        let expected = self.expected_exits.lock().remove(&id);
+        let expected = self.expected_exits.lock().remove(&id) || unconfirmed;
         // Hook liveness of the DYING epoch, read before anything rotates it:
         // the ssh reconnect qualification (a hooked session proved its auth
         // completes without interaction).
@@ -2101,6 +2152,13 @@ impl Core {
         }
         match spawned {
             Ok(s) => {
+                // This spawn's generation and publish gate, read before the
+                // session is published: a child that exits at once is
+                // removed from the map by on_exit, and a lookup after the
+                // insert would then miss — leaving the ingest (and that
+                // exit's drain barrier) waiting out the gate's timeout.
+                let spawned_gen = s.gen;
+                let spawned_gate = s.publish_gate.clone();
                 // The terminal may have been deleted while the process spawned;
                 // if so, kill what we just started instead of resurrecting it.
                 let mut state = self.state.lock();
@@ -2222,14 +2280,13 @@ impl Core {
                     true => {
                         let f2 = auto_reestablish
                             .then(|| (reestablish_steps.clone(), nested_resume.clone()));
-                        let gen = self.sessions.lock().get(&id).map(|s| s.gen).unwrap_or(0);
-                        self.persist_after_spawn(id, gen, f2, notices);
+                        self.persist_after_spawn(id, spawned_gen, f2, notices);
                         // Only now may the ingest thread act on holder verbs:
                         // the session is published and its staged fresh-shell
                         // effects are in place (a fast `hattach` must never
                         // find no session to splice or release input into).
-                        if let Some(g) = self.sessions.lock().get(&id).and_then(|s| s.publish_gate.clone()) {
-                            session::open_gate(&g);
+                        if let Some(g) = &spawned_gate {
+                            session::open_gate(g);
                         }
                     }
                     false => {
@@ -4604,9 +4661,14 @@ impl Core {
         });
     }
 
+    /// Planned shutdown (Shutdown, WM_ENDSESSION): every journal durable,
+    /// and every held session's checkpoint certified with it — its shells'
+    /// current identity included. No map lock is held across a sync.
     fn flush_all(&self) {
-        for j in self.journals.lock().values() {
-            let _ = j.lock().sync();
+        let all: Vec<(Uuid, Arc<Mutex<Journal>>)> = self.journals.lock().iter().map(|(i, j)| (*i, j.clone())).collect();
+        for (id, j) in all {
+            self.persist_sync_held(id);
+            let _ = self.certify_and_checkpoint(id, &j, true);
         }
     }
 
@@ -5471,26 +5533,15 @@ pub fn run() -> anyhow::Result<()> {
                     // racing the sync re-mark dirty; the journal only
                     // appends, so a handle taken now covers every byte
                     // appended up to this point — exposure unchanged.
-                    let (pending, upto, rev) = {
-                        let mut g = j.lock();
-                        (g.begin_tick_sync(), g.absolute_len(), g.revision())
-                    };
-                    if let Some(f) = pending {
-                        let res = f.sync_data();
-                        let mut g = j.lock();
-                        g.finish_tick_sync(&res);
-                        let rev_now = g.revision();
-                        // remote-persistence: the checkpoint may only name a
-                        // mark the disk now holds (power-cut safety) — and a
-                        // watermark taken before a splice/compaction rewrote
-                        // the file says nothing about the bytes after it.
-                        // Committed WITH the journal lock still held: no
-                        // splice can land between this check and the commit.
-                        if let Some(upto) = persist::durable_watermark(res.is_ok(), rev, rev_now, upto) {
-                            flush_core.persist_on_durable(jid, upto);
-                        }
-                        drop(g);
-                    }
+                    // remote-persistence: the checkpoint may only name a mark
+                    // the disk now holds (power-cut safety), and a watermark
+                    // taken before a splice/compaction rewrote the file says
+                    // nothing about the bytes after it — one transaction
+                    // (`certify_journal`). The held shells' state is read
+                    // BEFORE the journal is touched (global lock order: the
+                    // journal never holds blocks/completion), and the
+                    // checkpoint file is written after every lock is gone.
+                    flush_core.flush_journal(jid, &j);
                 }
                 // P5 wait timeouts ride this existing tick (inv. 5: no new
                 // polling loop); zero cost while no waiter exists. 250ms

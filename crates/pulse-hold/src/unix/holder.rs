@@ -640,6 +640,9 @@ impl Holder {
         self.resize(req.cols, req.rows);
         let created = self.attaches == 0;
         self.attaches += 1;
+        // A raw stream already ends inside any string that is still open
+        // (it IS the bytes): only a rebuilt image needs the string reopened.
+        let raw_stream = created && self.queries_answered == 0;
         let built = catch_unwind(AssertUnwindSafe(|| {
             if created && self.queries_answered == 0 {
                 // The creator: hand over the raw output so far (the shell
@@ -657,6 +660,7 @@ impl Holder {
                 self.engine.image(req.since.as_ref())
             }
         }));
+        let built_failed = built.is_err();
         let (meta, body) = match built {
             Ok(x) => x,
             Err(_) => {
@@ -669,7 +673,9 @@ impl Holder {
         // to end): the client must read its remainder as the mirror does —
         // as a string, not as text.
         let mut body = body;
-        body.extend(self.engine.reopen());
+        if !raw_stream || built_failed {
+            body.extend(self.engine.reopen());
+        }
         let (cols, rows) = self.engine.size();
         let info = AttachInfo {
             v: PROTO,
@@ -686,6 +692,7 @@ impl Holder {
             build_ms: meta.build_ms,
             persist: self.args.persist.clone(),
             build: self.build.clone(),
+            complete: meta.complete,
         };
         let json = serde_json::to_string(&info).unwrap_or_default();
         self.log(&format!(

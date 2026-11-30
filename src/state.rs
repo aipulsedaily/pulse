@@ -733,6 +733,18 @@ pub struct PersistStatus {
     /// nothing to ask).
     #[serde(default)]
     pub ask_host: String,
+    /// Proto 16: the question's nonce. An answer must carry it; the daemon
+    /// binds each nonce to the transport it asked about (program + every
+    /// connection option), so an answer can never land on another
+    /// transport, a later question or a torn-down episode. 0 = none.
+    #[serde(default)]
+    pub ask_nonce: u64,
+    /// Proto 16: automatic reconnect is off for this tab and the user may
+    /// restart it here — another device holds its session ("attached
+    /// elsewhere"), or its exit could not be classified (the output
+    /// pipeline did not drain). The hover-revealed Retry does it.
+    #[serde(default)]
+    pub retry: bool,
 }
 
 /// Derived presentation of (status, asleep) — NEVER persisted, NEVER on the

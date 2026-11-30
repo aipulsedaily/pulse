@@ -128,6 +128,13 @@ pub struct ImageMeta {
     pub gap: bool,
     pub alt: bool,
     pub build_ms: u64,
+    /// The image rebuilds the session FROM ITS FIRST BYTE: the replay
+    /// started at the stream's origin (nothing evicted from the ring, no
+    /// replay window applied), no history scrolled out of what the image
+    /// keeps, nothing trimmed for size, every re-delivered hook kept. Only
+    /// such an image may replace a client's whole copy of the session — the
+    /// one statement `gap` (relative to a mark) cannot make without a mark.
+    pub complete: bool,
 }
 
 pub struct Engine {
@@ -299,7 +306,6 @@ fn screen_state(term: &Term<EventProxy>, margins: Option<(u16, u16)>) -> Vec<u8>
     if margins.is_some() || origin {
         let rows = term.screen_lines() as u16;
         let (top, bottom) = margins.unwrap_or((1, rows));
-        let bottom = bottom.min(rows);
         if margins.is_some() && top < bottom {
             v.extend_from_slice(format!("\x1b[{top};{bottom}r").as_bytes());
         }
@@ -780,6 +786,7 @@ impl Engine {
             d.grid_mut().update_history(keep);
         };
         meta.gap |= keep < self.cfg.scrollback;
+        meta.complete &= keep == self.cfg.scrollback && !hooks_trimmed;
         meta.build_ms = t0.elapsed().as_millis() as u64;
         (meta, out)
     }
@@ -807,8 +814,10 @@ impl Engine {
             Some(c) => self.keyframes.iter().rev().find(|k| k.off <= c).unwrap_or(&self.keyframes[0]),
             None => &self.keyframes[0],
         };
+        let mut windowed = false;
         if let Some(b) = bounded {
             if b.off > kf.off {
+                windowed = true;
                 if cut.is_some_and(|c| c < b.off) {
                     // The mark is still ours and still here (the client's
                     // splice point stays valid), but what lies between it
@@ -875,9 +884,14 @@ impl Engine {
         // Lines scrolled out of the history the image keeps (only lines the
         // PRIMARY grid scrolled after the cut are in it): elided output is
         // reported, never silent.
-        if since.is_some() && d.grid().history_size() > scrollback {
+        let overflowed = d.grid().history_size() > scrollback;
+        if since.is_some() && overflowed {
             gap = true;
         }
+        // From the session's first byte: the replay began at the stream's
+        // origin (offset 0 — nothing evicted, no window applied) and kept
+        // every line it produced.
+        let complete = kf.off == 0 && !windowed && !overflowed;
         d.grid_mut().update_history(scrollback);
         let meta = ImageMeta {
             since_found: found.is_some(),
@@ -886,6 +900,7 @@ impl Engine {
             gap,
             alt: self.is_alt(),
             build_ms: 0,
+            complete,
         };
         (meta, d, kf.off, cut)
     }
@@ -920,7 +935,8 @@ impl Engine {
         let mut v = Vec::new();
         let origin = self.mirror.mode().contains(TermMode::ORIGIN);
         if let Some((top, bottom)) = self.ground.margins() {
-            let bottom = bottom.min(self.rows);
+            // As the app sent it: the receiving terminal clamps the bottom
+            // to its screen exactly as the mirror did.
             if top < bottom {
                 v.extend_from_slice(format!("\x1b[{top};{bottom}r").as_bytes());
             }
@@ -1330,6 +1346,10 @@ mod tests {
             b"\x1b[2;8r\x1b[?5r",
             b"\x1b[2;8r\x1b[3;4;5r",
             b"\x1b[?1049h\x1b[1;10rTUI\x1b[?1049l",
+            // Round 3 (Neon-1 R3-4): an off-screen bottom is clamped to the
+            // screen BEFORE the region is judged — then ignored.
+            b"\x1b[2;8r\x1b[15;20r",
+            b"\x1b[2;8r\x1b[12;20r",
         ] {
             let mut e = Engine::new(40, 12, "mrg1".into(), Config::default());
             for i in 0..12 {
@@ -1362,6 +1382,49 @@ mod tests {
         assert!(meta.since_bytes > 64 << 10);
         let (all, _) = render(&img, 80, 24);
         assert!(all.iter().any(|l| l == "detached line 19999"));
+    }
+
+    /// Round 3 (D1): an image asked for WITHOUT a mark says whether it
+    /// rebuilds the session from its first byte. It does only when nothing
+    /// was dropped: not when history scrolled past what the image keeps,
+    /// not when the ring evicted the start, not when the replay window cut
+    /// it, not when it was trimmed for size.
+    #[test]
+    fn an_image_without_a_mark_reports_its_coverage() {
+        let small = Config { scrollback: 200, ..Config::default() };
+        let mut e = Engine::new(80, 24, "cov".into(), small.clone());
+        for i in 0..50 {
+            pump(&mut e, None, format!("line {i}\r\n").as_bytes());
+        }
+        assert!(e.image(None).0.complete, "everything since the first byte is in it");
+        // History beyond what the image keeps.
+        for i in 0..500 {
+            pump(&mut e, None, format!("more {i}\r\n").as_bytes());
+        }
+        let (meta, _) = e.image(None);
+        assert!(!meta.complete, "the first lines scrolled out of the image's history");
+        assert!(!meta.gap, "(gap stays relative to a mark: none was asked for)");
+        // The ring evicted the start.
+        let tiny_ring = Config { ring_cap: 8 << 10, kf_every: 1 << 10, scrollback: 100_000, ..Config::default() };
+        let mut e = Engine::new(80, 24, "evict".into(), tiny_ring);
+        for i in 0..2000 {
+            pump(&mut e, None, format!("evicted {i}\r\n").as_bytes());
+        }
+        assert!(!e.image(None).0.complete, "the ring no longer holds the first byte");
+        // The replay window.
+        let window = Config { replay_cap: 4 << 10, kf_every: 1 << 10, scrollback: 100_000, ..Config::default() };
+        let mut e = Engine::new(80, 24, "win".into(), window);
+        for i in 0..2000 {
+            pump(&mut e, None, format!("windowed {i}\r\n").as_bytes());
+        }
+        assert!(!e.image(None).0.complete, "the replay started after the first byte");
+        // Trimmed for size.
+        let capped = Config { image_cap: 8 << 10, scrollback: 100_000, ..Config::default() };
+        let mut e = Engine::new(80, 24, "cap".into(), capped);
+        for i in 0..2000 {
+            pump(&mut e, None, format!("trimmed {i}\r\n").as_bytes());
+        }
+        assert!(!e.image(None).0.complete, "history trimmed to fit the image cap");
     }
 
     /// Round 2 (Neon-1 N4): an image over the cap is cut down from ONE

@@ -77,6 +77,11 @@ pub struct AttachInfo {
     pub persist: String,
     /// This holder binary's sha256 (content address).
     pub build: String,
+    /// The image rebuilds the session from its first byte (see
+    /// `engine::ImageMeta::complete`). Absent from older holders: false —
+    /// a client must then never replace its whole copy with the image.
+    #[serde(default)]
+    pub complete: bool,
 }
 
 /// `hmark` payload.
