@@ -983,24 +983,39 @@ pub(crate) struct HeldShells {
 /// Returns the certified length (0 = nothing certified). `now_please`: sync
 /// even if the burst/age gate would wait.
 pub(crate) fn certify_journal(journal: &Mutex<super::journal::Journal>, now_please: bool, commit: impl FnOnce(u64)) -> u64 {
-    let (pending, upto, rev, clean) = {
+    let (pending, rev, clean, synced) = {
         let mut g = journal.lock();
         let clean = !g.is_dirty();
-        (g.begin_sync(now_please), g.absolute_len(), g.revision(), clean)
+        (g.begin_sync(now_please), g.revision(), clean, g.synced_len())
     };
-    let res = match pending {
-        Some(f) => f.sync_data(),
-        // Nothing unsynced: everything up to `upto` is already on disk. A
-        // dirty journal the gate held back certifies nothing this time.
-        None if clean => Ok(()),
+    #[cfg(test)]
+    let gate = if pending.is_some() { journal.lock().sync_gate_for_test.take() } else { None };
+    // J6: what is certified is what a COMPLETED sync covers. Nothing to
+    // start (`clean`) does not mean durable — another certifier's sync may
+    // still be in flight (and may fail): then only the last successful
+    // watermark is certified, never the bytes that sync is still writing.
+    let (res, upto) = match &pending {
+        Some(t) => {
+            let res = t.file.sync_data();
+            #[cfg(test)]
+            if let Some((at, go)) = gate {
+                let _ = at.send(());
+                let _ = go.recv();
+            }
+            (res, t.upto)
+        }
+        None if clean => (Ok(()), synced),
+        // A dirty journal the gate held back certifies nothing this time.
         None => return 0,
     };
     let mut g = journal.lock();
     #[cfg(test)]
-    let res = if g.fail_sync_for_test { Err(std::io::Error::other("injected fsync failure")) } else { res };
+    let res = if pending.is_some() && g.fail_sync_for_test { Err(std::io::Error::other("injected fsync failure")) } else { res };
     #[cfg(test)]
     g.test_rewrite_now();
-    g.finish_tick_sync(&res);
+    if let Some(t) = &pending {
+        g.finish_tick_sync(t, &res);
+    }
     let Some(upto) = durable_watermark(res.is_ok(), rev, g.revision(), upto) else { return 0 };
     commit(upto);
     drop(g);
@@ -5715,6 +5730,51 @@ mod tests {
             assert!(durable_watermark(true, rev0, g.revision(), end0).is_none(), "no stale watermark certifies (mode {mode})");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// J6: a certifier that finds nothing to START (the previous one cleared
+    /// `dirty` and is still syncing outside the lock) certifies only what a
+    /// COMPLETED sync covers — never the bytes still in flight, which may
+    /// yet fail. Two production certifiers; the first is held after its
+    /// fsync call, before it records the result; with success and failure.
+    #[test]
+    fn a_concurrent_certify_never_certifies_a_sync_still_in_flight() {
+        for fail in [false, true] {
+            let path = std::env::temp_dir().join(format!("pulse-j6-{}-{fail}.log", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let mut j = crate::daemon::journal::Journal::open_path(path.clone(), 0).expect("journal");
+            let before = j.synced_len();
+            let _ = j.append(b"bytes not yet durable\r\n");
+            let (at_tx, at_rx) = std::sync::mpsc::channel();
+            let (go_tx, go_rx) = std::sync::mpsc::channel();
+            j.sync_gate_for_test = Some((at_tx, go_rx));
+            j.fail_sync_for_test = fail;
+            let len = j.absolute_len();
+            let j = std::sync::Arc::new(Mutex::new(j));
+            let first = {
+                let j = j.clone();
+                std::thread::spawn(move || {
+                    let got = std::sync::Arc::new(Mutex::new(None));
+                    let g2 = got.clone();
+                    certify_journal(&j, true, move |u| *g2.lock() = Some(u));
+                    let r = *got.lock();
+                    r
+                })
+            };
+            at_rx.recv_timeout(Duration::from_secs(10)).expect("premise: the first certifier's sync is in flight");
+            assert!(!j.lock().is_dirty(), "premise: nothing left to start — the in-flight sync cleared dirty");
+            let second = std::cell::Cell::new(None);
+            certify_journal(&j, true, |u| second.set(Some(u)));
+            assert!(
+                second.get().is_none_or(|u| u <= before),
+                "the second certifier certified {:?} while only {before} was durable (fail={fail})",
+                second.get()
+            );
+            go_tx.send(()).expect("release");
+            let first = first.join().expect("first");
+            assert_eq!(first, if fail { None } else { Some(len) }, "the first certifies its own sync's bytes only on success");
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     /// Round 3 (D0c, D9): the queue runs its kills (blocking ssh, up to

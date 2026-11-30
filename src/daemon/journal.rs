@@ -27,6 +27,14 @@ const REPLAY_MAX: u64 = 2 * 1024 * 1024;
 // pipeline (session.rs) already coalesces appends into ≤64KiB batches, so
 // per-append write() costs ~57ms per 50MB flood — not worth the contract.
 
+/// An out-of-lock sync in flight: the duplicated handle, and the length and
+/// revision it covers.
+pub struct SyncTicket {
+    pub file: File,
+    pub upto: u64,
+    pub rev: u64,
+}
+
 pub struct Journal {
     path: PathBuf,
     file: File,
@@ -53,9 +61,18 @@ pub struct Journal {
     /// (splice, compaction): a durability watermark taken before a rewrite
     /// says nothing about the bytes after it.
     revision: u64,
+    /// J6: the absolute length a COMPLETED, successful sync covers, in the
+    /// current revision. `dirty == false` only says no sync needs STARTING
+    /// (one may still be in flight, and may still fail); durability is
+    /// certified from this alone.
+    synced: u64,
     /// TEST ONLY: the next certify reports its fsync as failed.
     #[cfg(test)]
     pub(crate) fail_sync_for_test: bool,
+    /// TEST ONLY: the next certify's out-of-lock sync announces itself on
+    /// the first channel and waits on the second before it completes.
+    #[cfg(test)]
+    pub(crate) sync_gate_for_test: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     /// TEST ONLY: a rewrite (splice/compaction) lands while the certify's
     /// fsync runs with no lock held.
     #[cfg(test)]
@@ -85,6 +102,8 @@ impl Journal {
             path,
             file,
             len,
+            // What is on disk at open is what survived: the durable start.
+            synced: base + len,
             base,
             dirty: false,
             new_error: false,
@@ -94,6 +113,8 @@ impl Journal {
             revision: 0,
             #[cfg(test)]
             fail_sync_for_test: false,
+            #[cfg(test)]
+            sync_gate_for_test: None,
             #[cfg(test)]
             rewrite_during_sync_for_test: false,
             #[cfg(test)]
@@ -181,6 +202,7 @@ impl Journal {
         match self.file.sync_data() {
             Ok(()) => {
                 self.sync_err_logged = false;
+                self.synced = self.base + self.len;
                 // R4-F4: clear dirty ONLY on success, like finish_tick_sync.
                 // on_exit's dying-tail flush is the caller that matters: a
                 // dead terminal appends nothing further, so a cleared-but-
@@ -214,8 +236,14 @@ impl Journal {
     /// file — harmless (compact() sync_all'd the replacement before the
     /// rename). Callers pass the result to `finish_tick_sync`.
     #[cfg(test)]
-    pub fn begin_tick_sync(&mut self) -> Option<File> {
+    pub fn begin_tick_sync(&mut self) -> Option<SyncTicket> {
         self.begin_sync(false)
+    }
+
+    /// J6: the absolute length the last COMPLETED successful sync covers
+    /// (never a sync still in flight).
+    pub fn synced_len(&self) -> u64 {
+        self.synced
     }
 
     /// Is anything appended that no fsync covers yet?
@@ -225,7 +253,7 @@ impl Journal {
 
     /// `begin_tick_sync`, optionally without the burst/age gate (`now`: the
     /// caller needs the bytes durable at once — an exit, a link death).
-    pub fn begin_sync(&mut self, now_please: bool) -> Option<File> {
+    pub fn begin_sync(&mut self, now_please: bool) -> Option<SyncTicket> {
         if !self.dirty {
             return None;
         }
@@ -236,10 +264,10 @@ impl Journal {
             return None;
         }
         match self.file.try_clone() {
-            Ok(f) => {
+            Ok(file) => {
                 self.dirty = false;
                 self.last_sync = now;
-                Some(f)
+                Some(SyncTicket { file, upto: self.base + self.len, rev: self.revision })
             }
             Err(_) => {
                 // Degrade: sync under the lock (the pre-r3 behavior).
@@ -253,9 +281,16 @@ impl Journal {
     /// dirty (the next tick retries) and keeps the log-once-per-failure-run
     /// discipline `sync()` uses. Takes the io::Result itself (R4-H4) so the
     /// log line can distinguish disk-full from handle-invalid.
-    pub fn finish_tick_sync(&mut self, res: &std::io::Result<()>) {
+    pub fn finish_tick_sync(&mut self, t: &SyncTicket, res: &std::io::Result<()>) {
         match res {
-            Ok(()) => self.sync_err_logged = false,
+            Ok(()) => {
+                self.sync_err_logged = false;
+                // J6: only now are these bytes durable (the same revision:
+                // a rewrite since covered its own bytes with its own sync).
+                if t.rev == self.revision {
+                    self.synced = self.synced.max(t.upto);
+                }
+            }
             Err(e) => {
                 self.dirty = true;
                 if !self.sync_err_logged {
@@ -316,6 +351,9 @@ impl Journal {
         self.revision += 1;
         // The cut bytes leave the file but not the stream's coordinate space.
         self.base += skip + start as u64;
+        // The replacement was sync_all'd before the rename; bytes appended
+        // since the last sync (not in it) stay unsynced.
+        self.synced = self.synced.min(self.base + self.len);
         Ok(())
     }
 
@@ -462,6 +500,7 @@ impl Journal {
             return Err(e);
         }
         self.dirty = false;
+        self.synced = self.base + self.len;
         self.last_append = Instant::now();
         self.last_sync = Instant::now();
         Ok(cut + insert.len() as u64)
@@ -478,6 +517,7 @@ impl Journal {
             self.file = f;
         }
         self.dirty = true;
+        self.synced = self.synced.min(self.base + self.len);
     }
 
     /// The replay-sized tail ENDING at absolute offset `upto` (the splice
@@ -559,22 +599,21 @@ mod tests {
 
         // Sustained output that never idles is still due at the 2s cap.
         j.last_sync = Instant::now() - Duration::from_secs(3);
-        let h = j.begin_tick_sync().expect("aged journal is due");
+        let t = j.begin_tick_sync().expect("aged journal is due");
         assert!(!j.dirty, "dirty clears at begin (racing appends re-mark it)");
-        drop(h);
 
         // Failure RE-MARKS dirty — the retry guarantee — and logs once.
         j.dirty = false;
-        j.finish_tick_sync(&Err(std::io::Error::other("synthetic")));
+        j.finish_tick_sync(&t, &Err(std::io::Error::other("synthetic")));
         assert!(j.dirty, "failed fsync must re-mark dirty");
         assert!(j.sync_err_logged);
 
         // Next tick retries (burst over) and success resets the log-once run.
         j.last_append = Instant::now() - Duration::from_millis(600);
-        let h = j.begin_tick_sync().expect("burst-ended dirty journal is due");
-        let res = h.sync_data();
+        let t = j.begin_tick_sync().expect("burst-ended dirty journal is due");
+        let res = t.file.sync_data();
         assert!(res.is_ok());
-        j.finish_tick_sync(&res);
+        j.finish_tick_sync(&t, &res);
         assert!(!j.dirty);
         assert!(!j.sync_err_logged, "success resets the log-once discipline");
 
