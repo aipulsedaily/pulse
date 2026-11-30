@@ -14090,9 +14090,9 @@ fn case_typed_consent_binding() -> anyhow::Result<()> {
     let Some(rig) = persist_rig() else {
         return Err(skip("no TC_PERSIST_RIG (a disposable rig with tester key auth and the pwuser password account)".into()));
     };
-    let key_opener = format!("ssh {}", rig.join(" "));
-    // Its own host identity (an extra harmless option): no consent another
-    // case recorded applies to it.
+    // Their own host identities (an extra harmless option): no consent
+    // another case recorded applies to them.
+    let key_opener = format!("ssh -o ConnectTimeout=22 {}", rig.join(" "));
     let pw_opener = rig_pw_opener(&rig).replacen("ssh ", "ssh -o ConnectTimeout=21 ", 1);
     let master = master_token()?;
     let log0 = daemon_log_len();
