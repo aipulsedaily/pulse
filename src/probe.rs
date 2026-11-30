@@ -13895,7 +13895,9 @@ fn case_persist_trust_hostile() -> anyhow::Result<()> {
         ("baseline", "", TH, true),
         ("group-writable home", &gw_home, TH, false),
         ("world-writable home", &ww_home, TH, false),
-        ("group-writable ancestor", "chmod 775 /srv/th", TH, false),
+        // A GRANDPARENT (the home's own parent is also the dir holding its
+        // entry): only the full walk to `/` sees it.
+        ("group-writable ancestor", "chmod 775 /srv", TH, false),
         ("symlinked home, safe chain", "", "/srv/links/tlink", true),
         ("symlinked home in a group-writable dir", "", "/srv/glinks/tlink", false),
         ("build dir owned by another account", &chown_build, TH, false),
@@ -14038,17 +14040,11 @@ fn case_inband_restart_isolated() -> anyhow::Result<()> {
     let log1 = daemon_log_len();
     c.send(&C2D::RestartTerminal { id })?;
     c.snapshot_until(15, |s| s.terminal(id).is_some_and(|t| t.status == TermStatus::Running))?;
-    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
-    // The relaunch may re-type the ssh (the nested chain): Ctrl-C it and
-    // come back to the local prompt — typed by the user, so it must arrive.
-    std::thread::sleep(Duration::from_secs(3));
-    ctl_send(&mut ctl, &mut rid, id, b"\x03")?;
-    std::thread::sleep(Duration::from_millis(800));
-    ctl_send(&mut ctl, &mut rid, id, b"\r")?;
-    std::thread::sleep(Duration::from_millis(800));
-    // The new shell gets what the user types — nothing holds it.
+    // The user types into the new shell RIGHT AWAY (before its first
+    // prompt: a stale upload would hold these keys and drop them at that
+    // prompt). The keys also stop the relaunch's chain re-establish.
     ctl_send(&mut ctl, &mut rid, id, b"Write-Output ('NEW' + 'SHELL=' + (6*7))\r")?;
-    await_screen(&mut ctl, &mut rid, id, 15, "NEWSHELL=42 in the restarted tab", |l| l.iter().any(|x| x.contains("NEWSHELL=42")))?;
+    await_screen(&mut ctl, &mut rid, id, 30, "NEWSHELL=42 in the restarted tab", |l| l.iter().any(|x| x.contains("NEWSHELL=42")))?;
     // A stream worker still writing would have typed many more batches by now.
     std::thread::sleep(Duration::from_secs(8));
     let screen = screen_lines(&mut ctl, &mut rid, id)?.join("\n");
