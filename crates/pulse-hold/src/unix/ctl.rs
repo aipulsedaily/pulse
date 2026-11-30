@@ -34,7 +34,63 @@ pub fn sidecar(run: &Path, id: &str) -> Option<Sidecar> {
 /// socket accepts. (A pid alone proves nothing: after a reboot, or once
 /// the holder is gone, that pid can belong to any process of ours.)
 pub fn sidecar_live(run: &Path, id: &str, sc: &Sidecar) -> bool {
-    (sc.boot.is_empty() || sc.boot == sys::boot_id()) && UnixStream::connect(run.join(format!("{id}.sock"))).is_ok()
+    liveness(run, id, sc) == Liveness::Live
+}
+
+/// J11: what a session's liveness check PROVED.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Liveness {
+    /// Its socket accepts (same boot).
+    Live,
+    /// Provably gone: another boot's sidecar, no socket, or nobody listening.
+    Stale,
+    /// Not known: the check itself failed (permissions, resources, a
+    /// timeout) — never to be taken for "gone".
+    Unknown(String),
+}
+
+/// The verdict of one connect attempt (pure): only "no such socket" and
+/// "nobody listening" prove a session gone.
+pub fn connect_verdict(r: &std::io::Result<()>) -> Liveness {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    match r {
+        Ok(()) => Liveness::Live,
+        Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => Liveness::Stale,
+        Err(e) => Liveness::Unknown(e.to_string()),
+    }
+}
+
+pub fn liveness(run: &Path, id: &str, sc: &Sidecar) -> Liveness {
+    if !(sc.boot.is_empty() || sc.boot == sys::boot_id()) {
+        return Liveness::Stale;
+    }
+    connect_verdict(&UnixStream::connect(run.join(format!("{id}.sock"))).map(|_| ()))
+}
+
+/// J11: one `ls` scan of the runtime directory: the session ids found, and
+/// why the enumeration is NOT complete (empty = complete). An unreadable
+/// directory or entry is never "no sessions".
+pub fn scan_ids(run: &Path) -> (Vec<String>, Vec<String>) {
+    let mut ids = Vec::new();
+    let mut incomplete = Vec::new();
+    match std::fs::read_dir(run) {
+        Ok(rd) => {
+            for e in rd {
+                match e {
+                    Ok(e) => {
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        if let Some(id) = n.strip_suffix(".json").filter(|id| sys::valid_id(id)) {
+                            ids.push(id.to_string());
+                        }
+                    }
+                    Err(err) => incomplete.push(format!("an entry could not be read: {err}")),
+                }
+            }
+        }
+        Err(err) => incomplete.push(format!("the runtime directory could not be read: {err}")),
+    }
+    ids.sort();
+    (ids, incomplete)
 }
 
 /// A session run by ANOTHER build (protocol or binary): the socket wire is
@@ -79,24 +135,25 @@ pub fn cmd_ls() -> i32 {
             return 4;
         }
     };
-    let mut ids: Vec<String> = std::fs::read_dir(&run)
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| {
-                    let n = e.file_name().to_string_lossy().into_owned();
-                    n.strip_suffix(".json").filter(|id| sys::valid_id(id)).map(str::to_string)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    ids.sort();
+    // J11: an enumeration that failed (or a liveness that could not be
+    // checked) is reported as such — a final `incomplete` record — never as
+    // absence: the reader must not prune anything on an incomplete listing.
+    let (ids, mut incomplete) = scan_ids(&run);
     let mut out = std::io::stdout().lock();
     for id in ids {
         let sc = sidecar(&run, &id).unwrap_or_default();
-        if !sidecar_live(&run, &id, &sc) {
-            let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "stale": true }));
-            gc_session_if_dead(&run, &id);
-            continue;
+        match liveness(&run, &id, &sc) {
+            Liveness::Live => {}
+            Liveness::Stale => {
+                let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "stale": true }));
+                gc_session_if_dead(&run, &id);
+                continue;
+            }
+            Liveness::Unknown(why) => {
+                let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unknown": true }));
+                incomplete.push(format!("{id}: {why}"));
+                continue;
+            }
         }
         if skewed(&sc) {
             // Alive, but another build: report what the sidecar knows
@@ -116,6 +173,9 @@ pub fn cmd_ls() -> i32 {
                 let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unreachable": true }));
             }
         }
+    }
+    if !incomplete.is_empty() {
+        let _ = writeln!(out, "{}", serde_json::json!({ "incomplete": incomplete.join("; ") }));
     }
     0
 }
@@ -463,3 +523,41 @@ pub fn cmd_logind() -> i32 {
     println!("{}", serde_json::json!({ "persist": v.verdict, "scope": v.use_scope }));
     0
 }
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    /// J11: only "no such socket" and "nobody listening" prove a session
+    /// gone; any other failure of the check is unknown, never stale.
+    #[test]
+    fn only_a_proven_absence_is_stale() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(connect_verdict(&Ok(())), Liveness::Live);
+        assert_eq!(connect_verdict(&Err(Error::from(ErrorKind::NotFound))), Liveness::Stale);
+        assert_eq!(connect_verdict(&Err(Error::from(ErrorKind::ConnectionRefused))), Liveness::Stale);
+        for k in [ErrorKind::PermissionDenied, ErrorKind::TimedOut, ErrorKind::WouldBlock, ErrorKind::Other] {
+            assert!(matches!(connect_verdict(&Err(Error::from(k))), Liveness::Unknown(_)), "{k:?} is not proof of absence");
+        }
+    }
+
+    /// J11: a runtime directory that cannot be read is an incomplete
+    /// enumeration — never an empty list.
+    #[test]
+    fn an_unreadable_runtime_dir_is_incomplete_not_empty() {
+        let d = std::env::temp_dir().join(format!("pulse-ls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a0000000-0000-0000-0000-000000000001.json"), b"{}").unwrap();
+        let (ids, inc) = scan_ids(&d);
+        assert_eq!((ids.len(), inc.len()), (1, 0), "premise: a readable dir lists completely");
+        // Not a directory at all (what a read_dir error looks like to us,
+        // whoever runs the test — root reads a mode-000 dir).
+        let f = d.join("not-a-dir");
+        std::fs::write(&f, b"x").unwrap();
+        let (ids, inc) = scan_ids(&f);
+        assert!(ids.is_empty() && !inc.is_empty(), "an unreadable runtime dir is incomplete: {inc:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+

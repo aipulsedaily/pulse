@@ -632,6 +632,34 @@ fn only_this_pcs_orphans_are_adopted_and_into_their_own_session() {
     assert_eq!(list.iter().map(|s| s.adoptable).collect::<Vec<_>>(), vec![true, false]);
 }
 
+/// J11: listing → classification → prune. A listing whose enumeration
+/// failed (the holder's `incomplete` record) or whose session liveness was
+/// unknown never drops a kept secret, however old; only a complete listing
+/// that does not have it does (control).
+#[test]
+fn an_incomplete_listing_never_prunes_a_kept_secret() {
+    test_data_dir();
+    let key = format!("ssh\u{1f}j11-{}", Uuid::new_v4());
+    let gone = Uuid::new_v4();
+    persist::vault_put(gone, &"ef".repeat(32), &key);
+    let later = now_ms() + 3_600_000;
+    let none = HashSet::new();
+    let cases: Vec<Vec<String>> = vec![
+        vec![r#"{"incomplete":"the runtime directory could not be read: Permission denied"}"#.to_string()],
+        vec![format!(r#"{{"id":"{}","unknown":true}}"#, Uuid::new_v4()), r#"{"incomplete":"x: Permission denied"}"#.to_string()],
+    ];
+    for lines in cases {
+        let list = persist::classify_sessions(&lines, &HashMap::new(), |_| false);
+        assert!(list.is_empty(), "premise: nothing classified as a session");
+        assert!(!persist::vault_after_listing(&key, &lines, &list, &none, later), "an incomplete listing prunes nothing");
+        assert!(persist::vault_secret(gone, &key).is_some(), "the kept secret survives an incomplete listing: {lines:?}");
+    }
+    // Control: a complete listing without it drops it.
+    let complete: Vec<String> = Vec::new();
+    assert!(persist::vault_after_listing(&key, &complete, &[], &none, later));
+    assert!(persist::vault_secret(gone, &key).is_none(), "a complete listing without it drops it");
+}
+
 /// E3: an orphan is surfaced ONCE — a later scan of the same host does not
 /// raise it again.
 #[test]

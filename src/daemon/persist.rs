@@ -768,6 +768,8 @@ pub(crate) fn remote_kill(program: &str, meta_args: &[String], id: Uuid, hashes:
 
 /// Phase 3: `pulse-hold ls` on the host — one JSON object per session.
 pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) -> Result<Vec<String>, String> {
+    // (Lines as the holder printed them; `listing_complete` reads its
+    // `incomplete` record.)
     let tries: Vec<String> = hashes
         .iter()
         .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -801,6 +803,17 @@ pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) 
         .collect())
 }
 
+/// J11 (pure): did the holder enumerate EVERY session (no `incomplete`
+/// record, no session whose liveness was unknown)? Only a complete listing
+/// may prune anything.
+pub(crate) fn listing_complete(lines: &[String]) -> bool {
+    !lines.iter().any(|l| {
+        serde_json::from_str::<serde_json::Value>(l)
+            .map(|v| v.get("incomplete").is_some() || v["unknown"].as_bool() == Some(true))
+            .unwrap_or(false)
+    })
+}
+
 /// Phase 3 (pure): classify `ls` lines against the local terminals.
 /// `local` maps every session id Pulse owns — a Pulse ssh terminal's own
 /// id, and each typed session's id — to the terminal that owns it. A
@@ -814,7 +827,7 @@ pub(crate) fn classify_sessions(
         .iter()
         .filter_map(|l| {
             let v: serde_json::Value = serde_json::from_str(l).ok()?;
-            if v["stale"].as_bool() == Some(true) {
+            if v["stale"].as_bool() == Some(true) || v["unknown"].as_bool() == Some(true) || v.get("incomplete").is_some() {
                 return None;
             }
             let session = v["id"].as_str()?.to_string();
@@ -3289,9 +3302,10 @@ impl Core {
         // Secrets of sessions the host AUTHORITATIVELY no longer has are
         // dropped — never young ones (a launch in flight) nor ones a local
         // checkpoint names.
-        let listed: HashSet<Uuid> = list.iter().filter_map(|s| Uuid::parse_str(&s.session).ok()).collect();
         let named: HashSet<Uuid> = local.keys().copied().collect();
-        vault_prune(&key, &listed, &named, now_ms());
+        if !vault_after_listing(&key, &lines, &list, &named, now_ms()) {
+            log::info!("terminal {id}: the host's session list is incomplete — no kept secret is dropped on it");
+        }
         Ok((host, list))
     }
 
@@ -3751,6 +3765,24 @@ pub(crate) fn vault_secret(hold: Uuid, key: &str) -> Option<String> {
 /// creating it right now), not named by a local checkpoint. Never by age.
 pub(crate) fn vault_keeps(id: &Uuid, e_key: &str, at_ms: u64, key: &str, listed: &HashSet<Uuid>, named: &HashSet<Uuid>, now: u64) -> bool {
     e_key != key || listed.contains(id) || named.contains(id) || now.saturating_sub(at_ms) < VAULT_GRACE_MS
+}
+
+/// J11: the kept secrets after a listing of `key`'s host (`lines` as the
+/// holder printed them, `list` their classification). An incomplete
+/// enumeration proves nothing about absence: nothing is pruned (false).
+pub(crate) fn vault_after_listing(
+    key: &str,
+    lines: &[String],
+    list: &[crate::protocol::CtlRemoteSession],
+    named: &HashSet<Uuid>,
+    now: u64,
+) -> bool {
+    if !listing_complete(lines) {
+        return false;
+    }
+    let listed: HashSet<Uuid> = list.iter().filter_map(|s| Uuid::parse_str(&s.session).ok()).collect();
+    vault_prune(key, &listed, named, now);
+    true
 }
 
 fn vault_prune(key: &str, listed: &HashSet<Uuid>, named: &HashSet<Uuid>, now: u64) {
