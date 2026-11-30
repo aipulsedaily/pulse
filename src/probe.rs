@@ -13278,9 +13278,19 @@ fn case_held_restart() -> anyhow::Result<()> {
     c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
     let after = await_log(log_r, 120, "REATTACHED to the held session")?;
     anyhow::ensure!(!after.contains("new held session"), "the daemon restart started a new session:\n{after}");
-    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "DAEMON")?;
+    // J3: right after the (idle) reattach — BEFORE any command runs in the
+    // root shell — completion works and automation is not refused.
+    await_screen(&mut ctl, &mut rid, id, 30, "the root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
     let (_, found, _, entries) = c.await_completion(id, "/etc", 30)?;
-    anyhow::ensure!(found && !entries.is_empty(), "remote completion is dead after the daemon restart");
+    anyhow::ensure!(found && !entries.is_empty(), "remote completion is dead right after the daemon restart (before any command)");
+    rid += 1;
+    let run = ctl.ctl(rid, CtlRequest::Run { id, cmd: "true".into(), force: false, force_self: false, wait: None }, 20)?;
+    anyhow::ensure!(
+        !matches!(&run, CtlBody::Err { code, .. } if code == "hooks_unverified"),
+        "automation refused right after an idle reattach: {run:?}"
+    );
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "DAEMON")?;
 
     // A LOST checkpoint (corrupted on disk), then a restart: Pulse cannot
     // prove it owns that session any more — it must start a new one and
