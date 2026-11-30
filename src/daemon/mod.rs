@@ -949,6 +949,13 @@ impl Core {
         // rotation; the fresh shell speaking with the staged token commits it
         // (the holder created a new session, or was missing on the host).
         self.persist_before_hook(id, &ev.token);
+        // remote-persistence: a reattach that asked for no mark gets the
+        // session's WHOLE hook past re-delivered; the shells' current
+        // identity came from the checkpoint — the past is not replayed
+        // into it (an old outer prompt would retire the live root shell).
+        if self.persist_history_hook(id) {
+            return;
+        }
         // remote-persistence: inside a reattach's re-delivery window the
         // hooks describe what ran while Pulse was away — they update blocks
         // and cwd, but nothing may TYPE into the reattached session.

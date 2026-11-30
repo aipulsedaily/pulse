@@ -625,3 +625,43 @@ fn same_instance_tokens_survive_a_gapped_reattach() {
     let (outer, nested) = core.blocks.lock().get(&id).map(|s| s.tokens()).expect("store");
     assert_eq!((outer.as_str(), nested), ("TOKOLD", vec!["NESTOLD".to_string()]), "the reattached instance's own tokens win");
 }
+
+
+/// D2 (field-found by held_cut_before_checkpoint): a reattach that asked
+/// for no mark (none was ever published) gets the session's WHOLE hook
+/// past re-delivered. The live shells' identity came from the checkpoint;
+/// an old OUTER prompt replayed from that past must not retire the live
+/// root shell (whose hooks would then be rejected). Premise asserted: the
+/// checkpoint has no mark, and the replayed outer prompt really is the
+/// outer shell's (its token is accepted outside the window).
+#[test]
+fn a_markless_reattach_does_not_replay_the_past_into_the_live_shells() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 6);
+    add_journal(&core, id);
+    persist::test_install_held(&core, id, 6);
+    persist::test_edit_file(&core, id, |f| {
+        f.inst = "i1".into();
+        f.mark = None;
+        f.outer_token = "TOKOLD".into();
+        f.nested_tokens = vec!["NESTOLD".into()];
+    });
+    let json = br#"{"v":2,"created":false,"pid":1,"inst":"i1","since_found":false,"since_bytes":0,"hooks":3,"gap":false,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":true}"#;
+    let attach = blocks::BlockEvent {
+        token: persist::test_htok(&core, id),
+        verb: blocks::HookVerb::Holder { verb: "hattach".into(), json: json.to_vec() },
+        offset_in_chunk: 0,
+    };
+    core.on_holder_event(id, 6, persist::HolderAt { abs: 0, alt: false }, &attach);
+    assert!(core.persist_replaying(id), "premise: the re-delivery window is open");
+    let old_outer_prompt = || blocks::BlockEvent {
+        token: "TOKOLD".into(),
+        verb: blocks::HookVerb::Pre { exit: Some(0), n: 1, cwd: "/home/tester".into(), native: None },
+        offset_in_chunk: 0,
+    };
+    core.on_block_event(id, 10, old_outer_prompt());
+    let (outer, nested) = core.blocks.lock().get(&id).map(|s| s.tokens()).expect("store");
+    assert_eq!((outer.as_str(), nested), ("TOKOLD", vec!["NESTOLD".to_string()]), "the live root shell is still registered");
+}

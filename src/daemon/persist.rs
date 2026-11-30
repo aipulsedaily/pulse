@@ -885,6 +885,13 @@ pub(super) struct PersistRt {
     /// The post-splice re-delivery window (image + replayed hooks, until
     /// the holder's next mark): no typing side effects, user input held.
     replaying: Option<Instant>,
+    /// This reattach asked for no mark (no checkpoint mark was ever
+    /// published): the holder re-delivers EVERY hook of the session, from
+    /// its first prompt on. Those predate the shells' identity the
+    /// checkpoint carries (restored from it) — replayed, an old OUTER
+    /// prompt would retire the live nested shells. They are history only:
+    /// not processed (their blocks are in the tab already).
+    history_hooks_off: bool,
     /// Input typed while the connection is still coming up (before the
     /// holder's `hattach`) is held too: the attach client reads its tty for
     /// the secret line in that window, so type-ahead would otherwise be
@@ -1017,6 +1024,7 @@ impl PersistRt {
             attached: None,
             inst: String::new(),
             replaying: None,
+            history_hooks_off: false,
             // Input is held from `hauth` on (the window the secret line
             // needs), not from the spawn: a passphrase, a host-key question
             // or 2FA in front of it must get its answer.
@@ -1293,12 +1301,21 @@ impl Core {
         self.persist.lock().get(&id).is_some_and(|r| r.replaying.is_some())
     }
 
+    /// Inside the re-delivery window of a reattach that asked for no mark:
+    /// the hooks arriving are the session's whole past (see
+    /// `PersistRt::history_hooks_off`) — not processed.
+    pub(super) fn persist_history_hook(&self, id: Uuid) -> bool {
+        self.persist.lock().get(&id).is_some_and(|r| r.replaying.is_some() && r.history_hooks_off)
+    }
+
     /// A shell token-checked hook is about to be processed. If it carries
     /// the STAGED rotation's token, the plain fresh shell spoke (the holder
     /// was missing on the host, or created a new session): commit today's
     /// launch rotation, F2 arming and notices first, exactly as launch()
     /// would have done eagerly.
     pub(super) fn persist_before_hook(&self, id: Uuid, token: &str) {
+        // Checkpoint writes happen after the persist lock is released.
+        let mut deferred: Option<SaveJob> = None;
         let staged = {
             let mut map = self.persist.lock();
             let Some(rt) = map.get_mut(&id) else { return };
@@ -1319,10 +1336,13 @@ impl Core {
                 rt.file.mark_off = None;
                 rt.file.inst.clear();
                 let fid = rt.file_id;
-                rt.file.save(fid);
+                deferred = Some(SaveJob { fid, file: rt.file.clone(), seq: next_save_seq() });
             }
             rt.staged.take()
         };
+        if let Some(j) = deferred {
+            j.run();
+        }
         if let Some(mut st) = staged {
             if self.persist.lock().get(&id).is_some_and(|r| r.typed_ahead) && st.f2.take().is_some() {
                 log::info!("terminal {id}: you typed while it connected — the nested chain is not re-typed");
@@ -1434,6 +1454,7 @@ impl Core {
                 if self.persist.lock().get(&id).is_none_or(|r| r.typed.is_none()) {
                     self.mark_expected_exit(id);
                 }
+                let mut deferred: Option<SaveJob> = None;
                 {
                     let mut map = self.persist.lock();
                     if let Some(rt) = map.get_mut(&id) {
@@ -1444,8 +1465,11 @@ impl Core {
                         rt.file.mark_off = None;
                         rt.file.inst.clear();
                         let fid = rt.file_id;
-                        rt.file.save(fid);
+                        deferred = Some(SaveJob { fid, file: rt.file.clone(), seq: next_save_seq() });
                     }
+                }
+                if let Some(j) = deferred {
+                    j.run();
                 }
                 self.persist_status(id, |s| {
                     s.held = false;
@@ -1553,6 +1577,7 @@ impl Core {
         self.probe_rt.clear_auth_dead(id);
         let mut killed_on_logout = false;
         let rev = self.journal(id).map(|j| j.lock().revision()).unwrap_or(0);
+        let deferred: Option<SaveJob>;
         let (created, staged, cut, file, launch_off, typed, same_inst) = {
             let mut map = self.persist.lock();
             let Some(rt) = map.get_mut(&id) else { return 0 };
@@ -1612,12 +1637,19 @@ impl Core {
             if !info.created {
                 rt.replaying = Some(Instant::now());
                 rt.connecting = None;
+                // No mark asked for, and this very instance's shells are
+                // known (their tokens were checkpointed): the re-delivered
+                // hooks are its whole past, already superseded.
+                rt.history_hooks_off = file_then.mark.is_none() && same_inst && !file_then.outer_token.is_empty();
             }
             let fid = rt.file_id;
-            rt.file.save(fid);
+            deferred = Some(SaveJob { fid, file: rt.file.clone(), seq: next_save_seq() });
             let file = if typed.is_some() && !info.created { file_then } else { rt.file.clone() };
             (info.created || fresh_to_us, staged, cut, file, rt.launch_off, typed, same_inst)
         };
+        if let Some(j) = deferred {
+            j.run();
+        }
         if info.persist == "scope-failed" {
             // Linger is on, but the server's systemd user manager could not
             // be reached (no user bus), so the holder runs outside a scope.
@@ -1905,6 +1937,7 @@ impl Core {
         let Some(writer) = writer else {
             if let Some(rt) = self.persist.lock().get_mut(&id) {
                 rt.replaying = None;
+                rt.history_hooks_off = false;
                 rt.connecting = None;
                 rt.held.clear();
             }
@@ -1918,6 +1951,7 @@ impl Core {
                 return;
             }
             rt.replaying = None;
+            rt.history_hooks_off = false;
             rt.connecting = None;
             std::mem::take(&mut rt.held)
         };
@@ -2133,6 +2167,7 @@ impl Core {
             nested_open: self.nested_open.lock().contains(&id),
             cli_block: self.cli_blocks.lock().get(&id).copied(),
         };
+        let mut deferred: Option<SaveJob> = None;
         if let Some(rt) = self.persist.lock().get_mut(&id) {
             if rt.held_shells.is_none() {
                 // Into the checkpoint NOW, not only with the next mark: the
@@ -2145,9 +2180,12 @@ impl Core {
                 rt.file.nested_open = shells.nested_open;
                 rt.file.cli_block = shells.cli_block;
                 let fid = rt.file_id;
-                rt.file.save(fid);
+                deferred = Some(SaveJob { fid, file: rt.file.clone(), seq: next_save_seq() });
                 rt.held_shells = Some(shells);
             }
+        }
+        if let Some(j) = deferred {
+            j.run();
         }
     }
 
@@ -2864,6 +2902,7 @@ impl Core {
             let g = j.lock();
             (g.absolute_len(), g.revision())
         });
+        let mut deferred: Option<SaveJob> = None;
         let ended = {
             let mut map = self.persist.lock();
             let ended = map.get(&id).is_some_and(|r| r.hexit.is_some() || r.kicked.is_some());
@@ -2871,12 +2910,15 @@ impl Core {
                 if !ended && left_off.is_some() {
                     rt.file.typed_left_off = left_off;
                     let fid = rt.file_id;
-                    rt.file.save(fid);
+                    deferred = Some(SaveJob { fid, file: rt.file.clone(), seq: next_save_seq() });
                 }
             }
             map.remove(&id);
             ended
         };
+        if let Some(j) = deferred {
+            j.run();
+        }
         self.persist_ask_forget(id);
         self.persist_status(id, clear_typed_status);
         ended
@@ -3626,6 +3668,7 @@ impl Core {
                 // lane would have created a fresh shell in its place.
                 log::info!("terminal {id}: the remote session ended (exit {code}) as the pipe lane connected — no reconnect");
                 self.mark_expected_exit(id);
+                let mut deferred: Option<SaveJob> = None;
                 {
                     let mut map = self.persist.lock();
                     if let Some(rt) = map.get_mut(&id) {
@@ -3636,8 +3679,11 @@ impl Core {
                         rt.file.mark_off = None;
                         rt.file.inst.clear();
                         let fid = rt.file_id;
-                        rt.file.save(fid);
+                        deferred = Some(SaveJob { fid, file: rt.file.clone(), seq: next_save_seq() });
                     }
+                }
+                if let Some(j) = deferred {
+                    j.run();
                 }
                 self.persist_status(id, |s| {
                     s.held = false;

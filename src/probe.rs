@@ -14249,7 +14249,11 @@ fn case_persist_trust_hostile() -> anyhow::Result<()> {
         // entry): only the full walk to `/` sees it.
         ("group-writable ancestor", "chmod 775 /srv", TH, false),
         ("symlinked home, safe chain", "", "/srv/links/tlink", true),
-        ("symlinked home in a group-writable dir", "", "/srv/glinks/tlink", false),
+        // Round 3 (D6): the logical path is never used after `__PH` is
+        // resolved, so a re-pointable link on the way to a SAFE physical
+        // home no longer matters (the swap cases below prove the exec
+        // cannot be redirected through it).
+        ("symlinked home in a group-writable dir", "", "/srv/glinks/tlink", true),
         ("build dir owned by another account", &chown_build, TH, false),
         ("symlinked ~/.pulse/rt", &link_rt, TH, false),
         ("a holder that cannot run (L7)", &garbage, TH, false),
@@ -14300,7 +14304,12 @@ fn case_persist_trust_hostile() -> anyhow::Result<()> {
         rig_script(&rig, &format!("{reset}{setup}"), true)?;
         let out = rig_run(&rig, &format!("env HOME={home} {body}"), b"echo PLAIN-SHELL\nexit\n")?;
         let swapped = rig_run(&rig, &format!("readlink {link}"), b"")?;
-        if !swapped.trim().ends_with(target_evil) {
+        if out.contains("EVIL-RAN") {
+            bad.push(format!("{label}: the exec followed the re-pointed link: {}", out.trim().chars().take(300).collect::<String>()));
+        } else if out.contains("PLAIN-SHELL") && !out.contains("ATTACHED-OK") && link.starts_with("/tmp/") {
+            // The kernel refused to follow another account's link in a
+            // sticky dir (fs.protected_symlinks): nothing of ours ran — safe.
+        } else if !swapped.trim().ends_with(target_evil) {
             bad.push(format!("{label}: premise not met — the link was never re-pointed ({})", swapped.trim()));
         } else if out.contains("EVIL-RAN") || !out.contains("ATTACHED-OK") {
             bad.push(format!("{label}: the exec followed the re-pointed link: {}", out.trim().chars().take(300).collect::<String>()));
