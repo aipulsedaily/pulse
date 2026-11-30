@@ -588,3 +588,33 @@ fn an_orphan_is_surfaced_once() {
     assert_eq!(persist::test_vault_note(&[o]), 1);
     assert_eq!(persist::test_vault_note(&[o]), 0, "already surfaced");
 }
+
+
+/// D8 (R3-3): a reattach to the SAME holder instance restores the shells'
+/// tokens from the checkpoint even when there is no splice point (a gapped
+/// image, no checkpoint mark) — the restarted daemon's fresh tokens never
+/// win over the reattached shells' own. Through the real hattach path.
+#[test]
+fn same_instance_tokens_survive_a_gapped_reattach() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 6);
+    add_journal(&core, id);
+    persist::test_install_held(&core, id, 6);
+    persist::test_edit_file(&core, id, |f| {
+        f.inst = "i1".into();
+        f.outer_token = "TOKOLD".into();
+        f.nested_tokens = vec!["NESTOLD".into()];
+    });
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("TOKNEW".into(), vec![]);
+    let json = br#"{"v":2,"created":false,"pid":1,"inst":"i1","since_found":false,"since_bytes":0,"hooks":0,"gap":true,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":false}"#;
+    let ev = blocks::BlockEvent {
+        token: persist::test_htok(&core, id),
+        verb: blocks::HookVerb::Holder { verb: "hattach".into(), json: json.to_vec() },
+        offset_in_chunk: 0,
+    };
+    core.on_holder_event(id, 6, persist::HolderAt { abs: 0, alt: false }, &ev);
+    let (outer, nested) = core.blocks.lock().get(&id).map(|s| s.tokens()).expect("store");
+    assert_eq!((outer.as_str(), nested), ("TOKOLD", vec!["NESTOLD".to_string()]), "the reattached instance's own tokens win");
+}

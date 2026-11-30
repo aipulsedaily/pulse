@@ -154,6 +154,7 @@ class Local:
         self.info = None
         self.use_secret = secret or self.secret
         agent = f"SSH_AUTH_SOCK={self.agent} " if getattr(self, "agent", None) else ""
+        agent += getattr(self, "env", "")
         cmd = f"{agent}PULSE_HTOK={self.nonce} TERM=xterm-256color exec {bin_} attach {args} -- {self.cmd}"
         log(f"[{self.sid}] connect since={mid} size={size}")
         self.proc = subprocess.Popen(["ssh", "-tt", "-o", "BatchMode=yes", *SSH_ARGS, cmd],
@@ -1142,12 +1143,90 @@ def s26_attach_inside_a_long_string():
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
 
 
+def s27_first_attach_inside_an_open_string():
+    """Round 3 (R3-2): the CREATING attach gets the raw stream — which
+    already ends inside a string the shell opened. The string must not be
+    opened a second time (the old unconditional reopen): its remainder is
+    still a string for the client, never text, and the screens agree."""
+    for i in range(3):
+        sid = f"a0000000-0000-0000-0000-00000000002{'bcd'[i]}"
+        L = Local(sid)
+        L.cmd = "sh -c \"printf '\\033]0;'; sleep 2; printf 'TI%sTLE\\007' x; echo; echo AFT$((3+4))ER; exec bash -l\""
+        L.connect()
+        L.wait_text("AFT7ER", 30)
+        j = L.journal()
+        check(j.count(b"\x1b]0;") == 1, f"S27 the open string was opened {j.count(bytes([27]) + b']0;')} times in the creator's stream")
+        check("TIxTLE" not in render(j, 120, 35), "S27 the rest of the open string never renders as text")
+        L.wait_text("$ ", 20)
+        time.sleep(0.5)
+        check(render(L.journal(), 120, 35, True).rstrip() == L.screen().rstrip(), "S27 local screen == holder mirror")
+        L.send("exit\r")
+        L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def s28_peer_label_is_bounded():
+    """Round 3 (F5): who took a session over is shown verbatim — bounded,
+    however long the client's SSH_CONNECTION says it is."""
+    sid = "a0000000-0000-0000-0000-00000000002e"
+    rsh(f"{BIN} kill --id {sid} >/dev/null 2>&1")  # a leftover of an earlier run
+    A = Local(sid)
+    A.connect()
+    A.wait_text("$ ")
+    B = Local(sid)
+    B.secret = A.secret
+    B.env = "SSH_CONNECTION=" + "a" * 300 + "\\ 1\\ 2\\ 3 "
+    B.connect()
+    B.send("echo B$((1+1))X\r")
+    B.wait_text("B2X", 30)
+    A.wait(lambda: A.proc.poll() is not None, 20, "A kicked")
+    log_txt = rsh(f"cat $HOME/.pulse/run/*/{sid}.log 2>/dev/null || cat $HOME/.pulse/run/{sid}.log")
+    line = next((l for l in log_txt.splitlines() if "takes over" in l), "")
+    check(line != "" and "a" * 65 not in line and "a" * 64 in line, f"S28 the peer label is bounded to 64 characters: {line[:200]!r}")
+    B.send("exit\r")
+    B.wait(lambda: B.proc.poll() is not None, 15, "exit")
+
+
+def s29_screen_needs_a_live_session():
+    """Round 3 (F5): `screen` of a session whose sidecar outlived its holder
+    reports no session — never a screen from a stale sidecar's say-so."""
+    sid = "a0000000-0000-0000-0000-00000000002f"
+    rsh("nohup sleep 300 >/dev/null 2>&1 & echo $! > /tmp/s29.pid")
+    pid = rsh("cat /tmp/s29.pid").strip()
+    boot = rsh("cat /proc/sys/kernel/random/boot_id").strip()
+    run = rsh("ls -d $HOME/.pulse/run/*/ | head -1").strip()
+    rsh(f"printf '%s' '{{\"pid\":{pid},\"proto\":2,\"build\":\"\",\"boot\":\"{boot}\"}}' > {run}{sid}.json")
+    out = rsh(f"echo 00 | {BIN} screen --id {sid}; echo rc=$?")
+    check("rc=0" not in out and "rc=" in out, f"S29 a stale sidecar's screen is refused: {out.strip()[:200]!r}")
+    rsh(f"kill {pid}; rm -f {run}{sid}.json")
+
+
+def s30_log_only_after_bind():
+    """Round 3 (F5): a session's log appears only once its socket answers
+    (a gc seeing the log must find a live session behind it)."""
+    sid = "a0000000-0000-0000-0000-000000000030"
+    run = rsh("ls -d $HOME/.pulse/run/*/ | head -1").strip()
+    watch = (f"i=0; bad=0; seen=0; while [ $i -lt 400000 ]; do if [ -e {run}{sid}.log ] && [ ! -S {run}{sid}.sock ]; then bad=1; fi; "
+             f"if [ -S {run}{sid}.sock ]; then seen=1; break; fi; i=$((i+1)); done; echo watch=$bad sock=$seen")
+    p = subprocess.Popen(["ssh", "-o", "BatchMode=yes", *SSH_ARGS, "sh -c " + shlex.quote(watch)], stdout=subprocess.PIPE)
+    time.sleep(0.3)
+    L = Local(sid)
+    L.connect()
+    L.wait_text("$ ")
+    out = p.communicate(timeout=30)[0].decode(errors="replace")
+    check("sock=1" in out, f"S30 premise: the watch saw the socket appear: {out.strip()!r}")
+    check("watch=0" in out, f"S30 the log appears only once the socket answers: {out.strip()!r}")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
 SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5b": s5b_one_responder, "s10": s10_halfopen_query, "s11": s11_agent_socket, "s6": s6_security,
         "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "s12": s12_stale_sidecar, "s13": s13_osc_flood, "s14": s14_query_then_disconnect, "s15": s15_faults,
         "s16": s16_machines_and_ctl, "s17": s17_query_matching, "s18": s18_idle_mark_after_reattach,
         "s19": s19_long_string_attached, "s20": s20_typeahead_before_secret, "s21": s21_reopened_tty,
         "s22": s22_exit_behind_backlog, "s23": s23_gc_races, "s24": s24_pipe_lane, "s25": s25_fresh_flag_ignored,
-        "s26": s26_attach_inside_a_long_string, "exit": exit_kill}
+        "s26": s26_attach_inside_a_long_string, "s27": s27_first_attach_inside_an_open_string,
+        "s28": s28_peer_label_is_bounded, "s29": s29_screen_needs_a_live_session, "s30": s30_log_only_after_bind,
+        "exit": exit_kill}
 
 if __name__ == "__main__":
     upload()

@@ -286,8 +286,10 @@ pub(crate) fn typed_range_clean<'a>(
 /// session's (the pwsh prompt, the ssh line, its banner) as much as the
 /// remote's, and the holder's image only knows the remote part: push that
 /// screen into the history instead of erasing it (the Pulse ssh lane's
-/// prefix). The image then repaints from a blank screen. Cost: the remote
-/// rows that were on screen at the cut show twice — at most one screen.
+/// prefix). The image then repaints from a blank screen. Cost, when the
+/// splice is taken: the remote rows that were on screen at the cut show
+/// twice — at most one screen. (When no splice is allowed the bound is far
+/// larger — see the no-splice branch of the typed attach.)
 pub(crate) fn typed_splice_prefix(cut_alt: bool, rows: u16) -> Vec<u8> {
     let mut v = Vec::new();
     if cut_alt {
@@ -1714,8 +1716,15 @@ impl Core {
                 Some((c, c_alt)) if self.typed_splice_allowed(id, c, &file) => self.persist_splice(id, c, abs, c_alt, true),
                 other => {
                     if other.is_none() {
-                        log::info!("terminal {id}: typed reattach with no usable splice point — the held session's screen may repeat once in this tab");
+                        log::info!("terminal {id}: typed reattach with no usable splice point — what the held session shows (up to its whole retained history) repeats once in this tab");
                     }
+                    // F1, the real duplication bound: with no splice (local
+                    // commands ran since, no usable checkpoint, no proven
+                    // left-off point) NOTHING already in the tab is
+                    // replaced — the holder's image is appended after it,
+                    // so everything since the last checkpoint (with none:
+                    // the whole retained history, up to the holder's 10 000
+                    // lines) can appear twice. Nothing is ever lost.
                     self.typed_keep_screen(id);
                     0
                 }
@@ -3758,6 +3767,14 @@ pub(super) fn test_end_upload(id: Uuid) {
 pub(super) fn test_make_typed(core: &super::Core, id: Uuid) {
     if let Some(rt) = core.persist.lock().get_mut(&id) {
         rt.typed = Some((1, host_key("ssh", &["u@h".to_string()])));
+    }
+}
+
+/// TEST ONLY: edit the checkpoint terminal `id`'s held runtime carries.
+#[cfg(test)]
+pub(super) fn test_edit_file(core: &super::Core, id: Uuid, f: impl FnOnce(&mut PersistFile)) {
+    if let Some(rt) = core.persist.lock().get_mut(&id) {
+        f(&mut rt.file);
     }
 }
 
