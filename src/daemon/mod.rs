@@ -1058,6 +1058,8 @@ impl Core {
         // (epoch, changed recs, store snapshot to persist) — built under the
         // leaf blocks lock, acted on after it is released.
         let outcome = {
+            // G5: a retirement below is serialized with upload writes.
+            let _serial = persist::RETIRE.write();
             let mut map = self.blocks.lock();
             let Some(store) = map.get_mut(&id) else { return };
             // classify_token also marks the bootstrap live (P5 hooks_live).

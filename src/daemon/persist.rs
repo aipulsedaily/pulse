@@ -4068,6 +4068,11 @@ pub(super) fn test_upload_acked(id: Uuid) -> Option<usize> {
     uploads().get(&id).map(|u| u.acked)
 }
 
+/// TEST ONLY: run by the next upload write between its verdict and its
+/// write (the contested point a shell retirement must not cross).
+#[cfg(test)]
+pub(super) static TEST_BEFORE_WRITE: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
 /// TEST ONLY: the stream reports here each time it blocks on the window
 /// (the index of the line it waits to write).
 #[cfg(test)]
@@ -4131,6 +4136,14 @@ pub(super) fn test_begin_kill_phase(id: Uuid, gen: u64) {
 pub(super) fn test_kill_phase_state(id: Uuid) -> (bool, bool) {
     (KILL_PHASE.lock().as_ref().is_some_and(|m| m.contains_key(&id)), typed_promotion_is_pending(id))
 }
+
+/// G5: shell retirement (a token-checked hook popping nested shells) and
+/// every write Pulse makes for an upload (verdict + write) are serialized:
+/// a write holds it shared from its verdict to the end of its write, a
+/// retirement holds it exclusively — no write is ever decided before a
+/// retirement and performed after it. Order: after `Session.writer`, before
+/// `blocks`.
+pub(super) static RETIRE: parking_lot::RwLock<()> = parking_lot::const_rwlock(());
 
 /// The upload table, locked.
 fn uploads() -> UploadsGuard {
@@ -4521,6 +4534,7 @@ impl Core {
         let found = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| (s.writer.clone(), s.root_pid));
         let Some((writer, root_pid)) = found else { return false };
         let mut w = writer.lock();
+        let _serial = RETIRE.read();
         // The upload map is a leaf: copy out, release, then judge.
         let owns = uploads()
             .get(&id)
@@ -4529,6 +4543,10 @@ impl Core {
         let Some((ep_gen, depth, token, pids)) = owns else { return false };
         if self.upload_verdict(id, ep_gen, depth, &token, &pids, root_pid) != UpOwner::Owns {
             return false;
+        }
+        #[cfg(test)]
+        if let Some(f) = TEST_BEFORE_WRITE.lock().take() {
+            f();
         }
         w.write_all(bytes).and_then(|_| w.flush()).is_ok()
     }
@@ -4572,6 +4590,7 @@ impl Core {
         let Some((gen, tok)) = uploads().get(&id).map(|u| (u.ep.gen, u.tok.clone())) else { return };
         let writer = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| s.writer.clone());
         let mut guard = writer.as_ref().map(|w| w.lock());
+        let serial = RETIRE.read();
         // Only the upload this was called for: one that replaced it while
         // the writer was awaited is not ended by it.
         let u = {
@@ -4605,6 +4624,7 @@ impl Core {
                 u.held.len()
             );
         }
+        drop(serial);
         drop(guard);
         if owner == UpOwner::SpawnGone {
             // Its spawn is gone: the id's flags, status and injection (if

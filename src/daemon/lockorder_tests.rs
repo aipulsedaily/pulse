@@ -996,3 +996,61 @@ fn a_question_torn_down_before_its_answer_lands_records_nothing() {
     assert!(core.persist_set_host_consent(id, true, Some("u@localhost"), Some(nonce)).is_err());
     assert_eq!(persist::consent_get(&key), None, "a torn-down question records no consent");
 }
+
+
+/// G5: shell retirement is serialized with upload writes — a write whose
+/// verdict was taken is completed before a retirement can land, and every
+/// write after the retirement is refused. The write is paused exactly at
+/// its contested point (after the verdict, before the bytes).
+#[test]
+fn a_shell_retirement_never_lands_between_a_verdict_and_its_write() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 7);
+    core.nested_open.lock().insert(id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUTER".into(), vec!["T1".into()]);
+    let tok = persist::test_start_upload(id, 7, "T1");
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    *persist::TEST_BEFORE_WRITE.lock() = Some(Box::new(move || {
+        let _ = paused_tx.send(());
+        let _ = go_rx.recv();
+    }));
+    let (c1, t1) = (core.clone(), tok.clone());
+    let writer = std::thread::spawn(move || c1.inband_write_owned(id, 7, &t1, b"#AAAA\r"));
+    paused_rx.recv_timeout(Duration::from_secs(10)).expect("premise: the write is paused after its verdict");
+    let c2 = core.clone();
+    let retire = std::thread::spawn(move || {
+        c2.on_block_event(id, 10, blocks::BlockEvent {
+            token: "OUTER".into(),
+            verb: blocks::HookVerb::Pre { exit: Some(0), n: 1, cwd: "/".into(), native: None },
+            offset_in_chunk: 0,
+        });
+    });
+    // The retirement must wait for the write (bounded check of a
+    // NON-event: it stays blocked while the write is held).
+    assert!(!poll(1, || retire.is_finished()), "a retirement landed between a verdict and its write");
+    let (_, nested) = core.blocks.lock().get(&id).map(|s| s.tokens()).expect("store");
+    assert_eq!(nested, vec!["T1".to_string()], "the shell is not retired while its write is in flight");
+    go_tx.send(()).expect("release");
+    assert!(writer.join().expect("writer"), "the write decided before the retirement completes");
+    retire.join().expect("retire");
+    assert!(!core.inband_write_owned(id, 7, &tok, b"#AAAA\r"), "after the retirement nothing is written");
+    persist::test_end_upload(id);
+}
+
+/// G5: a refused stream write ENDS the upload at once (its input hold
+/// must not last to the timeout).
+#[test]
+fn a_refused_stream_write_ends_the_upload() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_session(&core, id, 7);
+    // Premise: its shell is not in front (no nested shell registered).
+    let tok = persist::test_start_upload(id, 7, "T1");
+    assert!(persist::test_upload_present(id));
+    let lines = vec!["#A\r".to_string(); 3];
+    assert!(!core.inband_stream_lines(id, 7, &tok, &lines), "the write was refused");
+    assert!(!persist::test_upload_present(id), "the upload ended with the refused write");
+}
