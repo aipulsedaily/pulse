@@ -12736,6 +12736,29 @@ fn case_held_ssh() -> anyhow::Result<()> {
         "the root shell's hooks were not accepted after the reattach (rotated token?)"
     );
 
+    // ── 1b. the re-delivery window types NOTHING: `sudo su` started right
+    // before the link died (after the last checkpoint) is re-delivered in
+    // the image — its exec hook must not arm a hook injection into the
+    // (live, reattached) root shell.
+    ctl_send(&mut ctl, &mut rid, id, b"exit\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the login prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_millis(2600)); // a durable, idle checkpoint at the bare prompt
+    let log1b = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, b"sudo su\r")?;
+    await_log(log1b, 10, "nested-shell episode opened (sudo su)")?;
+    anyhow::ensure!(kill_daemon_ssh_children()? >= 1, "no ssh.exe to kill (1b)");
+    let reattached = await_log(log1b, 60, "REATTACHED to the held session")?;
+    let since_reattach = daemon_log_len();
+    std::thread::sleep(Duration::from_secs(5));
+    let late = log_since(since_reattach);
+    anyhow::ensure!(
+        !late.contains("injecting Pulse hooks") && !late.contains("nested hook injection armed") && !late.contains("typing step"),
+        "a re-delivered exec typed into the reattached shell:\n{reattached}\n---\n{late}"
+    );
+    await_screen(&mut ctl, &mut rid, id, 15, "the root prompt (1b)", |l| last_nonblank(l).ends_with('#'))?;
+    ctl_send(&mut ctl, &mut rid, id, b"echo WHO1B=$(whoami)\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "WHO1B=root", |l| l.iter().any(|x| x.starts_with("WHO1B=root")))?;
+
     // ── 2. the holder is gone (server restarted) → today's fallback.
     let log3 = daemon_log_len();
     ctl_send(&mut ctl, &mut rid, id, format!("pkill -9 -f 'pulse-hold attach.*--id {id}'\r").as_bytes())?;
@@ -12745,14 +12768,36 @@ fn case_held_ssh() -> anyhow::Result<()> {
     ctl_send(&mut ctl, &mut rid, id, b"echo WHO=$(whoami)\r")?;
     await_screen(&mut ctl, &mut rid, id, 15, "WHO=root", |l| l.iter().any(|x| x.starts_with("WHO=root")))?;
 
-    // ── 5. a deliberate exit ends it: no reconnect, holder gone.
+    // ── 2b. the holder is gone AND the user types while it reconnects: the
+    // user is driving — the chain re-establish must not type `sudo su`
+    // onto (or after) what they typed.
+    let log2b = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, format!("pkill -9 -f 'pulse-hold attach.*--id {id}'\r").as_bytes())?;
+    await_log(log2b, 30, "ssh reconnect attempt")?;
+    let t2b = Instant::now();
+    while t2b.elapsed() < Duration::from_secs(20) && !log_since(log2b).contains("the held session was gone") {
+        let _ = ctl_send(&mut ctl, &mut rid, id, b"x");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    await_log(log2b, 30, "the held session was gone")?;
+    std::thread::sleep(Duration::from_secs(5));
+    let after2b = log_since(log2b);
+    anyhow::ensure!(
+        !after2b.contains("typing step"),
+        "the chain re-establish typed after the user typed while connecting:\n{after2b}"
+    );
+    anyhow::ensure!(after2b.contains("you typed while it connected"), "the type-ahead was not seen:\n{after2b}");
+    ctl_send(&mut ctl, &mut rid, id, b"\x15echo WHO2B=$(whoami)\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "WHO2B=tester", |l| l.iter().any(|x| x.starts_with("WHO2B=") && !x.contains("root")))?;
+
+    // ── 5. a deliberate exit ends it: no reconnect, holder gone — even
+    // right after a large burst of output (its `hexit` arrives behind the
+    // burst, possibly after ssh has already exited).
     let log4 = daemon_log_len();
-    ctl_send(&mut ctl, &mut rid, id, b"exit\r")?;
-    await_screen(&mut ctl, &mut rid, id, 15, "the outer prompt", |l| last_nonblank(l).ends_with('$'))?;
     // A NON-zero status on purpose: today's ladder reads any non-zero ssh
     // exit as a possible link death; only the holder's `hexit` tells it the
     // session ended deliberately.
-    ctl_send(&mut ctl, &mut rid, id, b"exit 3\r")?;
+    ctl_send(&mut ctl, &mut rid, id, b"seq 1 400000; exit 3\r")?;
     c.snapshot_until(20, |s| {
         s.terminals.iter().any(|t| t.id == id && t.status == TermStatus::Dead)
     })?;
@@ -12765,6 +12810,122 @@ fn case_held_ssh() -> anyhow::Result<()> {
         "a deliberate exit scheduled a reconnect"
     );
 
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// TerminateProcess every ssh.exe a shell the daemon spawned started (the
+/// link death of a TYPED ssh inside a pwsh/cmd tab).
+fn kill_daemon_shell_ssh() -> anyhow::Result<usize> {
+    let info: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
+    let procs = crate::daemon::procinfo::snapshot_processes();
+    let shells: Vec<u32> = procs
+        .iter()
+        .filter(|(_, ppid, exe)| *ppid == info.pid && ["powershell.exe", "pwsh.exe", "cmd.exe"].iter().any(|e| exe.eq_ignore_ascii_case(e)))
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    let kids: Vec<u32> = procs
+        .iter()
+        .filter(|(_, ppid, exe)| shells.contains(ppid) && exe.eq_ignore_ascii_case("ssh.exe"))
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    for pid in &kids {
+        // Exit 255: what ssh itself reports when its connection drops.
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        // SAFETY: plain Win32 calls on a pid just listed; handle closed.
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, *pid) {
+                let _ = TerminateProcess(h, 255);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    Ok(kids.len())
+}
+
+/// remote-persistence round 1: the TYPED lane end to end — a typed `ssh`
+/// in a pwsh tab, promoted after consent, `sudo su`, link death, the
+/// opener replayed, REATTACH: the root shell's hooks are accepted (its
+/// token subtree restored), completion works, nothing re-typed; then a
+/// deliberate `exit 255` is NOT replayed (ssh's 255 reads like a dead link).
+fn case_typed_held_ssh() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with passwordless sudo)".into()));
+    };
+    let opener = format!("ssh {}", rig.join(" "));
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_probe_terminal(&mut c, "__probe_typed_held__")?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 9600u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    await_log(log0, 60, "nested shell hooked (depth 1")?;
+    // Ask once (the probe's data dir has no answer for this host yet), then
+    // allow — through the ctl verb the sidebar menu uses.
+    std::thread::sleep(Duration::from_millis(800));
+    rid += 1;
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true }, 20)? {
+        CtlBody::Done => {}
+        other => anyhow::bail!("PersistHost returned {other:?}"),
+    }
+    await_log(log0, 120, "new held session")?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the promoted prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_millis(800));
+    let log1 = daemon_log_len();
+    c.send(&C2D::Input { id, bytes: b"sudo su\r".to_vec() })?;
+    await_log(log1, 30, "nested shell hooked (depth 2")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    std::thread::sleep(Duration::from_millis(600));
+    c.send(&C2D::Input { id, bytes: b"echo ROOT1=$$\r".to_vec() })?;
+    let before = await_screen(&mut ctl, &mut rid, id, 15, "ROOT1", |l| l.iter().any(|x| x.starts_with("ROOT1=")))?;
+    let root1 = before.iter().find_map(|l| l.strip_prefix("ROOT1=")).unwrap_or("").trim().to_string();
+    std::thread::sleep(Duration::from_millis(2800)); // a durable, idle checkpoint (tokens included)
+
+    // Link death → pwsh's reconnect ladder replays the opener → REATTACH.
+    let log2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+    await_log(log2, 90, "REATTACHED the typed ssh session")?;
+    std::thread::sleep(Duration::from_secs(4));
+    let late = log_since(log2);
+    for forbidden in ["block hook with wrong token rejected", "typing step 2", "sudo su\" typed"] {
+        anyhow::ensure!(!late.contains(forbidden), "after the typed reattach the daemon logged {forbidden:?}:\n{late}");
+    }
+    // The ROOT shell's hooks are accepted: its exec opens a block and its
+    // prompt closes it.
+    c.send(&C2D::Input { id, bytes: b"echo HOOKED=$$-$(whoami)\r".to_vec() })?;
+    let recs = c.await_blocks(id, 23, |recs| recs.iter().any(|r| r.cmd.contains("echo HOOKED=") && r.end_off.is_some()))?;
+    anyhow::ensure!(
+        recs.iter().any(|r| r.cmd.contains("echo HOOKED=") && r.end_off.is_some()),
+        "the reattached root shell's hooks are rejected (no block for its command)"
+    );
+    let shot = screen_lines(&mut ctl, &mut rid, id)?;
+    let hooked = shot.iter().find_map(|l| l.strip_prefix("HOOKED=")).unwrap_or("").trim().to_string();
+    anyhow::ensure!(hooked == format!("{root1}-root"), "not the same root shell after the typed reattach: {hooked} (was {root1})");
+    // Remote Tab completion still works in it.
+    let (_, found, _, entries) = c.await_completion(id, "/etc", 30)?;
+    anyhow::ensure!(found && !entries.is_empty(), "remote completion is dead after the typed reattach");
+    anyhow::ensure!(!log_since(log2).contains("block hook with wrong token rejected"), "a hook was rejected after all");
+
+    // A deliberate `exit 255` of the held login shell: ended on purpose,
+    // never replayed (ssh passes 255 on, which reads like a dead link).
+    c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the login prompt", |l| last_nonblank(l).ends_with('$'))?;
+    let log3 = daemon_log_len();
+    c.send(&C2D::Input { id, bytes: b"exit 255\r".to_vec() })?;
+    await_log(log3, 20, "the held session was ended on purpose")?;
+    std::thread::sleep(Duration::from_secs(6));
+    let end = log_since(log3);
+    anyhow::ensure!(
+        !end.contains("replaying the opener") && !end.contains("typing step"),
+        "a deliberate exit 255 was replayed:\n{end}"
+    );
     ensure_no_new_panics(log0)?;
     delete_terminal(&mut c, id);
     Ok(())
@@ -12920,6 +13081,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("nested_death_reinstate", case_nested_death_reinstate),
         ("nested_exit_is_not_a_death", case_nested_exit_is_not_a_death),
         ("held_ssh", case_held_ssh),
+        ("typed_held_ssh", case_typed_held_ssh),
     ];
 
     let selected: Vec<_> = match case {

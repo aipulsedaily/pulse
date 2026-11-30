@@ -1032,7 +1032,10 @@ impl Core {
             }
             rt.staged.take()
         };
-        if let Some(st) = staged {
+        if let Some(mut st) = staged {
+            if self.persist.lock().get(&id).is_some_and(|r| r.typed_ahead) && st.f2.take().is_some() {
+                log::info!("terminal {id}: you typed while it connected — the nested chain is not re-typed");
+            }
             self.persist_commit_staged(id, st);
             self.persist_release_input(id, "the fresh shell spoke");
             if self.persist.lock().get(&id).is_some_and(|r| r.attached.is_none()) {
@@ -1289,7 +1292,12 @@ impl Core {
             } else {
                 log::info!("terminal {id}: new held session (holder pid {}, {})", info.pid, info.inst);
             }
-            if let Some(st) = staged {
+            if let Some(mut st) = staged {
+                // The user already typed into this connection: no chain may
+                // type behind (or into) what they typed (H1).
+                if self.persist.lock().get(&id).is_some_and(|r| r.typed_ahead) && st.f2.take().is_some() {
+                    log::info!("terminal {id}: you typed while it connected — the nested chain is not re-typed");
+                }
                 self.persist_commit_staged(id, st);
             }
             self.persist_release_input(id, "new held session");
@@ -1516,6 +1524,12 @@ impl Core {
         }
         let mut map = self.persist.lock();
         let Some(rt) = map.get_mut(&id) else { return false };
+        // Anything the user types before the session is attached is the
+        // user driving it: a fresh shell's chain must not type after that,
+        // whether or not these bytes are held.
+        if rt.attached.is_none() {
+            rt.typed_ahead = true;
+        }
         if rt.replaying.is_none() && rt.connecting.is_none() {
             return false;
         }
