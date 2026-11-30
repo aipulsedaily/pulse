@@ -5797,7 +5797,10 @@ mod tests {
     #[test]
     fn no_remainder_of_a_streamed_line_can_run_in_a_local_shell() {
         let bin: Vec<u8> = (0..20_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
-        let tail = format!("{}\r", bootstrap::INBAND_TAIL);
+        // The syntax-error tail, spelled out (not the constant): a stray `)`
+        // then a redirection with no target — rejected by pwsh, Windows
+        // PowerShell, cmd, bash, sh and zsh before anything on the line runs.
+        let tail = " ) <\r";
         for l in inband_lines(&bin) {
             for cut in 1..l.len() {
                 let rest = &l[cut..];
@@ -5805,7 +5808,7 @@ mod tests {
                 if words.is_empty() || words.starts_with(')') || words.starts_with('<') {
                     continue; // only the tail itself: a syntax error on its own
                 }
-                assert!(rest.ends_with(&tail), "a remainder without the tail: {rest:?}");
+                assert!(rest.ends_with(tail), "a remainder without the tail: {rest:?}");
             }
         }
     }
