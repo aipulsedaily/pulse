@@ -188,6 +188,12 @@ pub(super) fn nested_replay_call(
 /// Without this a live ladder read ANY later non-zero exit as a death and
 /// resurrected a session the user had deliberately closed (`exit` after a
 /// failing command returns that command's status through ssh).
+/// TEST ONLY: terminal `id`'s current spawn is a watched reconnect attempt.
+#[cfg(test)]
+pub(super) fn test_watch(core: &Core, id: uuid::Uuid) {
+    core.reconnects.lock().insert(id, Reconnect { attempt: 1, at: Instant::now(), watching: true, manual: false });
+}
+
 pub(super) fn ladder_still_live(ladder_live: bool, episode_age: Duration) -> bool {
     ladder_live && episode_age < RECONNECT_HOOK_WINDOW
 }

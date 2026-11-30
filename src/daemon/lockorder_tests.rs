@@ -257,14 +257,21 @@ fn add_ssh_terminal(core: &Core, id: Uuid) {
 /// ever settles it, and it is asserted.
 #[test]
 fn an_unconfirmed_held_exit_never_reconnects_on_its_own() {
-    for failed in [false, true] {
+    for (failed, supervised) in [(false, false), (true, false), (false, true)] {
         let core = test_core();
         let id = Uuid::new_v4();
         add_ssh_terminal(&core, id);
         add_session(&core, id, 3);
         let drain = core.sessions.lock().get(&id).map(|s| s.drained.clone()).expect("session");
         if failed {
+            // The reader died; the ingest then ends cleanly with what it
+            // had (the production order): the pipeline stays FAILED.
             session::drain_fail(&drain);
+            session::drain_settle(&drain, true);
+        }
+        if supervised {
+            // This spawn WAS a reconnect attempt being watched.
+            reconnect::test_watch(&core, id);
         }
         persist::test_install_held(&core, id, 3);
         core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).hooks_live = true;

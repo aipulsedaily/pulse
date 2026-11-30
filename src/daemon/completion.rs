@@ -1075,11 +1075,11 @@ impl Core {
                 crate::gui::composer::AuthPrompt::HostKey
             );
         let at_prompt = !alt && self.cursor_row_is_prompt(id);
-        let quiet_for = self.comp_quiet_for(id, now);
-        // Read OUTSIDE the completion lock (global order: journal before
-        // completion — never a journal inside it; the flush tick holds a
-        // journal while it commits a checkpoint).
+        // The ONE journal read of an arming, OUTSIDE the completion lock
+        // (global order: journal before completion — never a journal inside
+        // it; the flush tick holds a journal while it commits a checkpoint).
         let last_len = self.journal_len(id).unwrap_or(0);
+        let quiet_for = self.comp_quiet_at(id, last_len, now);
         let verdict = {
             let mut map = self.completion.lock();
             let st = map.entry(id).or_default();
@@ -1137,6 +1137,11 @@ impl Core {
     /// next one works.
     fn comp_quiet_for(&self, id: Uuid, now: Instant) -> Duration {
         let len = self.journal_len(id).unwrap_or(0);
+        self.comp_quiet_at(id, len, now)
+    }
+
+    /// How long the journal has stayed at `len` (a leaf lock only).
+    fn comp_quiet_at(&self, id: Uuid, len: u64, now: Instant) -> Duration {
         let mut map = self.comp_quiet.lock();
         let e = map.entry(id).or_insert((len, now));
         if e.0 != len {
