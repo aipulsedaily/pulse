@@ -60,6 +60,10 @@ pub struct Journal {
     /// fsync runs with no lock held.
     #[cfg(test)]
     pub(crate) rewrite_during_sync_for_test: bool,
+    /// TEST ONLY: a splice fails right after the truncation (1) or after
+    /// half of its append (2).
+    #[cfg(test)]
+    pub(crate) fail_splice_for_test: u8,
 }
 
 fn journal_path(id: Uuid) -> PathBuf {
@@ -92,6 +96,8 @@ impl Journal {
             fail_sync_for_test: false,
             #[cfg(test)]
             rewrite_during_sync_for_test: false,
+            #[cfg(test)]
+            fail_splice_for_test: 0,
         })
     }
 
@@ -421,24 +427,57 @@ impl Journal {
             Vec::new()
         };
         let keep = cut - self.base;
-        {
-            let f = OpenOptions::new().write(true).open(&self.path)?;
-            f.set_len(keep)?;
-            f.sync_all()?;
-        }
-        self.file = OpenOptions::new().create(true).append(true).open(&self.path)?;
-        self.len = keep;
+        // G8: the revision moves BEFORE anything destructive — a durable
+        // watermark taken against the old file can never certify bytes of
+        // a half-done rewrite — and any failure reconciles the in-memory
+        // length with what the file really holds.
         self.revision += 1;
         let mut add = Vec::with_capacity(insert.len() + tail.len());
         add.extend_from_slice(insert);
         add.extend_from_slice(&tail);
-        self.file.write_all(&add)?;
-        self.file.sync_data()?;
-        self.len += add.len() as u64;
+        let res = (|| -> std::io::Result<()> {
+            {
+                let f = OpenOptions::new().write(true).open(&self.path)?;
+                f.set_len(keep)?;
+                f.sync_all()?;
+            }
+            self.file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+            self.len = keep;
+            #[cfg(test)]
+            if self.fail_splice_for_test == 1 {
+                return Err(std::io::Error::other("injected failure after the truncation"));
+            }
+            #[cfg(test)]
+            if self.fail_splice_for_test == 2 {
+                self.file.write_all(&add[..add.len() / 2])?;
+                return Err(std::io::Error::other("injected failure after a partial append"));
+            }
+            self.file.write_all(&add)?;
+            self.file.sync_data()?;
+            self.len += add.len() as u64;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            self.reconcile_after_failure();
+            return Err(e);
+        }
         self.dirty = false;
         self.last_append = Instant::now();
         self.last_sync = Instant::now();
         Ok(cut + insert.len() as u64)
+    }
+
+    /// A rewrite failed part-way: the length follows the file as it is on
+    /// disk (whatever the failed step left), the handle is reopened for
+    /// appending, and the bytes count as unsynced.
+    fn reconcile_after_failure(&mut self) {
+        if let Ok(m) = std::fs::metadata(&self.path) {
+            self.len = m.len();
+        }
+        if let Ok(f) = OpenOptions::new().create(true).append(true).open(&self.path) {
+            self.file = f;
+        }
+        self.dirty = true;
     }
 
     /// The replay-sized tail ENDING at absolute offset `upto` (the splice

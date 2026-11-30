@@ -5418,6 +5418,24 @@ mod tests {
         let committed = std::cell::Cell::new(false);
         assert_eq!(certify_journal(&rewritten, true, |_| committed.set(true)), 0);
         assert!(!committed.get(), "a watermark from before a rewrite certified a checkpoint");
+        // G8: a splice that fails after its truncation, or after a partial
+        // append: the length matches the file on disk, and no watermark
+        // taken before it can certify anything after it.
+        for (mode, name) in [(1u8, "d.log"), (2u8, "e.log")] {
+            let j = open(name);
+            let _ = j.lock().append(b"ABCDEFGHIJ");
+            let (rev0, end0) = {
+                let g = j.lock();
+                (g.revision(), g.absolute_len())
+            };
+            j.lock().fail_splice_for_test = mode;
+            assert!(j.lock().splice(5, end0, b"--INSERTED--").is_err(), "premise: the splice failed (mode {mode})");
+            let g = j.lock();
+            let on_disk = std::fs::metadata(dir.join(name)).unwrap().len();
+            assert_eq!(g.absolute_len(), on_disk, "length matches the file after the failure (mode {mode})");
+            assert_ne!(g.revision(), rev0, "the revision moved before the destructive step (mode {mode})");
+            assert!(durable_watermark(true, rev0, g.revision(), end0).is_none(), "no stale watermark certifies (mode {mode})");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
