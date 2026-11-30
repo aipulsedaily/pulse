@@ -5516,7 +5516,22 @@ pub fn run() -> anyhow::Result<()> {
         log::info!("[perf] boot serving boot_ms={}", perf::boot_ms());
     }
 
-    let (loaded_state, state_healthy) = SharedState::load();
+    let (mut loaded_state, state_healthy) = SharedState::load();
+    // Sandbox verification only (an isolated TC_DATA_DIR): seed runtime
+    // persistence statuses (`test-seed-status.json`: id -> PersistStatus)
+    // so the GUI's states can be screenshot-checked. Never in a user's
+    // install (`probe_flag` honours isolated data dirs only).
+    if persist::probe_flag("test-seed-status.json") {
+        let seeds: HashMap<Uuid, crate::state::PersistStatus> = std::fs::read(crate::state::data_dir().join("test-seed-status.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        for t in &mut loaded_state.terminals {
+            if let Some(st) = seeds.get(&t.id) {
+                t.persist = Some(st.clone());
+            }
+        }
+    }
     let core = Arc::new(Core {
         state: Mutex::new(loaded_state),
         sessions: Mutex::new(HashMap::new()),

@@ -124,7 +124,11 @@ impl App {
                 let tab = *id;
                 let title = if host.is_empty() { "Sessions on this host".to_string() } else { format!("Sessions on {host}") };
                 let mut select: Option<Uuid> = None;
+                // The list arrives later and changes the dialog's size: keep it
+                // laid out (and centred) on its real size.
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 let mr = show_dialog(ctx, &title, 460.0, |ui| {
+                    ui.set_max_width(460.0);
                     match list.as_ref() {
                         None => {
                             ui.label(RichText::new("Asking the host\u{2026}").size(13.0).color(TEXT_MUTED));
@@ -134,7 +138,7 @@ impl App {
                         }
                         Some(v) if v.is_empty() => {}
                         Some(v) => {
-                            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+                            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([true, true]).show(ui, |ui| {
                                 for s in v {
                                     // One quiet line per session, the full width
                                     // of the dialog: who it belongs to, its
@@ -152,7 +156,7 @@ impl App {
                                         (false, None) => "detached".to_string(),
                                     };
                                     let busy = if s.idle_prompt { "at a prompt" } else { "running something" };
-                                    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::hover());
+                                    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(460.0), 30.0), egui::Sense::hover());
                                     let hovered = ui.rect_contains_pointer(row);
                                     let sure = confirm_end.as_deref() == Some(s.session.as_str());
                                     let actions_w = if hovered || sure { 150.0 } else { 0.0 };

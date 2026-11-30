@@ -2095,6 +2095,12 @@ impl App {
     /// `C2D::PersistHostAnswer` (the nonce-carrying answer) and the remote
     /// session list verbs. A proto-15 daemon would not decode them; the
     /// legacy answer is never sent (a proto-16 daemon refuses it anyway).
+    /// E1: why terminal `id`'s dead lane offers one restart, if it does.
+    fn held_retry_of(&self, id: Uuid) -> Option<composer::HeldRetry> {
+        let p = self.state.terminal(id)?.persist.as_ref().filter(|p| p.retry)?;
+        Some(if p.elsewhere { composer::HeldRetry::Elsewhere } else { composer::HeldRetry::Unconfirmed })
+    }
+
     fn persist_answer_supported(&self) -> bool {
         self.ipc.as_ref().is_some_and(|c| c.proto >= 16)
     }
@@ -3039,7 +3045,9 @@ impl App {
                             .terminal(id)
                             .map(|t| (t.asleep, t.reconnecting, t.retry_attempt, t.retry_next_s))
                             .unwrap_or((false, false, 0, 0));
+                        let held_retry = self.held_retry_of(id);
                         let st = self.composers.entry(id).or_default();
+                        st.held_retry = held_retry;
                         st.is_cmd = is_cmd;
                         st.is_ssh = is_ssh;
                         st.fam = fam;
@@ -4158,7 +4166,9 @@ impl App {
             .terminal(id)
             .map(|t| (t.asleep, t.reconnecting, t.retry_attempt, t.retry_next_s))
             .unwrap_or((false, false, 0, 0));
+        let held_retry = self.held_retry_of(id);
         let st = self.composers.entry(id).or_default();
+        st.held_retry = held_retry;
         st.is_cmd = is_cmd;
         st.is_ssh = is_ssh;
         st.fam = fam;
