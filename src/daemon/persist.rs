@@ -3956,6 +3956,12 @@ pub(super) fn test_set_mark(core: &super::Core, id: Uuid, m: u64, off: u64) {
     }
 }
 
+/// TEST ONLY: what terminal `id`'s held runtime saw attach (Some(created)).
+#[cfg(test)]
+pub(super) fn test_attached(core: &super::Core, id: Uuid) -> Option<bool> {
+    core.persist.lock().get(&id).and_then(|r| r.attached)
+}
+
 /// TEST ONLY: the holder token terminal `id`'s held runtime trusts.
 #[cfg(test)]
 pub(super) fn test_htok(core: &super::Core, id: Uuid) -> String {

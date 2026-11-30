@@ -649,6 +649,11 @@ impl BlockStore {
     /// prompt of every terminal), and a nested token can never collide with
     /// it (both are freshly minted 64-bit randoms).
     pub fn classify_token(&mut self, token: &str) -> Option<HookScope> {
+        // G2: an empty token names no shell (a store whose token is unknown
+        // must not accept a hook that carries none).
+        if token.is_empty() {
+            return None;
+        }
         let scope = if token == self.token {
             HookScope::Outer
         } else {
@@ -711,15 +716,17 @@ impl BlockStore {
 
     /// remote-persistence REATTACH: the session survived, so its shells still
     /// hold their ORIGINAL tokens — re-arm exactly those (never a rotation:
-    /// a rotated token would reject every hook of the living shell) and mark
-    /// the hooks live (the holder just proved the hooked shell is there).
+    /// a rotated token would reject every hook of the living shell). The
+    /// hooks are NOT marked live here (G2): only an authenticated hook does
+    /// that (`classify_token`) — a reattach whose shells' identity is
+    /// unknown (an adopted orphan, a cut before any init) stays unautomated.
     pub fn restore_tokens(&mut self, outer: String, nested: Vec<String>) {
         if !outer.is_empty() {
             self.token = outer;
         }
         self.nested_tokens = nested;
         self.nested_tokens.truncate(NESTED_TOKEN_MAX);
-        self.hooks_live = true;
+        self.hooks_live = false;
     }
 
     /// remote-persistence REATTACH: the block a held session left open (its

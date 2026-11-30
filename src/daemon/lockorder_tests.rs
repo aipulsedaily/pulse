@@ -928,3 +928,45 @@ fn one_exit_is_finalized_once_whoever_reports_it() {
     let st = core.state.lock().terminal(id).and_then(|t| t.persist.clone()).unwrap_or_default();
     assert!(st.retry, "the one finalizer offered Retry");
 }
+
+
+/// G2: an adopted orphan (its shells' tokens unknown) is attached as a raw
+/// terminal: after the reattach the hooks are NOT live, a hook carrying no
+/// token is never accepted, and so `pulse-ctl run`'s gate refuses (it needs
+/// live hooks) — nothing is typed into a session nobody identified.
+#[test]
+fn an_adopted_orphan_is_never_automated() {
+    let core = test_core();
+    let t = Uuid::new_v4();
+    add_ssh_terminal(&core, t);
+    let key = persist::host_key("ssh", &["u@h".to_string()]);
+    let orphan = Uuid::new_v4();
+    persist::vault_put(orphan, &"ab".repeat(32), &key);
+    let (_, file) = core.persist_adopt_plan(t, &orphan.to_string()).expect("adoptable");
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 2);
+    add_journal(&core, id);
+    persist::test_install_held(&core, id, 2);
+    persist::test_edit_file(&core, id, move |f| *f = file);
+    let json = br#"{"v":2,"created":false,"pid":1,"inst":"o1","since_found":false,"since_bytes":0,"hooks":0,"gap":false,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":true}"#;
+    let ev = blocks::BlockEvent {
+        token: persist::test_htok(&core, id),
+        verb: blocks::HookVerb::Holder { verb: "hattach".into(), json: json.to_vec() },
+        offset_in_chunk: 0,
+    };
+    // A fresh terminal's store, as launch leaves it (no token known).
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id));
+    core.on_holder_event(id, 2, persist::HolderAt { abs: 0, alt: false }, &ev);
+    assert_eq!(persist::test_attached(&core, id), Some(false), "premise: the reattach was processed");
+    let live = core.blocks.lock().get(&id).map(|s| s.hooks_live);
+    assert_eq!(live, Some(false), "a reattach alone never makes the hooks live");
+    let tokenless = blocks::BlockEvent {
+        token: String::new(),
+        verb: blocks::HookVerb::Pre { exit: Some(0), n: 1, cwd: "/".into(), native: None },
+        offset_in_chunk: 0,
+    };
+    core.on_block_event(id, 5, tokenless);
+    let live = core.blocks.lock().get(&id).map(|s| s.hooks_live);
+    assert_eq!(live, Some(false), "a hook carrying no token is never accepted");
+}
