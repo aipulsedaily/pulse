@@ -12742,6 +12742,39 @@ fn case_held_ssh() -> anyhow::Result<()> {
     // (live, reattached) root shell.
     ctl_send(&mut ctl, &mut rid, id, b"exit\r")?;
     await_screen(&mut ctl, &mut rid, id, 15, "the login prompt", |l| last_nonblank(l).ends_with('$'))?;
+
+    // ── 1c. an exec that ran UNSEEN — `sudo su` read as type-ahead after a
+    // short sleep, while the link was already down — comes back in the
+    // reattach image. A re-delivered exec is history: no episode opens and
+    // nothing (no hook injection) is typed into the reattached shell.
+    std::thread::sleep(Duration::from_millis(2600)); // a durable, idle checkpoint at the bare prompt
+    let log1c = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, b"sleep 1.5\rsudo su\r")?;
+    // Kill once the sleep is known to run remotely (its exec hook arrived):
+    // `sudo su` then execs ~1.5 s later, inside the reconnect's 2 s wait.
+    let t1c = Instant::now();
+    while !ctl_term(&mut ctl, &mut rid, id)?.open_block.is_some_and(|b| b.cmd.contains("sleep 1.5")) {
+        anyhow::ensure!(t1c.elapsed() < Duration::from_secs(1), "the sleep's exec hook never arrived (1c)");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    anyhow::ensure!(kill_daemon_ssh_children()? >= 1, "no ssh.exe to kill (1c)");
+    let reattached = await_log(log1c, 60, "REATTACHED to the held session")?;
+    let (before, _) = reattached.split_at(reattached.find("REATTACHED to the held session").unwrap_or(0));
+    anyhow::ensure!(
+        !before.contains("episode opened (sudo su)") && redelivered_hooks(&reattached) >= 1,
+        "1c did not exercise the re-delivery window (the exec was seen live):\n{reattached}"
+    );
+    let since_reattach = daemon_log_len();
+    std::thread::sleep(Duration::from_secs(5));
+    let late = log_since(since_reattach);
+    anyhow::ensure!(
+        !late.contains("episode opened") && !late.contains("injecting Pulse hooks") && !late.contains("nested hook injection armed") && !late.contains("typing step"),
+        "a re-delivered (unseen) exec acted on the reattached shell:\n{reattached}\n---\n{late}"
+    );
+    await_screen(&mut ctl, &mut rid, id, 15, "the unhooked root prompt (1c)", |l| last_nonblank(l).ends_with('#'))?;
+    ctl_send(&mut ctl, &mut rid, id, b"exit\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the login prompt (1c)", |l| last_nonblank(l).ends_with('$'))?;
+
     std::thread::sleep(Duration::from_millis(2600)); // a durable, idle checkpoint at the bare prompt
     let log1b = daemon_log_len();
     ctl_send(&mut ctl, &mut rid, id, b"sudo su\r")?;
@@ -12865,6 +12898,10 @@ fn case_typed_held_ssh() -> anyhow::Result<()> {
     let mut rid = 9600u64;
     await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
     std::thread::sleep(Duration::from_millis(500));
+    // LOCAL history before the episode: the typed splice must keep it.
+    c.send(&C2D::Input { id, bytes: b"Write-Output ('LOC' + 'AL0=' + 42)\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "LOCAL0", |l| l.iter().any(|x| x.starts_with("LOCAL0=42")))?;
+    std::thread::sleep(Duration::from_millis(300));
     c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
     await_log(log0, 60, "nested shell hooked (depth 1")?;
     // Ask once (the probe's data dir has no answer for this host yet), then
@@ -12887,16 +12924,35 @@ fn case_typed_held_ssh() -> anyhow::Result<()> {
     let before = await_screen(&mut ctl, &mut rid, id, 15, "ROOT1", |l| l.iter().any(|x| x.starts_with("ROOT1=")))?;
     let root1 = before.iter().find_map(|l| l.strip_prefix("ROOT1=")).unwrap_or("").trim().to_string();
     std::thread::sleep(Duration::from_millis(2800)); // a durable, idle checkpoint (tokens included)
+    // A REMOTE command running when the link dies, printing past that
+    // checkpoint (never idle for a mark): the tab journal has its output AND
+    // the holder's image re-sends it — the splice must leave it there once.
+    // (Lines, so TAIL1 scrolls into the history before the link dies — the
+    // image repaints the screen, a duplicate shows up in the history.)
+    c.send(&C2D::Input { id, bytes: b"echo TAIL1=$((40+2)); while :; do echo LOOP; sleep 0.05; done\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "TAIL1", |l| l.iter().any(|x| x.starts_with("TAIL1=42")))?;
+    await_screen(&mut ctl, &mut rid, id, 15, "TAIL1 scrolled off", |l| l.iter().all(|x| !x.starts_with("TAIL1=42")))?;
 
     // Link death → pwsh's reconnect ladder replays the opener → REATTACH.
     let log2 = daemon_log_len();
     anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
-    await_log(log2, 90, "REATTACHED the typed ssh session")?;
+    let reattached = await_log(log2, 90, "REATTACHED the typed ssh session")?;
+    anyhow::ensure!(
+        redelivered_hooks(&reattached) >= 1,
+        "the tail was checkpointed before the kill — nothing to splice:\n{reattached}"
+    );
     std::thread::sleep(Duration::from_secs(4));
     let late = log_since(log2);
     for forbidden in ["block hook with wrong token rejected", "typing step 2", "sudo su\" typed"] {
         anyhow::ensure!(!late.contains(forbidden), "after the typed reattach the daemon logged {forbidden:?}:\n{late}");
     }
+    // The splice reset every attached client (discard-and-replace): attach
+    // again, as the GUI does on Reset.
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    // The loop is still running in the same root shell: stop it.
+    c.send(&C2D::Input { id, bytes: vec![0x03] })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the root prompt after ^C", |l| last_nonblank(l).ends_with('#'))?;
+    std::thread::sleep(Duration::from_millis(400));
     // The ROOT shell's hooks are accepted: its exec opens a block and its
     // prompt closes it.
     c.send(&C2D::Input { id, bytes: b"echo HOOKED=$$-$(whoami)\r".to_vec() })?;
@@ -12908,12 +12964,17 @@ fn case_typed_held_ssh() -> anyhow::Result<()> {
     let shot = screen_lines(&mut ctl, &mut rid, id)?;
     let hooked = shot.iter().find_map(|l| l.strip_prefix("HOOKED=")).unwrap_or("").trim().to_string();
     anyhow::ensure!(hooked == format!("{root1}-root"), "not the same root shell after the typed reattach: {hooked} (was {root1})");
-    // The episode's part of the tab journal was spliced: what the user saw
-    // before the link died is in the scrollback ONCE, not once more for the
-    // holder's image.
+    // The episode's part of the tab was spliced (#21): what printed after
+    // the checkpoint is there ONCE, not once more for the holder's image;
+    // the remote rows on screen at the checkpoint at most twice (one
+    // screen, bounded); the local history before the episode is kept.
     let replay = strip_ansi(&String::from_utf8_lossy(&c.replay(id)?));
+    let tail = replay.matches("TAIL1=42").count();
+    anyhow::ensure!(tail == 1, "the post-checkpoint line appears {tail} times after the typed reattach (the tab was not spliced)");
     let seen = replay.matches(&format!("ROOT1={root1}")).count();
-    anyhow::ensure!(seen == 1, "`ROOT1={root1}` appears {seen} times after the typed reattach (the tab journal was not spliced)");
+    anyhow::ensure!((1..=2).contains(&seen), "`ROOT1={root1}` appears {seen} times after the typed reattach");
+    let local = replay.matches("LOCAL0=42").count();
+    anyhow::ensure!(local == 1, "the tab's local history before the episode appears {local} times after the splice");
     // Remote Tab completion still works in it.
     let (_, found, _, entries) = c.await_completion(id, "/etc", 30)?;
     anyhow::ensure!(found && !entries.is_empty(), "remote completion is dead after the typed reattach");
@@ -12935,6 +12996,17 @@ fn case_typed_held_ssh() -> anyhow::Result<()> {
     ensure_no_new_panics(log0)?;
     delete_terminal(&mut c, id);
     Ok(())
+}
+
+/// The "N hook(s) re-delivered" count of the (last) REATTACHED log line.
+fn redelivered_hooks(log: &str) -> usize {
+    log.lines()
+        .rev()
+        .find(|l| l.contains("REATTACHED"))
+        .and_then(|l| l.split(" hook(s) re-delivered").next())
+        .and_then(|head| head.rsplit(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
 }
 
 fn ctl_send(ctl: &mut Conn, rid: &mut u64, id: Uuid, bytes: &[u8]) -> anyhow::Result<()> {

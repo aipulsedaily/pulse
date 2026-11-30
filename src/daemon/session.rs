@@ -741,34 +741,53 @@ pub fn spawn(
                     // (the Attach serialization point) bounded and each Output
                     // frame within the granularity clients already assume.
                     for chunk in batch.chunks(64 * 1024) {
-                        // ingest returns the chunk's absolute stream offset
-                        // (pre-append), anchoring block events to journal
-                        // coordinates.
-                        let chunk_off = ingest_core.ingest(
-                            id,
-                            &ingest_term,
-                            &mut parser,
-                            chunk,
-                            ingest_mute.load(Ordering::Relaxed),
-                        );
-                        // Block hooks are scanned per ingested chunk so each
-                        // event's offset is exact even if a daemon-authored
-                        // append (seam bytes) lands between chunks. Handled
-                        // AFTER ingest returns — the journal lock is released;
-                        // the blocks lock is a leaf. Benign race: an Attach
-                        // between ingest and on_block_event sees the store a
-                        // moment stale — harmless, block frames are
-                        // idempotent upserts.
-                        // remote-persistence: a holder verb's splice moves
-                        // every later byte of this chunk; `shift` carries
-                        // that to the events after it. `fed` advances the
-                        // alt-screen tracker (held spawns only) in step.
-                        let mut shift: i64 = 0;
+                        let events = super::perf::time(&super::perf::SCAN_NS, || block_scan.feed(chunk));
+                        // remote-persistence: a holder verb is handled with
+                        // the mirror parsed EXACTLY up to it — a splice there
+                        // hands everything the mirror held before it to the
+                        // preface. So the chunk is ingested in segments that
+                        // end just past each holder verb; every other event
+                        // is handled, as before, once its whole segment is in
+                        // the mirror. (Without holder verbs: one segment, the
+                        // whole chunk — exactly as before.)
+                        let ends: Vec<usize> = events
+                            .iter()
+                            .filter(|e| matches!(e.verb, super::blocks::HookVerb::Holder { .. }))
+                            .map(|e| e.offset_in_chunk.clamp(1, chunk.len()))
+                            .chain(std::iter::once(chunk.len()))
+                            .collect();
+                        // Bytes of `chunk` ingested, and `base` + i = the
+                        // absolute journal offset of chunk[i] in the segment
+                        // ingested last (ingest returns each segment's offset
+                        // pre-append, so a splice or a daemon-authored append
+                        // between segments is accounted for).
+                        let mut done = 0usize;
+                        let mut base: i64 = 0;
+                        let mut ingest_to = |to: usize, done: &mut usize, base: &mut i64| {
+                            if to > *done {
+                                let off = ingest_core.ingest(
+                                    id,
+                                    &ingest_term,
+                                    &mut parser,
+                                    &chunk[*done..to],
+                                    ingest_mute.load(Ordering::Relaxed),
+                                );
+                                *base = off as i64 - *done as i64;
+                                *done = to;
+                            }
+                        };
+                        // Handled AFTER their segment's ingest returns — the
+                        // journal lock is released; the blocks lock is a
+                        // leaf. Benign race: an Attach between ingest and
+                        // on_block_event sees the store a moment stale —
+                        // harmless, block frames are idempotent upserts.
+                        // `fed` advances the alt-screen tracker (held spawns
+                        // only) in step.
                         let mut fed = 0usize;
-                        for ev in super::perf::time(&super::perf::SCAN_NS, || {
-                            block_scan.feed(chunk)
-                        }) {
-                            let ev_abs = (chunk_off as i64 + ev.offset_in_chunk as i64 + shift).max(0) as u64;
+                        for ev in events {
+                            let seg_end = ends.iter().copied().find(|&e| e >= ev.offset_in_chunk).unwrap_or(chunk.len());
+                            ingest_to(seg_end, &mut done, &mut base);
+                            let ev_abs = (base + ev.offset_in_chunk as i64).max(0) as u64;
                             if matches!(ev.verb, super::blocks::HookVerb::Holder { .. }) {
                                 if held_on {
                                     alt_track.feed(&chunk[fed..ev.offset_in_chunk]);
@@ -778,7 +797,9 @@ pub fn spawn(
                                     abs: ev_abs,
                                     alt: alt_track.in_alt(),
                                 };
-                                shift += ingest_core.on_holder_event(id, gen, at, &ev);
+                                // (A splice's shift is picked up by the next
+                                // segment's ingest offset.)
+                                let _shift = ingest_core.on_holder_event(id, gen, at, &ev);
                                 continue;
                             }
                             // Cold-attach prompt certification: the chunk is
@@ -830,6 +851,7 @@ pub fn spawn(
                             }
                             ingest_core.on_block_event(id, ev_abs, ev);
                         }
+                        ingest_to(chunk.len(), &mut done, &mut base);
                         if held_on {
                             alt_track.feed(&chunk[fed..]);
                         }

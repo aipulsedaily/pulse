@@ -145,6 +145,43 @@ pub(crate) struct PersistFile {
     /// The completion lane's per-depth knowledge (depth, shell, proved
     /// `comp`): a reattached shell never re-sends `init`.
     pub comp_shells: Vec<(usize, String, bool)>,
+    /// Typed lane: the tab journal's end when the episode's outer prompt
+    /// came back (the link died). Commands started before it ran INSIDE
+    /// the held session; only those after it were typed in the local tab.
+    pub typed_left_off: Option<u64>,
+}
+
+/// May a typed reattach splice the tab journal from `cut`? Every command
+/// the LOCAL tab started since must be the episode's opener (its replay by
+/// the reconnect, or the user re-typing it). Commands started before
+/// `left_off` ran inside the held session — the image re-sends them, so
+/// they are no reason to keep a duplicate. `recs` = (start offset, cmd).
+pub(crate) fn typed_range_clean<'a>(
+    recs: impl IntoIterator<Item = (u64, &'a str)>,
+    cut: u64,
+    left_off: Option<u64>,
+    opener: &str,
+) -> bool {
+    let from = left_off.map_or(cut, |l| l.max(cut));
+    recs.into_iter()
+        .filter(|(off, _)| *off >= from)
+        .all(|(_, cmd)| cmd.trim() == opener.trim() || tracker::typed_ssh_argv(cmd).is_some() || bootstrap::is_nested_reader(cmd))
+}
+
+/// The splice prefix of a TYPED tab. Its screen at the cut is the local
+/// session's (the pwsh prompt, the ssh line, its banner) as much as the
+/// remote's, and the holder's image only knows the remote part: push that
+/// screen into the history instead of erasing it (the Pulse ssh lane's
+/// prefix). The image then repaints from a blank screen. Cost: the remote
+/// rows that were on screen at the cut show twice — at most one screen.
+pub(crate) fn typed_splice_prefix(cut_alt: bool, rows: u16) -> Vec<u8> {
+    let mut v = Vec::new();
+    if cut_alt {
+        v.extend_from_slice(b"\x1b[?1049l");
+    }
+    v.push(b'\r');
+    v.extend(std::iter::repeat_n(b'\n', rows.max(1) as usize));
+    v
 }
 
 fn file_path(id: Uuid) -> std::path::PathBuf {
@@ -1346,8 +1383,9 @@ impl Core {
                 self.nested_open.lock().insert(id);
             }
             let delta = match cut {
-                Some((c, c_alt)) if self.typed_splice_allowed(id, c, &file) => self.persist_splice(id, c, abs, c_alt),
-                _ => 0,
+                Some((c, c_alt)) if self.typed_splice_allowed(id, c, &file) => self.persist_splice(id, c, abs, c_alt, true),
+                Some(_) => 0,
+                None => 0,
             };
             self.persist_status(id, |s| {
                 s.held = true;
@@ -1400,7 +1438,7 @@ impl Core {
                 (launch_off, false)
             }
         };
-        let delta = self.persist_splice(id, cut, abs, cut_alt);
+        let delta = self.persist_splice(id, cut, abs, cut_alt, false);
         self.persist_status(id, |s| {
             s.held = true;
             s.elsewhere = false;
@@ -1413,8 +1451,16 @@ impl Core {
 
     /// Journal splice + preface rebuild + block fixup + client resync. See
     /// `Journal::splice` and `pulse_hold::engine` for the rule.
-    fn persist_splice(&self, id: Uuid, cut: u64, from: u64, cut_alt: bool) -> i64 {
-        let prefix = pulse_hold::engine::splice_prefix(cut_alt);
+    fn persist_splice(&self, id: Uuid, cut: u64, from: u64, cut_alt: bool, typed: bool) -> i64 {
+        let prefix = if typed {
+            let rows = self.sessions.lock().get(&id).map(|s| {
+                use alacritty_terminal::grid::Dimensions;
+                s.term.lock().screen_lines() as u16
+            });
+            typed_splice_prefix(cut_alt, rows.unwrap_or(24))
+        } else {
+            pulse_hold::engine::splice_prefix(cut_alt)
+        };
         let Ok(journal) = self.journal(id) else { return 0 };
         let (new_from, pre_bytes) = {
             let mut j = journal.lock();
@@ -1447,9 +1493,20 @@ impl Core {
             .get(&id)
             .map(|s| (s.term.clone(), s.preface.clone()));
         if let Some((term, preface)) = arcs {
+            // The mirror has parsed exactly up to the attach verb (the ingest
+            // splits its chunks at holder verbs). What it keeps in HISTORY
+            // is journal content before `from`: the part before the cut is
+            // the preface now, the rest (the dead link's tail, the
+            // reconnect's noise) was spliced out. A typed tab's mirror holds
+            // the whole local session — keeping that history would show the
+            // episode's lines twice (#21). Its screen is repainted by the
+            // image right after.
             let (cols, rows) = {
                 use alacritty_terminal::grid::Dimensions;
-                let t = term.lock();
+                let mut t = term.lock();
+                if !t.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) {
+                    t.grid_mut().clear_history();
+                }
                 (t.columns() as u16, t.screen_lines() as u16)
             };
             let (p, _fix) = serialize::preface_with_alt_fix(&pre_bytes, cols, rows);
@@ -2123,9 +2180,18 @@ impl Core {
             })
             .unwrap_or(0);
         self.persist_on_durable(id, durable);
+        // Where the local tab took over again: what the remote ran is before it.
+        let left_off = self.journal(id).ok().map(|j| j.lock().absolute_len());
         let ended = {
             let mut map = self.persist.lock();
             let ended = map.get(&id).is_some_and(|r| r.hexit.is_some() || r.kicked.is_some());
+            if let Some(rt) = map.get_mut(&id) {
+                if !ended && left_off.is_some() {
+                    rt.file.typed_left_off = left_off;
+                    let fid = rt.file_id;
+                    rt.file.save(fid);
+                }
+            }
             map.remove(&id);
             ended
         };
@@ -2870,14 +2936,22 @@ impl Core {
             .terminal(id)
             .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()))
             .unwrap_or_default();
+        if file.typed_program.is_empty() {
+            return true;
+        }
         let map = self.blocks.lock();
         let Some(store) = map.get(&id) else { return false };
-        let foreign = store
-            .recs
-            .iter()
-            .filter(|r| r.start_off >= cut)
-            .any(|r| r.cmd.trim() != opener.trim() && !file.typed_program.is_empty() && tracker::typed_ssh_argv(&r.cmd).is_none());
-        !foreign
+        let ok = typed_range_clean(store.recs.iter().map(|r| (r.start_off, r.cmd.as_str())), cut, file.typed_left_off, &opener);
+        if !ok {
+            let seen: Vec<String> = store
+                .recs
+                .iter()
+                .filter(|r| r.start_off >= cut)
+                .map(|r| format!("{}@{}", r.cmd.chars().take(30).collect::<String>(), r.start_off))
+                .collect();
+            log::info!("terminal {id}: typed reattach keeps the tab as it is — the tab ran other commands since the checkpoint: {seen:?}");
+        }
+        ok
     }
 }
 
@@ -3261,6 +3335,44 @@ mod tests {
     /// Round 1 (#9): a late promotion/upload step types only into the very
     /// shell it was made for — not one `sudo su` deeper, not a newer shell
     /// at the same depth, not while a program runs in it.
+    /// Round 1 (#21): a typed reattach splices away the image's duplicate
+    /// even when the user was running commands in the REMOTE shell when the
+    /// link died — only commands typed in the local tab afterwards (other
+    /// than the opener's replay) keep the journal as it is.
+    #[test]
+    fn typed_splice_ignores_the_episodes_own_commands() {
+        let opener = "ssh u@h";
+        // cut 100; remote `make` at 150; link died, local prompt back at 300.
+        let remote = [(150u64, "make"), (320, opener)];
+        assert!(typed_range_clean(remote, 100, Some(300), opener), "the remote's own command blocked the splice");
+        assert!(typed_range_clean([(320u64, "ssh u@h")], 100, None, opener));
+        let local = [(150u64, "make"), (310, "dir"), (320, opener)];
+        assert!(!typed_range_clean(local, 100, Some(300), opener), "a local command typed after the death");
+        // A stale offset from an older death never widens the window.
+        assert!(!typed_range_clean([(150u64, "dir")], 100, Some(50), opener));
+        // The reconnect's own hook injection (Pulse typed it) is its noise.
+        let reader = " stty -echo 2>/dev/null;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in";
+        assert!(typed_range_clean([(320u64, opener), (330, reader)], 100, Some(300), opener), "Pulse's own injection blocked the splice");
+        assert!(!bootstrap::is_nested_reader(" stty -echo"), "too short to be the reader");
+    }
+
+    /// Round 1 (#21): a typed tab's spliced preface keeps the LOCAL screen
+    /// it had at the cut (the holder's image cannot restore it); the Pulse
+    /// ssh lane's prefix erases that screen.
+    #[test]
+    fn typed_splice_keeps_the_local_screen() {
+        let raw = b"PS C:\\> echo LOCAL0\r\nLOCAL0\r\nPS C:\\> ssh h\r\nuser@h:~$ ".to_vec();
+        let mut keep = raw.clone();
+        keep.extend(typed_splice_prefix(false, 24));
+        let (p, _) = serialize::preface_with_alt_fix(&keep, 80, 24);
+        let text = String::from_utf8_lossy(&p.bytes).into_owned();
+        assert!(text.contains("LOCAL0") && text.contains("ssh h"), "the local screen was lost: {text:?}");
+        let mut erase = raw;
+        erase.extend(pulse_hold::engine::splice_prefix(false));
+        let (p2, _) = serialize::preface_with_alt_fix(&erase, 80, 24);
+        assert!(!String::from_utf8_lossy(&p2.bytes).contains("LOCAL0"), "the ssh-lane prefix erases the screen");
+    }
+
     #[test]
     fn late_payloads_type_only_into_their_own_shell() {
         let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

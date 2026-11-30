@@ -1299,6 +1299,14 @@ pub const NESTED_LINE_MAX: usize = 3500;
 ///     line `read` consumes — so an unknown shell can never fall out of step.
 const NESTED_READER: &str = " stty -echo 2>/dev/null;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};case $__pulse_e in ''|*[!0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_e\";;esac;[ -n \"$BASH_VERSION\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'};[ -n \"$ZSH_VERSION\" ]&&__pulse_h=${__pulse_z#' #pz:'};;esac;;esac;;esac;;esac;[ -n \"$__pulse_h\" ]&&eval \"$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)\";unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h";
 
+/// Is `cmd` the reader line Pulse itself typed to inject hooks (as a block
+/// records it — possibly shell-truncated)? Pulse's own noise, never a
+/// command the user ran.
+pub(crate) fn is_nested_reader(cmd: &str) -> bool {
+    let (c, r) = (cmd.trim(), NESTED_READER.trim());
+    c.len() >= 24 && (r.starts_with(c) || c.starts_with(r))
+}
+
 /// The four payload tags, in the order `NESTED_READER` reads the lines: bash
 /// body (first half), bash body (second half), zsh body, erase row. Each is
 /// spelled out literally in the reader, and the goldens pin that they agree.
