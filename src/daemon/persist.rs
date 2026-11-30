@@ -1882,6 +1882,8 @@ impl Core {
                 rt.file.comp_shells.clear();
                 rt.file.nested_open = false;
                 rt.file.cli_block = None;
+                // K12: a NEW typed session is verified by its own hooks only.
+                rt.file.hooks_verified = false;
                 rt.shells_gen += 1;
                 rt.file.typed_start = Some((abs, rev));
             }
@@ -2031,14 +2033,14 @@ impl Core {
             let epoch = {
                 let mut map = self.blocks.lock();
                 let store = map.entry(id).or_insert_with(|| pre.unwrap_or_else(blocks::BlockStore::empty));
-                let (outer, mut nested) = store.tokens();
+                let (_, mut nested) = store.tokens();
                 nested.truncate(depth - 1);
                 let saved = typed_subtree(&file, depth);
                 nested.extend(saved);
-                // J3: the tab's own shell stays as live as it was; the held
-                // subtree is known when its shells were verified before.
-                let live = store.hooks_live && file.hooks_verified;
-                store.restore_tokens(outer, nested, live);
+                // J3/K12: the tab's own shell stays exactly as live as it
+                // was (never cleared by the remote subtree's state); the held
+                // subtree is verified when its shells were verified before.
+                store.restore_subtree(nested, depth, file.hooks_verified);
                 store.epoch
             };
             if !file.comp_shells.is_empty() {
@@ -2436,6 +2438,12 @@ impl Core {
         false
     }
 
+    /// K12: the depth of the shells terminal `id`'s held runtime holds: its
+    /// typed depth, or 0 (the tab's own shell, on the Pulse ssh lane).
+    fn persist_held_depth(&self, id: Uuid) -> usize {
+        self.persist.lock().get(&id).and_then(|r| r.typed.as_ref().map(|t| t.0)).unwrap_or(0)
+    }
+
     /// The held shells' identity generation now (read BEFORE their tokens
     /// by a caller that commits a snapshot of them).
     pub(super) fn persist_shells_gen(&self, id: Uuid) -> Option<ShellsVer> {
@@ -2468,13 +2476,16 @@ impl Core {
     }
 
     fn persist_live_shells_read(&self, id: Uuid) -> Option<HeldShells> {
+        // K12: a typed runtime's shells are the subtree at its depth — their
+        // own hooks verify them, never the local tab's.
+        let depth = self.persist_held_depth(id);
         let (outer, nested, verified) = self
             .blocks
             .lock()
             .get(&id)
             .map(|s| {
                 let (o, n) = s.tokens();
-                (o, n, s.hooks_live)
+                (o, n, s.subtree_verified(depth))
             })
             .unwrap_or_default();
         Some(HeldShells {
@@ -2576,10 +2587,12 @@ impl Core {
         if !applies {
             return;
         }
+        let depth = self.persist_held_depth(id);
+        let verified = self.blocks.lock().get(&id).is_some_and(|s| s.subtree_verified(depth));
         let shells = HeldShells {
             outer: tokens.0,
             nested: tokens.1,
-            verified: self.blocks.lock().get(&id).is_some_and(|s| s.hooks_live),
+            verified,
             comp: self.comp_snapshot(id),
             nested_open: self.nested_open.lock().contains(&id),
             cli_block: self.cli_blocks.lock().get(&id).copied(),

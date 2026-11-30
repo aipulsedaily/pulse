@@ -1104,6 +1104,84 @@ fn a_failed_save_never_abandons_a_live_typed_session() {
     }
 }
 
+/// K12: a typed tab whose held session is recorded on disk (`verified`
+/// as given), promoted through the real consent path, then attached by its
+/// holder (`created` as given). Returns the typed session id.
+fn typed_held_attach(core: &Arc<Core>, id: Uuid, verified: bool, created: bool) -> Uuid {
+    let port = 30000 + (id.as_u128() % 20000) as u32;
+    let opener = format!("ssh -p {port} u@localhost");
+    let args: Vec<String> = vec!["-p".into(), port.to_string(), "u@localhost".into()];
+    let key = persist::host_key("ssh", &args);
+    require_embedded_holders(&args);
+    add_typed_tab(core, id, &opener);
+    add_session(core, id, 5);
+    add_journal(core, id);
+    core.nested_open.lock().insert(id);
+    // The LOCAL tab's shell is verified (its own hooks spoke).
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["T1".into()], true);
+    let sid = persist::typed_session_id(id, &key);
+    persist::PersistFile {
+        v: 1,
+        hold_id: Some(Uuid::new_v4()),
+        secret: "ab".repeat(32),
+        session_live: true,
+        typed_host: key.clone(),
+        typed_token: "T0".into(),
+        nested_tokens: vec!["T0".into()],
+        hooks_verified: verified,
+        owner: Some(id),
+        ..Default::default()
+    }
+    .save(sid);
+    persist::test_ask_about_episode(core, id, "u@localhost", &key);
+    persist::test_hooked_bash(id, "T1");
+    assert!(core.persist_set_host_consent(id, true, Some("u@localhost"), None).is_ok(), "premise: the answer is valid");
+    assert!(persist::test_is_typed(core, id), "premise: promoted");
+    let json = format!(
+        r#"{{"v":2,"created":{created},"pid":1,"inst":"o1","since_found":false,"since_bytes":0,"hooks":0,"gap":false,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":true}}"#
+    );
+    core.on_holder_event(id, 5, persist::HolderAt { abs: 0, alt: false }, &blocks::BlockEvent {
+        token: persist::test_htok(core, id),
+        verb: blocks::HookVerb::Holder { verb: "hattach".into(), json: json.into_bytes() },
+        offset_in_chunk: 0,
+    });
+    assert_eq!(persist::test_attached(core, id), Some(created), "premise: the holder's attach was taken");
+    sid
+}
+
+/// K12: a typed REATTACH never un-verifies the LOCAL tab (its own shell
+/// spoke; R6 cleared its liveness for the whole tab when the held subtree
+/// was unverified — local `pulse-ctl run` refused until a hook fired) —
+/// and the held subtree is verified by ITS shells' hooks, never the tab's.
+#[test]
+fn a_typed_reattach_scopes_verification_to_its_subtree() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let sid = typed_held_attach(&core, id, false, false);
+    assert!(core.blocks.lock().get(&id).is_some_and(|s| s.hooks_live), "the local tab stays verified");
+    // The tab's liveness is not the subtree's: nothing verifies it yet.
+    core.persist_sync_held(id);
+    assert!(!persist::test_file(&core, id).hooks_verified, "the held subtree is not verified by the local tab's hooks");
+    // The subtree's own shell speaks: now it is.
+    let deep = core.blocks.lock().get(&id).map(|s| s.tokens().1).unwrap_or_default();
+    let tok = deep.last().cloned().expect("premise: the subtree's token is restored");
+    assert!(core.blocks.lock().get_mut(&id).and_then(|s| s.classify_token(&tok)).is_some(), "premise: its hook is accepted");
+    core.persist_sync_held(id);
+    assert!(persist::test_file(&core, id).hooks_verified, "its own hook verifies the subtree");
+    persist::PersistFile::delete(sid);
+}
+
+/// K12: a NEW typed session (the old one was gone) is not verified by its
+/// predecessor's record.
+#[test]
+fn a_new_typed_session_is_not_verified_by_its_predecessor() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let sid = typed_held_attach(&core, id, true, true);
+    assert!(!persist::test_file(&core, id).hooks_verified, "a created typed session starts unverified");
+    persist::PersistFile::delete(sid);
+}
+
 /// G3: a certification's snapshot of the held shells, taken before its
 /// unlocked fsync, never overwrites a NEWER identity written meanwhile. The
 /// competing write (a nested shell registering) is injected exactly at the
