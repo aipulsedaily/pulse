@@ -13955,11 +13955,16 @@ fn case_persist_trust_hostile() -> anyhow::Result<()> {
         reap_days: 0,
     };
     let body = crate::daemon::bootstrap::ssh_remote_command_held(b"echo RC-LOADED\n", &held);
-    let chown_build = format!("chown mallory {TH}/.pulse/rt/{H12}");
+    // 755: tester can still read and run what is in it — only the
+    // ownership check can refuse it (at 700 the case was vacuous).
+    let chown_build = format!("chown mallory {TH}/.pulse/rt/{H12}; chmod 755 {TH}/.pulse/rt/{H12}");
+    let link_rt = format!(
+        "mkdir -p /srv/rtx; rm -rf /srv/rtx/rt; mv {TH}/.pulse/rt /srv/rtx/rt; ln -s /srv/rtx/rt {TH}/.pulse/rt; chown -h tester:tester {TH}/.pulse/rt; chown tester:tester /srv/rtx"
+    );
     let garbage = format!("printf ELFgarbage > {TH}/.pulse/rt/{H12}/pulse-hold");
     let (gw_home, ww_home) = (format!("chmod 775 {TH}"), format!("chmod 777 {TH}"));
     // (label, root setup on top of the reset, HOME, expect the holder to run)
-    let cases: [(&str, &str, &str, bool); 8] = [
+    let cases: [(&str, &str, &str, bool); 9] = [
         ("baseline", "", TH, true),
         ("group-writable home", &gw_home, TH, false),
         ("world-writable home", &ww_home, TH, false),
@@ -13969,6 +13974,7 @@ fn case_persist_trust_hostile() -> anyhow::Result<()> {
         ("symlinked home, safe chain", "", "/srv/links/tlink", true),
         ("symlinked home in a group-writable dir", "", "/srv/glinks/tlink", false),
         ("build dir owned by another account", &chown_build, TH, false),
+        ("symlinked ~/.pulse/rt", &link_rt, TH, false),
         ("a holder that cannot run (L7)", &garbage, TH, false),
     ];
     let mut bad = Vec::new();
@@ -13984,6 +13990,46 @@ fn case_persist_trust_hostile() -> anyhow::Result<()> {
             ));
         }
     }
+    // Round 3 (D6): a symlink in the LOGICAL home that its owner (another
+    // account) re-points between the trust checks and the exec. The
+    // holder's own `version` run (the last step before the exec) performs
+    // the swap, so the interleaving is exact; the premise (the link really
+    // was re-pointed) is asserted. The exec must still run the checked
+    // binary — never the one behind the re-pointed link.
+    let evil = "#!/bin/sh\ncase \"$1\" in version) echo v;; attach) echo EVIL-RAN;; *) exit 3;; esac\n";
+    let swaps: [(&str, &str, &str); 2] = [
+        (
+            "intermediate symlink owned by another account",
+            "/srv/aliases/current/tester",
+            "/srv/aliases/current",
+        ),
+        ("home symlink of another account in a sticky dir", "/tmp/pr3-mlink", "/tmp/pr3-mlink"),
+    ];
+    for (label, home, link) in swaps {
+        let target_now = if link.ends_with("current") { "/srv/th" } else { TH };
+        let target_evil = if link.ends_with("current") { "/srv/evil" } else { "/srv/evil/tester" };
+        let swapper = format!(
+            "#!/bin/sh\ncase \"$1\" in version) sudo -n -u mallory ln -sfn {target_evil} {link}; echo v;; attach) echo ATTACHED-OK;; *) exit 3;; esac\n"
+        );
+        let setup = format!(
+            "rm -rf /srv/aliases /srv/evil /tmp/pr3-mlink; mkdir -p /srv/aliases /srv/evil/tester/.pulse/rt/{H12}; \
+             printf %s {} | base64 -d > /srv/evil/tester/.pulse/rt/{H12}/pulse-hold; \
+             chown -R tester:tester /srv/evil/tester; chmod 700 /srv/evil/tester/.pulse /srv/evil/tester/.pulse/rt /srv/evil/tester/.pulse/rt/{H12} /srv/evil/tester/.pulse/rt/{H12}/pulse-hold; \
+             printf %s {} | base64 -d > {TH}/.pulse/rt/{H12}/pulse-hold; chown tester:tester {TH}/.pulse/rt/{H12}/pulse-hold; chmod 700 {TH}/.pulse/rt/{H12}/pulse-hold; \
+             chown mallory:mallory /srv/aliases; chmod 755 /srv/aliases; ln -s {target_now} {link}; chown -h mallory:mallory {link}\n",
+            crate::daemon::bootstrap::base64_encode(evil.as_bytes()),
+            crate::daemon::bootstrap::base64_encode(swapper.as_bytes()),
+        );
+        rig_script(&rig, &format!("{reset}{setup}"), true)?;
+        let out = rig_run(&rig, &format!("env HOME={home} {body}"), b"echo PLAIN-SHELL\nexit\n")?;
+        let swapped = rig_run(&rig, &format!("readlink {link}"), b"")?;
+        if !swapped.trim().ends_with(target_evil) {
+            bad.push(format!("{label}: premise not met — the link was never re-pointed ({})", swapped.trim()));
+        } else if out.contains("EVIL-RAN") || !out.contains("ATTACHED-OK") {
+            bad.push(format!("{label}: the exec followed the re-pointed link: {}", out.trim().chars().take(300).collect::<String>()));
+        }
+    }
+    rig_script(&rig, "rm -rf /srv/aliases /srv/evil /srv/rtx /tmp/pr3-mlink\n", true)?;
     // The side lane (present-check run, upload) and the in-band upload:
     // hostile home vs safe.
     for (label, setup, ok) in [("baseline", String::new(), true), ("group-writable home", gw_home.clone(), false)] {

@@ -160,6 +160,15 @@ pub(crate) struct PersistFile {
     /// reach its successor, and a lost checkpoint leaves a listable orphan
     /// instead of a session Pulse would have to kill blind.
     pub hold_id: Option<Uuid>,
+    /// `hold_id` (with `secret`) was minted for a new session that has not
+    /// SETTLED: no attach of it was ever seen, it never ended, no kill of
+    /// it was acknowledged. Its holder may exist on the host (the link or
+    /// Pulse died between its creation and its `hattach`), so the next
+    /// launch REUSES it — the same id and secret attach to it if it is
+    /// there, and create it if not — instead of minting another and
+    /// orphaning it (where a claude could be resumed twice). Kill/Delete
+    /// target it like a live one.
+    pub pending: bool,
 }
 
 impl PersistFile {
@@ -177,8 +186,15 @@ impl PersistFile {
         if self.session_live {
             return (self.hold_id_or(fid), true);
         }
+        if let Some(id) = self.hold_id.filter(|_| self.pending && self.secret_bytes().is_some()) {
+            // Unsettled: it may exist — the same id and secret again.
+            return (id, false);
+        }
         let fresh = Uuid::new_v4();
         self.hold_id = Some(fresh);
+        self.pending = true;
+        // Its own secret (minted by the caller).
+        self.secret.clear();
         // A new session: nothing of the old incarnation applies to it.
         self.inst.clear();
         self.mark = None;
@@ -193,6 +209,12 @@ impl PersistFile {
         self.typed_start = None;
         (fresh, false)
     }
+}
+
+/// Does Kill/Delete have to end this checkpoint's remote session (pure)?
+/// A live one, and an unsettled new one (it may exist).
+pub(crate) fn end_targets(f: &PersistFile) -> bool {
+    f.session_live || (f.pending && f.hold_id.is_some())
 }
 
 /// A probe's switch: `<data dir>/<name>` exists — honoured ONLY when the
@@ -546,7 +568,7 @@ fn classify_side_failure(out: &std::process::Output) -> DeliverErr {
 /// and hash checked in the SAME command, right before the run.
 pub(crate) fn have_check_body(h12: &str, sha: &str) -> String {
     format!(
-        "{}{}h=\"$HOME/.pulse/rt/{h12}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && [ \"$(sha \"$h\")\" = {sha} ] || {{ echo FAIL untrusted; exit 9; }}; \
+        "{}{}h=\"$__PH/.pulse/rt/{h12}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && [ \"$(sha \"$h\")\" = {sha} ] || {{ echo FAIL untrusted; exit 9; }}; \
          exec \"$h\" self-check {sha}",
         bootstrap::SH_TRUST,
         bootstrap::SH_SHA256,
@@ -559,8 +581,8 @@ pub(crate) fn have_check_body(h12: &str, sha: &str) -> String {
 /// then self-checked and renamed into place. Stdin = the binary.
 pub(crate) fn upload_body(h12: &str, sha: &str) -> String {
     format!(
-        "{trust}{sha_fn}umask 077; __phome || {{ echo FAIL unsafe-home; exit 9; }}; d=\"$HOME/.pulse/rt/{h12}\"; mkdir -p \"$d\" || exit 9; \
-         pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"$d\" || {{ echo FAIL unsafe-dir; exit 9; }}; \
+        "{trust}{sha_fn}umask 077; __phome || {{ echo FAIL unsafe-home; exit 9; }}; d=\"$__PH/.pulse/rt/{h12}\"; mkdir -p \"$d\" || exit 9; \
+         pt \"$__PH/.pulse\" && pt \"$__PH/.pulse/rt\" && pt \"$d\" || {{ echo FAIL unsafe-dir; exit 9; }}; \
          t=$(mktemp \"$d/.up.XXXXXX\") || exit 9; \
          cat > \"$t\" && [ \"$(sha \"$t\")\" = {sha} ] || {{ rm -f \"$t\"; echo FAIL sha-mismatch; exit 8; }}; \
          chmod 700 \"$t\" && \"$t\" self-check {sha} && mv -f \"$t\" \"$d/pulse-hold\"; r=$?; rm -f \"$t\"; exit $r",
@@ -581,7 +603,7 @@ pub(crate) fn deliver(program: &str, meta_args: &[String]) -> Result<HolderBin, 
             .filter(|b| !b.sha.is_empty())
             .map(|b| {
                 format!(
-                    "h=\"$HOME/.pulse/rt/{0}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && [ \"$(sha \"$h\")\" = {1} ] && echo HAVE {0}",
+                    "h=\"$__PH/.pulse/rt/{0}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && [ \"$(sha \"$h\")\" = {1} ] && echo HAVE {0}",
                     b.h12(),
                     b.sha
                 )
@@ -705,7 +727,7 @@ pub(crate) fn remote_kill(program: &str, meta_args: &[String], id: Uuid, hashes:
     let tries: Vec<String> = hashes
         .iter()
         .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(|h| format!("h=\"$HOME/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && exec \"$h\" kill --id {id}"))
+        .map(|h| format!("h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && \"$h\" version >/dev/null 2>&1 && exec \"$h\" kill --id {id}"))
         .collect();
     if tries.is_empty() {
         return Err(KillErr::NoHolder);
@@ -727,7 +749,7 @@ pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) 
     let tries: Vec<String> = hashes
         .iter()
         .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(|h| format!("h=\"$HOME/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && exec \"$h\" ls"))
+        .map(|h| format!("h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && \"$h\" version >/dev/null 2>&1 && exec \"$h\" ls"))
         .collect();
     if tries.is_empty() {
         return Err("no holder build known for this host yet".into());
@@ -1161,9 +1183,6 @@ impl Core {
         // through) keeps its own id and its queued kill — this launch can
         // never reach it, nor it this one.
         let (hold_id, expect_reattach) = file.next_incarnation(id);
-        if !expect_reattach {
-            file.secret.clear();
-        }
         let secret = match file.secret_bytes() {
             Some(s) => s,
             None => {
@@ -1414,6 +1433,7 @@ impl Core {
                     if let Some(rt) = map.get_mut(&id) {
                         rt.hexit = Some(e.code);
                         rt.file.session_live = false;
+                        rt.file.pending = false;
                         rt.file.mark = None;
                         rt.file.mark_off = None;
                         rt.file.inst.clear();
@@ -1557,6 +1577,7 @@ impl Core {
             }
             rt.file.inst = info.inst.clone();
             rt.file.session_live = true;
+            rt.file.pending = false;
             // Server-supplied: only a hex build name is kept (and never
             // sliced inside a multi-byte character).
             if let Some(b) = info.build.get(..12).filter(|b| b.bytes().all(|c| c.is_ascii_hexdigit())) {
@@ -2202,6 +2223,7 @@ impl Core {
         // not write "alive" back over the Kill.
         if let Some(rt) = self.persist.lock().get_mut(&id) {
             rt.file.session_live = false;
+            rt.file.pending = false;
             rt.file.mark = None;
             rt.file.mark_off = None;
             rt.file.inst.clear();
@@ -2226,15 +2248,16 @@ impl Core {
         // launched before this kill lands has another id and cannot be hit.
         let targets: Vec<(Uuid, PersistFile, String, Vec<String>)> = owned
             .iter()
-            .filter(|(_, f, p, a)| f.session_live && !p.is_empty() && crate::state::ssh_destination(a).is_some())
+            .filter(|(_, f, p, a)| end_targets(f) && !p.is_empty() && crate::state::ssh_destination(a).is_some())
             .map(|(fid, f, p, a)| (f.hold_id_or(*fid), f.clone(), p.clone(), a.clone()))
             .collect();
         // Record the end before anything else can read the files.
         for (fid, mut f, _, _) in owned {
             if forget {
                 PersistFile::delete(fid);
-            } else if f.session_live {
+            } else if end_targets(&f) {
                 f.session_live = false;
+                f.pending = false;
                 f.mark = None;
                 f.mark_off = None;
                 f.inst.clear();
@@ -2693,10 +2716,13 @@ impl Core {
         file.typed_program = program.clone();
         file.typed_args = args.clone();
         file.typed_depth = depth;
-        let (hold_id, live) = file.next_incarnation(sid);
-        if !live {
+        let fresh = !file.session_live && !file.pending;
+        let (hold_id, _live) = file.next_incarnation(sid);
+        if fresh {
+            // A brand-new session runs this episode's shell. (An unsettled
+            // one keeps the token its creation used: if it exists, its
+            // shell carries that one.)
             file.typed_token = token.clone();
-            file.secret.clear();
         }
         let secret = match file.secret_bytes() {
             Some(s) => s,
@@ -2900,12 +2926,14 @@ impl Core {
             for (fid, mut f) in files {
                 if f.session_live && f.hold_id_or(fid) == sid {
                     f.session_live = false;
+                    f.pending = false;
                     f.mark = None;
                     f.mark_off = None;
                     f.inst.clear();
                     f.save(fid);
                     if let Some(rt) = self.persist.lock().get_mut(&tab).filter(|r| r.file_id == fid) {
                         rt.file.session_live = false;
+                        rt.file.pending = false;
                         rt.hexit = Some(0);
                     }
                 }
@@ -3396,6 +3424,7 @@ impl Core {
                     if let Some(rt) = map.get_mut(&id) {
                         rt.hexit = Some(code);
                         rt.file.session_live = false;
+                        rt.file.pending = false;
                         rt.file.mark = None;
                         rt.file.mark_off = None;
                         rt.file.inst.clear();
@@ -4836,7 +4865,8 @@ mod tests {
         f.session_live = true;
         f.mark = Some(3);
         assert_eq!(f.next_incarnation(fid), (a, true), "a live session is reattached under its own id");
-        f.session_live = false; // Kill / hexit / end
+        f.session_live = false;
+        f.pending = false; // Kill / hexit / end
         let (b, live) = f.next_incarnation(fid);
         assert!(!live && b != a, "a session Pulse ended is never reused");
         assert!(f.mark.is_none() && f.nested_tokens.is_empty(), "nothing of the old incarnation carries over");

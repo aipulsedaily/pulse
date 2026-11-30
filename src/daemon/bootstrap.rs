@@ -907,11 +907,16 @@ pub struct HeldSpawn {
 /// - `__pdok D`: D is owned by root or by us, and not group/other-writable
 ///   unless sticky (where only an entry's owner may rename it);
 /// - `__panc D`: `__pdok` holds for D and every ancestor up to `/`;
-/// - `__phome`: `__panc` holds for the PHYSICAL home (a symlinked `$HOME`
-///   is followed — the target is what runs) and for the directory holding
-///   the home entry itself (whoever can write there could re-point it);
-/// - `hok BIN` = `__phome` and the holder tree under it. A group-writable
-///   home without the sticky bit is refused like a world-writable one.
+/// - `__phome`: resolves `$HOME` (absolute only) ONCE to its physical path
+///   `__PH` and requires `__panc` of it. Every path used afterwards — each
+///   check, the install, the exec — is built on `__PH`, never on `$HOME`:
+///   a symlink anywhere in the logical home (an intermediate component, a
+///   symlinked home in a sticky or writable dir) can be re-pointed by its
+///   owner at any time, but nothing after the resolution goes through it.
+///   SH_TRUST runs it once on definition (`__PH` empty = untrusted);
+/// - `hok BIN` = BIN lies under `__PH` and the holder tree there passes
+///   `pt`. A group-writable home without the sticky bit is refused like a
+///   world-writable one.
 pub const SH_TRUST: &str = "pt() { [ -L \"$1\" ] && return 1; [ -n \"$(find \"$1\" -prune -user \"$(id -u)\" 2>/dev/null)\" ] || return 1; \
 [ -n \"$(find \"$1\" -prune -perm -020 2>/dev/null)$(find \"$1\" -prune -perm -002 2>/dev/null)\" ] && return 1; return 0; }; \
 __pdok() { [ -n \"$(find \"$1\" -prune -user 0 2>/dev/null)$(find \"$1\" -prune -user \"$(id -u)\" 2>/dev/null)\" ] || return 1; \
@@ -919,9 +924,10 @@ __pdok() { [ -n \"$(find \"$1\" -prune -user 0 2>/dev/null)$(find \"$1\" -prune 
 [ -n \"$(find \"$1\" -prune -perm -020 2>/dev/null)$(find \"$1\" -prune -perm -002 2>/dev/null)\" ] && return 1; return 0; }; \
 __panc() { __pa_=\"$1\"; while :; do __pdok \"$__pa_\" || return 1; [ \"$__pa_\" = / ] && return 0; \
 __pa_=\"${__pa_%/*}\"; [ -n \"$__pa_\" ] || __pa_=/; done; }; \
-__phome() { [ -n \"$HOME\" ] || return 1; __ph_=$(cd \"$HOME/\" 2>/dev/null && pwd -P) || return 1; __panc \"$__ph_\" || return 1; \
-__ph_=\"${HOME%/}\"; __ph_=\"${__ph_%/*}\"; [ -n \"$__ph_\" ] || __ph_=/; __ph_=$(cd \"$__ph_/\" 2>/dev/null && pwd -P) || return 1; __panc \"$__ph_\"; }; \
-hok() { __phome || return 1; pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"${1%/*}\" && pt \"$1\"; }; ";
+__phome() { __PH=; case \"$HOME\" in /*) ;; *) return 1;; esac; __ph_=$(cd \"$HOME/\" 2>/dev/null && pwd -P) || return 1; \
+case \"$__ph_\" in /*) ;; *) return 1;; esac; __panc \"$__ph_\" || return 1; __PH=\"$__ph_\"; }; \
+hok() { [ -n \"$__PH\" ] || return 1; case \"$1\" in \"$__PH\"/*) ;; *) return 1;; esac; \
+pt \"$__PH/.pulse\" && pt \"$__PH/.pulse/rt\" && pt \"${1%/*}\" && pt \"$1\"; }; __phome; ";
 
 /// The holder runs at all (noexec home, wrong arch, a corrupt file): proven
 /// by a harmless run right before the `exec`, in the same command — a
@@ -950,7 +956,7 @@ pub fn ssh_bootstrap_body_held(rc: &[u8], held: &HeldSpawn) -> String {
         .hashes
         .iter()
         .filter(|h| !h.is_empty() && safe(h))
-        .map(|h| format!("\"$HOME/.pulse/rt/{h}/pulse-hold\""))
+        .map(|h| format!("\"$__PH/.pulse/rt/{h}/pulse-hold\""))
         .collect();
     let since = held
         .since
@@ -995,7 +1001,7 @@ pub fn ssh_pipe_command_held(rc: &[u8], held: &HeldSpawn) -> String {
         .hashes
         .iter()
         .filter(|h| safe(h))
-        .map(|h| format!("\"$HOME/.pulse/rt/{h}/pulse-hold\""))
+        .map(|h| format!("\"$__PH/.pulse/rt/{h}/pulse-hold\""))
         .collect();
     let since = held
         .since
@@ -1059,7 +1065,7 @@ pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtra
         .hashes
         .iter()
         .filter(|h| !h.is_empty() && safe(h))
-        .map(|h| format!("\"$HOME/.pulse/rt/{h}/pulse-hold\""))
+        .map(|h| format!("\"$__PH/.pulse/rt/{h}/pulse-hold\""))
         .collect();
     let since = held
         .since
@@ -1106,7 +1112,7 @@ pub fn typed_kill_script(hashes: &[String], kills: &[Uuid], ack: &str, login_roo
     let bins: Vec<String> = hashes
         .iter()
         .filter(|h| safe(h))
-        .map(|h| format!("\"$HOME/.pulse/rt/{h}/pulse-hold\""))
+        .map(|h| format!("\"$__PH/.pulse/rt/{h}/pulse-hold\""))
         .collect();
     if bins.is_empty() || kills.is_empty() || !safe(ack) {
         return String::new();
@@ -1167,9 +1173,8 @@ pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
         return String::new();
     }
     format!(
-        "{SH_TRUST}{SH_SHA256}umask 077; __pd=\"$HOME/.pulse/rt/{h12}\"; __pt=; __pr=0\n\
-         mkdir -p \"$__pd\" 2>/dev/null\n\
-         if __phome && pt \"$HOME/.pulse\" && pt \"$HOME/.pulse/rt\" && pt \"$__pd\" && __pt=$(mktemp \"$__pd/.up.XXXXXX\" 2>/dev/null); then\n\
+        "{SH_TRUST}{SH_SHA256}umask 077; __pd=; __pt=; __pr=0\n\
+         if [ -n \"$__PH\" ] && __pd=\"$__PH/.pulse/rt/{h12}\" && mkdir -p \"$__pd\" 2>/dev/null && pt \"$__PH/.pulse\" && pt \"$__PH/.pulse/rt\" && pt \"$__pd\" && __pt=$(mktemp \"$__pd/.up.XXXXXX\" 2>/dev/null); then\n\
          stty -echo 2>/dev/null; {ready}\n\
          sed -n '/^{end}$/q;s/^#//;p' | base64 -d 2>/dev/null | gzip -dc > \"$__pt\" 2>/dev/null\n\
          stty echo 2>/dev/null\n\

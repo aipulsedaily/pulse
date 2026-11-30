@@ -463,3 +463,35 @@ fn consent_binds_to_the_question_and_its_transport() {
     assert!(core.persist_set_host_consent(id, false, Some("u@localhost"), Some(n3)).is_err());
     assert_eq!(persist::consent_get(&ka), None);
 }
+
+
+/// D10: a new incarnation whose attach was never seen (the link or Pulse
+/// died between the holder's creation and its `hattach`) is REUSED — same
+/// remote id, same secret — by the next launch, through the checkpoint
+/// file as the launch saves it before spawning; Kill/Delete target it; it
+/// is replaced by a fresh one only once it settled (ended / killed).
+#[test]
+fn an_unsettled_incarnation_is_reused_until_it_settles() {
+    test_data_dir();
+    let fid = Uuid::new_v4();
+    let mut f = persist::PersistFile::default();
+    let (a, live) = f.next_incarnation(fid);
+    assert!(!live);
+    f.secret = "ab".repeat(32);
+    f.save(fid);
+    // Premise: Pulse died before any attach — the file on disk is all
+    // that is left, never marked live.
+    let mut g = persist::PersistFile::load(fid);
+    assert!(!g.session_live && g.pending, "premise: unsettled on disk");
+    let (b, live) = g.next_incarnation(fid);
+    assert_eq!((b, live), (a, false), "the same remote id again (create-or-attach)");
+    assert_eq!(g.secret, "ab".repeat(32), "with the same secret: it can attach if it exists");
+    assert!(persist::end_targets(&g), "Kill/Delete reach an unsettled incarnation");
+    // It ended (hexit / an acknowledged kill): the next one is new.
+    g.session_live = false;
+    g.pending = false;
+    let (c, _) = g.next_incarnation(fid);
+    assert_ne!(c, a, "a settled incarnation is never reused");
+    assert!(g.secret.is_empty(), "a new incarnation gets its own secret");
+    persist::PersistFile::delete(fid);
+}
