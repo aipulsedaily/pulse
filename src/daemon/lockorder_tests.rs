@@ -113,10 +113,9 @@ fn add_session(core: &Core, id: Uuid, gen: u64) -> Arc<Mutex<Box<dyn Write + Sen
         in_flight: Arc::new(AtomicU64::new(0)),
         mute_fanout: Arc::new(AtomicBool::new(false)),
         publish_gate: None,
-        drained: session::new_drain(),
         exit_gate: Arc::new((Mutex::new(true), parking_lot::Condvar::new())),
     };
-    session::register_exit(id, gen, s.drained.clone());
+    session::register_exit(id, gen, session::new_drain());
     core.sessions.lock().insert(id, s);
     writer
 }
@@ -264,7 +263,7 @@ fn an_unconfirmed_held_exit_never_reconnects_on_its_own() {
         let id = Uuid::new_v4();
         add_ssh_terminal(&core, id);
         add_session(&core, id, 3);
-        let drain = core.sessions.lock().get(&id).map(|s| s.drained.clone()).expect("session");
+        let drain = session::exit_drain(id).expect("session");
         if failed {
             // The reader died; the ingest then ends cleanly with what it
             // had (the production order): the pipeline stays FAILED.
@@ -300,7 +299,7 @@ fn a_drained_held_link_death_still_reconnects() {
     let id = Uuid::new_v4();
     add_ssh_terminal(&core, id);
     add_session(&core, id, 3);
-    let drain = core.sessions.lock().get(&id).map(|s| s.drained.clone()).expect("session");
+    let drain = session::exit_drain(id).expect("session");
     session::drain_settle(&drain, true);
     persist::test_install_held(&core, id, 3);
     core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).hooks_live = true;
@@ -908,7 +907,7 @@ fn one_exit_is_finalized_once_whoever_reports_it() {
     let id = Uuid::new_v4();
     add_ssh_terminal(&core, id);
     add_session(&core, id, 3);
-    let drain = core.sessions.lock().get(&id).map(|s| s.drained.clone()).expect("session");
+    let drain = session::exit_drain(id).expect("session");
     session::drain_fail(&drain); // premise: the reader died
     persist::test_install_held(&core, id, 3);
     core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).hooks_live = true;

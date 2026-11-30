@@ -132,10 +132,6 @@ pub struct Session {
     /// effects) — holder verbs must never run against a session that is not
     /// in the map yet. None for every other spawn.
     pub publish_gate: Option<Gate>,
-    /// Settles when this generation's output pipeline is done: `Drained`
-    /// (reader EOF, everything ingested) or `Failed` (the reader or the
-    /// ingest died — its final output may be lost). See `on_exit`.
-    pub drained: Drain,
     /// Opened once launch() published this session (or gave it up): the
     /// exit watcher reports nothing before — an exit can never be finalized
     /// against a session that is not in the map yet.
@@ -204,6 +200,12 @@ pub fn claim_exit(id: uuid::Uuid, gen: u64) -> Option<Drain> {
     } else {
         None
     }
+}
+
+/// TEST ONLY: generation `gen`'s registered drain (still unfinalized).
+#[cfg(test)]
+pub fn exit_drain(id: uuid::Uuid) -> Option<Drain> {
+    EXITS.lock().as_ref().and_then(|m| m.get(&id).map(|(_, d)| d.clone()))
 }
 
 /// Wait (bounded) for the drain to settle; `Pending` = it did not in time.
@@ -1016,7 +1018,6 @@ pub fn spawn(
         in_flight,
         mute_fanout,
         publish_gate,
-        drained,
         exit_gate,
     })
 }
