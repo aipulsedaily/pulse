@@ -971,3 +971,25 @@ fn an_adopted_orphan_is_never_automated() {
     let live = core.blocks.lock().get(&id).map(|s| s.hooks_live);
     assert_eq!(live, Some(false), "a hook carrying no token is never accepted");
 }
+
+
+/// G12: a question torn down at the contested point (after the answer read
+/// the tab's state, before it claimed the question) is never answered —
+/// nothing is recorded.
+#[test]
+fn a_question_torn_down_before_its_answer_lands_records_nothing() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let port = 30000 + (id.as_u128() % 20000) as u32;
+    let opener = format!("ssh -p {port} u@localhost");
+    let key = persist::host_key("ssh", &["-p".into(), port.to_string(), "u@localhost".into()]);
+    add_typed_tab(&core, id, &opener);
+    add_session(&core, id, 5);
+    core.persist_ask(id, "u@localhost", &key, true);
+    let nonce = shown_nonce(&core, id);
+    assert_ne!(nonce, 0, "premise: the question is pending");
+    let c2 = core.clone();
+    *persist::TEST_BEFORE_CLAIM.lock() = Some(Box::new(move || c2.inband_on_teardown(id, Some(5))));
+    assert!(core.persist_set_host_consent(id, true, Some("u@localhost"), Some(nonce)).is_err());
+    assert_eq!(persist::consent_get(&key), None, "a torn-down question records no consent");
+}

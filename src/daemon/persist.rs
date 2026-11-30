@@ -2706,13 +2706,26 @@ impl Core {
             .and_then(|o| tracker::typed_ssh_argv(o));
         let current = typed.as_ref().map(|(p, a)| host_key(p, a));
         let current_dest = typed.as_ref().and_then(|(_, a)| crate::state::ssh_destination(a)).unwrap_or("").to_string();
-        let asked = asked_get(id);
         let shown = meta.persist.as_ref().map_or(0, |p| p.ask_nonce);
-        let (key, asked_host, window) = match consent_answer_verdict(asked.as_ref(), shown, nonce, host, current.as_deref()) {
-            Ok(window) => match asked.as_ref() {
-                Some(a) => (a.key.clone(), a.host.clone(), window),
-                None => return Err(("stale_answer", "nothing asked".into())),
-            },
+        // TEST ONLY: the contested point (a teardown lands here).
+        #[cfg(test)]
+        if let Some(f) = TEST_BEFORE_CLAIM.lock().take() {
+            f();
+        }
+        // G12: the question is validated AND consumed in one step, under
+        // the table's lock — a teardown (which withdraws through the same
+        // table) either happened before (nothing to answer) or after (the
+        // answer was first). Never validated on a detached copy.
+        let (asked, claimed) = {
+            let mut g = ASKED.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            let v = consent_answer_verdict(m.get(&id), shown, nonce, host, current.as_deref());
+            let taken = if v.is_ok() { m.remove(&id) } else { None };
+            (m.get(&id).cloned().or_else(|| taken.clone()), v.map(|w| (taken, w)))
+        };
+        let (key, asked_host, window) = match claimed {
+            Ok((Some(a), window)) => (a.key, a.host, window),
+            Ok((None, _)) => return Err(("stale_answer", "nothing asked".into())),
             // "Don't keep sessions on this host" needs no question: it can
             // only take persistence away — from the transport in front.
             // (A nonce-less request — `pulse-ctl` — only: a GUI answer
@@ -3955,6 +3968,11 @@ pub(super) fn test_edit_file(core: &super::Core, id: Uuid, f: impl FnOnce(&mut P
         f(&mut rt.file);
     }
 }
+
+/// TEST ONLY: run once by the next consent answer, right before it claims
+/// its question.
+#[cfg(test)]
+pub(super) static TEST_BEFORE_CLAIM: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
 /// TEST ONLY: run once by the next certification, between its snapshot of
 /// the held shells and its commit.
