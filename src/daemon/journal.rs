@@ -266,7 +266,8 @@ impl Journal {
     /// the file, nor wait on someone else's fsync — it syncs them itself.
     pub fn begin_sync(&mut self, now_please: bool) -> Option<SyncTicket> {
         let covered = self.synced >= self.base + self.len;
-        if !self.dirty && !(now_please && !covered) {
+        let wanted = self.dirty || (now_please && !covered);
+        if !wanted {
             return None;
         }
         let now = Instant::now();
