@@ -87,6 +87,20 @@ pub struct Journal {
     pub(crate) fail_splice_for_test: u8,
 }
 
+/// K9: a splice's new journal is built under a name unique to this process
+/// (`<id>.log.<pid>.<n>.tmp`): a crash mid-build leaves a file the startup
+/// sweep (`privfile::sweep_leftover_temps`, another pid's temp) removes, and
+/// `Journal::delete` removes with the journal.
+fn splice_temp_path(path: &std::path::Path) -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    path.with_file_name(format!(
+        "{name}.{}.{}.tmp",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
 fn journal_path(id: Uuid) -> PathBuf {
     journals_dir().join(format!("{id}.log"))
 }
@@ -485,9 +499,12 @@ impl Journal {
             Vec::new()
         };
         let keep = cut - self.base;
-        let tmp = self.path.with_extension("log.splice");
+        let tmp = splice_temp_path(&self.path);
         let built = (|| -> std::io::Result<(File, u64)> {
-            let mut out = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&tmp)?;
+            // K9: an APPEND handle (as `open_path`'s): it becomes the
+            // journal's own, positioned by the mode — nothing to seek after
+            // the swap.
+            let mut out = OpenOptions::new().create_new(true).append(true).read(true).open(&tmp)?;
             let mut src = File::open(&self.path)?;
             let copied = std::io::copy(&mut (&mut src).take(keep), &mut out)?;
             if copied != keep {
@@ -521,9 +538,9 @@ impl Journal {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        // `out` now names the journal; it becomes the append handle.
-        let mut out = out;
-        out.seek(SeekFrom::End(0))?;
+        // `out` now names the journal; it becomes the append handle. K9:
+        // nothing after the swap can fail — the in-memory state follows it
+        // unconditionally.
         self.file = out;
         self.len = new_len;
         // Offsets after `cut` moved: a watermark of the old revision never
@@ -576,7 +593,18 @@ impl Journal {
     }
 
     pub fn delete(id: Uuid) {
-        let _ = std::fs::remove_file(journal_path(id));
+        let path = journal_path(id);
+        let _ = std::fs::remove_file(&path);
+        // K9: and a splice's leftover build of it (a crash mid-splice).
+        let prefix = format!("{id}.log.");
+        if let Ok(rd) = std::fs::read_dir(journals_dir()) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.starts_with(&prefix) && n.ends_with(".tmp") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
     }
 }
 
@@ -721,6 +749,44 @@ mod tests {
     /// — and continues with the image. Simulated power cut: the journal
     /// holds garbage past the checkpoint (a half-flushed page), which must
     /// never survive into the result.
+    #[test]
+    fn a_splice_temp_is_a_sweepable_per_process_name() {
+        let p = std::env::temp_dir().join(format!("{}.log", Uuid::new_v4()));
+        let t = splice_temp_path(&p);
+        let name = t.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(crate::daemon::privfile::temp_writer_pid(&name), Some(std::process::id()), "{name}");
+        assert!(name.starts_with(&*p.file_name().unwrap().to_string_lossy()));
+    }
+
+    /// K9: deleting a journal removes a crash-leftover splice build too.
+    #[test]
+    fn a_deleted_journal_leaves_no_splice_build() {
+        crate::daemon::lockorder_tests::test_data_dir();
+        let id = Uuid::new_v4();
+        std::fs::create_dir_all(journals_dir()).unwrap();
+        let leftover = journals_dir().join(format!("{id}.log.999999.3.tmp"));
+        std::fs::write(journal_path(id), b"x").unwrap();
+        std::fs::write(&leftover, b"y").unwrap();
+        Journal::delete(id);
+        assert!(!journal_path(id).exists() && !leftover.exists(), "the journal and its splice leftover are gone");
+    }
+
+    /// K9: after a successful splice the in-memory state and the file agree
+    /// at once, and the handle appends after the new bytes.
+    #[test]
+    fn a_spliced_journal_appends_after_its_new_bytes() {
+        let path = std::env::temp_dir().join(format!("{}.log", Uuid::new_v4()));
+        let mut j = Journal::open_path(path.clone(), 0).unwrap();
+        let _ = j.append(b"ABCDEFGHIJ");
+        let end = j.absolute_len();
+        j.splice(5, end, b"--").expect("splice");
+        assert_eq!(j.absolute_len(), std::fs::metadata(&path).unwrap().len(), "memory and file agree after the swap");
+        let _ = j.append(b"Z");
+        assert_eq!(std::fs::read(&path).unwrap(), b"ABCDE--Z", "appended after the spliced bytes");
+        drop(j);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn splice_replaces_the_range_after_the_durable_mark() {
         let dir = std::env::temp_dir().join(format!("tc-journal-{}", Uuid::new_v4()));

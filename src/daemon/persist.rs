@@ -6002,7 +6002,8 @@ mod tests {
             }
             let _ = j.lock().append(b"KL");
             assert!(std::fs::read(dir.join(name)).unwrap().ends_with(b"ABCDEFGHIJKL"), "appends still land in the journal (mode {mode})");
-            assert!(!dir.join(name).with_extension("log.splice").exists(), "no splice file left behind (mode {mode})");
+            let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(name) && n.ends_with(".tmp")).collect();
+            assert!(left.is_empty(), "no splice file left behind (mode {mode}): {left:?}");
         }
         // A splice that succeeds: the new bytes, the handle appends after them.
         let j = open("f.log");
