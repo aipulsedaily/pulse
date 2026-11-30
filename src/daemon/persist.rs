@@ -3396,15 +3396,18 @@ fn pending_ack(id: Uuid) -> bool {
 const HAND_AGAIN_MS: u64 = 10 * 60 * 1000;
 
 /// Which queued kills an interactive connection to `key`'s host carries
-/// in-band (pure). They stay queued: only an acknowledgement removes one.
-fn pending_hand(v: &mut [PendingKill], key: &str, now: u64) -> Vec<Uuid> {
-    v.iter_mut()
+/// in-band, and the queue to save afterwards (pure). Handed kills STAY in
+/// that queue: only an acknowledgement removes one.
+fn pending_hand(mut v: Vec<PendingKill>, key: &str, now: u64) -> (Vec<PendingKill>, Vec<Uuid>) {
+    let ids = v
+        .iter_mut()
         .filter(|p| p.interactive && host_key(&p.program, &p.args) == key && now.saturating_sub(p.handed_ms) >= HAND_AGAIN_MS)
         .map(|p| {
             p.handed_ms = now;
             p.id
         })
-        .collect()
+        .collect();
+    (v, ids)
 }
 
 /// Kills waiting for an interactive connection to `key`'s host, handed to
@@ -3414,10 +3417,9 @@ fn pending_hand_interactive(key: &str) -> Vec<Uuid> {
     if !pending_path().exists() {
         return Vec::new();
     }
-    let mut v = pending_load();
-    let ids = pending_hand(&mut v, key, now_ms());
+    let (queue, ids) = pending_hand(pending_load(), key, now_ms());
     if !ids.is_empty() {
-        pending_save(&v);
+        pending_save(&queue);
     }
     ids
 }
@@ -3873,13 +3875,16 @@ mod tests {
             next_ms: 0,
             handed_ms: 0,
         };
-        let mut v = vec![mk(&["u@h1"]), mk(&["u@h2"])];
+        let v = vec![mk(&["u@h1"]), mk(&["u@h2"])];
         let key = host_key("ssh", &["u@h1".to_string()]);
-        let first = pending_hand(&mut v, &key, 1_000_000);
-        assert_eq!(first, vec![v[0].id], "only this host's kills");
-        assert_eq!(v.len(), 2, "handing over removes nothing");
-        assert!(pending_hand(&mut v, &key, 1_000_000 + 1000).is_empty(), "not handed twice inside the ack window");
-        assert_eq!(pending_hand(&mut v, &key, 1_000_000 + HAND_AGAIN_MS), first, "handed again once the window passed");
+        let id0 = v[0].id;
+        let (v, first) = pending_hand(v, &key, 1_000_000);
+        assert_eq!(first, vec![id0], "only this host's kills");
+        assert!(v.iter().any(|p| p.id == id0) && v.len() == 2, "handing over removes nothing from the saved queue");
+        let (v, again) = pending_hand(v, &key, 1_000_000 + 1000);
+        assert!(again.is_empty(), "not handed twice inside the ack window");
+        let (v, later) = pending_hand(v, &key, 1_000_000 + HAND_AGAIN_MS);
+        assert_eq!(later, first, "handed again once the window passed");
         // Only an acknowledgement for an id this connection carried retires it.
         let ids = [v[0].id];
         assert_eq!(kill_ack_target(&format!("killed {}", ids[0]), &ids), Some(ids[0]));
