@@ -949,6 +949,7 @@ fn an_adopted_orphan_is_never_automated() {
     add_journal(&core, id);
     persist::test_install_held(&core, id, 2);
     persist::test_edit_file(&core, id, move |f| *f = file);
+    persist::test_expect_reattach(&core, id);
     let json = br#"{"v":2,"created":false,"pid":1,"inst":"o1","since_found":false,"since_bytes":0,"hooks":0,"gap":false,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":true}"#;
     let ev = blocks::BlockEvent {
         token: persist::test_htok(&core, id),

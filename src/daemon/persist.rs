@@ -3956,6 +3956,15 @@ pub(super) fn test_set_mark(core: &super::Core, id: Uuid, m: u64, off: u64) {
     }
 }
 
+/// TEST ONLY: terminal `id`'s held runtime was planned as a reattach (its
+/// checkpoint said live — as an adopted orphan's does).
+#[cfg(test)]
+pub(super) fn test_expect_reattach(core: &super::Core, id: Uuid) {
+    if let Some(rt) = core.persist.lock().get_mut(&id) {
+        rt.expect_reattach = true;
+    }
+}
+
 /// TEST ONLY: what terminal `id`'s held runtime saw attach (Some(created)).
 #[cfg(test)]
 pub(super) fn test_attached(core: &super::Core, id: Uuid) -> Option<bool> {
