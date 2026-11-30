@@ -443,13 +443,16 @@ impl Journal {
     /// local screen erase — so the journal reads `kept history + erase +
     /// the holder's image + live`, with nothing lost and nothing twice.
     ///
-    /// Crash-safe in the order that matters: the tail after `from` (a few
-    /// KiB at most — it is the rest of the chunk that carried `hattach`) is
-    /// read first, the file is truncated at `cut`, then `insert + tail` is
-    /// appended and fsynced. A power cut in between leaves the journal ending
-    /// exactly at the durable mark — which is also where the checkpoint
-    /// points, so the next reattach redoes the splice. Returns the new
-    /// absolute offset of the byte that was at `from`.
+    /// J9: TRANSACTIONAL. The new journal (the kept bytes, `insert`, the
+    /// tail after `from`) is written to a file of its own and fsynced; only
+    /// then does an atomic rename put it in place, the very handle it was
+    /// written through becoming the journal's append handle (no reopen that
+    /// could fail after the swap). Any failure before the rename leaves the
+    /// journal EXACTLY as received — file, length, revision, sync state — so
+    /// the caller's "keep the journal as received" is the truth and nothing
+    /// that describes it (blocks, preface, clients) needs reconciling. A
+    /// power cut leaves either journal, whole. Returns the new absolute
+    /// offset of the byte that was at `from`.
     pub fn splice(&mut self, cut: u64, from: u64, insert: &[u8]) -> std::io::Result<u64> {
         let end = self.absolute_len();
         if cut < self.base || cut > from || from > end {
@@ -465,40 +468,50 @@ impl Journal {
             Vec::new()
         };
         let keep = cut - self.base;
-        // G8: the revision moves BEFORE anything destructive — a durable
-        // watermark taken against the old file can never certify bytes of
-        // a half-done rewrite — and any failure reconciles the in-memory
-        // length with what the file really holds.
-        self.revision += 1;
-        let mut add = Vec::with_capacity(insert.len() + tail.len());
-        add.extend_from_slice(insert);
-        add.extend_from_slice(&tail);
-        let res = (|| -> std::io::Result<()> {
-            {
-                let f = OpenOptions::new().write(true).open(&self.path)?;
-                f.set_len(keep)?;
-                f.sync_all()?;
+        let tmp = self.path.with_extension("log.splice");
+        let built = (|| -> std::io::Result<(File, u64)> {
+            let mut out = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&tmp)?;
+            let mut src = File::open(&self.path)?;
+            let copied = std::io::copy(&mut (&mut src).take(keep), &mut out)?;
+            if copied != keep {
+                return Err(std::io::Error::other("splice: the kept bytes could not be read back"));
             }
-            self.file = OpenOptions::new().create(true).append(true).open(&self.path)?;
-            self.len = keep;
             #[cfg(test)]
             if self.fail_splice_for_test == 1 {
-                return Err(std::io::Error::other("injected failure after the truncation"));
+                return Err(std::io::Error::other("injected failure after the kept bytes were copied"));
             }
             #[cfg(test)]
             if self.fail_splice_for_test == 2 {
-                self.file.write_all(&add[..add.len() / 2])?;
-                return Err(std::io::Error::other("injected failure after a partial append"));
+                out.write_all(&insert[..insert.len() / 2])?;
+                return Err(std::io::Error::other("injected failure after a partial write"));
             }
-            self.file.write_all(&add)?;
-            self.file.sync_data()?;
-            self.len += add.len() as u64;
-            Ok(())
+            out.write_all(insert)?;
+            out.write_all(&tail)?;
+            out.sync_all()?;
+            let len = keep + insert.len() as u64 + tail.len() as u64;
+            Ok((out, len))
         })();
-        if let Err(e) = res {
-            self.reconcile_after_failure();
+        let (out, new_len) = match built {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        // The swap: the only step that changes the journal.
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+            drop(out);
+            let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
+        // `out` now names the journal; it becomes the append handle.
+        let mut out = out;
+        out.seek(SeekFrom::End(0))?;
+        self.file = out;
+        self.len = new_len;
+        // Offsets after `cut` moved: a watermark of the old revision never
+        // certifies the new bytes.
+        self.revision += 1;
         self.dirty = false;
         self.synced = self.base + self.len;
         self.last_append = Instant::now();
@@ -506,19 +519,6 @@ impl Journal {
         Ok(cut + insert.len() as u64)
     }
 
-    /// A rewrite failed part-way: the length follows the file as it is on
-    /// disk (whatever the failed step left), the handle is reopened for
-    /// appending, and the bytes count as unsynced.
-    fn reconcile_after_failure(&mut self) {
-        if let Ok(m) = std::fs::metadata(&self.path) {
-            self.len = m.len();
-        }
-        if let Ok(f) = OpenOptions::new().create(true).append(true).open(&self.path) {
-            self.file = f;
-        }
-        self.dirty = true;
-        self.synced = self.synced.min(self.base + self.len);
-    }
 
     /// The replay-sized tail ENDING at absolute offset `upto` (the splice
     /// rebuilds the preface from the kept history only), cut to a line

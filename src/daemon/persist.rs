@@ -5813,24 +5813,38 @@ mod tests {
         let committed = std::cell::Cell::new(false);
         assert_eq!(certify_journal(&rewritten, true, |_| committed.set(true)), 0);
         assert!(!committed.get(), "a watermark from before a rewrite certified a checkpoint");
-        // G8: a splice that fails after its truncation, or after a partial
-        // append: the length matches the file on disk, and no watermark
-        // taken before it can certify anything after it.
+        // J9 (was G8): a splice that fails part-way (after the kept bytes
+        // were copied, after a partial write) leaves the journal EXACTLY as
+        // received — bytes on disk, length, revision — and appends keep
+        // landing in the journal file.
         for (mode, name) in [(1u8, "d.log"), (2u8, "e.log")] {
             let j = open(name);
             let _ = j.lock().append(b"ABCDEFGHIJ");
-            let (rev0, end0) = {
+            let (rev0, end0, bytes0) = {
                 let g = j.lock();
-                (g.revision(), g.absolute_len())
+                (g.revision(), g.absolute_len(), std::fs::read(dir.join(name)).unwrap())
             };
             j.lock().fail_splice_for_test = mode;
             assert!(j.lock().splice(5, end0, b"--INSERTED--").is_err(), "premise: the splice failed (mode {mode})");
-            let g = j.lock();
-            let on_disk = std::fs::metadata(dir.join(name)).unwrap().len();
-            assert_eq!(g.absolute_len(), on_disk, "length matches the file after the failure (mode {mode})");
-            assert_ne!(g.revision(), rev0, "the revision moved before the destructive step (mode {mode})");
-            assert!(durable_watermark(true, rev0, g.revision(), end0).is_none(), "no stale watermark certifies (mode {mode})");
+            {
+                let g = j.lock();
+                assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes0, "the journal's bytes are as received (mode {mode})");
+                assert_eq!((g.absolute_len(), g.revision()), (end0, rev0), "length and revision as received (mode {mode})");
+            }
+            let _ = j.lock().append(b"KL");
+            assert!(std::fs::read(dir.join(name)).unwrap().ends_with(b"ABCDEFGHIJKL"), "appends still land in the journal (mode {mode})");
+            assert!(!dir.join(name).with_extension("log.splice").exists(), "no splice file left behind (mode {mode})");
         }
+        // A splice that succeeds: the new bytes, the handle appends after them.
+        let j = open("f.log");
+        let _ = j.lock().append(b"ABCDEFGHIJ");
+        let end0 = j.lock().absolute_len();
+        let orig = std::fs::read(dir.join("f.log")).unwrap();
+        assert_eq!(j.lock().splice(5, end0, b"--X--").expect("splice"), 10);
+        let _ = j.lock().append(b"Z");
+        let mut want = orig[..5].to_vec();
+        want.extend_from_slice(b"--X--Z");
+        assert_eq!(std::fs::read(dir.join("f.log")).unwrap(), want, "the spliced journal, appended to");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

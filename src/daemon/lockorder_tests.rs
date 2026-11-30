@@ -1176,6 +1176,52 @@ fn an_exit_reported_before_publication_is_finalized_at_publication() {
     }
 }
 
+/// J9: a reattach whose journal splice FAILS part-way (the kept bytes
+/// copied, the new journal half-written) keeps everything consistent with
+/// the journal it really has — the journal exactly as received (its bytes,
+/// what a later replay serves), the command records and their offsets
+/// unchanged. Through the real hattach path.
+#[test]
+fn a_failed_splice_leaves_everything_as_received() {
+    for mode in [1u8, 2u8] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        add_ssh_terminal(&core, id);
+        add_session(&core, id, 6);
+        let j = add_journal(&core, id);
+        let _ = j.lock().append(&[b'y'; 40]);
+        persist::test_install_held(&core, id, 6);
+        persist::test_set_launch_off(&core, id, 3);
+        persist::test_edit_file(&core, id, |f| {
+            f.inst = "i1".into();
+            f.outer_token = "TOKOLD".into();
+            f.hooks_verified = true;
+        });
+        persist::test_expect_reattach(&core, id);
+        let mut store = blocks::BlockStore::load(id);
+        store.open_block("make".into(), 20, 1);
+        store.on_pre(Some(0), 1, "/".into(), 30, 1);
+        store.on_prompt_start(30, 1);
+        core.blocks.lock().insert(id, store);
+        let bytes0 = j.lock().tail();
+        let len0 = j.lock().absolute_len();
+        let recs0 = core.blocks.lock().get(&id).map(|s| s.recs.clone()).expect("store");
+        j.lock().fail_splice_for_test = mode;
+        let json = br#"{"v":2,"created":false,"pid":1,"inst":"i1","since_found":false,"since_bytes":0,"hooks":0,"gap":false,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":true}"#;
+        core.on_holder_event(id, 6, persist::HolderAt { abs: len0, alt: false }, &blocks::BlockEvent {
+            token: persist::test_htok(&core, id),
+            verb: blocks::HookVerb::Holder { verb: "hattach".into(), json: json.to_vec() },
+            offset_in_chunk: 0,
+        });
+        assert_eq!(persist::test_attached(&core, id), Some(false), "premise: the reattach was processed (mode {mode})");
+        assert_eq!(j.lock().absolute_len(), len0, "the journal is as received (mode {mode})");
+        assert_eq!(j.lock().tail(), bytes0, "a later replay serves exactly the received bytes (mode {mode})");
+        let recs = core.blocks.lock().get(&id).map(|s| s.recs.clone()).expect("store");
+        assert_eq!(recs, recs0, "the records still describe the journal's bytes (mode {mode})");
+        persist::PersistFile::delete(id);
+    }
+}
+
 /// G2: an adopted orphan (its shells' tokens unknown) is attached as a raw
 /// terminal: after the reattach the hooks are NOT live, a hook carrying no
 /// token is never accepted, and so `pulse-ctl run`'s gate refuses (it needs
