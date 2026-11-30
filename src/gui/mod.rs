@@ -1508,6 +1508,10 @@ pub struct App {
     last_daemon_pid: Option<u32>,
     /// Transient restart notice and throttled error banner (R8a / R4).
     notice: Option<(String, Instant)>,
+    /// K1: the last connect found an OLDER running service. Its notice is
+    /// the explanation; the generic "unreachable — reconnecting" banner
+    /// would contradict it, so it stays down while this holds.
+    skew_refused: bool,
     last_error: Option<(String, Instant)>,
     state: SharedState,
     terms: HashMap<Uuid, TermBackend>,
@@ -1868,7 +1872,12 @@ impl App {
             prefs.last_run_version = Some(current_version.to_string());
         }
 
-        let ipc = ipc::connect_or_spawn(cc.egui_ctx.clone()).ok();
+        // K1: an older running service is said from the first frame, not
+        // swallowed until the reconnect loop's next pass.
+        let (ipc, startup_notice) = match ipc::connect_or_spawn(cc.egui_ctx.clone()) {
+            Ok(c) => (Some(c), None),
+            Err(e) => (None, ipc::skew_notice(&e).map(|m| (m, Instant::now()))),
+        };
         let last_daemon_pid = ipc.as_ref().map(|c| c.pid);
         if perf3.is_some() {
             log::info!(
@@ -1885,7 +1894,8 @@ impl App {
             last_connect: Instant::now(),
             last_ping: Instant::now(),
             last_daemon_pid,
-            notice: None,
+            skew_refused: startup_notice.is_some(),
+            notice: startup_notice,
             last_error: None,
             state: SharedState::default(),
             terms: HashMap::new(),
@@ -2707,6 +2717,7 @@ impl App {
         self.last_connect = Instant::now();
         match ipc::connect_or_spawn(ctx.clone()) {
             Ok(client) => {
+                self.skew_refused = false;
                 // A different pid means the daemon was restarted; its terminals
                 // were restored from journals (R8a).
                 if let Some(prev) = self.last_daemon_pid {
@@ -2744,8 +2755,10 @@ impl App {
             Err(e) => {
                 // J14: an older running service is said, not retried in
                 // silence (the notice stays up while it is the case).
-                if let Some(skew) = e.downcast_ref::<ipc::ProtoSkew>() {
-                    self.notice = Some((skew.0.clone(), Instant::now()));
+                let skew = ipc::skew_notice(&e);
+                self.skew_refused = skew.is_some();
+                if let Some(msg) = skew {
+                    self.notice = Some((msg, Instant::now()));
                 }
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
@@ -5814,7 +5827,7 @@ impl App {
 
     fn disconnected_banner(&mut self, root: &mut egui::Ui) {
         let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
-        if connected {
+        if connected || self.skew_refused {
             return;
         }
         egui::Panel::top("disconnected")

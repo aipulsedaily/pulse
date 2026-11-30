@@ -843,7 +843,11 @@ struct CtlConn {
 }
 
 fn connect() -> Result<CtlConn, CliErr> {
-    let info: DaemonInfo = std::fs::read(daemon_info_path())
+    connect_at(&daemon_info_path())
+}
+
+fn connect_at(info_path: &std::path::Path) -> Result<CtlConn, CliErr> {
+    let info: DaemonInfo = std::fs::read(info_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .ok_or_else(|| {
@@ -941,7 +945,11 @@ impl CtlConn {
         }
     }
 
+    /// K1: every listing decodes `CtlTerm`, whose layout grew in this
+    /// generation — so every caller (name/folder resolution, `list`, the
+    /// busy enrichment) refuses an OLDER service before asking it.
     fn listing(&mut self) -> Result<(Vec<crate::state::Folder>, Vec<CtlTerm>), CliErr> {
+        require_current_proto(self)?;
         match self.call(CtlRequest::List)? {
             CtlBody::Listing { folders, terminals } => Ok((folders, terminals)),
             body => Err(body_err(body)),
@@ -1075,9 +1083,15 @@ fn self_check(conn: &CtlConn, id: Uuid, force_self: bool) -> Result<(), CliErr> 
 // ─────────────────────────────── execution ───────────────────────────────
 
 fn execute(cmd: Cmd) -> Result<(), CliErr> {
+    execute_with(cmd, &connect)
+}
+
+/// `execute` over an explicit connector (the tests' fake services; the CLI
+/// passes `connect`, which reads this data dir's daemon.json).
+fn execute_with(cmd: Cmd, connect_to: &dyn Fn() -> Result<CtlConn, CliErr>) -> Result<(), CliErr> {
     match cmd {
         Cmd::Info => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             conn.ping()?;
             print_json(&serde_json::json!({
                 "v": 1, "ok": true,
@@ -1089,7 +1103,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             Ok(())
         }
         Cmd::List { folder } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             require_current_proto(&conn)?;
             let (folders, terms) = conn.listing()?;
             let folder_id = match &folder {
@@ -1131,7 +1145,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             args,
             claude_session,
         } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             let folder_id = match &folder {
                 Some(fname) => {
                     let (folders, _) = conn.listing()?;
@@ -1226,7 +1240,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             timeout_secs,
             tail,
         } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             let id = resolve_term(&mut conn, &term)?;
             self_check(&conn, id, force_self)?;
             let cmd = if multi {
@@ -1291,7 +1305,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             payload,
             force_self,
         } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             let id = resolve_term(&mut conn, &term)?;
             self_check(&conn, id, force_self)?;
             let reqs: Vec<CtlRequest> = match payload {
@@ -1331,7 +1345,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             Ok(())
         }
         Cmd::Read { term, tail, lines } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             let id = resolve_term(&mut conn, &term)?;
             if tail {
                 match conn.call(CtlRequest::ReadTail { id, lines })? {
@@ -1363,7 +1377,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             }
         }
         Cmd::Blocks { term, last } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             let id = resolve_term(&mut conn, &term)?;
             match conn.call(CtlRequest::ReadBlocks { id, last })? {
                 CtlBody::Blocks { recs } => {
@@ -1375,7 +1389,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             }
         }
         Cmd::BlockText { term, start_off } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             let id = resolve_term(&mut conn, &term)?;
             match conn.call(CtlRequest::ReadBlockText { id, start_off })? {
                 CtlBody::BlockText { text, truncated } => {
@@ -1392,7 +1406,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             spec,
             timeout_secs,
         } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             let id = resolve_term(&mut conn, &term)?;
             let cond = match spec {
                 WaitSpec::BlockClose { after } => WaitCond::BlockClose {
@@ -1443,7 +1457,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             }
         }
         Cmd::Kill { term, force_self } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             let id = resolve_term(&mut conn, &term)?;
             self_check(&conn, id, force_self)?;
             match conn.call(CtlRequest::Kill { id, force_self })? {
@@ -1455,7 +1469,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             }
         }
         Cmd::Restart { term, force_self } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             let id = resolve_term(&mut conn, &term)?;
             self_check(&conn, id, force_self)?;
             match conn.call(CtlRequest::Restart { id, force_self })? {
@@ -1467,7 +1481,10 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             }
         }
         Cmd::PersistHost { term, allow, host } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
+            // K1: the request is of this generation (an older service
+            // cannot decode it), with or without a name to resolve.
+            require_current_proto(&conn)?;
             let id = resolve_term(&mut conn, &term)?;
             match conn.call(CtlRequest::PersistHost { id, allow, host })? {
                 CtlBody::Done => {
@@ -1478,7 +1495,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             }
         }
         Cmd::Remote { term, end } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             require_current_proto(&conn)?;
             let id = resolve_term(&mut conn, &term)?;
             match end {
@@ -1512,7 +1529,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             // F1: keep-retrying supervision (ssh, dead) — unlimited backoff
             // to a 30s ceiling until the host answers; stop via the GUI's
             // Cancel or `tc kill`.
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             let id = resolve_term(&mut conn, &term)?;
             match conn.call(CtlRequest::Retry { id, force_self })? {
                 CtlBody::Done => {
@@ -1528,7 +1545,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             force,
             force_self,
         } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             require_sleep_proto(&conn)?;
             let req = match (&term, &folder) {
                 (Some(t), None) => {
@@ -1555,7 +1572,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             }
         }
         Cmd::Wake { term, folder } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             require_sleep_proto(&conn)?;
             let req = match (&term, &folder) {
                 (Some(t), None) => CtlRequest::Wake {
@@ -1585,7 +1602,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
                     "delete removes the terminal AND its journal irrecoverably; pass --yes",
                 ));
             }
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             let id = resolve_term(&mut conn, &term)?;
             self_check(&conn, id, force_self)?;
             match conn.call(CtlRequest::Delete { id, force_self })? {
@@ -1597,7 +1614,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             }
         }
         Cmd::Watch { ids, kinds } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             let resolved = if ids.is_empty() {
                 None
             } else {
@@ -1633,7 +1650,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             }
         }
         Cmd::TokenCreate { name, scope } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             match conn.call(CtlRequest::TokenCreate { name, scope })? {
                 CtlBody::Token { name, token, scope } => {
                     print_json(&serde_json::json!({
@@ -1645,7 +1662,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             }
         }
         Cmd::TokenRevoke { name } => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             match conn.call(CtlRequest::TokenRevoke { name })? {
                 CtlBody::Done => {
                     print_json(&serde_json::json!({"v":1,"ok":true}));
@@ -1655,7 +1672,7 @@ fn execute(cmd: Cmd) -> Result<(), CliErr> {
             }
         }
         Cmd::TokenList => {
-            let mut conn = connect()?;
+            let mut conn = connect_to()?;
             match conn.call(CtlRequest::TokenList)? {
                 CtlBody::Tokens { list } => {
                     let tokens: Vec<serde_json::Value> = list
@@ -1804,6 +1821,84 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// K1: the DISPATCH refuses an older service for every command whose
+    /// request or reply grew in this generation — name/folder resolution
+    /// (every listing), `list`, `remote`, `persist-host` — before any
+    /// request reaches it. The fake older service answers every request it
+    /// does get with a non-skew error, so a missing gate shows as that.
+    #[test]
+    fn every_listing_and_new_request_refuses_an_older_service_at_dispatch() {
+        let dir = std::env::temp_dir().join(format!("tc-k1-ctl-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let info_path = dir.join("daemon.json");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let info = DaemonInfo {
+            port: l.local_addr().unwrap().port(),
+            token: "old".into(),
+            pid: std::process::id(),
+            proto: crate::protocol::PROTO - 1,
+        };
+        std::fs::write(&info_path, serde_json::to_vec(&info).unwrap()).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let asked_srv = asked.clone();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { break };
+                let asked = asked_srv.clone();
+                std::thread::spawn(move || {
+                    let mut w = s.try_clone().unwrap();
+                    while let Ok(f) = read_frame::<_, C2D>(&mut s) {
+                        if let C2D::Ctl { req_id, req } = f {
+                            asked.lock().unwrap().push(format!("{req:?}"));
+                            let _ = write_frame(
+                                &mut w,
+                                &D2C::Ctl {
+                                    req_id,
+                                    body: CtlBody::Err { code: "asked".into(), msg: String::new() },
+                                },
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        let conn = || connect_at(&info_path);
+        let id = Uuid::new_v4().to_string();
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["list"],
+            vec!["run", "build", "echo", "hi"],
+            vec!["send", "build", "--text", "x"],
+            vec!["read", "build"],
+            vec!["blocks", "build"],
+            vec!["wait", "build", "--for", "prompt"],
+            vec!["kill", "build"],
+            vec!["restart", "build"],
+            vec!["retry", "build"],
+            vec!["create", "--name", "n", "--folder", "Work"],
+            vec!["remote", "build"],
+            vec!["persist-host", "build", "allow"],
+            vec!["persist-host", id.as_str(), "allow"],
+        ];
+        for argv in cases {
+            let cmd = parse_args(&s(&argv)).unwrap_or_else(|e| panic!("{argv:?}: {}", e.msg));
+            let e = execute_with(cmd, &conn).expect_err("an older service is refused");
+            assert_eq!(e.code, "proto_skew", "{argv:?}: {} {}", e.code, e.msg);
+            assert!(e.msg.contains("restart Pulse"), "{argv:?}: {}", e.msg);
+        }
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "no request reached the older service: {:?}",
+            asked.lock().unwrap()
+        );
+        // Control: a request whose layout did not change still reaches it
+        // (a UUID target needs no listing), so the gate is not blanket.
+        let cmd = parse_args(&s(&["read", id.as_str()])).unwrap();
+        let e = execute_with(cmd, &conn).expect_err("the fake answers with an error");
+        assert_eq!(e.code, "asked");
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// §15 ctl_arg_parser: the verb table — run flags, --key chords, --for

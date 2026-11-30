@@ -220,14 +220,49 @@ impl std::fmt::Display for ProtoSkew {
 
 impl std::error::Error for ProtoSkew {}
 
-fn try_connect(ctx: egui::Context) -> anyhow::Result<IpcClient> {
-    let info: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
-    if let Err(msg) = crate::protocol::daemon_proto_verdict(info.proto) {
-        log::warn!("{msg}");
-        return Err(ProtoSkew(msg).into());
+/// The notice a failed connect shows: only an older running service has
+/// one (anything else is retried in silence by the reconnect loop).
+pub fn skew_notice(e: &anyhow::Error) -> Option<String> {
+    e.downcast_ref::<ProtoSkew>().map(|s| s.0.clone())
+}
+
+/// K1: does the service recorded in `info` answer as that service? Only
+/// asked of a record of an OLDER protocol, over a stream already connected
+/// to its port. The legacy `Hello` (variant 0, decoded by every generation)
+/// carries the record's token; a Pulse service holding that token answers
+/// with a frame, anything else (a reused port, a wedged process) does not.
+/// The answer's content is never decoded — an older layout cannot be.
+fn answers_as_recorded(mut stream: TcpStream, info: &DaemonInfo) -> bool {
+    use std::io::Read;
+    if write_frame(&mut stream, &C2D::Hello { token: info.token.clone() }).is_err() {
+        return false;
     }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).is_ok()
+}
+
+fn try_connect(ctx: egui::Context, info_path: &std::path::Path) -> anyhow::Result<IpcClient> {
+    let info: DaemonInfo = serde_json::from_slice(&std::fs::read(info_path)?)?;
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], info.port));
+    // K1: connect FIRST. A record nobody answers is a stale file (the
+    // service it names exited — every upgrade leaves one behind), never a
+    // reason to refuse: its plain error lets the caller start a service.
     let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
+    if let Err(msg) = crate::protocol::daemon_proto_verdict(info.proto) {
+        // An older record AND something listening on its port: refuse only
+        // when it is that service (it answers its own token). Spawning
+        // over a live older service would not help — say so instead.
+        if answers_as_recorded(stream, &info) {
+            log::warn!("{msg}");
+            return Err(ProtoSkew(msg).into());
+        }
+        anyhow::bail!(
+            "daemon.json names protocol {} on port {}, but no Pulse service answers there",
+            info.proto,
+            info.port
+        );
+    }
     stream.set_nodelay(true)?;
     // TCP keepalive so a dead daemon eventually errors our reads (R7).
     let sock = socket2::SockRef::from(&stream);
@@ -393,16 +428,26 @@ pub fn request_shutdown_at(info_path: &std::path::Path) -> anyhow::Result<()> {
 
 /// Connect to the daemon, launching it if needed.
 pub fn connect_or_spawn(ctx: egui::Context) -> anyhow::Result<IpcClient> {
-    match try_connect(ctx.clone()) {
+    connect_or_spawn_with(ctx, &daemon_info_path(), spawn_daemon)
+}
+
+/// `connect_or_spawn` against an explicit daemon.json and service starter
+/// (the tests pass a fake service; production passes `spawn_daemon`).
+fn connect_or_spawn_with(
+    ctx: egui::Context,
+    info_path: &std::path::Path,
+    spawn: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<IpcClient> {
+    match try_connect(ctx.clone(), info_path) {
         Ok(client) => return Ok(client),
-        // An older service IS running: spawning another would not help.
+        // An older service answered: spawning another would not help.
         Err(e) if e.is::<ProtoSkew>() => return Err(e),
         Err(_) => {}
     }
-    spawn_daemon()?;
+    spawn()?;
     for _ in 0..50 {
         std::thread::sleep(Duration::from_millis(100));
-        if let Ok(client) = try_connect(ctx.clone()) {
+        if let Ok(client) = try_connect(ctx.clone(), info_path) {
             return Ok(client);
         }
     }
@@ -510,6 +555,192 @@ mod tests {
         let _ = gate.on_frame(t0 + Duration::from_millis(1), 64 * 1024);
         let later = t0 + Duration::from_millis(40);
         assert_eq!(gate.on_frame(later, 32), RepaintDecision::Immediate);
+    }
+
+    // ---- K1: connect_or_spawn against old and stale records ----
+
+    fn k1_dir() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("tc-k1-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A port nothing listens on (bound, then released).
+    fn dead_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    /// A fake service of the CURRENT protocol, started by the spawner the
+    /// way `spawn_daemon` starts one: it writes daemon.json, then accepts.
+    /// Returns what the client sent first.
+    fn fake_current_service(
+        info_path: std::path::PathBuf,
+        token: &'static str,
+    ) -> std::sync::mpsc::Receiver<C2D> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let info = DaemonInfo {
+            port: l.local_addr().unwrap().port(),
+            token: token.into(),
+            pid: std::process::id(),
+            proto: crate::protocol::PROTO,
+        };
+        std::fs::write(&info_path, serde_json::to_vec(&info).unwrap()).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let first: C2D = crate::protocol::read_frame(&mut s).unwrap();
+            let _ = tx.send(first);
+            // Hold the connection open for the client's lifetime.
+            let mut buf = [0u8; 64];
+            while std::io::Read::read(&mut s, &mut buf).is_ok_and(|n| n > 0) {}
+        });
+        rx
+    }
+
+    /// The upgrade path every v0.1.22 user takes: the old service exited and
+    /// left its daemon.json (compact serde_json, proto 14) behind. The new
+    /// GUI must start its own service and connect — never refuse.
+    #[test]
+    fn a_stale_v0_1_22_daemon_json_starts_a_new_service() {
+        let dir = k1_dir();
+        let info_path = dir.join("daemon.json");
+        // Byte-for-byte the shape v0.1.22 writes (`serde_json::to_vec`).
+        let stale = format!(
+            "{{\"port\":{},\"token\":\"{}\",\"pid\":{},\"proto\":14}}",
+            dead_port(),
+            "ab".repeat(32),
+            4_000_000_000u32
+        );
+        std::fs::write(&info_path, stale).unwrap();
+        let spawned = AtomicUsize::new(0);
+        let mut seen = None;
+        let client = connect_or_spawn_with(egui::Context::default(), &info_path, || {
+            spawned.fetch_add(1, Ordering::SeqCst);
+            seen = Some(fake_current_service(info_path.clone(), "new-token"));
+            Ok(())
+        })
+        .expect("a stale v0.1.22 record must not stop the GUI from starting");
+        assert_eq!(spawned.load(Ordering::SeqCst), 1, "a new service was started");
+        assert_eq!(client.proto, crate::protocol::PROTO);
+        match seen.unwrap().recv_timeout(Duration::from_secs(10)).unwrap() {
+            C2D::Hello2 { token, proto } => {
+                assert_eq!(token, "new-token");
+                assert_eq!(proto, crate::protocol::PROTO);
+            }
+            other => panic!("the new service got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stale record of the previous protocol (15), port unreachable.
+    #[test]
+    fn a_stale_unreachable_older_record_starts_a_new_service() {
+        let dir = k1_dir();
+        let info_path = dir.join("daemon.json");
+        let stale = DaemonInfo {
+            port: dead_port(),
+            token: "old".into(),
+            pid: 4_000_000_000,
+            proto: crate::protocol::PROTO - 1,
+        };
+        std::fs::write(&info_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+        let spawned = AtomicUsize::new(0);
+        let mut seen = None;
+        let client = connect_or_spawn_with(egui::Context::default(), &info_path, || {
+            spawned.fetch_add(1, Ordering::SeqCst);
+            seen = Some(fake_current_service(info_path.clone(), "new-token"));
+            Ok(())
+        })
+        .expect("a stale older record must not stop the GUI from starting");
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        assert_eq!(client.proto, crate::protocol::PROTO);
+        assert!(matches!(
+            seen.unwrap().recv_timeout(Duration::from_secs(10)).unwrap(),
+            C2D::Hello2 { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Something else listens on an older record's port (a reused port):
+    /// it does not answer the record's token, so the record is stale.
+    #[test]
+    fn an_older_record_whose_port_does_not_answer_starts_a_new_service() {
+        let dir = k1_dir();
+        let info_path = dir.join("daemon.json");
+        let squatter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = squatter.local_addr().unwrap().port();
+        // Accepts, reads nothing, closes: not a Pulse service.
+        std::thread::spawn(move || {
+            if let Ok((s, _)) = squatter.accept() {
+                drop(s);
+            }
+        });
+        let stale = DaemonInfo {
+            port,
+            token: "old".into(),
+            pid: 4_000_000_000,
+            proto: crate::protocol::PROTO - 1,
+        };
+        std::fs::write(&info_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+        let spawned = AtomicUsize::new(0);
+        let mut seen = None;
+        let client = connect_or_spawn_with(egui::Context::default(), &info_path, || {
+            spawned.fetch_add(1, Ordering::SeqCst);
+            seen = Some(fake_current_service(info_path.clone(), "new-token"));
+            Ok(())
+        })
+        .expect("a port that does not answer as Pulse is a stale record");
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        assert_eq!(client.proto, crate::protocol::PROTO);
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A LIVE older service answers its own token: refused with the notice,
+    /// and no second service is started over it.
+    #[test]
+    fn a_live_older_service_is_refused_with_the_notice() {
+        let dir = k1_dir();
+        let info_path = dir.join("daemon.json");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let old = DaemonInfo {
+            port: l.local_addr().unwrap().port(),
+            token: "old-token".into(),
+            pid: std::process::id(),
+            proto: 14,
+        };
+        std::fs::write(&info_path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let first: C2D = crate::protocol::read_frame(&mut s).unwrap();
+            let ok = matches!(&first, C2D::Hello { token } if token == "old-token");
+            let _ = tx.send(first);
+            if ok {
+                // An old service answers a valid Hello with its Snapshot;
+                // its layout is unreadable here, any frame will do.
+                let _ = write_frame(&mut s, &D2C::Pong);
+            }
+            let mut buf = [0u8; 64];
+            while std::io::Read::read(&mut s, &mut buf).is_ok_and(|n| n > 0) {}
+        });
+        let spawned = AtomicUsize::new(0);
+        let res = connect_or_spawn_with(egui::Context::default(), &info_path, || {
+            spawned.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let err = res.err().expect("a live older service must be refused");
+        // The notice App::new and the reconnect loop show.
+        let notice = skew_notice(&err).expect("refused as a protocol skew, with a notice");
+        assert!(notice.contains("protocol 14"), "{notice}");
+        assert!(notice.contains("restart Pulse"), "{notice}");
+        assert_eq!(spawned.load(Ordering::SeqCst), 0, "no service started over a live one");
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            C2D::Hello { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Accumulated small frames that add up to flood volume within one window
