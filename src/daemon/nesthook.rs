@@ -1324,7 +1324,11 @@ impl Core {
 
     /// Journal length helper (the quiescence clock both phases read).
     pub(super) fn journal_len(&self, id: Uuid) -> Option<u64> {
-        self.journal(id).ok().map(|j| j.lock().absolute_len())
+        let j = self.journal(id).ok()?;
+        #[cfg(test)]
+        super::testpoint::hit("journal");
+        let len = j.lock().absolute_len();
+        Some(len)
     }
 
     /// Does the mirror's cursor row READ as a shell prompt right now?

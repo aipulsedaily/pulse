@@ -33,6 +33,49 @@ pub(crate) mod tracker;
 mod waiters;
 #[cfg(test)]
 mod lockorder_tests;
+
+/// TEST ONLY: named contested points on production paths. A test ARMS a
+/// point and gets told the moment the production path reaches it (right
+/// before the lock it may have to wait for) — a deterministic premise, no
+/// sleep standing in for "it is blocked there by now".
+#[cfg(test)]
+pub(crate) mod testpoint {
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+
+    static POINTS: Mutex<Option<HashMap<&'static str, Sender<()>>>> = Mutex::new(None);
+
+    pub fn arm(name: &'static str) -> Receiver<()> {
+        let (tx, rx) = channel();
+        POINTS.lock().get_or_insert_with(HashMap::new).insert(name, tx);
+        rx
+    }
+
+    pub fn hit(name: &'static str) {
+        let tx = POINTS.lock().as_mut().and_then(|m| m.remove(name));
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+        let go = PAUSES.lock().as_mut().and_then(|m| m.remove(name));
+        if let Some((reached, go)) = go {
+            let _ = reached.send(());
+            let _ = go.recv();
+        }
+    }
+
+    type Pause = (Sender<()>, Receiver<()>);
+    static PAUSES: Mutex<Option<HashMap<&'static str, Pause>>> = Mutex::new(None);
+
+    /// Hold the production path AT `name` until the returned sender fires;
+    /// the receiver tells when it got there.
+    pub fn pause(name: &'static str) -> (Receiver<()>, Sender<()>) {
+        let (rtx, rrx) = channel();
+        let (gtx, grx) = channel();
+        PAUSES.lock().get_or_insert_with(HashMap::new).insert(name, (rtx, grx));
+        (rrx, gtx)
+    }
+}
 pub(crate) mod privfile;
 
 use std::collections::{HashMap, HashSet};
@@ -479,31 +522,36 @@ struct NestedLife {
 ///
 ///  1. `Session.writer` — the terminal's PTY writer (every byte typed into a
 ///     terminal, by the user or by Pulse, is serialized on it)
-///  1a. `persist::RETIRE` (shared by an upload write from its verdict to
-///      its bytes; exclusive by a shell retirement, which holds no writer)
-///  2. `Session.master`
+///  2. `persist::RETIRE` — shared by an upload write from its verdict to its
+///     bytes; exclusive by a shell retirement (which holds no writer)
 ///  3. `snapshot_order`
 ///  4. `state`
 ///  5. `sessions`
-///  6. the terminal's `Journal` (`journals` map entries)
-///  7. `Session.term` · `Session.preface` · `Session.prompt` · `Session.osc_cwd`
-///  8. `clients` → `ClientConn.attached`
-///  9. `persist`
-/// 10. `nesthooks` · `reestablish` · `nested_life` · `nested_retry`
-/// 11. leaf maps: `blocks` · `completion` · `comp_quiet` · `nested_open` ·
+///  6. `Session.master` (launch resizes under `state`; the debug dump and
+///     resizes take it with `sessions` already released)
+///  7. the `journals` map, then a terminal's `Journal`
+///  8. `Session.term`, then `Session.preface` (a serialization reads the
+///     preface under the term); `Session.prompt` · `Session.osc_cwd` are
+///     leaves of the session
+///  9. `clients` → `ClientConn.attached`
+/// 10. `persist`
+/// 11. `nesthooks` · `reestablish` · `nested_life` · `nested_retry`
+/// 12. leaf maps: `blocks` · `completion` · `comp_quiet` · `nested_open` ·
 ///     `cli_blocks` · `expected_exits` · `waiters` · … (and every other map
 ///     on `Core` not named above)
-/// 12. module statics: persist's `UPLOADS`, `KILL_PHASE`, `TYPED_DOWN`,
+/// 13. module statics: persist's `UPLOADS`, `KILL_PHASE`, `TYPED_DOWN`,
 ///     `ASKED`, the promotion maps, `PENDING_LOCK` (the kill queue file),
-///     the small per-host stores `HOSTS` / `CONSENT` / `VAULT`, and
-///     `SAVED_SEQ` (serializes one checkpoint file's write). These are the
-///     only locks ever held across a (small, local) file write, and nothing
-///     is acquired under any of them
+///     the small per-host stores `HOSTS` / `CONSENT` / `VAULT`, `SAVED_SEQ`
+///     (serializes one checkpoint file's write), the state writer's queue.
+///     `HOSTS` / `CONSENT` / `VAULT` / `SAVED_SEQ` are the only locks held
+///     across a (small, local) file write, nothing is acquired under them,
+///     and none of them is taken while `persist` or `state` is held.
 ///
 /// Rules: no lock is held across an ssh subprocess or network I/O; the
 /// journal's fsync runs on a cloned handle with no lock held
 /// (`persist::certify_journal`); checkpoint files are written after the
-/// persist lock is released (`persist::SaveJob`). The deterministic tests in
+/// persist lock is released (`persist::SaveJob`); `state.json` is written by
+/// the ordered state writer with no lock held (`state::state_writer`). The deterministic tests in
 /// `lockorder_tests` hold one lock of each formerly inverted pair and prove
 /// the production path never waits on it while holding the other.
 pub struct Core {
@@ -759,14 +807,17 @@ impl Core {
             );
             s.save(id);
         }
+        // Lock order: `state` before the journals map (G11). Both held for
+        // the double-checked insert, so a delete (state first, then the map)
+        // can never interleave between the check and the insert.
+        #[cfg(test)]
+        testpoint::hit("journal-insert");
+        let state = self.state.lock();
         let mut journals = self.journals.lock();
         if let Some(existing) = journals.get(&id) {
             return Ok(existing.clone());
         }
-        anyhow::ensure!(
-            self.state.lock().terminal(id).is_some(),
-            "terminal {id} deleted"
-        );
+        anyhow::ensure!(state.terminal(id).is_some(), "terminal {id} deleted");
         journals.insert(id, j.clone());
         Ok(j)
     }
@@ -1505,7 +1556,10 @@ impl Core {
         // remote-persistence: a held session's shells outlive this process —
         // capture what they carry before the local teardown below (the
         // completion cache, the chain, the injections) forgets it.
-        if let Some(tokens) = self.blocks.lock().get(&id).map(|s| s.tokens()) {
+        // (Read into a local: an `if let` scrutinee's guard would stay held
+        // through the body — persist, completion and a checkpoint write.)
+        let tokens = self.blocks.lock().get(&id).map(|s| s.tokens());
+        if let Some(tokens) = tokens {
             self.persist_capture_held(id, tokens, false);
         }
         self.maybe_schedule_reconnect(id, code, expected, hooks_were_live, &tail);
@@ -4298,15 +4352,19 @@ impl Core {
                     .collect();
                 let mut entries = Vec::new();
                 {
-                    let sessions = self.sessions.lock();
-                    for (sid, s) in sessions.iter() {
+                    // Handles first; `sessions` released before any master
+                    // or term lock (G11).
+                    let handles: Vec<_> =
+                        self.sessions.lock().iter().map(|(sid, s)| (*sid, s.term.clone(), s.master.clone())).collect();
+                    for (sid, term, master) in &handles {
+                        #[cfg(test)]
+                        testpoint::hit("debug-master");
                         let (term_cols, term_rows) = {
                             use alacritty_terminal::grid::Dimensions;
-                            let t = s.term.lock();
+                            let t = term.lock();
                             (t.columns() as u16, t.screen_lines() as u16)
                         };
-                        let (pty_cols, pty_rows) = s
-                            .master
+                        let (pty_cols, pty_rows) = master
                             .lock()
                             .get_size()
                             .map(|sz| (sz.cols, sz.rows))
@@ -4378,6 +4436,7 @@ impl Core {
                 // (disk full, AV lock) is invisible until the user reboots
                 // into wrong terminals — log it, always (C1).
                 self.state.lock().save_logged("shutdown final save");
+                let _ = crate::state::state_writer::flush_saves(Duration::from_secs(5));
                 std::process::exit(0);
             }
 
@@ -5094,6 +5153,7 @@ impl Core {
         self.flush_all();
         // Final write before Windows kills us — log a failure (C1).
         self.state.lock().save_logged("WM_ENDSESSION final save");
+        let _ = crate::state::state_writer::flush_saves(Duration::from_secs(5));
     }
 }
 

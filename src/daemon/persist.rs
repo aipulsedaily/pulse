@@ -1375,6 +1375,8 @@ impl Core {
     pub(super) fn persist_before_hook(&self, id: Uuid, token: &str) {
         // Checkpoint writes happen after the persist lock is released.
         let mut deferred: Option<SaveJob> = None;
+        // (The host cache is written after the persist lock is gone — G11.)
+        let mut forget_host: Option<String> = None;
         let staged = {
             let mut map = self.persist.lock();
             let Some(rt) = map.get_mut(&id) else { return };
@@ -1386,8 +1388,7 @@ impl Core {
                 log::info!(
                     "terminal {id}: the fresh shell spoke without a session holder — this connection is not persistent (the holder will be re-checked on the host)"
                 );
-                let key = host_key(&rt.program, &rt.args);
-                host_put(&key, |e| e.ok_ms = 0);
+                forget_host = Some(host_key(&rt.program, &rt.args));
                 // The journal from here on is a plain shell's: a later
                 // reattach of the old holder must never splice it away
                 // (nor restore that holder's tokens over this shell's).
@@ -1399,6 +1400,9 @@ impl Core {
             }
             rt.staged.take()
         };
+        if let Some(key) = forget_host {
+            host_put(&key, |e| e.ok_ms = 0);
+        }
         if let Some(j) = deferred {
             j.run();
         }
@@ -2257,6 +2261,8 @@ impl Core {
     /// detaches a typed episode, but on a Pulse ssh terminal it is the
     /// remote shell itself retiring a nested one (not ours to capture).
     pub(super) fn persist_capture_held(&self, id: Uuid, tokens: (String, Vec<String>), typed_only: bool) {
+        #[cfg(test)]
+        super::testpoint::hit("capture");
         let applies = self.persist.lock().get(&id).is_some_and(|r| {
             r.attached.is_some() && r.hexit.is_none() && r.held_shells.is_none() && (!typed_only || r.typed.is_some())
         });
@@ -4569,6 +4575,8 @@ impl Core {
     pub(super) fn inband_write_owned(&self, id: Uuid, gen: u64, tok: &str, bytes: &[u8]) -> bool {
         let found = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| (s.writer.clone(), s.root_pid));
         let Some((writer, root_pid)) = found else { return false };
+        #[cfg(test)]
+        super::testpoint::hit("writer");
         let mut w = writer.lock();
         let _serial = RETIRE.read();
         // The upload map is a leaf: copy out, release, then judge.

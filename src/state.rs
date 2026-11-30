@@ -1068,18 +1068,14 @@ impl SharedState {
     /// Atomic save: write + fsync a temp file, then rename over the old one.
     /// `rename` maps to MoveFileExW(REPLACE_EXISTING) on Windows, so it swaps
     /// atomically and there is never a window with no state.json.
+    /// Snapshot the state for the disk. G11: callers hold the `state` lock
+    /// — only the serialization happens under it. The durable write (temp
+    /// file, `sync_all`, rename) runs on the ordered state writer with no
+    /// lock held; a newer snapshot supersedes an older one still queued,
+    /// and `flush_saves` waits for everything queued to be on disk.
     pub fn save(&self) -> anyhow::Result<()> {
-        use std::io::Write;
-        let dir = data_dir();
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join("state.json.tmp");
         let data = serde_json::to_vec_pretty(self)?;
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&data)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, state_path())?;
+        state_writer::enqueue(data);
         Ok(())
     }
 
@@ -1623,3 +1619,83 @@ mod persistence_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// The ordered state.json writer (G11): the `state` lock is never held
+/// across the file write and its fsync.
+pub mod state_writer {
+    use parking_lot::{Condvar, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct Queue {
+        pending: Option<(u64, Vec<u8>)>,
+        written: u64,
+    }
+    static Q: Mutex<Queue> = Mutex::new(Queue { pending: None, written: 0 });
+    static CV: Condvar = Condvar::new();
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    static STARTED: AtomicBool = AtomicBool::new(false);
+
+    /// TEST ONLY: run by the writer before each file write.
+    #[cfg(test)]
+    pub static TEST_BEFORE_WRITE: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+    pub(crate) fn enqueue(data: Vec<u8>) {
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        Q.lock().pending = Some((seq, data));
+        if !STARTED.swap(true, Ordering::SeqCst) {
+            let _ = std::thread::Builder::new().name("state-writer".into()).spawn(run);
+        }
+        CV.notify_all();
+    }
+
+    fn run() {
+        loop {
+            let (seq, data) = {
+                let mut q = Q.lock();
+                loop {
+                    if let Some(p) = q.pending.take() {
+                        break p;
+                    }
+                    CV.wait(&mut q);
+                }
+            };
+            if let Err(e) = write(&data) {
+                log::error!("state.json save failed: {e}");
+            }
+            let mut q = Q.lock();
+            q.written = q.written.max(seq);
+            CV.notify_all();
+        }
+    }
+
+    fn write(data: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        #[cfg(test)]
+        if let Some(f) = TEST_BEFORE_WRITE.lock().take() {
+            f();
+        }
+        let dir = super::data_dir();
+        std::fs::create_dir_all(&dir)?;
+        let tmp = dir.join("state.json.tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, super::state_path())
+    }
+
+    /// Wait (bounded) until every snapshot queued so far is on disk.
+    pub fn flush_saves(max: std::time::Duration) -> bool {
+        let target = SEQ.load(Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + max;
+        let mut q = Q.lock();
+        while q.written < target {
+            if CV.wait_until(&mut q, deadline).timed_out() {
+                return q.written >= target;
+            }
+        }
+        true
+    }
+}
+

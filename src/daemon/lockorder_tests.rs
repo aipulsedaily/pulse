@@ -134,24 +134,26 @@ fn poll(secs: u64, mut cond: impl FnMut() -> bool) -> bool {
 }
 
 /// While `held` is held by this thread and `job` is running, `other` must
-/// stay acquirable: `job` waits on `held` WITHOUT holding `other`.
-/// `blocked_on_held` asserts the premise: `job` really is waiting (still
-/// running after a bounded settle, i.e. it needs `held`).
+/// stay acquirable: `job` waits on `held` WITHOUT holding `other`. The
+/// premise is DETERMINISTIC: `reached` fires when the production path is at
+/// its contested point — right before it takes `held` (a `testpoint`).
 fn assert_never_holds_while_waiting<T, U>(
     held_name: &str,
     other_name: &str,
     other: &Mutex<U>,
     job: JoinHandle<T>,
+    reached: std::sync::mpsc::Receiver<()>,
     release: impl FnOnce(),
 ) -> T {
-    // Premise: the job reached the held lock and is parked on it.
-    std::thread::sleep(Duration::from_millis(150));
-    assert!(!job.is_finished(), "premise: the production path never needed `{held_name}` (it finished while it was held)");
-    // While it waits on `held`, `other` must be free — repeatedly.
+    reached
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("premise: the production path never reached its `{held_name}` acquisition"));
+    assert!(!job.is_finished(), "premise: parked on `{held_name}`");
+    // At the contested point (and while it waits on `held`), `other` is
+    // free — the path never holds it there.
     for _ in 0..50 {
         let free = other.try_lock().is_some();
         assert!(free, "the production path holds `{other_name}` while it waits on `{held_name}` — a lock-order inversion (deadlock with the opposite path)");
-        std::thread::sleep(Duration::from_millis(2));
     }
     assert!(!job.is_finished(), "premise: still parked on `{held_name}`");
     release();
@@ -170,10 +172,11 @@ fn certify_never_waits_on_completion_while_holding_the_journal() {
         let j = add_journal(&core, id);
         persist::test_install_held(&core, id, 1);
         let comp = core.completion.lock();
+        let reached = testpoint::arm("completion");
         let c2 = core.clone();
         let j2 = j.clone();
         let job = std::thread::spawn(move || if flush { c2.flush_journal(id, &j2) } else { c2.persist_certify(id) });
-        assert_never_holds_while_waiting("completion", "journal", &j, job, move || drop(comp));
+        assert_never_holds_while_waiting("completion", "journal", &j, job, reached, move || drop(comp));
     }
 }
 
@@ -194,12 +197,22 @@ fn completion_arming_never_waits_on_the_journal_while_holding_completion() {
         self_session: None,
         proto: 15,
     });
+    // The arming is set up to SUCCEED (G11): a hooked, completion-capable
+    // bash at a prompt, output quiet — so the test covers the whole path,
+    // through to `CompGate::Arm`.
+    add_ssh_terminal(&core, id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).hooks_live = true;
+    if let Some(term) = core.sessions.lock().get(&id).map(|s| s.term.clone()) {
+        ImmediateProcessor::new().advance(&mut *term.lock(), b"u@h:~$ ");
+    }
+    let len = j.lock().absolute_len();
+    core.test_comp_ready(id, len);
     let held = j.lock();
+    let reached = testpoint::arm("journal");
     let c2 = core.clone();
-    let job = std::thread::spawn(move || {
-        let _ = c2.comp_arm(&client, id, "/etc", Instant::now());
-    });
-    assert_never_holds_while_waiting("journal", "completion", &core.completion, job, move || drop(held));
+    let job = std::thread::spawn(move || c2.comp_arm(&client, id, "/etc", Instant::now()));
+    let verdict = assert_never_holds_while_waiting("journal", "completion", &core.completion, job, reached, move || drop(held));
+    assert_eq!(verdict, completion::CompGate::Arm, "the arming reached Arm (the path under test ran to its end)");
 }
 
 /// D0b (the upload stream's writes vs user input): user input holds the
@@ -213,9 +226,10 @@ fn upload_writes_never_wait_on_the_writer_while_holding_sessions() {
     core.nested_open.lock().insert(id);
     let tok = persist::test_start_upload(id, 7, "T1");
     let w = writer.lock();
+    let reached = testpoint::arm("writer");
     let c2 = core.clone();
     let job = std::thread::spawn(move || c2.inband_write_owned(id, 7, &tok, b"\r"));
-    assert_never_holds_while_waiting("writer", "sessions", &core.sessions, job, move || drop(w));
+    assert_never_holds_while_waiting("writer", "sessions", &core.sessions, job, reached, move || drop(w));
     persist::test_end_upload(id);
 }
 
@@ -1117,4 +1131,91 @@ fn a_markless_replay_rebuilds_blocks_without_lifecycle_effects() {
     let rec = recs.iter().find(|r| r.cmd == "echo hi");
     assert!(rec.is_some_and(|r| r.end_off.is_some()), "the replayed command is rebuilt and closed: {recs:?}");
     assert_eq!(nested, vec!["NESTOLD".to_string()], "the live nested shell is not retired by the past");
+}
+
+
+/// G11: `state.json` is never written (nor fsynced) under the `state` lock:
+/// a save requested with the lock held returns while the disk write is
+/// still pending (the writer is held at its contested point), the lock is
+/// free meanwhile, and the queued snapshot lands once the writer runs.
+#[test]
+fn a_state_save_never_writes_under_the_state_lock() {
+    let core = test_core();
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    *crate::state::state_writer::TEST_BEFORE_WRITE.lock() = Some(Box::new(move || {
+        let _ = paused_tx.send(());
+        let _ = go_rx.recv();
+    }));
+    let c2 = core.clone();
+    let saver = std::thread::spawn(move || c2.state.lock().save().is_ok());
+    paused_rx.recv_timeout(Duration::from_secs(10)).expect("premise: the write is held at its contested point");
+    assert!(poll(5, || saver.is_finished()), "the save returned while its write is pending");
+    assert!(saver.join().expect("saver"));
+    assert!(core.state.try_lock().is_some(), "the state lock is free while the file is written");
+    go_tx.send(()).expect("release");
+    assert!(crate::state::state_writer::flush_saves(Duration::from_secs(10)), "the queued snapshot reached the disk");
+}
+
+
+/// G11: an exit's capture of the held shells (persist, completion and a
+/// checkpoint write) never runs with `blocks` held — the production path is
+/// held exactly inside `persist_capture_held`.
+#[test]
+fn the_exit_capture_never_runs_with_blocks_held() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 3);
+    persist::test_install_held(&core, id, 3);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id));
+    let drain = session::exit_drain(id).expect("drain");
+    session::drain_settle(&drain, true);
+    let (reached, go) = testpoint::pause("capture");
+    let c2 = core.clone();
+    let job = std::thread::spawn(move || c2.on_exit(id, 3, Some(0)));
+    reached.recv_timeout(Duration::from_secs(10)).expect("premise: the exit reached the capture");
+    assert!(core.blocks.try_lock().is_some(), "`blocks` is held through the capture");
+    go.send(()).expect("go");
+    job.join().expect("exit");
+}
+
+/// G11: a journal's first open takes `state` BEFORE the journals map —
+/// never the map while waiting for `state` (the reverse of every other
+/// path). `state` is held at the moment the open reaches its insert.
+#[test]
+fn a_journal_open_never_holds_the_map_while_waiting_for_state() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    let (reached, go) = testpoint::pause("journal-insert");
+    let c2 = core.clone();
+    let job = std::thread::spawn(move || c2.journal(id).is_ok());
+    reached.recv_timeout(Duration::from_secs(10)).expect("premise: the open reached its insert");
+    let st = core.state.lock();
+    go.send(()).expect("go");
+    // Bounded check of a non-event: while it waits for `state`, the map
+    // stays free.
+    for _ in 0..200 {
+        assert!(core.journals.try_lock().is_some(), "the journals map is held while `state` is awaited");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(st);
+    assert!(job.join().expect("open"));
+}
+
+/// G11: the debug dump never waits for a PTY master (a ResizePseudoConsole
+/// can block it) while holding `sessions`.
+#[test]
+fn the_debug_dump_never_holds_sessions_while_waiting_for_a_master() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 2);
+    let master = core.sessions.lock().get(&id).map(|s| s.master.clone()).expect("session");
+    let m = master.lock();
+    let reached = testpoint::arm("debug-master");
+    let c2 = core.clone();
+    let job = std::thread::spawn(move || c2.handle_message(&gui_client(16), C2D::DebugDump));
+    assert_never_holds_while_waiting("master", "sessions", &core.sessions, job, reached, move || drop(m));
 }

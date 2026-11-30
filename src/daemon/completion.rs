@@ -857,6 +857,8 @@ impl Core {
     /// shell — (depth, shell, proved `comp`) — so a REATTACHED session
     /// (whose shells never re-send `init`) keeps Tab completion.
     pub(super) fn comp_snapshot(&self, id: Uuid) -> Vec<(usize, String, bool)> {
+        #[cfg(test)]
+        super::testpoint::hit("completion");
         let map = self.completion.lock();
         let Some(st) = map.get(&id) else { return Vec::new() };
         let mut v: Vec<(usize, String, bool)> = st
@@ -1122,6 +1124,19 @@ impl Core {
         // shell. One line per Tab that missed the cache and passed the gate.
         log::info!("terminal {id}: remote completion query typed for {dir}");
         CompGate::Arm
+    }
+
+    /// TEST ONLY: terminal `id`'s shell (depth 0) proved itself a
+    /// completion-capable bash, and its output has been quiet for a while.
+    #[cfg(test)]
+    pub(super) fn test_comp_ready(&self, id: Uuid, journal_len: u64) {
+        let mut map = self.completion.lock();
+        let st = map.entry(id).or_default();
+        st.depth = 0;
+        st.shells.insert(0, "bash".into());
+        st.capable.insert(0);
+        drop(map);
+        self.comp_quiet.lock().insert(id, (journal_len, Instant::now() - Duration::from_secs(30)));
     }
 
     /// Sample the output-quiescence clock for one terminal, and return how
