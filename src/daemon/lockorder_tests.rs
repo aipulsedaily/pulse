@@ -1674,7 +1674,9 @@ fn hook_first_acts_only_on_the_shell_its_question_was_about() {
         let answer = std::thread::spawn(move || c2.persist_set_host_consent(id, true, Some("u@localhost"), Some(nonce)).is_ok());
         at.recv_timeout(Duration::from_secs(10)).expect("premise: the answer claimed its question");
         if successor {
-            core.blocks.lock().get_mut(&id).map(|s| s.restore_tokens("OUT".into(), vec!["T2".into()], true));
+            if let Some(s) = core.blocks.lock().get_mut(&id) {
+                s.restore_tokens("OUT".into(), vec!["T2".into()], true);
+            }
         }
         go.send(()).expect("release");
         assert!(answer.join().expect("answer"), "premise: the answer was valid (successor={successor})");
