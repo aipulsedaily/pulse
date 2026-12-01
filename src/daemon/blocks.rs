@@ -987,8 +987,8 @@ impl BlockStore {
     /// any shell between it and `depth`, keep their verification.
     pub fn unverify_from(&mut self, depth: usize) {
         let from = depth.saturating_sub(1).min(self.nested_tokens.len());
-        for t in self.nested_tokens[from..].to_vec() {
-            self.verified_nested.remove(&t);
+        for t in &self.nested_tokens[from..] {
+            self.verified_nested.remove(t);
         }
     }
 
