@@ -95,6 +95,9 @@ windows = { version = "0.62", features = [
     # R10-E: GetExtendedTcpTable — an older service's record is believed
     # only when its pid owns the record's listening port.
     "Win32_NetworkManagement_IpHelper",
+    # R11-E: the service gate is a byte-range lock on a file in the data dir
+    # (LockFileEx on an overlapped handle, so the wait is bounded).
+    "Win32_System_IO",
 ] }
 # Installer + seamless auto-update: Velopack delivers the package
 # (GUI + updater under %LOCALAPPDATA%\AIPulseDaily.Pulse); the app's own

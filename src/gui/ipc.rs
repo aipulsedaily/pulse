@@ -355,6 +355,24 @@ pub fn judge_record(info: &DaemonInfo) -> Judged {
     Judged { image: judge_recorded_pid(info.pid), port: crate::gui::portowner::listener_of(info.port) }
 }
 
+/// R10-E/R11-E: how a connect judges an older record: before connecting,
+/// its pid and its port's listener (`record`); once connected, which process
+/// accepted THIS connection (`served_by`, the server side of its own TCP
+/// tuple). Any `Fn(&DaemonInfo) -> Judged` is a judge whose `served_by` is
+/// the production one; tests that fake ownership fake both.
+pub trait Judge {
+    fn record(&self, info: &DaemonInfo) -> Judged;
+    fn served_by(&self, _info: &DaemonInfo, stream: &TcpStream) -> PortOwner {
+        crate::gui::portowner::server_of(stream)
+    }
+}
+
+impl<F: Fn(&DaemonInfo) -> Judged> Judge for F {
+    fn record(&self, info: &DaemonInfo) -> Judged {
+        self(info)
+    }
+}
+
 /// R10-E (pure): the notice for an older record's process that did not
 /// answer as an older Pulse. Only a pid PROVEN to be `pulse.exe` and to own
 /// the record's listening port is named as the process to end; otherwise
@@ -377,7 +395,7 @@ fn stuck_notice(pid: u32, image: RecordedPid, owns_port: bool, answer: OlderAnsw
     }
 }
 
-fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Fn(&DaemonInfo) -> Judged) -> anyhow::Result<IpcClient> {
+fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Judge) -> anyhow::Result<IpcClient> {
     let info: DaemonInfo = serde_json::from_slice(&std::fs::read(info_path)?)?;
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], info.port));
     if let Err(msg) = crate::protocol::daemon_proto_verdict(info.proto) {
@@ -393,7 +411,7 @@ fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Fn(&
         //   answers its own token with its Snapshot, decoded exactly (the
         //   older-service notice), or it does not: it is said by pid, and
         //   nothing is ever spawned over it.
-        let judged = judge(&info);
+        let judged = judge.record(&info);
         if matches!(judged.image, RecordedPid::Gone | RecordedPid::NotPulse) {
             anyhow::bail!(
                 "daemon.json names protocol {} and pid {}, which is not a running Pulse: a stale record",
@@ -401,9 +419,11 @@ fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Fn(&
                 info.pid
             );
         }
-        let owns_port = match judged.port {
-            PortOwner::Pid(p) if p == info.pid => true,
-            PortOwner::Pid(p) => anyhow::bail!(
+        // The listener table is a fast path to "stale" only: one unambiguous
+        // IPv4 owner that is another process, or nobody at all. Who may be
+        // NAMED is decided below by the connection itself (R11-E).
+        match judged.port {
+            PortOwner::Pid(p) if p != info.pid => anyhow::bail!(
                 "daemon.json names protocol {} and pid {}, but port {} is pid {p}'s: a stale record",
                 info.proto,
                 info.pid,
@@ -414,8 +434,8 @@ fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Fn(&
                 info.proto,
                 info.port
             ),
-            PortOwner::Unknown => false,
-        };
+            PortOwner::Pid(_) | PortOwner::Unknown => {}
+        }
         // (Windows answers a refused LOCAL connect only after its SYN
         // retries — about two seconds — so the bound is longer than a live
         // service ever needs to accept.)
@@ -425,6 +445,22 @@ fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Fn(&
         if conn.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
             anyhow::bail!("daemon.json names protocol {} and port {}, where nothing listens: a stale record", info.proto, info.port);
         }
+        // R11-E (Astra 13): a listener row does not prove which socket
+        // accepted THIS connection (shared bindings, a `::` that may or may
+        // not take IPv4, a listener replaced before the probe). The server
+        // side of this connection's own tuple does: only a pid that accepted
+        // it owns the port; another accepting process makes the record
+        // stale; anything else is unproven.
+        let owns_port = match conn.as_ref().map(|s| judge.served_by(&info, s)) {
+            Ok(PortOwner::Pid(p)) if p == info.pid => true,
+            Ok(PortOwner::Pid(p)) => anyhow::bail!(
+                "daemon.json names protocol {} and pid {}, but pid {p} accepted the connection to port {}: a stale record",
+                info.proto,
+                info.pid,
+                info.port
+            ),
+            _ => false,
+        };
         let answer = conn.map_or(OlderAnswer::Silent, |stream| older_answer(stream, &info.token, info.proto, OLDER_ANSWER_WAIT));
         if let OlderAnswer::Snapshot(d) = answer {
             log::warn!("{msg} (its Snapshot: {} folders, {} terminals)", d.folders, d.terminals);
@@ -536,7 +572,7 @@ fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Fn(&
 
 /// Start the service with the gate held (R10-E): returns only once the
 /// child has published its own record or has exited (`spawn_acked`).
-fn spawn_daemon(held: &crate::gui::daemon_gate::GateHeld, dir: &std::path::Path) -> anyhow::Result<()> {
+fn spawn_daemon(held: &crate::gui::daemon_gate::GateHeld) -> anyhow::Result<()> {
     use crate::gui::daemon_gate::{spawn_acked, Ack, ACK_WAIT};
     use std::os::windows::process::CommandExt;
     // DETACHED_PROCESS only — NEVER CREATE_NEW_PROCESS_GROUP: that flag
@@ -563,25 +599,29 @@ fn spawn_daemon(held: &crate::gui::daemon_gate::GateHeld, dir: &std::path::Path)
         // exists before this call and outlives every install.
         .current_dir(crate::state::data_dir())
         .creation_flags(DETACHED_PROCESS);
-    match spawn_acked(held, dir, &mut cmd, ACK_WAIT)? {
+    match spawn_acked(held, &mut cmd, ACK_WAIT)? {
         Ack::Ready | Ack::Exited => Ok(()),
-        Ack::Killed => anyhow::bail!("the service neither started nor exited within {}s", ACK_WAIT.as_secs()),
+        Ack::Killed(why) | Ack::Unended(why) => anyhow::bail!("{why}"),
     }
 }
 
-/// Connect to a running daemon (if any) and ask it to shut down. Best effort:
-/// used by `--install` before replacing the binary.
+/// Connect to a running daemon (if any) and ask it to shut down. Best effort.
 pub fn request_shutdown() -> anyhow::Result<()> {
-    request_shutdown_at(&daemon_info_path())
+    request_shutdown_within(&daemon_info_path(), crate::gui::daemon_gate::SHUTDOWN_WAIT)
 }
 
-/// `request_shutdown` against an explicit daemon.json. The rebrand data-dir
-/// migration hand-shakes the OLD daemon, whose socket info lives in the old
-/// dir while `daemon_info_path()` already resolves to the new one.
-pub fn request_shutdown_at(info_path: &std::path::Path) -> anyhow::Result<()> {
+/// `request_shutdown` against an explicit daemon.json, the WHOLE exchange
+/// (connect, ask, read until the service closes) bounded by `total` (R11-E:
+/// a per-read timeout let a peer that keeps answering hold its caller, and
+/// the service gate with it, for ever). The rebrand data-dir migration
+/// hand-shakes the OLD daemon, whose socket info lives in the old dir.
+pub fn request_shutdown_within(info_path: &std::path::Path, total: Duration) -> anyhow::Result<()> {
+    let deadline = Instant::now() + total;
+    let left = || deadline.saturating_duration_since(Instant::now());
     let info: DaemonInfo = serde_json::from_slice(&std::fs::read(info_path)?)?;
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], info.port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
+    let mut stream = TcpStream::connect_timeout(&addr, left().min(Duration::from_millis(500)).max(Duration::from_millis(1)))?;
+    stream.set_write_timeout(Some(left().max(Duration::from_millis(1))))?;
     write_frame(&mut stream, &C2D::Hello { token: info.token })?;
     write_frame(&mut stream, &C2D::Shutdown)?;
     // Don't drop the socket the instant the bytes are queued: the daemon
@@ -589,14 +629,18 @@ pub fn request_shutdown_at(info_path: &std::path::Path) -> anyhow::Result<()> {
     // socket RSTs the connection — which discards its receive buffer, i.e.
     // the still-unread Shutdown frame. (Observed live: --install's shutdown
     // was a no-op and the binary copy failed with "file in use".) Read until
-    // the daemon closes its end on exit, bounded so a wedged daemon can't
-    // hang the installer.
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    // the daemon closes its end on exit, under the one deadline.
     let mut buf = [0u8; 4096];
     use std::io::Read;
     loop {
+        let left = left();
+        if left.is_zero() {
+            log::warn!("shutdown: the service at port {} still answers after {:.1}s: no longer waiting for it to close", info.port, total.as_secs_f32());
+            break;
+        }
+        stream.set_read_timeout(Some(left))?;
         match stream.read(&mut buf) {
-            Ok(0) | Err(_) => break, // daemon closed, or bounded timeout
+            Ok(0) | Err(_) => break, // daemon closed, or the deadline
             Ok(_) => {}
         }
     }
@@ -606,8 +650,7 @@ pub fn request_shutdown_at(info_path: &std::path::Path) -> anyhow::Result<()> {
 /// Connect to the daemon, launching it if needed.
 pub fn connect_or_spawn(ctx: egui::Context) -> anyhow::Result<IpcClient> {
     let info_path = daemon_info_path();
-    let dir = info_path.parent().map(std::path::Path::to_path_buf).unwrap_or_else(crate::state::data_dir);
-    connect_or_spawn_with(ctx, &info_path, |held| spawn_daemon(held, &dir), &judge_record)
+    connect_or_spawn_with(ctx, &info_path, spawn_daemon, &judge_record)
 }
 
 /// M4: `connect_or_spawn` on its own thread — the GUI never blocks on a
@@ -635,7 +678,7 @@ fn connect_or_spawn_with(
     ctx: egui::Context,
     info_path: &std::path::Path,
     spawn: impl FnOnce(&GateHeld) -> anyhow::Result<()>,
-    judge: &dyn Fn(&DaemonInfo) -> Judged,
+    judge: &dyn Judge,
 ) -> anyhow::Result<IpcClient> {
     connect_or_spawn_gated(ctx, info_path, spawn, judge, &SPAWN_GATE)
 }
@@ -646,7 +689,7 @@ pub(crate) fn connect_or_spawn_gated(
     ctx: egui::Context,
     info_path: &std::path::Path,
     spawn: impl FnOnce(&GateHeld) -> anyhow::Result<()>,
-    judge: &dyn Fn(&DaemonInfo) -> Judged,
+    judge: &dyn Judge,
     gate: &SpawnGate,
 ) -> anyhow::Result<IpcClient> {
     match try_connect(ctx.clone(), info_path, judge) {
@@ -678,6 +721,12 @@ pub(crate) fn connect_or_spawn_gated(
             Ok(client) => return Ok(client),
             Err(e) if e.is::<ProtoSkew>() || e.is::<StuckService>() => return Err(e),
             Err(_) => {}
+        }
+        // R11-E (Astra 12): an update in ANOTHER (or an exited) process
+        // holds starts until its replacement binary is deployed: its marker
+        // was written under this same gate, and is read under it here.
+        if let Some(why) = held.start_refusal() {
+            anyhow::bail!("{why}");
         }
         spawn(&held)?;
     }
@@ -1156,9 +1205,32 @@ mod tests {
         v
     }
 
-    /// The judgement of a record whose pid is `image` and owns its port.
-    fn owning(image: RecordedPid) -> impl Fn(&DaemonInfo) -> Judged {
-        move |i| Judged { image, port: PortOwner::Pid(i.pid) }
+    /// The judgement of a record whose pid is `image` and owns its port (by
+    /// the listener table and by the connection it accepts).
+    fn owning(image: RecordedPid) -> Owning {
+        Owning(image)
+    }
+
+    struct Owning(RecordedPid);
+    impl Judge for Owning {
+        fn record(&self, i: &DaemonInfo) -> Judged {
+            Judged { image: self.0, port: PortOwner::Pid(i.pid) }
+        }
+        fn served_by(&self, i: &DaemonInfo, _: &TcpStream) -> PortOwner {
+            PortOwner::Pid(i.pid)
+        }
+    }
+
+    /// A fixed judgement: `judged`, whose port evidence is also who accepted
+    /// the connection.
+    struct Fixed(Judged);
+    impl Judge for Fixed {
+        fn record(&self, _: &DaemonInfo) -> Judged {
+            self.0
+        }
+        fn served_by(&self, _: &DaemonInfo, _: &TcpStream) -> PortOwner {
+            self.0.port
+        }
     }
 
     /// R10-E: a pid named `pulse.exe` whose record's port is LISTENED ON by
@@ -1212,7 +1284,7 @@ mod tests {
         ];
         for (what, reply, judged, want) in cases {
             let (dir, info_path) = older_record_on(reply);
-            let err = connect_or_spawn_with(egui::Context::default(), &info_path, |_| panic!("{what}: never spawned over"), &move |_: &DaemonInfo| judged)
+            let err = connect_or_spawn_with(egui::Context::default(), &info_path, |_| panic!("{what}: never spawned over"), &Fixed(judged))
                 .err()
                 .unwrap_or_else(|| panic!("{what}: refused"));
             let notice = skew_notice(&err).unwrap_or_else(|| panic!("{what}: said"));
