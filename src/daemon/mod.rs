@@ -2115,6 +2115,12 @@ impl Core {
         } else {
             None
         };
+        // TEST ONLY: a local terminal spawned as if held (its publication
+        // gate, its held runtime), without a host.
+        #[cfg(test)]
+        if held_plan.is_none() && TEST_FAKE_HELD.lock().contains(&id) {
+            held_plan = Some(persist::test_plan(id));
+        }
         let launch_off = self
             .journal(id)
             .map(|j| j.lock().absolute_len())
@@ -2318,7 +2324,7 @@ impl Core {
                 // return or an unwind cancels them (finalizing any exit
                 // reported meanwhile).
                 let mut gate_guard = session::GateGuard {
-                    core: self,
+                    core: self.clone(),
                     id,
                     gen: spawned_gen,
                     gates: std::iter::once(exit_gate.clone()).chain(spawned_gate.clone()).collect(),
@@ -2327,9 +2333,8 @@ impl Core {
                 // if so, kill what we just started instead of resurrecting it.
                 #[cfg(test)]
         testpoint::hit_for("launch-spawned", id);
-        let (early_exit, save) = {
+        let save = {
                 let mut state = self.state.lock();
-                let early_exit;
                 let save;
                 match state.terminal_mut(id) {
                     Some(t) => {
@@ -2378,20 +2383,25 @@ impl Core {
                         self.sessions.lock().insert(id, s);
                         #[cfg(test)]
                         testpoint::hit_for("publish", id);
-                        // Published: an exit reported before this is
-                        // finalized right below (state released first).
-                        early_exit = session::resolve_gate(&exit_gate, session::Publication::Published);
-                        gate_guard.gates.retain(|g| !Arc::ptr_eq(g, &exit_gate));
+                        // K7: in the map, but NOT yet published — an exit
+                        // reported from here on is recorded, never finalized
+                        // until launch has finished staging (below).
                     }
                     None => {
                         drop(state);
                         let mut s = s;
                         let _ = s.killer.kill();
-                        // (The guard cancels the gates as this returns.)
+                        // K7: the held runtime this launch installed goes
+                        // with it (no successor may match its gen 0).
+                        if held_spawn.is_some() {
+                            self.persist.lock().remove(&id);
+                        }
+                        // (The guard cancels the gates as this returns —
+                        // every one, before any finalization.)
                         return;
                     }
                 }
-                (early_exit, save)
+                save
                 };
                 // SLEEP freeze-frame: waking IS launching — the frame
                 // sidecar dies in the SAME success path that clears the
@@ -2403,19 +2413,24 @@ impl Core {
                 if let Err(e) = save.write() {
                     self.report_error(&format!("failed to save state: {e}"));
                 }
-                // J15: the size state holds (a Resize may have landed while
-                // the process spawned) — applied with no global lock held.
-                self.apply_state_size(id, (cols, rows));
-                if let Some(code) = early_exit {
-                    // The spawn exited before it was published (J8): finalize
-                    // it now — nothing fresh is staged into a dead session.
+                // K7: an exit already reported (the child died at once) is
+                // checked BEFORE anything is applied to the session: nothing
+                // fresh is staged into a dead one. The held ingest is
+                // cancelled (it drains without acting), the exit is
+                // published and finalized off this thread.
+                if session::gate_deferred(&exit_gate) {
                     if let Some(g) = &spawned_gate {
                         session::resolve_gate(g, session::Publication::Cancelled);
                     }
+                    if let Some(code) = session::resolve_gate(&exit_gate, session::Publication::Published) {
+                        self.finalize_exit_async(id, spawned_gen, code);
+                    }
                     gate_guard.gates.clear();
-                    self.on_exit(id, spawned_gen, code);
                     return;
                 }
+                // J15: the size state holds (a Resize may have landed while
+                // the process spawned) — applied with no global lock held.
+                self.apply_state_size(id, (cols, rows));
                 // remote-persistence: a held spawn STAGES every fresh-shell
                 // side effect below — the re-establish notice, F2's chain
                 // auto-typing, the ambiguous/probe lines. They apply,
@@ -2461,11 +2476,8 @@ impl Core {
                         // effects are in place (a fast `hattach` must never
                         // find no session to splice or release input into).
                         if let Some(g) = &spawned_gate {
-                            if let Some(code) = session::resolve_gate(g, session::Publication::Published) {
-                                self.on_exit(id, spawned_gen, code);
-                            }
+                            session::resolve_gate(g, session::Publication::Published);
                         }
-                        gate_guard.gates.clear();
                     }
                     false => {
                         if let Some(s) = self.sessions.lock().get(&id) {
@@ -2485,6 +2497,16 @@ impl Core {
                         }
                     }
                 }
+                // K7: published LAST — after the size, the staging and the
+                // held ingest's release: an exit reported before this point
+                // was recorded and is finalized now, off this thread (its
+                // drain wait never runs on a launching connection thread).
+                #[cfg(test)]
+                testpoint::hit_for("exit-publish", id);
+                if let Some(code) = session::resolve_gate(&exit_gate, session::Publication::Published) {
+                    self.finalize_exit_async(id, spawned_gen, code);
+                }
+                gate_guard.gates.clear();
                 // Re-sync the suspended clients onto the rewritten world:
                 // discard-and-replace via Reset + a serialized Replay, ordered
                 // against live output by the journal lock (same guarantee as
@@ -4956,6 +4978,32 @@ impl Core {
         self.broadcast_snapshot();
     }
 
+    /// K7 TEST ONLY: which thread finalized a deferred exit (terminal ->
+    /// thread name).
+    #[cfg(test)]
+    pub(super) fn test_finalized_on(id: Uuid) -> Option<String> {
+        TEST_FINALIZED_ON.lock().get(&id).cloned()
+    }
+
+    /// K7: finalize an exit that was reported before its spawn was
+    /// published — on its own short-lived thread: `on_exit` waits on the
+    /// drain and decides the reconnect ladder, neither of which belongs on
+    /// a launching (possibly GUI connection) thread.
+    pub(super) fn finalize_exit_async(self: &Arc<Self>, id: Uuid, gen: u64, code: Option<u32>) {
+        let core = self.clone();
+        let spawned = std::thread::Builder::new().name(format!("exit-final-{id}")).spawn(move || {
+            #[cfg(test)]
+            TEST_FINALIZED_ON.lock().insert(id, std::thread::current().name().unwrap_or_default().to_string());
+            core.on_exit(id, gen, code);
+            #[cfg(test)]
+            testpoint::hit_for("exit-finalized", id);
+        });
+        if spawned.is_err() {
+            // No thread to be had: finalized here rather than never.
+            self.on_exit(id, gen, code);
+        }
+    }
+
     /// Record a fast (< 3s) exit for a terminal; returns the running count.
     pub fn note_fast_exit(&self, id: Uuid, fast: bool) {
         let mut map = self.fast_exits.lock();
@@ -5325,6 +5373,13 @@ impl Core {
 }
 
 use std::sync::atomic::AtomicU64;
+
+/// TEST ONLY: terminals launched as if held (see `launch`).
+#[cfg(test)]
+pub(super) static TEST_FAKE_HELD: Mutex<std::collections::BTreeSet<Uuid>> = Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(test)]
+static TEST_FINALIZED_ON: Mutex<std::collections::BTreeMap<Uuid, String>> = Mutex::new(std::collections::BTreeMap::new());
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()

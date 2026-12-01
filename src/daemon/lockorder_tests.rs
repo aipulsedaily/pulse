@@ -1591,11 +1591,109 @@ fn an_exit_reported_before_publication_is_finalized_at_publication() {
             .recv_timeout(Duration::from_secs(20))
             .unwrap_or_else(|_| panic!("premise: an exit was reported before the spawn was published (reader_panics={reader_panics})"));
         assert!(session::exit_drain(id).is_some(), "nothing finalized the exit before publication (reader_panics={reader_panics})");
+        let finalized = testpoint::arm_for("exit-finalized", id);
         go.send(()).expect("publish");
         launcher.join().expect("launch");
-        assert!(session::exit_drain(id).is_none(), "finalized at publication (reader_panics={reader_panics})");
+        finalized.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("finalized at publication (reader_panics={reader_panics})"));
+        assert!(session::exit_drain(id).is_none(), "finalized once (reader_panics={reader_panics})");
+        // K7: never on the launching thread (it may be a GUI connection's).
+        let on = Core::test_finalized_on(id).unwrap_or_default();
+        assert!(on.starts_with("exit-final-"), "finalized off the launching thread (on {on:?}, reader_panics={reader_panics})");
         assert_ne!(status_of(&core, id), Some(TermStatus::Running), "never a ghost Running tab (reader_panics={reader_panics})");
         assert!(!core.sessions.lock().contains_key(&id), "the dead session is not left in the map (reader_panics={reader_panics})");
+    }
+}
+
+/// K7: a spawn is published LAST — after its size, its staging and (held)
+/// its ingest's release. At the very point of publication the exit gate is
+/// still pending (an exit reported until then is recorded, not finalized
+/// against a half-launched session); afterwards it is published.
+#[test]
+fn a_spawn_is_published_only_after_launch_has_finished_with_it() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    quick_exit_terminal(&core, id);
+    if let Some(t) = core.state.lock().terminal_mut(id) {
+        t.args = vec!["/d".into(), "/k".into()];
+    }
+    let (at, go) = testpoint::pause_for("exit-publish", id);
+    let c2 = core.clone();
+    let launcher = std::thread::spawn(move || c2.launch(id));
+    at.recv_timeout(Duration::from_secs(20)).expect("premise: launch reached the end of its staging");
+    let gate = core.sessions.lock().get(&id).map(|s| s.exit_gate.clone()).expect("premise: the session is in the map");
+    assert_eq!(session::gate_state(&gate), session::Publication::Pending, "nothing is published before launch has finished with the session");
+    go.send(()).expect("go");
+    join_within(launcher, 20, "launch");
+    assert_eq!(session::gate_state(&gate), session::Publication::Published, "then it is");
+    let left = core.sessions.lock().remove(&id);
+    if let Some(mut s) = left {
+        let _ = s.killer.kill();
+    }
+}
+
+/// K7: a HELD spawn whose terminal is deleted while it spawns, its child
+/// already exited (the exit deferred): launch's guard resolves EVERY gate
+/// before anything is finalized — the held ingest is released (it drains,
+/// deciding nothing) — finalizes the exit once, off the launching thread,
+/// and the held runtime the launch installed leaves with it (R6: a 10 s
+/// self-stall on the drain, the ingest acting on a cancelled spawn, a
+/// leaked runtime).
+#[test]
+fn a_held_spawn_deleted_mid_spawn_releases_everything() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    quick_exit_terminal(&core, id);
+    TEST_FAKE_HELD.lock().insert(id);
+    // The exit reported before publication: the reader's panic path (a
+    // held child cannot run before its ingest answers the console's
+    // startup query — the ingest waits for publication).
+    session::TEST_READER_PANIC.lock().get_or_insert_with(Default::default).insert(id);
+    let (at, go) = testpoint::pause_for("launch-spawned", id);
+    let deferred = testpoint::arm_for("exit-deferred", id);
+    let ingest_released = testpoint::arm_for("ingest-cancelled", id);
+    let finalized = testpoint::arm_for("exit-finalized", id);
+    let c2 = core.clone();
+    let launcher = std::thread::spawn(move || c2.launch(id));
+    at.recv_timeout(Duration::from_secs(20)).expect("premise: the held spawn exists, not yet published");
+    assert!(core.persist.lock().contains_key(&id), "premise: launch installed the held runtime");
+    deferred.recv_timeout(Duration::from_secs(20)).expect("premise: the child's exit was reported (deferred)");
+    // Deleted while it spawned.
+    core.state.lock().terminals.retain(|t| t.id != id);
+    go.send(()).expect("go");
+    join_within(launcher, 20, "launch");
+    ingest_released.recv_timeout(Duration::from_secs(20)).expect("the held ingest was released and drained, deciding nothing");
+    finalized.recv_timeout(Duration::from_secs(20)).expect("the deferred exit was finalized");
+    let on = Core::test_finalized_on(id).unwrap_or_default();
+    assert!(on.starts_with("exit-final-"), "finalized off the launching thread (on {on:?})");
+    assert!(!core.persist.lock().contains_key(&id), "the held runtime left with the deleted spawn");
+    assert!(session::exit_drain(id).is_none(), "the exit was finalized once");
+    TEST_FAKE_HELD.lock().remove(&id);
+}
+
+/// K7: a spawn that FAILS part-way — at each worker-start boundary — owns
+/// what it started: its child is stopped, every gate resolved (a started
+/// held ingest is released and drains), its exit registration withdrawn.
+#[test]
+fn a_spawn_failing_at_any_worker_start_releases_what_it_started() {
+    for which in ["pty-read", "pty-ingest", "pty-wait"] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        quick_exit_terminal(&core, id);
+        if let Some(t) = core.state.lock().terminal_mut(id) {
+            // Long-lived: only the failure path may end it.
+            t.args = vec!["/d".into(), "/k".into()];
+        }
+        let meta = core.state.lock().terminal(id).cloned().expect("meta");
+        session::TEST_FAIL_WORKER.lock().get_or_insert_with(Default::default).insert(id, which);
+        let ingest_released = testpoint::arm_for("ingest-cancelled", id);
+        let held = bootstrap::HeldSpawn { id, htok: "0123456789abcdef".into(), since: None, hashes: vec![], reap_days: 0 };
+        let r = session::spawn(core.clone(), &meta, 80, 24, serialize::Preface::default(), None, Some(&held));
+        assert!(r.is_err(), "premise: the spawn failed at {which}");
+        assert!(session::exit_drain(id).is_none(), "{which}: its exit registration was withdrawn");
+        if which == "pty-wait" {
+            // The ingest had started (and waited on publication): released.
+            ingest_released.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{which}: the started ingest was released"));
+        }
     }
 }
 

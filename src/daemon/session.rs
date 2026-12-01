@@ -265,8 +265,20 @@ pub fn resolve_gate(g: &Gate, to: Publication) -> Option<Option<u32>> {
     s.deferred.take()
 }
 
+/// TEST ONLY: `g`'s publication state now.
+#[cfg(test)]
+pub fn gate_state(g: &Gate) -> Publication {
+    g.0.lock().pub_
+}
+
+/// K7: has an exit already been reported while `g` was pending?
+pub fn gate_deferred(g: &Gate) -> bool {
+    g.0.lock().deferred.is_some()
+}
+
 /// Wait until `g` is resolved (no timeout: every launch path resolves it —
-/// `GateGuard` cancels on any early return or unwind).
+/// `SpawnGuard` inside `spawn`, then `GateGuard` in launch, cancel on any
+/// early return, failure or unwind).
 pub fn wait_gate(g: &Gate) -> Publication {
     let mut s = g.0.lock();
     while s.pub_ == Publication::Pending {
@@ -300,21 +312,80 @@ pub fn report_exit(g: &Gate, core: &Core, id: uuid::Uuid, gen: u64, code: Option
 /// Cancels its gates on drop unless they were resolved (an early return or
 /// an unwind in launch() can never leave a reporter or the ingest waiting
 /// forever), finalizing any exit reported meanwhile.
-pub struct GateGuard<'a> {
-    pub core: &'a Core,
+///
+/// K7: EVERY gate is resolved first — the held ingest is released (it
+/// drains without acting on a cancelled spawn) — and only then is the exit
+/// finalized, once, and never on the launching thread (`on_exit` waits on
+/// the drain, and the launching thread may be a GUI connection's).
+pub struct GateGuard {
+    pub core: Arc<Core>,
     pub id: uuid::Uuid,
     pub gen: u64,
     pub gates: Vec<Gate>,
 }
 
-impl Drop for GateGuard<'_> {
+impl Drop for GateGuard {
     fn drop(&mut self) {
+        let mut code = None;
         for g in &self.gates {
-            if let Some(code) = resolve_gate(g, Publication::Cancelled) {
-                self.core.on_exit(self.id, self.gen, code);
+            if let Some(c) = resolve_gate(g, Publication::Cancelled) {
+                code.get_or_insert(c);
             }
         }
+        if let Some(code) = code {
+            self.core.finalize_exit_async(self.id, self.gen, code);
+        }
     }
+}
+
+/// K7: cancellation ownership INSIDE `spawn`, from the moment a child
+/// exists and before any worker starts: a spawn that fails part-way (a
+/// worker thread that cannot start, a handle that cannot be duplicated)
+/// kills its child, resolves every gate it created (Cancelled: a started
+/// ingest drains and ends) and withdraws its exit registration. Disarmed
+/// only when the complete `Session` is handed to launch (whose
+/// `GateGuard` owns the gates from there).
+struct SpawnGuard {
+    id: uuid::Uuid,
+    gen: u64,
+    gates: Vec<Gate>,
+    killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+    armed: bool,
+}
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(k) = self.killer.as_mut() {
+            // (portable-pty's Windows `kill` reports success as an error.)
+            let _ = k.kill();
+        }
+        for g in &self.gates {
+            resolve_gate(g, Publication::Cancelled);
+        }
+        // Never published: nothing of it is ever finalized.
+        let _ = claim_exit(self.id, self.gen);
+        log::info!("terminal {}: spawn of gen {} failed part-way — its child stopped, its workers released", self.id, self.gen);
+    }
+}
+
+/// TEST ONLY: terminal -> the worker whose start fails ("pty-read",
+/// "pty-ingest", "pty-wait"), once.
+#[cfg(test)]
+pub static TEST_FAIL_WORKER: Mutex<Option<std::collections::HashMap<uuid::Uuid, &'static str>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn test_worker_fails(id: uuid::Uuid, which: &str) -> std::io::Result<()> {
+    // (One lock hold: read and consume under it — never re-taken inside.)
+    let mut g = TEST_FAIL_WORKER.lock();
+    let hit = g.as_ref().and_then(|m| m.get(&id)).is_some_and(|w| *w == which);
+    if hit {
+        g.as_mut().map(|m| m.remove(&id));
+        return Err(std::io::Error::other(format!("test: {which} cannot start")));
+    }
+    Ok(())
 }
 
 /// Claude-Code SESSION-LINEAGE markers that must never reach a spawned
@@ -709,6 +780,9 @@ pub fn spawn(
     }
     let killer = child.clone_killer();
     let gen = SPAWN_GEN.fetch_add(1, Ordering::Relaxed);
+    // K7: from here every failure path stops the child and releases what
+    // was started (see `SpawnGuard`).
+    let mut spawn_guard = SpawnGuard { id, gen, gates: Vec::new(), killer: Some(child.clone_killer()), armed: true };
     let mut reader = master.try_clone_reader()?;
     let writer: Arc<Mutex<Box<dyn Write + Send>>> =
         Arc::new(Mutex::new(master.take_writer()?));
@@ -763,6 +837,7 @@ pub fn spawn(
     // granularity no matter what).
     // J8: the exit gate exists before any thread that can report an exit.
     let exit_gate: Gate = new_gate();
+    spawn_guard.gates.push(exit_gate.clone());
     let reader_exit_gate = exit_gate.clone();
     #[cfg(test)]
     let reader_test_panic = TEST_READER_PANIC.lock().as_mut().is_some_and(|s| s.remove(&id));
@@ -771,6 +846,8 @@ pub fn spawn(
     let drained = new_drain();
     let reader_drained = drained.clone();
     register_exit(id, gen, drained.clone());
+    #[cfg(test)]
+    test_worker_fails(id, "pty-read")?;
     std::thread::Builder::new()
         .name(format!("pty-read-{id}"))
         .spawn(move || {
@@ -816,20 +893,46 @@ pub fn spawn(
     let ingest_writer = writer.clone();
     let panic_core = core.clone();
     let publish_gate: Option<Gate> = held_on.then(new_gate);
+    spawn_guard.gates.extend(publish_gate.clone());
     let ingest_gate = publish_gate.clone();
     let ingest_exit_gate = exit_gate.clone();
     // Raised once THIS generation's ingest thread has consumed everything
     // the reader delivered (reader EOF, channel drained) — or died. on_exit
     // classifies an exit only after it (the drain barrier).
     let ingest_drained = drained.clone();
+    #[cfg(test)]
+    test_worker_fails(id, "pty-ingest")?;
     std::thread::Builder::new()
         .name(format!("pty-ingest-{id}"))
         .spawn(move || {
-            // J8: holder verbs act only on a PUBLISHED session; a cancelled
-            // spawn's output is still drained (its drain barrier), nothing
-            // more is decided on it.
+            // J8: holder verbs act only on a PUBLISHED session. K7: a
+            // CANCELLED spawn's output is drained to its end (its drain
+            // barrier, its in-flight count) and nothing is decided on it —
+            // no journal, no parser, no hooks, no holder verbs.
             if let Some(g) = &ingest_gate {
-                let _ = wait_gate(g);
+                if wait_gate(g) == Publication::Cancelled {
+                    // The ONE thing still answered: ConPTY's startup cursor
+                    // query (PSEUDOCONSOLE_INHERIT_CURSOR) — unanswered, the
+                    // console never lets its client run or end, and this
+                    // drain would never see the end of the output.
+                    let mut tail: Vec<u8> = Vec::new();
+                    while let Ok(chunk) = chunk_rx.recv() {
+                        ingest_in_flight.fetch_sub(chunk.len() as u64, Ordering::Relaxed);
+                        tail.extend_from_slice(&chunk);
+                        if tail.windows(4).any(|w| w == b"\x1b[6n") {
+                            let mut w = ingest_writer.lock();
+                            let _ = w.write_all(b"\x1b[1;1R");
+                            let _ = w.flush();
+                            tail.clear();
+                        } else if tail.len() > 3 {
+                            tail.drain(..tail.len() - 3);
+                        }
+                    }
+                    drain_settle(&ingest_drained, true);
+                    #[cfg(test)]
+                    super::testpoint::hit_for("ingest-cancelled", id);
+                    return;
+                }
             }
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let mut parser = ImmediateProcessor::new();
@@ -1071,6 +1174,8 @@ pub fn spawn(
     // the resolver).
     let waiter_gate = exit_gate.clone();
     let exit_core = core;
+    #[cfg(test)]
+    test_worker_fails(id, "pty-wait")?;
     std::thread::Builder::new()
         .name(format!("pty-wait-{id}"))
         .spawn(move || {
@@ -1090,6 +1195,8 @@ pub fn spawn(
         "spawned terminal {id}: {resolved} {full_args:?} in {:?}",
         meta.cwd
     );
+    // Complete: launch's `GateGuard` owns the gates from here.
+    spawn_guard.armed = false;
     Ok(Session {
         writer,
         master: Arc::new(Mutex::new(master)),
