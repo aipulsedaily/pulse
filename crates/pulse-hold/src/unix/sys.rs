@@ -251,16 +251,14 @@ pub fn write_all_fd(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// The installed binary of build `sha` (`~/.pulse/rt/<sha12>/pulse-hold`),
-/// returned only when every component is ours and private, it is a regular
-/// file nobody else can write, and its bytes hash to exactly `sha`. This is
-/// what a version-skewed attach re-execs (never `/proc/<pid>/exe`: a
-/// non-dumpable holder's exe link is unreadable to its own user).
-/// The 12-hex directory name a sidecar's `build` names — None unless it IS
-/// one (a corrupt or hostile sidecar must never be sliced inside a UTF-8
-/// character or turned into a path).
+/// The 12-hex directory name a sidecar's `build` names — None unless the
+/// sidecar names a FULL build identity: exactly 64 hex digits, the identity
+/// `verified_build` requires (R10, Astra 9: twelve leading hex digits
+/// followed by anything else named a directory for a build no holder can
+/// have reported; a corrupt or hostile sidecar must never be sliced inside
+/// a UTF-8 character or turned into a path either).
 pub fn build_dir_name(build: &str) -> Option<&str> {
-    build.get(..12).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+    (build.len() == 64 && build.bytes().all(|b| b.is_ascii_hexdigit())).then(|| &build[..12])
 }
 
 /// A build name for messages: its leading hex digits only (≤ 12).
@@ -268,6 +266,11 @@ pub fn build_label(build: &str) -> String {
     build.chars().take_while(char::is_ascii_hexdigit).take(12).collect()
 }
 
+/// The installed binary of build `sha` (`~/.pulse/rt/<sha12>/pulse-hold`),
+/// returned only when every component is ours and private, it is a regular
+/// file nobody else can write, and its bytes hash to exactly `sha`. This is
+/// what a version-skewed attach re-execs (never `/proc/<pid>/exe`: a
+/// non-dumpable holder's exe link is unreadable to its own user).
 pub fn verified_build(sha: &str) -> Option<PathBuf> {
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -311,15 +314,97 @@ pub fn self_sha() -> String {
         .unwrap_or_default()
 }
 
-/// N10: this build's binary was used now (its mtime is the last attach):
-/// a gc of ANY build keeps a build used within its window. Best effort.
-pub fn mark_used() {
-    if let Ok(exe) = std::env::current_exe() {
-        let p = cstr(&exe.to_string_lossy());
-        // SAFETY: a NULL times pointer sets both times to now.
-        unsafe {
-            libc::utimensat(libc::AT_FDCWD, p.as_ptr(), std::ptr::null(), 0);
+/// The lock file in every content-addressed build directory
+/// (`~/.pulse/rt/<h12>/.lock`). R10 (Astra 9): every process that RUNS a
+/// build holds it SHARED for as long as it runs it (`hold_build`) — the
+/// attach client from its first step (before any re-exec), and every holder
+/// for its whole life; gc removes a build only under it EXCLUSIVE, after
+/// re-reading everything it decided on (`ctl::collect_build`). A use and a
+/// collection of one build are therefore never interleaved: a use either
+/// marked the build before gc re-read it, or began after gc removed it.
+pub const BUILD_LOCK: &str = ".lock";
+
+/// A held use of one build (see `BUILD_LOCK`): released when dropped, or
+/// when this process execs (the descriptor is close-on-exec) or exits.
+#[derive(Debug)]
+pub struct BuildUse {
+    _lock: std::fs::File,
+}
+
+/// This process's use of its own build: marked used and held. None when
+/// this executable is not an installed build (`~/.pulse/rt/<h12>/pulse-hold`)
+/// or the build was collected before its use began. Best effort: nothing
+/// fails for want of it.
+pub fn hold_build() -> Option<BuildUse> {
+    let exe = std::env::current_exe().ok()?;
+    hold_build_at(&exe, &rt_dir().ok()?)
+}
+
+/// `hold_build` for the executable `exe` under the build root `rt`.
+pub fn hold_build_at(exe: &Path, rt: &Path) -> Option<BuildUse> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = exe.parent()?;
+    if dir.parent()? != rt || exe.file_name()? != "pulse-hold" {
+        return None;
+    }
+    let lockp = dir.join(BUILD_LOCK);
+    // A lock opened just before a collection unlinked it guards nothing: it
+    // is re-opened (the build re-installed meanwhile has a lock of its own).
+    for _ in 0..3 {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lockp)
+            .ok()?;
+        #[cfg(test)]
+        TEST_BUILD_LOCK_OPENED.with(|h| {
+            if let Some(hook) = h.borrow_mut().take() {
+                hook();
+            }
+        });
+        loop {
+            // SAFETY: a valid descriptor this function owns.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH) } == 0 {
+                break;
+            }
+            if errno().kind() != io::ErrorKind::Interrupted {
+                return None;
+            }
         }
+        let same = match (f.metadata(), std::fs::symlink_metadata(&lockp)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        };
+        if !same {
+            continue;
+        }
+        // Marked under the lock: a collection deciding under its exclusive
+        // lock either sees this mark or finished before this use began.
+        mark_used_at(exe);
+        return Some(BuildUse { _lock: f });
+    }
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: run once when `hold_build_at` has opened the build lock
+    /// and has not locked it yet (a collection at exactly that point).
+    pub static TEST_BUILD_LOCK_OPENED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+/// N10: `bin` was used now (its mtime is the last use): a gc of ANY build
+/// keeps a build used within its window. Best effort.
+pub fn mark_used_at(bin: &Path) {
+    let p = cstr(&bin.to_string_lossy());
+    // SAFETY: a NULL times pointer sets both times to now.
+    unsafe {
+        libc::utimensat(libc::AT_FDCWD, p.as_ptr(), std::ptr::null(), 0);
     }
 }
 
@@ -342,6 +427,9 @@ mod tests {
         let sha = "0123456789abcdef".repeat(4);
         assert_eq!(build_dir_name(&sha), Some("0123456789ab"));
         assert_eq!(build_dir_name("0123456789a"), None, "too short");
+        assert_eq!(build_dir_name("0123456789abcdef"), None, "R10: twelve hex digits are not a build identity");
+        assert_eq!(build_dir_name(&format!("{}z", &sha[..63])), None, "R10: 64 characters, not all hex");
+        assert_eq!(build_dir_name(&format!("{sha}0")), None, "R10: longer than an identity");
         assert_eq!(build_dir_name("../../../etc/x"), None);
         assert_eq!(build_dir_name("éééééééééééé"), None, "not hex (and a slice at 12 bytes would split a char)");
         assert_eq!(build_label("0123é456789abcdef"), "0123");

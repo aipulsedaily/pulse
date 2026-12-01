@@ -23,3 +23,5 @@ held_unconfirmed_retry
 held_elsewhere_retry
 lockorder_soak
 inband_ssh_death
+# Review round 9/10: every generated script, executed (bash, zsh, sh; and typed at interactive bash/zsh prompts through a pty).
+generated_scripts

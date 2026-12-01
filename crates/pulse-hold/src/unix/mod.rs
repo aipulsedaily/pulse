@@ -17,6 +17,8 @@ mod holder;
 mod logind;
 mod pipe;
 mod sys;
+#[cfg(test)]
+mod r10_a_tests;
 
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().collect();

@@ -1037,6 +1037,10 @@ pub fn holder_main(args: HoldArgs) -> ! {
         Ok(r) => r,
         Err(_) => unsafe { libc::_exit(4) },
     };
+    // R10: the holder runs its build for its whole life: held, so no gc on
+    // this machine collects it — even before (or without) the sidecar that
+    // names it. (Opened here: the fds it inherited are closed by now.)
+    let _use = sys::hold_build();
     // Same-uid processes must not ptrace the holder to lift the PTY master
     // or the session secret, and a crash must not leave a core with them.
     unsafe {

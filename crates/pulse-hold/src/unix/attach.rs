@@ -188,13 +188,23 @@ const TYPEAHEAD_CAP: usize = 256 << 10;
 /// Split what the terminal delivered at the first complete secret line:
 /// (secret, token, the bytes before the line's `SECRET_PREFIX` followed by
 /// the bytes after the line). `None` while no complete secret line is in.
+///
+/// R10 (Section B's R-A1): the INERT form ends the secret line with `^U`
+/// (0x15) and no CR — the line-kill of readline, zle and a canonical tty —
+/// so a secret that lands at a shell prompt instead (the read here ended,
+/// the link died) is erased: never run, never in history. A `^U` ends a
+/// line only when that line holds the secret; anywhere else it is the
+/// user's own byte, kept as type-ahead. The terminator is consumed.
 pub(super) fn split_secret(seen: &[u8]) -> Option<([u8; 32], String, Vec<u8>)> {
     let mut line_start = 0;
     for (i, &c) in seen.iter().enumerate() {
-        if c != b'\r' && c != b'\n' {
+        if c != b'\r' && c != b'\n' && c != INERT_END {
             continue;
         }
         let line = &seen[line_start..i];
+        if c == INERT_END && memchr::memmem::rfind(line, verbs::SECRET_PREFIX.as_bytes()).is_none() {
+            continue;
+        }
         if let Some(at) = memchr::memmem::rfind(line, verbs::SECRET_PREFIX.as_bytes()) {
             if let Some((secret, htok)) = verbs::parse_secret_line(&line[at..]) {
                 let mut user = seen[..line_start + at].to_vec();
@@ -210,6 +220,15 @@ pub(super) fn split_secret(seen: &[u8]) -> Option<([u8; 32], String, Vec<u8>)> {
         line_start = i + 1;
     }
     None
+}
+
+/// The inert secret line's terminator: `^U`, the line-kill character.
+const INERT_END: u8 = 0x15;
+
+/// The `hauth` payload: the inert secret line is understood, and this
+/// read waits `AUTH_WAIT` (Pulse answers only well inside it).
+fn hauth_json() -> String {
+    serde_json::json!({ "inert": 1, "wait_ms": AUTH_WAIT.as_millis() as u64 }).to_string()
 }
 
 /// Read the secret line Pulse types after `hauth`, keeping everything else
@@ -447,6 +466,12 @@ pub fn detach_stdio(keep: &[i32]) {
 }
 
 pub fn cmd_attach(args: &[String]) -> i32 {
+    // R10 (Astra 9): this build is in use from the first step on — marked
+    // used and held (`sys::BUILD_LOCK`) for as long as this process runs it,
+    // and BEFORE any re-exec: an install that keeps being re-executed into
+    // another build still refreshes its own (R9 marked only after the
+    // attach, so a re-exec never marked the build that was invoked).
+    let _use = sys::hold_build();
     let a = match parse(args) {
         Ok(a) => a,
         Err(e) => {
@@ -477,7 +502,10 @@ pub fn cmd_attach(args: &[String]) -> i32 {
     // separates them from the secret line and keeps their order).
     let tty = RawTty::enter();
     let mut out = io::stdout();
-    let _ = out.write_all(&verbs::osc(&nonce, verbs::HAUTH, "{}"));
+    // R10 (R-A1): Pulse may answer with the INERT line (`^U`-terminated,
+    // see `split_secret`); how long this read waits is said, so Pulse never
+    // answers a read that has ended.
+    let _ = out.write_all(&verbs::osc(&nonce, verbs::HAUTH, &hauth_json()));
     let _ = out.flush();
     let Some(auth) = read_secret(Instant::now() + AUTH_WAIT) else {
         return exec_fallback(&tty, &a.cmd, "no session secret from Pulse");
@@ -586,10 +614,9 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
             }
         }
     }
-    // Every attach tidies up: stale sockets and old binary versions — this
-    // build marked used first (N10).
+    // Every attach tidies up: stale sockets and old binary versions (this
+    // build was marked used, and is held, since `cmd_attach` began).
     std::thread::spawn(|| {
-        sys::mark_used();
         let _ = super::ctl::gc();
     });
     if !early.is_empty() && !send(&w, &C2H::Input(early)) {
@@ -672,5 +699,30 @@ mod tests {
         let mut long = vec![b'x'; 4096];
         long.extend_from_slice(line.as_bytes());
         assert_eq!(split_secret(&long).map(|x| x.2.len()), Some(4096));
+    }
+
+    /// R10 (R-A1): the INERT secret line ends with `^U` and no CR. It is
+    /// split off, its `^U` consumed; what follows is type-ahead, and a `^U`
+    /// the user typed on a line without the secret stays the user's byte.
+    /// The CR form still works. And `hauth` tells Pulse the inert line is
+    /// understood, and how long the read waits (≥ 20 s).
+    #[test]
+    fn an_inert_secret_line_ends_at_its_line_kill() {
+        let s = [9u8; 32];
+        let cr = secret_line(&s, "abcd");
+        let inert = format!("{}\x15", cr.trim_end_matches(['\r', '\n']));
+        let mut seen = b"ls\x15pwd\r".to_vec();
+        seen.extend_from_slice(inert.as_bytes());
+        seen.extend_from_slice(b"after\r");
+        let (secret, tok, user) = split_secret(&seen).expect("the inert line is split off");
+        assert_eq!((secret, tok.as_str()), (s, "abcd"));
+        assert_eq!(user, b"ls\x15pwd\rafter\r".to_vec(), "the user's own ^U kept, the line's consumed");
+        assert!(split_secret(inert.trim_end_matches('\x15').as_bytes()).is_none(), "not complete before its ^U");
+        assert!(split_secret(b"ls\x15").is_none(), "a ^U without the secret ends nothing");
+        let (_, _, user) = split_secret(cr.as_bytes()).expect("the CR form still");
+        assert!(user.is_empty());
+        assert!(super::AUTH_WAIT >= std::time::Duration::from_secs(20), "Pulse's answer window is a quarter of it");
+        let h: serde_json::Value = serde_json::from_str(&super::hauth_json()).unwrap();
+        assert_eq!((h["inert"].as_u64(), h["wait_ms"].as_u64()), (Some(1), Some(super::AUTH_WAIT.as_millis() as u64)), "hauth announces the inert line and the wait");
     }
 }

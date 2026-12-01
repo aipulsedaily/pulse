@@ -6179,7 +6179,7 @@ mod tests {
         // #25: the reader line is scrubbed from the history BEFORE anything
         // else runs (the promotion ends in exec).
         let body = String::from_utf8(base64_decode_for_test(&inj.bash_b64)).unwrap();
-        assert!(body.starts_with("__tc_hscrub()"), "the history scrub runs first");
+        assert!(body.starts_with("if [ \"${__TC_TOK-}\" = feedfacecafebeef ]; then __tc_hscrub()"), "the history scrub runs first (R10: inside the guard)");
         let none = bootstrap::HeldSpawn { hashes: vec![], ..held };
         assert!(bootstrap::typed_promotion_script("t", "c", &none, &bootstrap::TypedExtras::default()).is_empty());
         // M7 (refuted, pinned): a typed ssh with a remote command after the

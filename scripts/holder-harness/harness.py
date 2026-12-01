@@ -176,8 +176,10 @@ class Local:
             self.proc.stdin.write(self.typeahead)
             self.proc.stdin.flush()
         self.t0 = time.time()
-        threading.Thread(target=self._pump, args=(self.proc,), daemon=True).start()
-        threading.Thread(target=self._errpump, args=(self.proc,), daemon=True).start()
+        self.pumps = [threading.Thread(target=self._pump, args=(self.proc,), daemon=True),
+                      threading.Thread(target=self._errpump, args=(self.proc,), daemon=True)]
+        for t in self.pumps:
+            t.start()
         if expect:
             self.wait(lambda: self.cut, 20, "hattach", proc_must_live=True)
             log(f"[{self.sid}] hattach {self.info} after {time.time()-self.t0:.2f}s")
@@ -241,10 +243,19 @@ class Local:
             if pred():
                 return True
             # N11: a client that exited is said at once, with what it said
-            # (R8: a missing binary timed out 20 s as "hattach").
+            # (R8: a missing binary timed out 20 s as "hattach"). R10 (Astra):
+            # both output pumps are DRAINED first (the exit can be seen before
+            # the last bytes are read, and the verdict re-judged on them), and
+            # both streams are quoted (ssh -tt puts the remote diagnostic on
+            # the pty, i.e. stdout).
             if proc_must_live and self.proc is not None and self.proc.poll() is not None and not pred():
+                for t in getattr(self, "pumps", []):
+                    t.join(5)
+                if pred():
+                    return True
                 err = bytes(getattr(self, "err", b"")).decode(errors="replace")
-                raise RuntimeError(f"{what}: the client exited ({self.proc.returncode}) — {err.strip()[-300:]!r}")
+                out = bytes(self.stream).decode(errors="replace")
+                raise RuntimeError(f"{what}: the client exited ({self.proc.returncode}) — stderr {err.strip()[-300:]!r} stdout {out.strip()[-300:]!r}")
             time.sleep(0.05)
         raise TimeoutError(what)
 
@@ -753,7 +764,12 @@ def s9_skew():
     p1 = re.search(r"SKEW1=(\d+)", L.text()).group(1)
     L.kill()
     L.err = bytearray()
+    # R10 (Astra 9): the INVOKED build is marked used before it re-executes
+    # the holder's build — dated old here, it must be fresh after the attach.
+    rsh_ok(f"touch -d '2020-01-01' {nbin}")
     L.connect(bin_=nbin)
+    nage = int(rsh_ok(f"echo $(( $(date +%s) - $(stat -c %Y {nbin}) ))").strip())
+    check(nage < 600, f"S9 the invoked next build was marked used before it re-executed the holder's build (marked {nage}s ago)")
     L.send("echo SKEW2=$$\r")
     L.wait_text("SKEW2=")
     p2 = re.search(r"SKEW2=(\d+)", L.text()).group(1)
@@ -763,25 +779,38 @@ def s9_skew():
           f"S9 the next-protocol client re-executed the holder's own build: {err.strip()[:200]!r}")
     check(p1 == p2, f"S9 same shell after a protocol-skewed attach ({p1} == {p2})")
     check(L.info.get("build") == SHA, "S9 the attach was handled by the live holder's build")
-    # A NEWER unreferenced build too (an old directory, a new binary): gc
+    # A NEWER unreferenced build too (an old directory, an old binary): gc
     # keeps the newest "other" build anyway, so without it the live build's
-    # survival would prove nothing.
+    # survival would prove nothing. R10 (Neon 2 N9-5): and an OLDER aged
+    # one, which gc must collect — "removed 0" alone is also what a gc that
+    # collected nothing at all (an unattributable session) prints.
     # The live build dated old too: gc spares any directory touched in the
     # last minutes (an upload may be setting it up), which would protect a
     # just-uploaded build whatever gc thought of it.
-    gc = rsh(f"d=$HOME/.pulse/rt/222222222222; mkdir -p $d && cp {BIN} $d/pulse-hold && touch -d '2021-01-01' $d && "
-             f"touch -d '2020-06-01' $HOME/.pulse/rt/{H12}/pulse-hold $HOME/.pulse/rt/{H12} && "
-             f"{nbin} gc; ls $HOME/.pulse/rt/; rm -rf $d")
-    check(H12 in gc, f"S9 gc by the next build keeps the live holder's binary: {gc.strip()!r}")
+    rt = "$HOME/.pulse/rt"
+    rsh_ok(f"for b in 222222222222 dddddddddddd; do mkdir -p {rt}/$b && cp {BIN} {rt}/$b/pulse-hold; done && "
+           f"touch -d '2021-01-01' {rt}/222222222222/pulse-hold {rt}/222222222222 && "
+           f"touch -d '2019-01-01' {rt}/dddddddddddd/pulse-hold {rt}/dddddddddddd && "
+           f"touch -d '2020-06-01' {rt}/{H12}/pulse-hold {rt}/{H12}")
+    gc = rsh_ok(f"{nbin} gc && (test -f {rt}/{H12}/pulse-hold && echo LIVE-BINARY-PRESENT; test -e {rt}/dddddddddddd || echo AGED-GONE)")
+    # (Its own "collected" line is not required: the attach's background gc
+    # may have taken the aged build first. A "kept … : <why>" line exists
+    # only when the build phase ran — never on an unattributable session.)
+    check("gc: no build collected" not in gc and "AGED-GONE" in gc,
+          f"S9 premise: gc collected builds at all (the aged one is gone): {gc.strip()!r}")
+    check(f"gc: kept {H12}: a session runs it" in gc and "LIVE-BINARY-PRESENT" in gc,
+          f"S9 gc by the next build keeps the live holder's binary (pulse-hold itself): {gc.strip()!r}")
     # The default build's date is restored: back-dated, it is no longer the
     # newest "other" build once its session ends, and a later gc of another
     # build (S15's next-build attach) would collect it whenever the rig still
     # holds any newer build (an earlier run's) — every later scenario would
     # then exec a missing binary (round 8: s15–s22 `hattach` timeouts).
-    rsh(f"touch $HOME/.pulse/rt/{H12}/pulse-hold $HOME/.pulse/rt/{H12}")
+    rsh_ok(f"touch {rt}/{H12}/pulse-hold {rt}/{H12} && rm -rf {rt}/222222222222 {rt}/dddddddddddd")
+    hage = int(rsh_ok(f"echo $(( $(date +%s) - $(stat -c %Y {rt}/{H12}/pulse-hold) ))").strip())
+    check(hage < 600, f"S9 the default build's date is restored ({hage}s ago)")
     L.send("exit\r")
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
-    rsh(f"rm -rf $HOME/.pulse/rt/{nsha[:12]}")
+    rsh_ok(f"rm -rf {rt}/{nsha[:12]}")
 
 
 def s12_stale_sidecar():
@@ -862,15 +891,25 @@ def s16_machines_and_ctl():
                 # an upload that may be setting it up)
                 "touch -d '2020-01-01' $HOME/.pulse/rt/000000000000 && "
                 # a NEWER unreferenced build: gc keeps the newest "other" one
-                # anyway, so the protected one must not be that one
+                # anyway, so the protected one must not be that one (R10:
+                # its binary dated old too — a fresh one is "recently used",
+                # kept for that, and then no "newest other" is kept at all)
                 "mkdir -p $HOME/.pulse/rt/111111111111 && cp " + BIN + " $HOME/.pulse/rt/111111111111/pulse-hold && "
-                "touch -d '2021-01-01' $HOME/.pulse/rt/111111111111 && "
-                + BIN + " gc && ls $d && ls $HOME/.pulse/rt && rm -rf $HOME/.pulse/rt/111111111111")
-    check("gc: removed" in other, f"S16 premise: gc ran: {other.strip()!r}")
+                "touch -d '2021-01-01' $HOME/.pulse/rt/111111111111/pulse-hold $HOME/.pulse/rt/111111111111 && "
+                # R10 (Neon 2 N9-5): an OLDER aged build gc must collect —
+                # "removed 0" alone is also what a gc that collected nothing
+                # at all (an unattributable session) prints
+                "mkdir -p $HOME/.pulse/rt/eeeeeeeeeeee && cp " + BIN + " $HOME/.pulse/rt/eeeeeeeeeeee/pulse-hold && "
+                "touch -d '2019-01-01' $HOME/.pulse/rt/eeeeeeeeeeee/pulse-hold $HOME/.pulse/rt/eeeeeeeeeeee && "
+                + BIN + " gc && ls $d && (test -f $HOME/.pulse/rt/000000000000/pulse-hold && echo PROTECTED-BINARY-PRESENT; "
+                "test -e $HOME/.pulse/rt/eeeeeeeeeeee || echo AGED-GONE) && rm -rf $HOME/.pulse/rt/111111111111 $HOME/.pulse/rt/eeeeeeeeeeee")
+    check("gc: no build collected" not in other and "AGED-GONE" in other,
+          f"S16 premise: gc collected builds at all (the aged one is gone): {other.strip()!r}")
     check("a0000000-0000-0000-0000-0000000000ff.json" in other and "a0000000-0000-0000-0000-0000000000ff.sock" in other,
           f"S16 another machine's sidecar and socket survive this machine's gc: {other.strip()!r}")
-    check("000000000000" in other, "S16 a build another machine's session runs is protected by gc")
-    rsh("rm -rf $HOME/.pulse/run/ffffffffffffffff $HOME/.pulse/rt/000000000000")
+    check("gc: kept 000000000000: a session runs it" in other and "PROTECTED-BINARY-PRESENT" in other,
+          f"S16 a build another machine's session runs is protected by gc (pulse-hold itself): {other.strip()!r}")
+    rsh_ok("rm -rf $HOME/.pulse/run/ffffffffffffffff $HOME/.pulse/rt/000000000000")
     L = Local("a0000000-0000-0000-0000-000000000018")
     L.connect()
     L.wait_text("$ ")
@@ -1035,15 +1074,31 @@ def s23_gc_races():
     lock (a holder starting up); it recognises the uploaders' `.up.` temps
     (an upload in flight keeps its directory) and ages out abandoned ones."""
     sid = "a0000000-0000-0000-0000-000000000027"
-    run = rsh("ls -d $HOME/.pulse/run/*/ | head -1").strip()
-    rsh(f"rm -f /tmp/s23.done; : > {run}{sid}.log; "
-        f"nohup python3 -c \"import fcntl,os,time;f=os.open('{run}{sid}.lock',os.O_RDWR|os.O_CREAT,0o600);"
-        f"fcntl.flock(f,fcntl.LOCK_EX);open('/tmp/s23.held','w').close();time.sleep(6)\" >/dev/null 2>&1 &")
-    time.sleep(1.5)
-    out = rsh(f"{BIN} gc >/dev/null; ls {run}")
+    run = rsh_ok("ls -d $HOME/.pulse/run/*/ | head -1").strip()
+    # R10 (Astra): barriers, not sleeps — the creator stand-in says when it
+    # HOLDS the lock, and releases it only when told (and says so).
+    holder = ("import fcntl, os, time\n"
+              f"f = os.open('{run}{sid}.lock', os.O_RDWR | os.O_CREAT, 0o600)\n"
+              "fcntl.flock(f, fcntl.LOCK_EX)\n"
+              "open('/tmp/s23.held', 'w').close()\n"
+              "t = time.time()\n"
+              "while not os.path.exists('/tmp/s23.release') and time.time() - t < 60:\n"
+              "    time.sleep(0.05)\n"
+              "fcntl.flock(f, fcntl.LOCK_UN)\n"
+              "os.close(f)\n"
+              "open('/tmp/s23.released', 'w').close()\n")
+    rsh_ok("rm -f /tmp/s23.held /tmp/s23.release /tmp/s23.released && cat > /tmp/s23.py", stdin=holder.encode())
+    rsh_ok(f": > {run}{sid}.log && (nohup python3 /tmp/s23.py >/dev/null 2>&1 &)")
+
+    def remote_file(path):
+        return rsh_ok(f"i=0; while [ $i -lt 400 ] && [ ! -e {path} ]; do sleep 0.05; i=$((i+1)); done; [ -e {path} ] && echo YES || echo NO").strip() == "YES"
+
+    check(remote_file("/tmp/s23.held"), "S23 premise: the creator stand-in holds the session's lock")
+    out = rsh_ok(f"{BIN} gc >/dev/null; ls {run}")
     check(f"{sid}.log" in out, "S23 gc leaves a session alone while its creator holds the lock")
-    time.sleep(6)
-    out = rsh(f"{BIN} gc >/dev/null; ls {run}")
+    rsh_ok(": > /tmp/s23.release")
+    check(remote_file("/tmp/s23.released"), "S23 premise: the creator stand-in released the lock")
+    out = rsh_ok(f"{BIN} gc >/dev/null; ls {run}")
     check(f"{sid}.log" not in out, "S23 …and sweeps it once nobody holds the lock")
     rt = "$HOME/.pulse/rt"
     setup = (f"for b in 333333333333 444444444444; do mkdir -p {rt}/$b && cp {BIN} {rt}/$b/pulse-hold; done; "
@@ -1400,6 +1455,50 @@ def s32_an_unchecked_session_is_never_gone():
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
 
 
+def s33_a_running_build_is_held():
+    """Round 10 (Astra 9): a build that a session's processes RUN is never
+    collected, whatever its dates: every process running a build holds it
+    (`.lock` in its directory, shared) from the attach's first step to the
+    holder's end, and gc removes a build only under that lock, exclusive.
+    The build here sits in a directory its content hash does not name (its
+    holder's sidecar names the hash's directory), so ONLY the hold protects
+    it. The attach marks it used before anything else. Control: once the
+    session has ended (no process runs it), the same build is collected."""
+    rt = "$HOME/.pulse/rt"
+    b = "555555555555"
+    sid = "a0000000-0000-0000-0000-000000000034"
+    rsh(f"{BIN} kill --id {sid} >/dev/null 2>&1")
+    rsh_ok(f"rm -rf {rt}/{b} {rt}/666666666666 {rt}/777777777777 && mkdir -p {rt}/{b} && cp {BIN} {rt}/{b}/pulse-hold && "
+           f"chmod 700 {rt}/{b} {rt}/{b}/pulse-hold && touch -d '2020-01-01' {rt}/{b}/pulse-hold")
+    L = Local(sid)
+    L.connect(bin_=f"{rt}/{b}/pulse-hold")
+    L.wait_text("$ ")
+    age = int(rsh_ok(f"echo $(( $(date +%s) - $(stat -c %Y {rt}/{b}/pulse-hold) ))").strip())
+    check(age < 600, f"S33 the attach marked its own build used ({age}s ago)")
+    # Dated old again (its directory too); a NEWER unreferenced build (kept
+    # as the newest other, so that is not what protects it) and an OLDER
+    # aged one (collected: gc did collect builds).
+    rsh_ok(f"touch -d '2020-01-01' {rt}/{b}/pulse-hold {rt}/{b} && "
+           f"for x in 666666666666 777777777777; do mkdir -p {rt}/$x && cp {BIN} {rt}/$x/pulse-hold; done && "
+           f"touch -d '2021-01-01' {rt}/666666666666/pulse-hold {rt}/666666666666 && "
+           f"touch -d '2019-01-01' {rt}/777777777777/pulse-hold {rt}/777777777777")
+    out = rsh_ok(f"{BIN} gc && (test -f {rt}/{b}/pulse-hold && echo HELD-PRESENT; test -e {rt}/777777777777 || echo AGED-GONE)")
+    check("gc: no build collected" not in out and "AGED-GONE" in out, f"S33 premise: gc collected builds at all: {out.strip()!r}")
+    check(f"gc: kept {b}: in use" in out and "HELD-PRESENT" in out,
+          f"S33 a build a live session runs is kept — only its hold protects it: {out.strip()!r}")
+    # Control: the session ends; once no process runs the build (polled:
+    # the client and the holder both run from its path), it is collected.
+    k = rsh_ok(f"{BIN} kill --id {sid}")
+    check(f"killed {sid}" in k, f"S33 premise: the session was killed: {k.strip()!r}")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+    gone = rsh_ok(f"i=0; while [ $i -lt 400 ] && pgrep -f '[5]55555555555/pulse-hold' >/dev/null; do sleep 0.05; i=$((i+1)); done; "
+                  f"pgrep -f '[5]55555555555/pulse-hold' >/dev/null && echo RUNNING || echo NONE").strip()
+    check(gone == "NONE", "S33 premise: no process runs the build any more")
+    out = rsh_ok(f"touch -d '2020-01-01' {rt}/{b} && {BIN} gc && (test -e {rt}/{b} || echo HELD-GONE)")
+    check(f"gc: collected {b}" in out and "HELD-GONE" in out, f"S33 control: no longer held, the same build is collected: {out.strip()!r}")
+    rsh_ok(f"rm -rf {rt}/{b} {rt}/666666666666 {rt}/777777777777")
+
+
 SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5b": s5b_one_responder, "s10": s10_halfopen_query, "s11": s11_agent_socket, "s6": s6_security,
         "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "s12": s12_stale_sidecar, "s13": s13_osc_flood, "s14": s14_query_then_disconnect, "s15": s15_faults,
         "s16": s16_machines_and_ctl, "s17": s17_query_matching, "s18": s18_idle_mark_after_reattach,
@@ -1409,6 +1508,7 @@ SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5
         "s28": s28_peer_label_is_bounded, "s29": s29_screen_needs_a_live_session, "s30": s30_log_only_after_bind,
         "s31": s31_physical_home_survives_an_alias_swap,
         "s32": s32_an_unchecked_session_is_never_gone,
+        "s33": s33_a_running_build_is_held,
         "exit": exit_kill}
 
 if __name__ == "__main__":

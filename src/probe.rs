@@ -14508,9 +14508,14 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     const H12: &str = "abc123def456";
     const TH: &str = "/srv/th/tester";
     let sid = Uuid::new_v4();
+    // R10 (Neon 1 R9-6): `attach` runs what it was handed after `--` (the
+    // promotion's `bash --rcfile <rc> -i`), as the holder's shell — or its
+    // plain-shell fallback — would: the rc the promotion WRITES is executed.
     let fixture = format!(
         "#!/bin/sh\ncase \"$1\" in version) echo pulse-hold-fixture;; ls) echo '{{\"id\":\"{sid}\",\"attached\":false}}';; \
-         kill) echo \"killed $3\";; self-check) echo ok fixture;; attach) echo ATTACHED-OK;; *) exit 3;; esac\n"
+         kill) echo \"killed $3\";; self-check) echo ok fixture;; \
+         attach) echo ATTACHED-OK ENVP=$(env | grep -c -e ^__p -e ^__h=); while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done; [ $# -gt 0 ] && shift; [ $# -gt 0 ] && exec \"$@\";; \
+         *) exit 3;; esac\n"
     );
     let sha = pulse_hold::sha256_hex(fixture.as_bytes());
     let reset = format!(
@@ -14521,6 +14526,8 @@ fn case_generated_scripts() -> anyhow::Result<()> {
         bs::base64_encode(fixture.as_bytes())
     );
     rig_script(&rig, &reset, true)?;
+    // (R10: the interactive `zsh -i` leg's own, empty, rc.)
+    rig_exec(&rig, &format!("rm -f {TH}/.zshrc {TH}/.bash_history; : > {TH}/.zshrc"), b"")?;
     let mut bad: Vec<String> = Vec::new();
     let mut check = |ok: bool, what: String| {
         println!("[probe]   {} {what}", if ok { "ok  " } else { "FAIL" });
@@ -14569,11 +14576,25 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     let hooks = bs::nested_injection(tok);
     let inited = |out: &str| out.contains(&format!("7717;{tok};init;"));
     rig_exec(&rig, "mkdir -p /tmp/gs-bin; for b in base64 stty cat env; do ln -sf $(command -v $b) /tmp/gs-bin/$b; done", b"")?;
+    // (R10: a `base64` that prints a command and then fails, beside the real
+    // `cksum` and `stty`.)
+    rig_exec(
+        &rig,
+        "mkdir -p /tmp/gs-b64bad; for b in cksum stty cat env; do ln -sf $(command -v $b) /tmp/gs-b64bad/$b; done; \
+         printf '#!/bin/sh\\nprintf \"echo PARTIAL-RAN\\\\n\"\\nexit 1\\n' > /tmp/gs-b64bad/base64; chmod 755 /tmp/gs-b64bad/base64",
+        b"",
+    )?;
     for shell in ["bash", "zsh"] {
         let (_, out, err) = reader_run(shell, "", &hooks, "echo TOK=${__TC_TOK-none}")?;
         check(inited(&out) && out.contains(&format!("TOK={tok}")), format!("{shell}: the hooks install ({:?})", err.trim()));
-        let (_, out, _) = reader_run(shell, "set -u", &hooks, "echo DONE")?;
-        check(inited(&out), format!("{shell}: the hooks install under set -u"));
+        // R10 (Astra): and the shell then RUNS commands under set -u — the
+        // hooks' own expansions (the DEBUG trap's `COMP_LINE`, `USER`, `PS1`)
+        // never abort it: `DONE`, a zero exit, no unbound-variable error.
+        let (rc, out, err) = reader_run(shell, "set -u", &hooks, "echo DONE")?;
+        check(
+            inited(&out) && out.contains("DONE") && rc == Some(0) && !err.contains("unbound") && !err.contains("parameter not set"),
+            format!("{shell}: the hooks install under set -u, and commands run after (rc {rc:?}, {:?})", err.trim()),
+        );
         let (_, out, _) = reader_run(shell, "__TC_TOK=OLD", &hooks, "echo TOK=$__TC_TOK")?;
         check(!inited(&out) && out.contains("TOK=OLD"), format!("{shell}: a shell with a token is never re-tokened"));
         // A body line cut short (its tag survives): never evaluated.
@@ -14594,6 +14615,13 @@ fn case_generated_scripts() -> anyhow::Result<()> {
         // A host without cksum: nothing is evaluated (fails closed).
         let (_, out, _) = run_lines(shell, "", &hooks.reader, &hooks.payload_lines(), "echo END", Some("/tmp/gs-bin"))?;
         check(!inited(&out) && out.contains("END"), format!("{shell}: without cksum nothing is evaluated"));
+        // R10 (Astra): a decoder that prints something and then FAILS — its
+        // partial output is never evaluated (the sums matched: real cksum).
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &hooks.payload_lines(), "echo END", Some("/tmp/gs-b64bad"))?;
+        check(
+            !inited(&out) && !out.contains("PARTIAL-RAN") && out.contains("END"),
+            format!("{shell}: a decoder that fails after partial output: nothing is evaluated ({:?})", out.trim()),
+        );
     }
     // set -a: nothing of the reader (its encoded body carries the token),
     // and not the token, reaches a child's environment.
@@ -14601,6 +14629,31 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     check(inited(&out) && out.contains("LEAK=0"), format!("bash set -a: nothing exported ({:?})", out.lines().last()));
     let (_, out, _) = reader_run("zsh", "setopt allexport", &hooks, "echo LEAK=$(env | grep -c -e '^__pulse_' -e '^__TC_TOK=')")?;
     check(inited(&out) && out.contains("LEAK=0"), format!("zsh allexport: nothing exported ({:?})", out.lines().last()));
+    // R10 (Astra): nor DURING the staging, in bash and zsh — not under
+    // allexport, and not when the staging names arrive already EXPORTED
+    // (`set +a` alone would leave their export attribute: the encoded body
+    // reached every external the reader runs). Every external the reader
+    // runs by name (`stty`, `cksum`, `base64`) logs what of ours its
+    // environment holds.
+    rig_exec(
+        &rig,
+        "rm -rf /tmp/gs-wrap; mkdir -p /tmp/gs-wrap; for b in stty cksum base64; do r=$(command -v $b); \
+         printf '#!/bin/sh\\nenv | grep -c -e ^__pulse_ -e ^__TC_TOK= >> /tmp/gs-wrap.log\\nexec %s \"$@\"\\n' \"$r\" > /tmp/gs-wrap/$b; chmod 755 /tmp/gs-wrap/$b; done",
+        b"",
+    )?;
+    for (shell, prelude) in [
+        ("bash", "export __pulse_b=OLD __pulse_h=OLD __pulse_k=OLD __pulse_d=OLD"),
+        ("zsh", "export __pulse_b=OLD __pulse_h=OLD __pulse_k=OLD __pulse_d=OLD"),
+        ("bash", "set -a"),
+        ("zsh", "setopt allexport"),
+    ] {
+        rig_exec(&rig, "rm -f /tmp/gs-wrap.log", b"")?;
+        let (_, out, _) = run_lines(shell, prelude, &hooks.reader, &hooks.payload_lines(), "echo SEEN=$(sort -u /tmp/gs-wrap.log | tr '\\n' ,)", Some("/tmp/gs-wrap:/usr/local/bin:/usr/bin:/bin"))?;
+        check(
+            inited(&out) && out.contains("SEEN=0,"),
+            format!("{shell} `{prelude}`: no external the reader runs sees its staging ({:?})", out.lines().last()),
+        );
+    }
     // ...nor to a child the BODY starts (the promotion execs the holder):
     // during the eval, none of the reader's staging is exported.
     let inner = bs::nested_payload_for("1111222233334444", "echo INNER=$(env | grep -c -e '^__pulse_')").expect("payload");
@@ -14612,12 +14665,29 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     let held = bs::HeldSpawn { id: Uuid::new_v4(), htok: "0123456789abcdef".into(), since: None, hashes: hashes.clone(), reap_days: 14 };
     let promo = bs::typed_promotion_script("1111222233334444", "5555666677778888", &held, &bs::TypedExtras::default());
     let promo_inj = bs::nested_injection_with(&promo);
+    // The shell the promotion leaves (the holder's, or the fallback's) runs
+    // the rc it wrote: hooked with the NEW incarnation's token, never the
+    // login shell's (N7).
+    let created_init = "7717;5555666677778888;init;";
     let (_, out, err) = reader_run("bash", "__TC_TOK=1111222233334444", &promo_inj, "echo NOT-EXECED")?;
-    check(out.contains("ATTACHED-OK") && !out.contains("NOT-EXECED"), format!("promotion in its own shell execs the holder ({:?} {:?})", out.trim(), err.trim()));
+    check(
+        out.contains("ATTACHED-OK") && !out.contains("NOT-EXECED") && out.contains(created_init) && !out.contains("7717;1111222233334444;init;"),
+        format!("promotion in its own shell execs the holder, whose shell runs the rc hooked with the created token ({:?} {:?})", out.trim(), err.trim()),
+    );
     let (_, out, _) = reader_run("bash", "set -u; __TC_TOK=1111222233334444", &promo_inj, "echo NOT-EXECED")?;
-    check(out.contains("ATTACHED-OK"), "promotion under set -u".into());
-    let (_, out, _) = reader_run("bash", "set -u; pt() { echo user-pt; }", &promo_inj, "echo AFTER=$(pt)")?;
-    check(!out.contains("ATTACHED-OK") && out.contains("AFTER=user-pt"), format!("promotion in another shell runs nothing ({:?})", out.trim()));
+    check(out.contains("ATTACHED-OK") && out.contains(created_init), "promotion under set -u".into());
+    // Another shell: nothing runs, nothing is defined or REPLACED (R10: the
+    // history scrub is inside the guard — a `__tc_hscrub` of that shell's
+    // own survives).
+    let (_, out, _) = reader_run("bash", "set -u; pt() { echo user-pt; }; __tc_hscrub() { echo user-hs; }", &promo_inj, "echo AFTER=$(pt) HS=$(__tc_hscrub)")?;
+    check(
+        !out.contains("ATTACHED-OK") && out.contains("AFTER=user-pt") && out.contains("HS=user-hs"),
+        format!("promotion in another shell runs nothing ({:?})", out.trim()),
+    );
+    // Under allexport, none of the promotion's own variables reaches the
+    // holder's (so the held shell's) environment.
+    let (_, out, _) = reader_run("bash", "set -a; __TC_TOK=1111222233334444", &promo_inj, "")?;
+    check(out.contains("ATTACHED-OK ENVP=0") && out.contains(created_init), format!("promotion under set -a: none of its variables in the holder's environment ({:?})", out.trim()));
     // The kill phase and the arch step (token-guarded payloads).
     let ack = "a1a2a3a4a5a6a7a8";
     let ks = bs::typed_kill_script(&hashes, &[kid], ack, false);
@@ -14625,18 +14695,240 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     let killed = pulse_hold::hex(format!(r#"{{"kind":"kill","text":"killed {kid}"}}"#).as_bytes());
     let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &kinj, "")?;
     check(out.contains(&format!("7717;{ack};hnote;{killed}")), "kill phase: the kill acknowledged".into());
-    let (_, out, _) = reader_run("bash", "__TC_TOK=WRONGTOKEN", &kinj, "")?;
-    check(!out.contains(&format!("7717;{ack};hnote;")), "kill phase in another shell: nothing".into());
+    let (_, out, _) = reader_run("bash", "__TC_TOK=WRONGTOKEN; __tc_hscrub() { echo user-hs; }", &kinj, "echo HS=$(__tc_hscrub)")?;
+    check(
+        !out.contains(&format!("7717;{ack};hnote;")) && out.contains("HS=user-hs"),
+        format!("kill phase in another shell: nothing ({:?})", out.trim()),
+    );
     let utok = "b1b2b3b4b5b6b7b8";
     let ainj = bs::nested_payload_for("1111222233334444", &bs::inband_arch_script(utok)).expect("payload");
     let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &ainj, "")?;
     check(out.contains(&format!("7717;{utok};hnote;")), "arch step reports".into());
+
+    // ── in-band, TYPED AT AN INTERACTIVE PROMPT (R10, Opus B R9-1) ──
+    // Everything above runs the reader as a script: no line editor, no
+    // history expansion — which is how an interactive zsh rejecting the
+    // reader went unseen. Here a real interactive shell runs on a pty and
+    // every line is typed into it exactly as Pulse types it.
+    for (label, rc) in interactive_legs(TH) {
+        let r = pty_session(&rig, &rc, &[], Some(&hooks.reader), &hooks.payload_lines(), &[])?;
+        check(
+            r.reader_ran && r.out.contains(&format!("7717;{tok};init;")) && r.out.contains(&format!("TOK=42{tok}")),
+            format!("{label} (interactive): the hooks install (reader ran {}, {})", r.reader_ran, r.tail()),
+        );
+        // Under `set -u` the installed hooks run at every command and prompt
+        // of an interactive shell (the DEBUG trap, precmd/preexec) without
+        // an unbound-variable error (R10, Astra: bash's trap read
+        // `$COMP_LINE`).
+        let r = pty_session(&rig, &rc, &["set -u".to_string()], Some(&hooks.reader), &hooks.payload_lines(), &["echo AFTER$((1+1))".to_string()])?;
+        check(
+            r.reader_ran && r.out.contains(&format!("TOK=42{tok}")) && r.out.contains("AFTER2") && !r.out.contains("unbound") && !r.out.contains("parameter not set"),
+            format!("{label} (interactive, set -u): the hooks install and every later command runs clean ({})", r.tail()),
+        );
+    }
+    // A desync's stray payload lines at an interactive zsh prompt (no
+    // interactive comments there): they are not comments, and still nothing
+    // of Pulse's runs — no hooks, no token, the shell carries on.
+    let zsh_f = interactive_legs(TH).into_iter().find(|(l, _)| *l == "zsh -f").expect("leg").1;
+    let r = pty_session(&rig, &zsh_f, &[], None, &hooks.payload_lines(), &[])?;
+    check(
+        r.answered && r.out.contains("TOK=42none") && !r.out.contains("7717;"),
+        format!("zsh (interactive): stray payload lines at the prompt run nothing ({})", r.tail()),
+    );
+    // The promotion, typed into an interactive bash that carries its token.
+    let bash_i = interactive_legs(TH).into_iter().find(|(l, _)| *l == "bash").expect("leg").1;
+    // ...and the shell it leaves runs the rc the promotion wrote: hooked
+    // with the created token (N7), the rc deleted once read.
+    let r = pty_session(
+        &rig,
+        &bash_i,
+        &["__TC_TOK=1111222233334444".to_string()],
+        Some(&promo_inj.reader),
+        &promo_inj.payload_lines(),
+        &["[ -e \"$TC_RC\" ] || echo RC$((1+1))GONE".to_string()],
+    )?;
+    check(
+        r.reader_ran && r.out.contains("ATTACHED-OK") && r.out.contains(created_init) && r.out.contains("TOK=425555666677778888") && r.out.contains("RC2GONE"),
+        format!("bash (interactive): the promotion execs the holder, whose shell is hooked with the created token ({})", r.tail()),
+    );
+    // R10 (R-A1, for Section B): the INERT auth line — the secret, then
+    // `^U`, no CR — landing at an interactive prompt (the holder's read
+    // ended, or the link died) runs nothing and records nothing, in bash
+    // and zsh. Control: the same line with a CR (the legacy form) IS run
+    // and IS recorded — the history check sees a recorded line.
+    let secret_line = pulse_hold::verbs::secret_line(&[0x5a; 32], "0123456789abcdef");
+    let bare = secret_line.trim_end_matches(['\r', '\n']).to_string();
+    let hist = "echo HIST=$(fc -ln 1 | grep -c 'PULSE[-]SECRET'),$(fc -ln 1 | grep -c 'R[D]Y')".to_string();
+    for (label, sh) in interactive_legs(TH) {
+        for (form, raw, recorded) in [("inert", format!("{bare}\u{15}"), false), ("CR (control)", format!("{bare}\r"), true)] {
+            // (No history from an earlier leg: bash loads its history file at start.)
+            rig_exec(&rig, &format!("rm -f {TH}/.bash_history {TH}/.zsh_history"), b"")?;
+            let r = pty_session_raw(&rig, &sh, &[], &[raw], None, &[], std::slice::from_ref(&hist))?;
+            // (The last `HIST=` followed by a digit: the answer, not the echo of the typed command.)
+            let h = r.out.split("HIST=").filter(|t| t.starts_with(|c: char| c.is_ascii_digit())).last().and_then(|t| t.split(['\r', '\n']).next()).unwrap_or_default().to_string();
+            let (n, rdy) = h.split_once(',').unwrap_or(("?", "0"));
+            let ran = r.out.contains("not found: PULSE-SECRET") || (r.out.contains("PULSE-SECRET:") && r.out.contains("command not found"));
+            let ok = rdy.parse::<u32>().unwrap_or(0) > 0
+                && if recorded { n != "0" } else { n == "0" && !ran && r.answered && r.out.contains("TOK=42none") };
+            check(ok, format!("{label} (interactive): the {form} secret line at a prompt is {} (history {h:?}) ({})", if recorded { "run and recorded" } else { "neither run nor recorded" }, r.tail()));
+        }
+    }
+    // R10 (R-A2, for Section B): a REAL holder that refuses. The bundled
+    // pulse-hold is installed as the build; its attach refuses (an unsafe
+    // `~/.pulse/run`) and runs its plain-shell fallback — `bash --rcfile
+    // <the promotion's rc> -i` — whose init carries the CREATION token,
+    // never the login token.
+    match crate::daemon::persist::bin_for_machine("x86_64") {
+        None => check(false, "R-A2: this build bundles no x86_64 holder (scripts/build-holder.ps1)".into()),
+        Some(hb) => {
+            let h12 = hb.h12();
+            rig_run(
+                &rig,
+                &format!(
+                    "rm -rf {TH}/.pulse && mkdir -p {TH}/.pulse/rt/{h12} {TH}/.pulse/run && cat > {TH}/.pulse/rt/{h12}/pulse-hold && \
+                     chmod 700 {TH}/.pulse {TH}/.pulse/rt {TH}/.pulse/rt/{h12} {TH}/.pulse/rt/{h12}/pulse-hold && chmod 777 {TH}/.pulse/run"
+                ),
+                hb.bytes,
+            )?;
+            let real = bs::HeldSpawn { id: Uuid::new_v4(), htok: "0123456789abcdef".into(), since: None, hashes: vec![h12.to_string()], reap_days: 14 };
+            let inj = bs::nested_injection_with(&bs::typed_promotion_script("1111222233334444", "5555666677778888", &real, &bs::TypedExtras::default()));
+            let (_, out, err) = reader_run("bash", "__TC_TOK=1111222233334444", &inj, "echo NOT-EXECED")?;
+            check(
+                err.contains("continuing without persistence") && out.contains(created_init) && !out.contains("7717;1111222233334444;init;") && !out.contains("NOT-EXECED"),
+                format!("a real refused holder's fallback shell is hooked with the creation token ({:?} {:?})", err.trim(), out.chars().take(200).collect::<String>()),
+            );
+        }
+    }
     rig_script(&rig, &format!("rm -rf {TH}/.pulse /tmp/gs-*"), true)?;
     if bad.is_empty() {
         Ok(())
     } else {
         anyhow::bail!("{} generated script check(s) failed: {}", bad.len(), bad.join("; "))
     }
+}
+
+/// R10: the interactive shells `generated_scripts` types into: (label, the
+/// command that starts one). `zsh -i` runs with the default options and an
+/// (empty) rc of its own — no `zsh-newuser-install` menu eating the input.
+fn interactive_legs(th: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("bash", "bash --norc --noprofile -i".to_string()),
+        ("zsh -f", "zsh -f -i".to_string()),
+        ("zsh", format!("env ZDOTDIR={th} zsh -i")),
+    ]
+}
+
+/// R10: what one interactive session on the rig's pty showed.
+struct PtyRun {
+    /// The reader's `stty -echo` took effect (the tty cooked and silent):
+    /// the shell ACCEPTED the typed reader line and is in its `read`s.
+    reader_ran: bool,
+    /// The shell answered the closing `echo` (it is alive and reading).
+    answered: bool,
+    /// Everything the terminal showed.
+    out: String,
+}
+
+impl PtyRun {
+    fn tail(&self) -> String {
+        let t: Vec<char> = self.out.chars().collect();
+        let s: String = t[t.len().saturating_sub(400)..].iter().collect();
+        format!("{s:?}")
+    }
+}
+
+/// The pty driver run on the rig: it starts an interactive shell on a pty
+/// and types into it exactly as Pulse does — each line followed by CR.
+/// Barriers only, never a fixed wait: the shell is reading commands (it
+/// answered `echo RDY…`); the reader line was accepted and its
+/// `stty -echo` ran (the tty is cooked AND silent — a line editor runs the
+/// tty raw, a rejected line leaves it there); the closing `echo` answered;
+/// the shell exited. A barrier that never comes is reported, and Pulse's own
+/// deadline behaviour follows (the payload is typed anyway).
+const PTY_DRIVER: &str = r#"import json, os, pty, re, select, sys, termios, time
+spec = json.load(sys.stdin)
+pid, fd = pty.fork()
+if pid == 0:
+    env = dict(os.environ)
+    env.update(spec["env"])
+    os.execvpe("sh", ["sh", "-c", "exec " + spec["shell"]], env)
+out = bytearray()
+eof = [False]
+def pump(t):
+    if eof[0]:
+        return
+    r, _, _ = select.select([fd], [], [], t)
+    if r:
+        try:
+            b = os.read(fd, 65536)
+        except OSError:
+            b = b""
+        if not b:
+            eof[0] = True
+        out.extend(b)
+def until(pred, secs):
+    end = time.time() + secs
+    while time.time() < end and not pred() and not eof[0]:
+        pump(0.05)
+    return pred()
+def typed(s):
+    os.write(fd, s.encode() + b"\r")
+def cooked_silent():
+    a = termios.tcgetattr(fd)
+    return bool(a[3] & termios.ICANON) and not (a[3] & termios.ECHO)
+res = {}
+typed("echo RDY$((40+2))")
+res["ready"] = until(lambda: b"RDY42" in out, 20)
+for l in spec["pre"]:
+    typed(l)
+for r in spec["raw"]:
+    os.write(fd, r.encode())
+res["reader_ran"] = False
+if spec["reader"] is not None:
+    typed(spec["reader"])
+    res["reader_ran"] = until(cooked_silent, 15)
+for l in spec["lines"]:
+    typed(l)
+for l in spec["post"]:
+    typed(l)
+typed("echo TOK=$((40+2))${__TC_TOK-none}")
+res["answered"] = until(lambda: re.search(rb"TOK=42[0-9a-z]", out) is not None, 20)
+if not eof[0]:
+    typed("exit")
+until(lambda: False, 15)
+res["eof"] = eof[0]
+res["out"] = out.decode("utf-8", "replace")
+print(json.dumps(res))
+"#;
+
+/// R10: run `shell` interactively on the rig's pty (HOME = the test home),
+/// type `pre`, then the reader (when given) and `lines` the way Pulse types
+/// a nested injection, then `post`, then `echo TOK=42${__TC_TOK-none}`.
+fn pty_session(rig: &[String], shell: &str, pre: &[String], reader: Option<&str>, lines: &[String], post: &[String]) -> anyhow::Result<PtyRun> {
+    pty_session_raw(rig, shell, pre, &[], reader, lines, post)
+}
+
+/// `pty_session`, with `raw` written as-is (no CR) right after `pre`.
+fn pty_session_raw(rig: &[String], shell: &str, pre: &[String], raw: &[String], reader: Option<&str>, lines: &[String], post: &[String]) -> anyhow::Result<PtyRun> {
+    let b64 = crate::daemon::bootstrap::base64_encode(PTY_DRIVER.as_bytes());
+    let spec = serde_json::json!({
+        "shell": shell,
+        "env": { "HOME": "/srv/th/tester", "TERM": "xterm-256color", "PS1": "$ " },
+        "pre": pre,
+        "raw": raw,
+        "reader": reader,
+        "lines": lines,
+        "post": post,
+    });
+    let (rc, out, err) = rig_exec(rig, &format!("printf %s {b64} | base64 -d > /tmp/gs-pty.py && python3 /tmp/gs-pty.py"), spec.to_string().as_bytes())?;
+    let v: serde_json::Value = serde_json::from_str(out.trim())
+        .map_err(|e| anyhow::anyhow!("the pty driver gave no result (rc {rc:?}): {e}: {:?} {:?}", out.trim(), err.trim()))?;
+    anyhow::ensure!(v["ready"].as_bool() == Some(true), "the interactive {shell} never answered (premise): {:?}", v["out"]);
+    Ok(PtyRun {
+        reader_ran: v["reader_ran"].as_bool().unwrap_or(false),
+        answered: v["answered"].as_bool().unwrap_or(false),
+        out: v["out"].as_str().unwrap_or_default().to_string(),
+    })
 }
 
 /// REVIEW ROUND 2 — A11 (+ Opus-B L7): the holder trust predicate is the
