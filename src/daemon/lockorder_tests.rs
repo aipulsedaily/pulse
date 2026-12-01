@@ -2689,6 +2689,56 @@ fn the_exit_capture_never_runs_with_blocks_held() {
     job.join().expect("exit");
 }
 
+/// K14: the exit capture builds its snapshot of the held shells one leaf
+/// at a time — paused INSIDE the completion read (where R6 still held the
+/// `blocks` guard of the struct initializer), no sibling leaf is held:
+/// `blocks`, `nested_open`, `cli_blocks` are all free. Then the same for the
+/// live-shell read every sync and certification uses.
+#[test]
+fn the_held_shells_snapshot_never_nests_its_leaf_locks() {
+    for path in ["capture", "sync"] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        add_ssh_terminal(&core, id);
+        add_session(&core, id, 3);
+        add_journal(&core, id);
+        persist::test_install_held(&core, id, 3);
+        core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["N1".into()], true);
+        let (reached, go) = testpoint::pause_for("completion", id);
+        let c2 = core.clone();
+        let job = std::thread::spawn(move || {
+            if path == "capture" {
+                c2.persist_capture_held(id, ("OUT".into(), vec!["N1".into()]), None, false);
+            } else {
+                c2.persist_sync_held(id);
+            }
+        });
+        reached.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("premise ({path}): the snapshot reached its completion read"));
+        assert!(core.blocks.try_lock().is_some(), "({path}) `blocks` is not held across the completion read");
+        assert!(core.nested_open.try_lock().is_some(), "({path}) `nested_open` is free");
+        assert!(core.cli_blocks.try_lock().is_some(), "({path}) `cli_blocks` is free");
+        go.send(()).expect("go");
+        join_within(job, 10, path);
+        persist::PersistFile::delete(id);
+    }
+}
+
+/// L: a stream whose FINAL Enter is refused (the upload lost its shell
+/// after its last line) ends the upload at once — not at the timeout.
+#[test]
+fn a_refused_final_enter_ends_the_upload() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_session(&core, id, 7);
+    core.nested_open.lock().insert(id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).push_nested_token("T1".into());
+    let tok = persist::test_start_upload(id, 7, "T1");
+    persist::test_set_upload_dead(id);
+    assert!(persist::test_last_finish(id).is_none(), "premise: the upload is still running");
+    core.inband_final_enter(id, 7, &tok, 3);
+    assert!(persist::test_last_finish(id).is_some(), "a refused final Enter ends the upload");
+}
+
 /// G11: a journal's first open takes `state` BEFORE the journals map —
 /// never the map while waiting for `state` (the reverse of every other
 /// path). `state` is held at the moment the open reaches its insert.

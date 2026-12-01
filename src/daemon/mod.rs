@@ -565,16 +565,27 @@ struct NestedLife {
 /// - `state.json` (K8): that file's save mutex only, taken after `state` is
 ///   released (the snapshot is serialized under `state`, written after it);
 ///   nothing is acquired under it;
-/// - the journal's OWN serialization: a terminal's `Journal` is held across
-///   its own rewrites' syncs (the transactional splice's `sync_all` and
-///   rename, compaction's `sync_all` and rename) and, when a handle cannot be
-///   duplicated, across the degraded in-lock `sync` — only that terminal's
-///   own paths (its ingest, attaches, certifiers) ever wait on it;
+/// - a terminal's OWN journal file: its `Journal` lock is held across ALL of
+///   that file's I/O — every append (the ingest thread's writes), every read
+///   (attach/replay tails, `delta_from`, block text), its rewrites (the
+///   transactional splice's copy, `sync_all` and rename; compaction's copy,
+///   `sync_all` and rename) and the in-lock syncs (the exit's dying-tail
+///   flush; the degraded certify sync when a handle cannot be duplicated).
+///   Only that terminal's own paths (its ingest, attaches, certifiers, its
+///   exit) ever wait on it; what is taken under it ranks after it in the
+///   order above (term/preface for an attach's serialization, clients'
+///   `attached` sets, persist for a certification's commit);
 /// - everything else runs with no lock held: the certify fsync (on a ticket's
 ///   duplicated handle), checkpoint files (`persist::SaveJob`, after the
-///   persist lock), block sidecar reads
-///   (`block_store_preload`) and writes (after `blocks`), process snapshots
-///   (Toolhelp), ssh subprocesses and network I/O.
+///   persist lock), block sidecar reads (`block_store_preload`) and writes
+///   (after `blocks`), frame sidecar removal (after `state`), process
+///   snapshots (Toolhelp), ssh subprocesses and network I/O.
+///
+/// Leaf maps taken under a NON-leaf (all documented): `size_want` under
+/// `state` (written with the size) and under `Session.master` (read by the
+/// resize that applies it, K13). The held-shells snapshot reads its leaves
+/// one statement at a time (`blocks`, `completion`, `nested_open`,
+/// `cli_blocks` — never two at once, K14).
 ///
 /// The deterministic tests in `lockorder_tests` hold one lock of each
 /// formerly inverted pair (or pause the production path inside its lock
@@ -1078,11 +1089,8 @@ impl Core {
         self.persist_before_hook(id, &ev.token);
         // remote-persistence: a reattach that asked for no mark gets the
         // session's WHOLE hook past re-delivered; the shells' current
-        // identity came from the checkpoint. G14: that past still REBUILDS
-        // the command records (a typed splice dropped them) — but it has no
-        // lifecycle effect: no shell is retired, no nested world ended,
-        // nothing typed (an old outer prompt would retire the live root).
-        let history = self.persist_history_hook(id);
+        // identity came from the checkpoint. (J2/L: those hooks never reach
+        // here — `on_block_event` routes them to the history scratch first.)
         // remote-persistence: inside a reattach's re-delivery window the
         // hooks describe what ran while Pulse was away — they update blocks
         // and cwd, but nothing may TYPE into the reattached session.
@@ -1194,10 +1202,10 @@ impl Core {
             // A shell speaking proves every world INSIDE it is gone: drop
             // the deeper nested tokens so a dead shell's token can never
             // accept a hook again (`exit` out of `su - deploy`).
-            if !history && scope.is_outer() && !store.tokens().1.is_empty() {
+            if scope.is_outer() && !store.tokens().1.is_empty() {
                 retiring = Some(store.tokens());
             }
-            let dropped = if history { 0 } else { store.pop_nested_below(scope.depth()) };
+            let dropped = store.pop_nested_below(scope.depth());
             if dropped > 0 {
                 log::debug!(
                     "terminal {id}: {dropped} nested hook token(s) retired (depth {} spoke)",
@@ -1380,9 +1388,8 @@ impl Core {
             if replaying {
                 // The nested world ended while Pulse was away (a re-delivered
                 // OUTER pre): retire the breadcrumb honestly — never replay
-                // an opener into a session nobody is watching. (A markless
-                // history replay predates the live shells: no retirement.)
-                if scope.is_outer() && !history {
+                // an opener into a session nobody is watching.
+                if scope.is_outer() {
                     self.clear_nested_chain(id, "hooked prompt returned while detached");
                 }
             } else if scope.is_outer() {

@@ -2509,14 +2509,12 @@ impl Core {
                 (o, n, s.subtree_verified(depth))
             })
             .unwrap_or_default();
-        Some(HeldShells {
-            outer,
-            nested,
-            verified,
-            comp: self.comp_snapshot(id),
-            nested_open: self.nested_open.lock().contains(&id),
-            cli_block: self.cli_blocks.lock().get(&id).copied(),
-        })
+        // K14: one leaf at a time — each read is its own statement (a
+        // guard in a struct initializer lives to the end of it).
+        let comp = self.comp_snapshot(id);
+        let nested_open = self.nested_open.lock().contains(&id);
+        let cli_block = self.cli_blocks.lock().get(&id).copied();
+        Some(HeldShells { outer, nested, verified, comp, nested_open, cli_block })
     }
 
     /// fsync the journal and commit the checkpoint it certifies, as ONE
@@ -2610,14 +2608,11 @@ impl Core {
         }
         let depth = self.persist_held_depth(id);
         let verified = self.blocks.lock().get(&id).is_some_and(|s| s.subtree_verified(depth));
-        let shells = HeldShells {
-            outer: tokens.0,
-            nested: tokens.1,
-            verified,
-            comp: self.comp_snapshot(id),
-            nested_open: self.nested_open.lock().contains(&id),
-            cli_block: self.cli_blocks.lock().get(&id).copied(),
-        };
+        // K14: one leaf at a time (see `persist_live_shells_read`).
+        let comp = self.comp_snapshot(id);
+        let nested_open = self.nested_open.lock().contains(&id);
+        let cli_block = self.cli_blocks.lock().get(&id).copied();
+        let shells = HeldShells { outer: tokens.0, nested: tokens.1, verified, comp, nested_open, cli_block };
         let mut deferred: Option<SaveJob> = None;
         if let Some(rt) = self.persist.lock().get_mut(&id) {
             if rt.held_shells.is_none() && read_gen.is_some_and(|v| v != (rt.epoch, rt.shells_gen)) {
@@ -5006,10 +5001,19 @@ impl Core {
             if !core.inband_stream_lines(id, gen, &tok, &lines) {
                 return;
             }
-            if core.inband_write_owned(id, gen, &tok, b"\r") {
-                log::info!("terminal {id}: the holder stream is written ({} lines) — waiting for the host to verify it", lines.len());
-            }
+            core.inband_final_enter(id, gen, &tok, lines.len());
         });
+    }
+
+    /// The stream's final Enter, under the same verdict as every line. L: a
+    /// refused one ends the upload NOW (its input hold must not last to the
+    /// timeout), exactly as a refused line does.
+    pub(super) fn inband_final_enter(&self, id: Uuid, gen: u64, tok: &str, lines: usize) {
+        if self.inband_write_owned(id, gen, tok, b"\r") {
+            log::info!("terminal {id}: the holder stream is written ({lines} lines) — waiting for the host to verify it");
+        } else {
+            self.inband_finish(id, "the upload lost its shell before its final line", false, true);
+        }
     }
 
     /// The flow-controlled stream of an upload: batch by batch, never more

@@ -300,10 +300,6 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
     }
 
-    /// G7: a secrets file is private FROM CREATION — its DACL, read right
-    /// after the create and before any byte is written, is already the
-    /// protected owner-only one (no window for another account's handle).
-    #[cfg(windows)]
     /// L: an earlier run's leftover temp copies are swept; this run's are
     /// kept; other files are untouched.
     #[test]
@@ -339,6 +335,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// G7: a secrets file is private FROM CREATION — its DACL, read right
+    /// after the create and before any byte is written, is already the
+    /// protected owner-only one (no window for another account's handle).
+    #[cfg(windows)]
     #[test]
     fn a_secret_file_is_private_from_its_creation() {
         let p = dir().join("born-private.json");
