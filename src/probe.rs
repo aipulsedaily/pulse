@@ -14496,6 +14496,7 @@ fn rig_exec(rig: &[String], cmd: &str, stdin: &[u8]) -> anyhow::Result<(Option<i
 ///   that already has a token; without `cksum`; with the completeness line
 ///   cut), the typed promotion (its own shell; another shell), the kill
 ///   phase and the arch step.
+///
 /// (The held/plain ssh bootstrap bodies run in `persist_trust_hostile` and
 /// every held probe; the in-band upload stream in `wsl_inband_upload`.)
 fn case_generated_scripts() -> anyhow::Result<()> {
@@ -14604,10 +14605,8 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     // during the eval, none of the reader's staging is exported.
     let inner = bs::nested_payload_for("1111222233334444", "echo INNER=$(env | grep -c -e '^__pulse_')").expect("payload");
     // (Payloads are bash bodies — zsh is given none to evaluate.)
-    for (shell, prelude) in [("bash", "set -a; __TC_TOK=1111222233334444")] {
-        let (_, out, _) = reader_run(shell, prelude, &inner, "")?;
-        check(out.contains("INNER=0"), format!("{shell} allexport: the body's children inherit none of the reader's staging ({:?})", out.trim()));
-    }
+    let (_, out, _) = reader_run("bash", "set -a; __TC_TOK=1111222233334444", &inner, "")?;
+    check(out.contains("INNER=0"), format!("bash allexport: the body's children inherit none of the reader's staging ({:?})", out.trim()));
     // The typed promotion, through the reader: in its own shell it execs
     // the holder; in another shell it runs nothing (a user's `pt` intact).
     let held = bs::HeldSpawn { id: Uuid::new_v4(), htok: "0123456789abcdef".into(), since: None, hashes: hashes.clone(), reap_days: 14 };
