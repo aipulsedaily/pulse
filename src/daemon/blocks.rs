@@ -490,16 +490,24 @@ pub struct BlockStore {
     pub open: Option<usize>,
     /// Freshest cwd reported by a prompt hook; stamps the next opened block.
     pub last_cwd: Option<PathBuf>,
-    /// Any correct-token hook event arrived THIS spawn — the bootstrap is
-    /// alive, so open-block tracking can be trusted as a busy signal (P5's
-    /// run gate). `epoch > 0` only proves the INTENT to hook (bootstrap
-    /// written); this proves the shell actually ran it. Runtime truth only:
-    /// never persisted to the sidecar, reset on every launch() rotation.
+    /// The OUTER shell's verification (R10-D): a hook carrying exactly
+    /// `token` was authenticated this spawn (`classify_token`, outer scope
+    /// only), or the reattach restored `token` as one its own shell had
+    /// authenticated (`restore_tokens`). A NESTED shell's hook never sets
+    /// it — that shell's evidence is its own (`verified_nested`); R9 set it
+    /// for every scope, so a nested hook credited an outer shell that never
+    /// spoke. `epoch > 0` only proves the INTENT to hook (bootstrap
+    /// written); this proves the outer shell actually ran it. Runtime truth
+    /// only: never persisted to the sidecar, reset on every launch()
+    /// rotation. (Whether ANY of the shells is verified: `any_verified`.)
     pub hooks_live: bool,
-    /// K12: the deepest NESTED depth whose own token authenticated a hook
-    /// this spawn (0: none) — a held subtree (a typed ssh at depth d) is
-    /// verified by ITS shells' hooks (`subtree_verified(d)`), never by the
-    /// local tab's. Runtime truth only, like `hooks_live`.
+    /// N6: the NESTED tokens whose own shell authenticated a hook (this
+    /// spawn, or restored as such by a reattach) — exact tokens, never a
+    /// depth: a held subtree (a typed ssh at depth d) is verified by ITS
+    /// shells' hooks (`subtree_verified(d)`), never by the local tab's,
+    /// and a token registered but never hooked is never verified by its
+    /// neighbours'. Only tokens the shells still carry (`retain_verified`).
+    /// Runtime truth only, like `hooks_live`.
     pub verified_nested: std::collections::HashSet<String>,
     /// D2: the currently open block was opened SYNTHETICALLY (SubmitCommand
     /// lane — no exec hook exists where it ran: cmd.exe, or a heuristic
@@ -529,6 +537,21 @@ pub struct BlockStore {
     /// spawn has no nested world yet) and popped back by `pop_nested_below`
     /// when a shallower shell speaks again.
     nested_tokens: Vec<String>,
+    /// R10-D: each command open's stable identity — the prompt counter of
+    /// the prompt it was typed at (its shell's last `pre` before the exec),
+    /// keyed by the record's `(epoch, start_off)`. With the record's shell
+    /// it names exactly one command of one shell incarnation: a shell's
+    /// counter only grows, and one prompt opens at most one command (a bare
+    /// Enter or Ctrl-C advances the counter and opens nothing). Absent:
+    /// unknown (no prompt of that shell seen before the exec). Persisted in
+    /// the sidecar beside the records it names (`Sidecar::opened`).
+    opened: std::collections::HashMap<(u32, u64), u32>,
+    /// R10-D: the last prompt counter each shell incarnation reported
+    /// (`on_pre_from`) — what stamps its next exec (`opened`). Runtime
+    /// truth: never persisted; a history scratch starts without it (its
+    /// replay starts mid-stream, and a counter it did not see is not its
+    /// own); history adoption merges the scratch's (counters only grow).
+    prompt_n: std::collections::HashMap<u64, u32>,
 }
 
 /// nested-shell-hooks: cap on registered nested tokens for one spawn — the
@@ -594,6 +617,11 @@ struct Sidecar {
     epoch: u32,
     base: u64,
     recs: Vec<BlockRec>,
+    /// R10-D: `BlockStore::opened` as `(epoch, start_off, counter)`.
+    /// Appended with a default: a sidecar written before it reads as "every
+    /// open identity unknown" (never matched: kept, at worst duplicated).
+    #[serde(default)]
+    opened: Vec<(u32, u64, u32)>,
 }
 
 fn sidecar_path(id: Uuid) -> PathBuf {
@@ -626,19 +654,15 @@ impl BlockStore {
             },
             Err(_) => Sidecar::default(), // fresh terminal: no sidecar yet
         };
-        Self {
-            token: String::new(),
+        let mut s = Self {
             epoch: side.epoch,
             base: side.base,
             recs: side.recs,
-            open: None,
-            last_cwd: None,
-            hooks_live: false,
-            verified_nested: Default::default(),
-            synthetic_open: false,
-            pending_close: None,
-            nested_tokens: Vec::new(),
-        }
+            opened: side.opened.into_iter().map(|(e, off, n)| ((e, off), n)).collect(),
+            ..Self::empty()
+        };
+        s.prune_opened();
+        s
     }
 
     /// An empty store (no sidecar read): what a store loaded for a terminal
@@ -657,6 +681,37 @@ impl BlockStore {
             synthetic_open: false,
             pending_close: None,
             nested_tokens: Vec::new(),
+            opened: Default::default(),
+            prompt_n: Default::default(),
+        }
+    }
+
+    /// R10-D: an open identity only lives as long as the record it names
+    /// (run after every removal of records).
+    fn prune_opened(&mut self) {
+        if self.opened.is_empty() {
+            return;
+        }
+        let live: std::collections::HashSet<(u32, u64)> = self.recs.iter().map(|r| (r.epoch, r.start_off)).collect();
+        self.opened.retain(|k, _| live.contains(k));
+    }
+
+    /// R10-D: a record's command-open identity — its shell incarnation and
+    /// the prompt counter it was typed at — or None when either is unknown.
+    /// The counter is the stamp taken at its exec (`opened`), or, for a
+    /// record its OWN shell's prompt closed (`n != 0`), the prompt before
+    /// that close (`n - 1`: the shell's next prompt after an exec closes
+    /// it). Both known and disagreeing: something reset the counter — no
+    /// identity (never matched, kept).
+    fn open_key(&self, r: &BlockRec) -> Option<(u64, u32)> {
+        if r.shell == 0 {
+            return None;
+        }
+        let stamped = self.opened.get(&(r.epoch, r.start_off)).copied().filter(|k| *k != 0);
+        let implied = r.end_off.and(Some(r.n)).filter(|n| *n > 1).map(|n| n - 1);
+        match (stamped, implied) {
+            (Some(a), Some(b)) if a != b => None,
+            (a, b) => a.or(b).map(|k| (r.shell, k)),
         }
     }
 
@@ -676,13 +731,16 @@ impl BlockStore {
         if beyond {
             self.recs.clear();
             self.open = None;
+            self.opened.clear();
         }
         beyond
     }
 
     /// Token gate for an incoming hook event: `None` ⇒ the caller logs the
-    /// spoof and drops the event; `Some(scope)` ⇒ marks the bootstrap live
-    /// for this spawn. The single check site, so `hooks_live` can never
+    /// spoof and drops the event; `Some(scope)` ⇒ the shell that spoke is
+    /// verified — exactly that one (R10-D: an outer hook marks the outer
+    /// shell, `hooks_live`; a nested hook marks its own token, never the
+    /// outer shell's). The single check site, so the verification can never
     /// disagree with what actually got accepted.
     ///
     /// nested-shell-hooks: the gate also NAMES the shell. `None`
@@ -696,12 +754,22 @@ impl BlockStore {
     /// it (both are freshly minted 64-bit randoms).
     pub fn classify_token(&mut self, token: &str) -> Option<HookScope> {
         let scope = self.scope_of(token)?;
-        self.hooks_live = true;
-        if let HookScope::Nested { .. } = scope {
-            // N6: THIS token's shell spoke — exactly it is verified.
-            self.verified_nested.insert(token.to_string());
+        // N6/R10-D: THIS token's shell spoke — exactly it is verified.
+        match scope {
+            HookScope::Outer => self.hooks_live = true,
+            HookScope::Nested { .. } => {
+                self.verified_nested.insert(token.to_string());
+            }
         }
         Some(scope)
+    }
+
+    /// R10-D: is ANY of the shells verified (the outer one, or a nested one
+    /// by its own hook)? The question of a gate that only needs "the hooks
+    /// of this session are genuine" (the advisory beacon), never of one
+    /// that acts on a particular shell (those ask `subtree_verified`).
+    pub fn any_verified(&self) -> bool {
+        self.hooks_live || !self.verified_nested.is_empty()
     }
 
     /// Which registered shell `token` names — WITHOUT marking anything live
@@ -732,6 +800,11 @@ impl BlockStore {
         s.pending_close = None;
         s.synthetic_open = false;
         s.last_cwd = None;
+        // R10-D: the replay starts wherever the holder's ring does — a
+        // command it shows before any prompt of its shell has an unknown
+        // open counter, never the live store's (an older, unrelated one).
+        s.opened.clear();
+        s.prompt_n.clear();
         s
     }
 
@@ -754,101 +827,171 @@ impl BlockStore {
             self.pending_close = None;
         }
         self.open = self.recs.iter().rposition(|r| r.end_off.is_none());
+        self.prune_opened();
         before - self.recs.len()
     }
 
-    /// K6/M8/N7: the history (a markless reattach's re-delivered past,
-    /// rebuilt in a scratch store) joins the live store by IDENTITY — and an
-    /// identity that is not certain NEVER discards a record: it is kept (at
-    /// worst a duplicate, never a loss), and no close is transferred on it.
+    /// K6/M8/N7/R10-D: the history (a markless reattach's re-delivered
+    /// past, rebuilt in a scratch store) joins the live store by IDENTITY —
+    /// and an identity that is not certain NEVER discards a record: it is
+    /// kept (at worst a duplicate, never a loss), and no close is
+    /// transferred on it.
     ///
-    /// A record's identity is its shell INCARNATION (`shell_id` of its hook
-    /// token — every incarnation, the typed promotion's new shell included,
-    /// has its own), and within it the prompt counter `n` of a record closed
-    /// by its OWN shell (`on_pre_from`). Only store records of an
-    /// incarnation the history speaks for are candidates (a local shell's
-    /// records never are, however many).
-    /// 1. A closed history record whose incarnation, command and `n`
-    ///    (non-zero) match a closed store record is that record: skipped.
-    /// 2. The record each incarnation had in front at the cut (its last in
-    ///    the store), when its counter is unknown (still open, or closed by
-    ///    another shell's prompt), is its NEXT history record after the last
-    ///    one matched in 1 — the same command, and, when that matched record
-    ///    has a counter, exactly the following counter (a shell runs one
-    ///    command at a time). An open one the history closed ended while
-    ///    away: closed as the history says, and returned (its close side
-    ///    effects are the caller's). An open one that is still open in the
-    ///    history is the same running command.
+    /// A record's identity is the command OPEN it was (`open_key`): its
+    /// shell INCARNATION (`shell_id` of its hook token — every incarnation,
+    /// the typed promotion's new shell included, has its own) and the
+    /// prompt counter it was typed at. A shell's counter only grows and one
+    /// prompt opens at most one command, so within one incarnation that
+    /// names exactly one command — whatever ran, was evicted, or was a bare
+    /// Enter / Ctrl-C around it. Never by command text, never by position
+    /// (R9 took "the shell's next history record" when no record before it
+    /// was matched, and demanded an adjacent counter that a bare Enter
+    /// breaks).
+    ///
+    /// Only records of an incarnation the history speaks for, opened before
+    /// the history starts, are candidates (a local shell's records never
+    /// are, however many; one opened after the history began is the
+    /// present's, not the past's).
+    /// 1. One store record and one history record with the same identity
+    ///    and command are one command. (An identity carried twice on a
+    ///    side — a counter that reset — names no single command: neither is
+    ///    matched.) By state:
+    ///    - open here, closed there: it ended while away — closed as the
+    ///      history says, and returned (its close side effects are the
+    ///      caller's);
+    ///    - open in both: the same running command;
+    ///    - closed in both: the same record. One closed here by ANOTHER
+    ///      shell's prompt (the link died: no counter of its own) takes the
+    ///      exit and counter its own shell reported (the history's); its
+    ///      geometry, time and close side effects are this store's, already
+    ///      run;
+    ///    - closed here by another shell's prompt, still open there: the
+    ///      command survived the link — the running copy is kept (it is
+    ///      the busy record the shell's next prompt closes);
+    ///    - closed here by its own prompt, open there: this store saw the
+    ///      close — the same record.
+    /// 2. An open record no history record matched, whose shell the history
+    ///    shows typing a LATER command (a greater counter), ended before
+    ///    that command: closed at its start, exactly as a live exec closes
+    ///    a dangling open (exit unknown, no counter — nothing of another
+    ///    record is transferred), and returned.
     /// 3. Everything else — removed by the splice, run while detached, older
-    ///    than what the store kept, of an unknown shell, uncertain — is
-    ///    appended, in order. (No counter "floor" discards anything: R8's
-    ///    did, and its premise, one counter per token, did not hold.)
+    ///    than what the store kept, of an unknown shell or identity,
+    ///    uncertain — is appended, in order, with its identity.
+    ///
+    /// The shells' prompt counters the history saw become the store's
+    /// (the greater of the two: counters only grow).
     ///
     /// Returns how many records changed, and the retained records the
     /// history CLOSED.
     pub fn adopt_history(&mut self, scratch: &BlockStore) -> (usize, Vec<BlockRec>) {
+        for (&sh, &n) in &scratch.prompt_n {
+            let now = self.prompt_n.entry(sh).or_insert(0);
+            *now = (*now).max(n);
+        }
         let hist = &scratch.recs;
         if hist.is_empty() {
             return (0, Vec::new());
         }
-        let shells: std::collections::HashSet<u64> = hist.iter().map(|h| h.shell).filter(|s| *s != 0).collect();
-        let cands: Vec<usize> = (0..self.recs.len()).filter(|&i| shells.contains(&self.recs[i].shell)).collect();
-        let mut taken = vec![false; self.recs.len()];
-        let mut keep = vec![true; hist.len()];
-        // 1. Certain identities: closed by their own shell, same counter.
-        for (j, h) in hist.iter().enumerate() {
-            if h.shell == 0 || h.end_off.is_none() || h.n == 0 {
-                continue;
-            }
-            let hit = cands.iter().copied().find(|&i| {
-                let a = &self.recs[i];
-                !taken[i] && a.shell == h.shell && a.cmd == h.cmd && a.end_off.is_some() && a.n != 0 && a.n == h.n
-            });
-            if let Some(i) = hit {
-                taken[i] = true;
-                keep[j] = false;
-            }
+        // Where the past ends and the present begins: a record the store
+        // opened at or after the history's first one is live (opened after
+        // the re-delivery window) — never a candidate, and its open stamp,
+        // taken before the counters merged above, may be older than its
+        // shell's prompt: forgotten (unknown — never wrong).
+        let from = hist.iter().map(|h| h.start_off).min().unwrap_or(u64::MAX);
+        let present: Vec<(u32, u64)> = self.recs.iter().filter(|r| r.start_off >= from).map(|r| (r.epoch, r.start_off)).collect();
+        for k in &present {
+            self.opened.remove(k);
         }
-        // 2. The record in front of each incarnation at the cut.
-        let mut changed = 0;
-        let mut closed = Vec::new();
-        for &sh in &shells {
-            let Some(i) = cands.iter().copied().rfind(|&i| self.recs[i].shell == sh) else { continue };
-            if taken[i] || self.recs[i].n != 0 {
-                continue;
-            }
-            let last = (0..hist.len()).rfind(|&j| hist[j].shell == sh && !keep[j]);
-            let start = last.map_or(0, |j| j + 1);
-            let Some(j) = (start..hist.len()).find(|&j| hist[j].shell == sh && keep[j]) else { continue };
-            let h = &hist[j];
-            if h.cmd != self.recs[i].cmd {
-                continue;
-            }
-            // When the last matched record has a counter, the next command
-            // closes with exactly the next one (or is still running).
-            if let Some(prev_n) = last.map(|l| hist[l].n).filter(|n| *n != 0) {
-                if h.end_off.is_some() && h.n != prev_n + 1 {
-                    continue;
+        let shells: std::collections::HashSet<u64> = hist.iter().map(|h| h.shell).filter(|s| *s != 0).collect();
+        type Ids = std::collections::HashMap<(u64, u32), Vec<usize>>;
+        let mut mine = Ids::new();
+        for (i, r) in self.recs.iter().enumerate() {
+            if r.start_off < from && shells.contains(&r.shell) {
+                if let Some(k) = self.open_key(r) {
+                    mine.entry(k).or_default().push(i);
                 }
             }
-            taken[i] = true;
-            keep[j] = false;
-            if self.recs[i].end_off.is_none() && h.end_off.is_some() {
-                // It ended while Pulse was away.
-                let r = &mut self.recs[i];
-                r.end_off = h.end_off;
-                r.exit = h.exit;
-                r.n = h.n;
-                r.ended_ms = h.ended_ms;
-                changed += 1;
-                closed.push(r.clone());
+        }
+        let theirs_key: Vec<Option<(u64, u32)>> = hist.iter().map(|h| scratch.open_key(h)).collect();
+        let mut theirs = Ids::new();
+        for (j, k) in theirs_key.iter().enumerate() {
+            if let Some(k) = k {
+                theirs.entry(*k).or_default().push(j);
             }
         }
-        // 3. Everything not proven retained.
+        let mut keep = vec![true; hist.len()];
+        let mut matched = vec![false; self.recs.len()];
+        let mut changed = 0;
+        let mut closed = Vec::new();
+        // 1. One identity, one record on each side, one command.
+        for (j, h) in hist.iter().enumerate() {
+            let Some(k) = theirs_key[j] else { continue };
+            if theirs.get(&k).map(Vec::len) != Some(1) {
+                continue;
+            }
+            let Some(&[i]) = mine.get(&k).map(Vec::as_slice) else { continue };
+            if self.recs[i].cmd != h.cmd {
+                continue; // one prompt, two commands: not one record — both kept
+            }
+            matched[i] = true;
+            let r = &mut self.recs[i];
+            match (r.end_off.is_some(), h.end_off.is_some()) {
+                (false, true) => {
+                    // It ended while Pulse was away.
+                    r.end_off = h.end_off;
+                    r.exit = h.exit;
+                    r.n = h.n;
+                    r.ended_ms = h.ended_ms;
+                    changed += 1;
+                    closed.push(r.clone());
+                    keep[j] = false;
+                }
+                (false, false) => keep[j] = false,
+                (true, true) => {
+                    if r.n == 0 && h.n != 0 {
+                        r.exit = h.exit;
+                        r.n = h.n;
+                        changed += 1;
+                    }
+                    keep[j] = false;
+                }
+                (true, false) => {
+                    if r.n != 0 {
+                        keep[j] = false;
+                    }
+                }
+            }
+        }
+        // 2. An open record its shell provably moved on from.
+        let ended: Vec<(usize, usize)> = self
+            .recs
+            .iter()
+            .enumerate()
+            .filter(|&(i, r)| !matched[i] && r.end_off.is_none() && r.start_off < from)
+            .filter_map(|(i, r)| {
+                let (sh, k) = self.open_key(r)?;
+                let later = theirs_key.iter().position(|t| t.is_some_and(|(s, n)| s == sh && n > k))?;
+                Some((i, later))
+            })
+            .collect();
+        for (i, j) in ended {
+            let r = &mut self.recs[i];
+            r.end_off = Some(hist[j].start_off);
+            r.ended_ms = Some(hist[j].started_ms);
+            r.exit = None;
+            r.n = 0;
+            changed += 1;
+            closed.push(r.clone());
+        }
+        // 3. Everything not proven retained, with its identity.
         for (j, h) in hist.iter().enumerate() {
             if keep[j] {
                 let mut r = h.clone();
                 r.epoch = self.epoch;
+                if let Some(&k) = scratch.opened.get(&(h.epoch, h.start_off)) {
+                    self.opened.insert((r.epoch, r.start_off), k);
+                }
                 self.recs.push(r);
                 changed += 1;
             }
@@ -900,6 +1043,10 @@ impl BlockStore {
         // nested-shell-hooks: a fresh spawn has no nested world yet — the
         // old nested shells died with the old process tree.
         self.nested_tokens.clear();
+        // R10-D: bounded — only shells with records left can matter (a
+        // reattach restores the same shells, whose counters stay true).
+        let recs = &self.recs;
+        self.prompt_n.retain(|sh, _| recs.iter().any(|r| r.shell == *sh));
     }
 
     /// remote-persistence: the hook tokens the shells inside a held session
@@ -1041,6 +1188,7 @@ impl BlockStore {
             self.pending_close = None;
         }
         self.open = self.recs.iter().rposition(|r| r.end_off.is_none());
+        self.prune_opened();
         self.recs != before
     }
 
@@ -1055,11 +1203,15 @@ impl BlockStore {
             epoch: u32,
             base: u64,
             recs: &'a [BlockRec],
+            opened: Vec<(u32, u64, u32)>,
         }
+        let mut opened: Vec<(u32, u64, u32)> = self.opened.iter().map(|(&(e, off), &n)| (e, off, n)).collect();
+        opened.sort_unstable();
         let side = SidecarRef {
             epoch: self.epoch,
             base: self.base,
             recs: &self.recs,
+            opened,
         };
         let Ok(data) = serde_json::to_vec(&side) else { return };
         let path = sidecar_path(id);
@@ -1129,9 +1281,14 @@ impl BlockStore {
             truncated: false,
             shell,
         });
+        // R10-D: the command's identity — the prompt it was typed at.
+        if let Some(&k) = self.prompt_n.get(&shell).filter(|_| shell != 0) {
+            self.opened.insert((self.epoch, start_off), k);
+        }
         if self.recs.len() > MAX_RECS {
             let drop_n = self.recs.len() - MAX_RECS;
             self.recs.drain(..drop_n);
+            self.prune_opened();
             // Shift surviving changed-indices; a changed record that was
             // itself dropped has nothing left to report.
             changed.retain(|c| *c >= drop_n);
@@ -1190,6 +1347,11 @@ impl BlockStore {
         let flushed = self.flush_pending_close();
         if !cwd.is_empty() {
             self.last_cwd = Some(PathBuf::from(cwd));
+        }
+        // R10-D: every prompt of a known shell — a bare Enter and a Ctrl-C
+        // included — is where its next command will be typed.
+        if closer != 0 && n != 0 {
+            self.prompt_n.insert(closer, n);
         }
         if let Some(idx) = self.open.take() {
             let synth = std::mem::take(&mut self.synthetic_open);
@@ -1292,6 +1454,7 @@ impl BlockStore {
         self.open = open_key.and_then(|k| {
             self.recs.iter().position(|r| (r.epoch, r.start_off) == k)
         });
+        self.prune_opened();
     }
 }
 
@@ -1299,13 +1462,25 @@ impl BlockStore {
 mod tests {
     use super::*;
 
+    /// A prompt of shell `tok` with its own counter `n` at `off` (its pre
+    /// and its 133;A), reporting `exit`: a bare Enter or a Ctrl-C at the
+    /// prompt when nothing is open, the close of the open record otherwise.
+    fn prompt_x(s: &mut BlockStore, tok: &str, exit: i64, n: u32, off: u64) {
+        s.on_pre_from(shell_id(tok), Some(exit), n, "/".into(), off, 1);
+        s.on_prompt_start(off, 1);
+    }
+
+    fn prompt(s: &mut BlockStore, tok: &str, n: u32, off: u64) {
+        prompt_x(s, tok, 0, n, off);
+    }
+
     /// A record opened by shell `tok`'s exec hook, closed (when `end`) by
-    /// its prompt with counter `n`.
+    /// its own prompt with counter `n` — as the shell's hooks report it
+    /// (each prompt is one more than the last; the first prompt is 1).
     fn shell_rec(s: &mut BlockStore, tok: &str, cmd: &str, start: u64, end: Option<(u64, u32)>) {
         s.open_block_from(shell_id(tok), cmd.into(), start, 1);
         if let Some((e, n)) = end {
-            s.on_pre(Some(0), n, "/".into(), e, 1);
-            s.on_prompt_start(e, 1);
+            prompt(s, tok, n, e);
         }
     }
 
@@ -1320,129 +1495,311 @@ mod tests {
     #[test]
     fn history_never_loses_a_record_to_another_shells_coincidence() {
         let mut live = BlockStore::empty();
+        prompt(&mut live, "LOCAL", 1, 5);
         shell_rec(&mut live, "LOCAL", "ls", 10, Some((20, 2)));
         let mut hist = live.history_scratch();
-        shell_rec(&mut hist, "REMOTE", "deploy", 30, Some((40, 1)));
-        shell_rec(&mut hist, "REMOTE", "ls", 41, Some((50, 2)));
+        prompt(&mut hist, "REMOTE", 1, 29);
+        shell_rec(&mut hist, "REMOTE", "deploy", 30, Some((40, 2)));
+        shell_rec(&mut hist, "REMOTE", "ls", 41, Some((50, 3)));
         live.adopt_history(&hist);
         assert_eq!(cmds(&live), vec!["ls", "deploy", "ls"], "both remote records kept");
     }
 
     /// M8/N7 (Opus A): one shell, the same command at distinct counters.
-    /// The retained `ls` is the history's `ls` with ITS counter (never
-    /// duplicated). Records older than what the store kept are NOT proven
-    /// retained: they are kept (N7 removed R8's floor that dropped them).
+    /// The retained `ls` (closed by its prompt 5: typed at prompt 4) is
+    /// the history's `ls` typed at prompt 4 — never duplicated. Records
+    /// older than what the store kept are kept (no floor drops them).
     #[test]
     fn history_matches_one_shells_records_by_counter() {
         let mut live = BlockStore::empty();
         shell_rec(&mut live, "R", "ls", 10, Some((20, 5)));
         let mut hist = live.history_scratch();
-        for (k, (c, n)) in [("ls", 2), ("x", 3), ("ls", 5), ("y", 6)].iter().enumerate() {
-            let at = 100 + 10 * k as u64;
-            shell_rec(&mut hist, "R", c, at, Some((at + 5, *n)));
-        }
+        prompt(&mut hist, "R", 1, 99);
+        shell_rec(&mut hist, "R", "ls", 100, Some((105, 2)));
+        shell_rec(&mut hist, "R", "x", 110, Some((115, 3)));
+        prompt(&mut hist, "R", 4, 118);
+        shell_rec(&mut hist, "R", "ls", 120, Some((125, 5)));
+        shell_rec(&mut hist, "R", "y", 130, Some((135, 6)));
         live.adopt_history(&hist);
-        assert_eq!(cmds(&live), vec!["ls", "ls", "x", "y"], "the retained ls (n5) matched by its counter, everything else kept");
+        assert_eq!(cmds(&live), vec!["ls", "ls", "x", "y"], "the retained ls (typed at prompt 4) matched, everything else kept");
         assert_eq!(live.recs.iter().filter(|r| r.cmd == "ls" && r.n == 5).count(), 1, "the retained one is never duplicated");
     }
 
     /// M8 (Opus A, the typed lane): more than 64 LOCAL commands since the
-    /// remote shell's retained record — the remote history still finds it
-    /// (R7's raw last-64 window did not, and appended everything again).
+    /// remote shell's retained record — the remote history still finds it.
     #[test]
     fn history_finds_its_shell_behind_many_local_commands() {
         let mut live = BlockStore::empty();
-        shell_rec(&mut live, "R", "ls", 10, Some((20, 1)));
+        prompt(&mut live, "R", 1, 5);
+        shell_rec(&mut live, "R", "ls", 10, Some((20, 2)));
+        prompt(&mut live, "LOCAL", 1, 99);
         for k in 0..70u64 {
-            shell_rec(&mut live, "LOCAL", "dir", 100 + 10 * k, Some((105 + 10 * k, k as u32 + 1)));
+            shell_rec(&mut live, "LOCAL", "dir", 100 + 10 * k, Some((105 + 10 * k, k as u32 + 2)));
         }
         let mut hist = live.history_scratch();
-        shell_rec(&mut hist, "R", "ls", 2000, Some((2005, 1)));
-        shell_rec(&mut hist, "R", "deploy", 2010, Some((2015, 2)));
+        prompt(&mut hist, "R", 1, 1999);
+        shell_rec(&mut hist, "R", "ls", 2000, Some((2005, 2)));
+        shell_rec(&mut hist, "R", "deploy", 2010, Some((2015, 3)));
         let before = live.recs.len();
         live.adopt_history(&hist);
         assert_eq!(live.recs.len(), before + 1, "only the unseen remote command is added");
         assert_eq!(live.recs.last().map(|r| r.cmd.as_str()), Some("deploy"));
     }
 
-    /// M8: the shell's command in front at the cut (open, counter unknown)
-    /// ended while away, and the same command ran AGAIN: the in-front one
-    /// is the shell's next record after the last one the store knows
-    /// (closed with its counter), the second run is new — kept.
+    /// M8/R10-D: the shell's command in front at the cut (open) ended
+    /// while away, and the same command ran AGAIN: the in-front one is the
+    /// history's record typed at the same prompt (closed with its own
+    /// counter); the second run is new — kept.
     #[test]
     fn the_command_in_front_is_the_shells_next_record() {
         let mut live = BlockStore::empty();
-        shell_rec(&mut live, "R", "ls", 10, Some((20, 1)));
+        prompt(&mut live, "R", 1, 5);
+        shell_rec(&mut live, "R", "ls", 10, Some((20, 2)));
         shell_rec(&mut live, "R", "claude", 21, None);
         let mut hist = live.history_scratch();
-        shell_rec(&mut hist, "R", "ls", 100, Some((105, 1)));
-        shell_rec(&mut hist, "R", "claude", 110, Some((150, 2)));
-        shell_rec(&mut hist, "R", "claude", 160, Some((190, 3)));
+        prompt(&mut hist, "R", 1, 99);
+        shell_rec(&mut hist, "R", "ls", 100, Some((105, 2)));
+        shell_rec(&mut hist, "R", "claude", 110, Some((150, 3)));
+        shell_rec(&mut hist, "R", "claude", 160, Some((190, 4)));
         let (_, closed) = live.adopt_history(&hist);
         assert_eq!(cmds(&live), vec!["ls", "claude", "claude"], "the second run kept, nothing duplicated");
-        assert_eq!((live.recs[1].n, live.recs[1].end_off), (2, Some(150)), "the in-front one closed as its own record");
+        assert_eq!((live.recs[1].n, live.recs[1].end_off), (3, Some(150)), "the in-front one closed as its own record");
         assert_eq!(closed.len(), 1, "its close is reported");
         assert_eq!(live.open, None);
     }
 
-    /// N7 (Neon 2 N8-4, Opus A R8-4): the retained `claude` ended while
-    /// away and a SECOND `claude` is running now. The retained record is
-    /// closed as the first run (its next record, the next counter), and the
-    /// running one is a record of its own (R8's open/open match took the
-    /// second run for the first and duplicated the first).
+    /// N7/R10-D (two runs of the same command): the retained `claude`
+    /// ended while away and a SECOND `claude` is running now. The retained
+    /// record is closed as the first run (typed at its prompt), the running
+    /// one is a record of its own.
     #[test]
     fn a_second_run_of_the_command_in_front_is_its_own_record() {
         let mut live = BlockStore::empty();
-        shell_rec(&mut live, "R", "ls", 10, Some((20, 1)));
+        prompt(&mut live, "R", 1, 5);
+        shell_rec(&mut live, "R", "ls", 10, Some((20, 2)));
         shell_rec(&mut live, "R", "claude", 21, None);
         let mut hist = live.history_scratch();
-        shell_rec(&mut hist, "R", "ls", 100, Some((105, 1)));
-        shell_rec(&mut hist, "R", "claude", 110, Some((150, 2)));
-        shell_rec(&mut hist, "R", "make", 151, Some((160, 3)));
+        prompt(&mut hist, "R", 1, 99);
+        shell_rec(&mut hist, "R", "ls", 100, Some((105, 2)));
+        shell_rec(&mut hist, "R", "claude", 110, Some((150, 3)));
+        shell_rec(&mut hist, "R", "make", 151, Some((160, 4)));
         shell_rec(&mut hist, "R", "claude", 161, None);
         let (_, closed) = live.adopt_history(&hist);
         assert_eq!(cmds(&live), vec!["ls", "claude", "make", "claude"]);
-        assert_eq!((live.recs[1].n, live.recs[1].end_off), (2, Some(150)), "the retained one closed as the first run");
+        assert_eq!((live.recs[1].n, live.recs[1].end_off), (3, Some(150)), "the retained one closed as the first run");
         assert_eq!(closed.len(), 1, "its close is reported (the CLI it ran ended)");
         assert_eq!((live.open, live.recs[3].start_off), (Some(3), 161), "the second run is the open one");
     }
 
-    /// N7: the in-front record is closed only by its PROVEN next record:
-    /// after the last matched one (n1), the next run closes with n2 — a run
-    /// closing with n3 is not proven to be it (something ran in between
-    /// that the history no longer has): nothing is transferred, both are
-    /// kept.
+    /// R10-D (Neon 1 R9-4): a bare Enter and a Ctrl-C at the prompt advance
+    /// the shell's counter and open nothing. The retained `claude` (typed
+    /// at prompt 4, after them) ended while away — interrupted, exit 130 —
+    /// and is closed as such: R9 demanded the counter right after the last
+    /// matched record (`ls`, 2), refused the close, left claude running
+    /// forever and duplicated it.
     #[test]
-    fn history_never_closes_the_front_record_with_a_later_run() {
+    fn a_bare_enter_or_ctrl_c_never_blocks_a_close() {
         let mut live = BlockStore::empty();
-        shell_rec(&mut live, "R", "ls", 10, Some((20, 1)));
-        shell_rec(&mut live, "R", "claude", 21, None);
+        prompt(&mut live, "R", 1, 5);
+        shell_rec(&mut live, "R", "ls", 10, Some((20, 2)));
+        prompt(&mut live, "R", 3, 22); // bare Enter
+        prompt_x(&mut live, "R", 130, 4, 24); // Ctrl-C at the prompt
+        shell_rec(&mut live, "R", "claude", 30, None);
         let mut hist = live.history_scratch();
-        shell_rec(&mut hist, "R", "ls", 100, Some((105, 1)));
-        shell_rec(&mut hist, "R", "claude", 110, Some((150, 3)));
+        prompt(&mut hist, "R", 1, 99);
+        shell_rec(&mut hist, "R", "ls", 100, Some((105, 2)));
+        prompt(&mut hist, "R", 3, 106);
+        prompt_x(&mut hist, "R", 130, 4, 107);
+        hist.open_block_from(shell_id("R"), "claude".into(), 110, 1);
+        prompt_x(&mut hist, "R", 130, 5, 150); // Ctrl-C ended claude
+        prompt(&mut hist, "R", 6, 151); // and a bare Enter after it
         let (_, closed) = live.adopt_history(&hist);
-        assert!(closed.is_empty(), "no close transferred on an unproven identity");
-        assert_eq!(cmds(&live), vec!["ls", "claude", "claude"], "both kept");
-        assert!(live.recs[1].end_off.is_none(), "the retained one is left as it was");
+        assert_eq!(cmds(&live), vec!["ls", "claude"], "nothing duplicated");
+        let c = &live.recs[1];
+        assert_eq!((c.exit, c.n, c.end_off), (Some(130), 5, Some(150)), "claude closed as its own shell reported it");
+        assert_eq!(closed.len(), 1, "its close is reported");
+        assert_eq!(live.open, None, "nothing runs any more");
     }
 
-    /// N7 (Opus A R8-3): a remote command closed by the LOCAL prompt (the
-    /// link died) carries no counter — the local shell's `n` is not its
-    /// own. On reattach the remote history's later commands are all kept
-    /// (R8: that foreign `n=57` became a counter "floor" that discarded
-    /// `deploy n=2`).
+    /// R10-D (Neon 2 N9-4, the eviction with no anchor): the holder's ring
+    /// evicted everything up to a LATER run of `claude` — no record before
+    /// it is matched. R9 took that later run's close (exit 4, n50) for the
+    /// retained claude and dropped the later run. Now: the later run is its
+    /// own record, kept with its own close; the retained claude provably
+    /// ended before it (its shell typed a later command), so it is closed
+    /// there as a dangling open is — exit unknown, no counter.
     #[test]
-    fn a_record_closed_by_another_shell_keeps_no_counter_and_loses_nothing() {
+    fn an_eviction_without_an_anchor_never_transfers_a_later_close() {
         let mut live = BlockStore::empty();
+        prompt(&mut live, "R", 1, 5);
+        shell_rec(&mut live, "R", "ls", 10, Some((20, 2)));
+        shell_rec(&mut live, "R", "claude", 21, None);
+        // (a) the later run's prompt was evicted too: its identity comes
+        // from its own close (typed at prompt 49).
+        let mut hist = live.history_scratch();
+        hist.open_block_from(shell_id("R"), "claude".into(), 500, 7);
+        prompt_x(&mut hist, "R", 4, 50, 520);
+        let mut a = live.clone();
+        let (_, closed) = a.adopt_history(&hist);
+        assert_eq!(cmds(&a), vec!["ls", "claude", "claude"], "the later run is kept");
+        let (old, new) = (&a.recs[1], &a.recs[2]);
+        assert_eq!((old.exit, old.n, old.end_off, old.ended_ms), (None, 0, Some(500), Some(7)), "the retained one ended before the later run — nothing of it transferred");
+        assert_eq!((new.exit, new.n, new.end_off), (Some(4), 50, Some(520)), "the later run keeps its own close");
+        assert_eq!(closed.iter().map(|r| (r.start_off, r.exit)).collect::<Vec<_>>(), vec![(21, None)], "the retained one's end is reported, with no exit");
+        // (b) the later run is still running, its prompt (49) in the ring.
+        let mut hist = live.history_scratch();
+        prompt(&mut hist, "R", 49, 499);
+        shell_rec(&mut hist, "R", "claude", 500, None);
+        let mut b = live.clone();
+        let (_, closed) = b.adopt_history(&hist);
+        assert_eq!(cmds(&b), vec!["ls", "claude", "claude"]);
+        assert_eq!((b.recs[1].end_off, b.recs[1].exit), (Some(500), None), "the retained one ended before it");
+        assert_eq!((b.recs[2].end_off, b.open), (None, Some(2)), "the running one is the open record");
+        assert_eq!(closed.len(), 1);
+        // (c) nothing proves a later command (its identity unknown): the
+        // retained one is left as it was, nothing transferred.
+        let mut hist = live.history_scratch();
+        shell_rec(&mut hist, "R", "claude", 500, None);
+        let mut c = live.clone();
+        let (_, closed) = c.adopt_history(&hist);
+        assert_eq!(cmds(&c), vec!["ls", "claude", "claude"], "kept, never merged on a guess");
+        assert!(closed.is_empty() && c.recs[1].end_off.is_none(), "nothing transferred");
+    }
+
+    /// R10-D (Opus A R9-3): the store kept only the in-front record of its
+    /// shell; the history still holds an OLDER run of the same command.
+    /// That run's close is never transferred (R9 took the shell's first
+    /// history record when no earlier one was matched): the in-front
+    /// record is the history's run typed at its own prompt — still running.
+    #[test]
+    fn an_older_run_never_closes_the_record_in_front() {
+        let mut live = BlockStore::empty();
+        prompt(&mut live, "R", 5, 5);
+        shell_rec(&mut live, "R", "claude", 10, None);
+        let mut hist = live.history_scratch();
+        prompt(&mut hist, "R", 1, 99);
+        hist.open_block_from(shell_id("R"), "claude".into(), 100, 1);
+        prompt_x(&mut hist, "R", 9, 2, 110);
+        prompt(&mut hist, "R", 3, 111);
+        prompt(&mut hist, "R", 4, 112);
+        prompt(&mut hist, "R", 5, 113);
+        shell_rec(&mut hist, "R", "claude", 120, None);
+        let (_, closed) = live.adopt_history(&hist);
+        assert!(closed.is_empty(), "no close transferred");
+        assert_eq!(cmds(&live), vec!["claude", "claude"], "the older run kept, the running one not duplicated");
+        assert_eq!((live.recs[0].end_off, live.recs[0].exit), (None, None), "the in-front one still runs");
+        assert_eq!((live.recs[1].start_off, live.recs[1].n), (100, 2), "the older run is its own record");
+    }
+
+    /// R10-D: a history scratch starts WITHOUT the live store's prompt
+    /// counters — its replay starts wherever the holder's ring does. A
+    /// command it shows before any prompt of its shell has an unknown open,
+    /// never the live store's last counter (which would make a second
+    /// `claude` the retained, still-open first one and drop it).
+    #[test]
+    fn a_history_never_borrows_the_live_counters() {
+        let mut live = BlockStore::empty();
+        prompt(&mut live, "R", 5, 5);
+        shell_rec(&mut live, "R", "claude", 10, None);
+        let mut hist = live.history_scratch();
+        shell_rec(&mut hist, "R", "claude", 300, None);
+        let (_, closed) = live.adopt_history(&hist);
+        assert!(closed.is_empty());
+        assert_eq!(cmds(&live), vec!["claude", "claude"], "kept: an unknown open is never the retained one");
+    }
+
+    /// R10-D (Astra, Opus A R8-3): a remote command closed by the LOCAL
+    /// prompt (the link died, exit 255) carries no counter. On reattach its
+    /// history record (same shell, same prompt) is the same command: not
+    /// duplicated — and it takes the exit and counter its OWN shell reported
+    /// (0, n2), never keeping the local 255. Its geometry stays this
+    /// store's. Control: still running remotely — the running copy is kept
+    /// (the busy record), the local close untouched.
+    #[test]
+    fn a_foreign_close_takes_its_own_shells_metadata() {
+        let mut live = BlockStore::empty();
+        prompt(&mut live, "R", 1, 5);
         live.open_block_from(shell_id("R"), "claude".into(), 10, 1);
         live.on_pre_from(shell_id("L"), Some(255), 57, "C:\\".into(), 20, 1);
         live.on_prompt_start(20, 1);
-        assert_eq!((live.recs[0].n, live.recs[0].end_off.is_some()), (0, true), "closed by the local prompt, no counter");
+        assert_eq!((live.recs[0].n, live.recs[0].exit, live.recs[0].end_off), (0, Some(255), Some(20)), "premise: closed by the local prompt, no counter");
         let mut hist = live.history_scratch();
-        shell_rec(&mut hist, "R", "claude", 100, Some((150, 1)));
-        shell_rec(&mut hist, "R", "deploy", 151, Some((160, 2)));
+        prompt(&mut hist, "R", 1, 99);
+        hist.open_block_from(shell_id("R"), "claude".into(), 100, 1);
+        prompt_x(&mut hist, "R", 0, 2, 150);
+        shell_rec(&mut hist, "R", "deploy", 151, Some((160, 3)));
+        let mut a = live.clone();
+        let (_, closed) = a.adopt_history(&hist);
+        assert_eq!(cmds(&a), vec!["claude", "deploy"], "the retained claude is not duplicated, deploy is kept");
+        let c = &a.recs[0];
+        assert_eq!((c.exit, c.n), (Some(0), 2), "its own shell's close, not the local 255");
+        assert_eq!((c.end_off, c.ended_ms), (Some(20), Some(1)), "its geometry stays this store's");
+        assert!(closed.is_empty(), "it was closed already: no close side effect again");
+        // Control: still running there.
+        let mut hist = live.history_scratch();
+        prompt(&mut hist, "R", 1, 99);
+        hist.open_block_from(shell_id("R"), "claude".into(), 100, 1);
+        let mut b = live.clone();
+        b.adopt_history(&hist);
+        assert_eq!(cmds(&b), vec!["claude", "claude"]);
+        assert_eq!((b.recs[0].exit, b.recs[0].n), (Some(255), 0), "the local close untouched");
+        assert_eq!(b.open, Some(1), "the running copy is the open record");
+    }
+
+    /// R10-D: an identity carried by TWO history records (the counter
+    /// reset) names no single command — nothing is matched or transferred;
+    /// one prompt with two commands is no match either.
+    #[test]
+    fn an_ambiguous_identity_matches_nothing() {
+        let mut live = BlockStore::empty();
+        prompt(&mut live, "R", 1, 5);
+        shell_rec(&mut live, "R", "claude", 10, None);
+        let mut hist = live.history_scratch();
+        prompt(&mut hist, "R", 1, 99);
+        shell_rec(&mut hist, "R", "claude", 100, Some((110, 2)));
+        prompt(&mut hist, "R", 1, 120); // the counter started over
+        shell_rec(&mut hist, "R", "claude", 130, Some((140, 2)));
+        let (_, closed) = live.adopt_history(&hist);
+        assert!(closed.is_empty() && live.recs[0].end_off.is_none(), "nothing transferred");
+        assert_eq!(live.recs.len(), 3, "both kept");
+        let mut hist = live.history_scratch();
+        prompt(&mut hist, "R", 1, 299);
+        shell_rec(&mut hist, "R", "vim", 300, Some((310, 2)));
+        let mut other = BlockStore::empty();
+        prompt(&mut other, "R", 1, 5);
+        shell_rec(&mut other, "R", "claude", 10, None);
+        let (_, closed) = other.adopt_history(&hist);
+        assert!(closed.is_empty() && other.recs.len() == 2, "another command at the same prompt is not this one");
+    }
+
+    /// R10-D: an adopted record keeps its identity — a later reattach still
+    /// knows the command it was (the second run, open at the first
+    /// reattach, ended before the second). A record the live store opened
+    /// after the history began forgets a stamp taken before the counters
+    /// merged.
+    #[test]
+    fn an_adopted_record_keeps_its_identity() {
+        let mut live = BlockStore::empty();
+        prompt(&mut live, "R", 1, 5);
+        shell_rec(&mut live, "R", "ls", 10, Some((20, 2)));
+        let mut hist = live.history_scratch();
+        prompt(&mut hist, "R", 7, 99); // bare Enters while away
+        shell_rec(&mut hist, "R", "claude", 100, None);
+        // A live exec landing after the window, before the merge: its
+        // stamp (2) is older than the prompt it was typed at.
+        live.open_block_from(shell_id("R"), "vim".into(), 200, 1);
+        assert_eq!(live.opened.get(&(live.epoch, 200)), Some(&2), "premise: stamped with the stale counter");
         live.adopt_history(&hist);
-        assert_eq!(cmds(&live), vec!["claude", "deploy"], "the retained claude is not duplicated, deploy is kept");
+        assert_eq!(cmds(&live), vec!["ls", "vim", "claude"]);
+        assert!(!live.opened.contains_key(&(live.epoch, 200)), "a stamp taken before the merge is forgotten");
+        assert_eq!(live.prompt_n.get(&shell_id("R")), Some(&7), "the history's counter is the store's");
+        let mut hist = live.history_scratch();
+        prompt(&mut hist, "R", 7, 399);
+        shell_rec(&mut hist, "R", "claude", 400, Some((450, 8)));
+        let (_, closed) = live.adopt_history(&hist);
+        assert_eq!(cmds(&live), vec!["ls", "vim", "claude"], "the adopted claude is matched again, not duplicated");
+        assert_eq!((live.recs[2].end_off, live.recs[2].n), (Some(450), 8));
+        assert_eq!(closed.len(), 1);
     }
 
     /// M8: an identity that is not certain never discards a record — an
@@ -1452,12 +1809,31 @@ mod tests {
     fn an_uncertain_identity_keeps_the_history() {
         let mut live = BlockStore::empty();
         live.open_block("ls".into(), 10, 1);
-        live.on_pre(Some(0), 1, "/".into(), 20, 1);
+        live.on_pre(Some(0), 2, "/".into(), 20, 1);
         live.on_prompt_start(20, 1);
         let mut hist = live.history_scratch();
-        shell_rec(&mut hist, "R", "ls", 30, Some((40, 1)));
+        prompt(&mut hist, "R", 1, 29);
+        shell_rec(&mut hist, "R", "ls", 30, Some((40, 2)));
         live.adopt_history(&hist);
         assert_eq!(cmds(&live), vec!["ls", "ls"], "kept, never dropped on a guess");
+    }
+
+    /// R10-D (Astra 8, Neon 1 R9-5): a NESTED shell's hook verifies exactly
+    /// that shell — never the outer one, which never spoke (R9 set the
+    /// outer shell's flag for every scope, so `verified_tokens` and
+    /// `subtree_verified(0)` credited it). Control: the outer shell's own
+    /// hook verifies it.
+    #[test]
+    fn a_nested_hook_never_verifies_the_outer_shell() {
+        let mut s = BlockStore::empty();
+        s.restore_tokens("OUT".into(), vec!["T2".into()], &[]);
+        assert_eq!(s.classify_token("T2"), Some(HookScope::Nested { depth: 1 }));
+        assert!(!s.hooks_live && !s.subtree_verified(0), "the outer shell is not verified by its nested shell");
+        assert!(s.front_verified(), "the nested shell is");
+        assert_eq!(s.verified_tokens(), vec!["T2".to_string()]);
+        assert!(s.any_verified());
+        assert_eq!(s.classify_token("OUT"), Some(HookScope::Outer));
+        assert!(s.subtree_verified(0), "control: its own hook");
     }
 
     /// PowerShell's pre carries the RAW `$LASTEXITCODE` beside the folded
@@ -1923,6 +2299,8 @@ mod tests {
             synthetic_open: false,
             pending_close: None,
             nested_tokens: Vec::new(),
+            opened: Default::default(),
+            prompt_n: Default::default(),
         };
         st.evict(100);
         assert_eq!(st.base, 100);
@@ -1953,6 +2331,8 @@ mod tests {
             synthetic_open: false,
             pending_close: None,
             nested_tokens: Vec::new(),
+            opened: Default::default(),
+            prompt_n: Default::default(),
         };
         st.open_block("first".into(), 10, 1);
         let changed = st.open_block("second".into(), 90, 2);
@@ -2109,6 +2489,8 @@ mod tests {
             synthetic_open: false,
             pending_close: None,
             nested_tokens: Vec::new(),
+            opened: Default::default(),
+            prompt_n: Default::default(),
         };
         st.open_block("ok".into(), 100, 1);
         st.on_pre(Some(0), 1, String::new(), 900, 2);

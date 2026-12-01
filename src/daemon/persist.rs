@@ -189,17 +189,14 @@ pub(crate) struct PersistFile {
 }
 
 impl PersistFile {
-    /// N6: the verified tokens a restore may credit. A file from before
-    /// per-token verification (`verified_tokens` empty, `hooks_verified`
-    /// set) proved only its held session's TOP shell: `top`.
-    pub fn verified_for(&self, top: &str) -> Vec<String> {
-        if !self.verified_tokens.is_empty() {
-            self.verified_tokens.clone()
-        } else if self.hooks_verified && !top.is_empty() {
-            vec![top.to_string()]
-        } else {
-            Vec::new()
-        }
+    /// N6: the verified tokens a restore may credit — exactly the recorded
+    /// ones. R10-D: a file from before per-token verification
+    /// (`verified_tokens` empty, `hooks_verified` set) proves no particular
+    /// token: its producer set the one bool for ANY shell's hook (a nested
+    /// one's included), so it credits none — those shells are verified by
+    /// their next own hook. (R9 credited the top shell with it.)
+    pub fn verified_for(&self, _top: &str) -> Vec<String> {
+        self.verified_tokens.clone()
     }
 
     /// The remote session id to attach / end (`fid` = this file's id: the
