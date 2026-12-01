@@ -659,7 +659,9 @@ struct NestedLife {
 /// one statement at a time (`blocks`, `completion`, `nested_open`,
 /// `cli_blocks` — never two at once, K14). R10: the lifecycle static
 /// `LIFE` under `sessions` (an exit's claim and its retirement are one
-/// step); reconnect's `SHOWN_LAST` under `state` (a ladder publication is
+/// step; R11: the expected-exit stamp's judgement and its read by the exit
+/// — `exit_stamp_open`, `take_expected_exit` — released before `persist` /
+/// next to `expected_exits`, never nested with either); reconnect's `SHOWN_LAST` under `state` (a ladder publication is
 /// judged and applied in one state hold); the `reconnects` map under
 /// `sessions` (R-C1: a link proof resolves a supervision judged against the
 /// spawn running now, in one hold; R11: the pump's adoption and a launch's
@@ -912,6 +914,20 @@ impl<'a> LaunchGuard<'a> {
 struct Life {
     retiring: Option<u64>,
     retired: u64,
+    /// R11 (integration): the newest generation whose exit has READ its
+    /// expected-exit stamp (`take_expected_exit`).
+    judged: u64,
+}
+
+/// R11 (integration): spawn `gen`'s exit is retiring and has not yet read
+/// its expected-exit stamp. Its session is already out of the map then (the
+/// retirement begins in the hold that removes it) while the DRAIN BARRIER
+/// still lets its ingest deliver the trailing holder verdicts (`hexit`,
+/// `hkick`) — exactly the verdicts the stamp carries. Asked under
+/// `sessions` (with `take_expected_exit`'s read under it too, the two are
+/// one order).
+fn exit_stamp_open(id: Uuid, gen: u64) -> bool {
+    LIFE.lock().as_ref().and_then(|m| m.get(&id)).is_some_and(|l| l.retiring == Some(gen) && l.judged < gen)
 }
 
 static LIFE: parking_lot::Mutex<Option<HashMap<Uuid, Life>>> = parking_lot::Mutex::new(None);
@@ -1821,6 +1837,21 @@ impl Core {
         }
     }
 
+    /// R11 (integration): spawn `gen`'s exit reads (and consumes) the
+    /// terminal's expected-exit stamp and, in the same `sessions` hold,
+    /// closes it for that spawn: a holder verdict of `gen` processed later
+    /// (a drain that timed out) stamps nothing, so no stamp is ever left for
+    /// a successor's exit. One order with `mark_expected_exit_for`, which
+    /// judges under `sessions` too.
+    fn take_expected_exit(&self, id: Uuid, gen: u64) -> bool {
+        let _order = self.sessions.lock();
+        let stamped = self.expected_exits.lock().remove(&id);
+        if let Some(l) = LIFE.lock().as_mut().and_then(|m| m.get_mut(&id)) {
+            l.judged = l.judged.max(gen);
+        }
+        stamped
+    }
+
     /// `gen` is the caller's spawn generation (`Session.gen`): a late exit or
     /// panic handler from a PREVIOUS process must not tear down a successor
     /// session that a fast relaunch already put in the map under the same id.
@@ -1905,7 +1936,7 @@ impl Core {
             self.cancel_reconnect(id);
         }
         log::info!("terminal {id} exited with {code:?}");
-        let expected = self.expected_exits.lock().remove(&id) || unconfirmed;
+        let expected = self.take_expected_exit(id, gen) || unconfirmed;
         // Hook liveness of the DYING epoch, read before anything rotates it:
         // the ssh reconnect qualification (a hooked session proved its auth
         // completes without interaction).

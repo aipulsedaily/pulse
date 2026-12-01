@@ -1869,11 +1869,20 @@ impl Core {
     /// and reads the stamp later — so a stamp made here is consumed by THIS
     /// spawn's exit, and never left for a successor's (the stamp is keyed
     /// by terminal: R10 stamped after the validating hold, by id).
+    ///
+    /// R11 (integration): ...or spawn `gen` is RETIRING and its exit has not
+    /// yet read the stamp (`super::exit_stamp_open`): `on_exit` removes the
+    /// session before its drain barrier, and the drain is exactly when a
+    /// deliberate end's trailing `hexit`/`hkick` is processed — refusing it
+    /// there auto-retried sessions the user ended on purpose (found by the
+    /// merged suite: `a_pipe_spawn_that_ends_before_publication_…`).
+    /// `take_expected_exit` closes the stamp in a `sessions` hold, so a
+    /// verdict processed after the read still stamps nothing.
     fn mark_expected_exit_for(&self, id: Uuid, epoch: u64, gen: u64) -> bool {
         let sessions = self.sessions.lock();
+        let spawn_ok = sessions.get(&id).is_some_and(|s| s.gen == gen) || super::exit_stamp_open(id, gen);
         let map = self.persist.lock();
-        let ok = sessions.get(&id).is_some_and(|s| s.gen == gen)
-            && map.get(&id).is_some_and(|r| r.epoch == epoch && (r.gen == gen || r.gen == 0));
+        let ok = spawn_ok && map.get(&id).is_some_and(|r| r.epoch == epoch && (r.gen == gen || r.gen == 0));
         if ok {
             self.expected_exits.lock().insert(id);
         } else {

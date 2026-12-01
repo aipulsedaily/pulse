@@ -3645,3 +3645,6 @@ mod r10_int_tests;
 
 #[path = "r11_cd_tests.rs"]
 mod r11_cd_tests;
+
+#[path = "r11_int_tests.rs"]
+mod r11_int_tests;
