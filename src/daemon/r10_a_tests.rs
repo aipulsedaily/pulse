@@ -23,7 +23,7 @@ fn typed_lines() -> Vec<(String, String)> {
         hashes: vec!["abc123def456".into(), "0123456789ab".into()],
         reap_days: 14,
     };
-    let promo = bootstrap::typed_promotion_script(tok, "5555666677778888", &held, &bootstrap::TypedExtras { login_root: true });
+    let promo = bootstrap::typed_promotion_script(tok, "5555666677778888", &held, &bootstrap::TypedExtras { login_root: true, ..Default::default() });
     assert!(!promo.is_empty(), "premise: a promotion");
     let kills = bootstrap::typed_kill_script(&held.hashes, &[uuid::Uuid::new_v4()], "a1a2a3a4a5a6a7a8", false);
     assert!(!kills.is_empty(), "premise: a kill phase");

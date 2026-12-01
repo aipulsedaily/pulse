@@ -1063,6 +1063,11 @@ pub fn ssh_remote_command_held(rc: &[u8], held: &HeldSpawn) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct TypedExtras {
     pub login_root: bool,
+    /// R11 (for B1-2, Astra 2): reattach ONLY — the attach line carries no
+    /// `--create`, so the client can never start a NEW shell (whose
+    /// creation token no checkpoint holds): with no live session it ends
+    /// (exit 3), never creates.
+    pub attach_only: bool,
 }
 
 /// `token`: the login shell's (the guard — only that shell runs this);
@@ -1111,12 +1116,13 @@ pub fn typed_promotion_script(token: &str, created: &str, held: &HeldSpawn, extr
     // in a shell that BECAME root (sudo -i / su in front of the prompt): the
     // holder runs as the login user only.
     let root_ok = if extras.login_root { "1" } else { "" };
+    let create = if extras.attach_only { "" } else { " --create" };
     let runs = runs_check("$__h");
     format!(
         "if [ \"${{__TC_TOK-}}\" = {token} ]; then {BASH_HIST_SCRUB}case $- in *a*)set +a;__pra=1;;*)__pra=;;esac; {SH_TRUST}if [ -z \"${{PULSE_HOLD_ID-}}\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }} && __pr=$(mktemp 2>/dev/null); then\n\
          cat > \"$__pr\" <<'__PULSE_RC_EOF__'\n{rc}__PULSE_RC_EOF__\n\
          for __h in {}; do if [ -x \"$__h\" ] && __phok \"$__h\" && {runs}; then export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
-         exec \"$__h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
+         exec \"$__h\" attach --id {}{create} --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
          rm -f -- \"$__pr\"\nfi\n[ -n \"$__pra\" ]&&set -a; unset __pra; unset __pr __h; {SH_TRUST_END}\nfi\n",
         hashes.join(" "),
         held.id,

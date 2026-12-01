@@ -3892,7 +3892,7 @@ impl Core {
             hashes,
             reap_days: REAP_DAYS,
         };
-        let extras = bootstrap::TypedExtras { login_root };
+        let extras = bootstrap::TypedExtras { login_root, ..Default::default() };
         // N7: a NEW held shell is its own incarnation — hooked with its own
         // token (`created`, recorded above; installed at its depth on
         // `hattach created`); a REATTACH finds a shell that still carries
@@ -6575,7 +6575,7 @@ mod tests {
             reused_pending: false,
         };
         let rt = PersistRt::from_plan(a, 1, plan, 0);
-        let extras = bootstrap::TypedExtras { login_root: false };
+        let extras = bootstrap::TypedExtras { login_root: false, ..Default::default() };
         let script = bootstrap::typed_promotion_script("feedfacecafebeef", "c0ffee00c0ffee00", &held, &extras);
         // N7: a NEW held shell is hooked with its OWN token, never the
         // login shell's (whose counter its records would share).
@@ -6602,7 +6602,7 @@ mod tests {
             hashes: vec!["eba6ee0c157d".into(), "0123456789ab".into()],
             reap_days: 14,
         };
-        let long = bootstrap::typed_promotion_script("feedfacecafebeef", "c0ffee00c0ffee00", &worst, &bootstrap::TypedExtras { login_root: true });
+        let long = bootstrap::typed_promotion_script("feedfacecafebeef", "c0ffee00c0ffee00", &worst, &bootstrap::TypedExtras { login_root: true, ..Default::default() });
         // M5: NOTHING runs before the token check — not the trust helpers'
         // definitions, not the final `unset` — and it is silent under `set -u`.
         for s in [&script, &long] {
