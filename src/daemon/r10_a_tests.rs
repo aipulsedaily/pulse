@@ -109,3 +109,87 @@ fn excerpt(l: &str, c: char) -> String {
     let i = l.find(c).unwrap_or(0);
     l.chars().skip(i.saturating_sub(20)).take(40).collect()
 }
+
+/// R10 (Astra): the reader first clears every staging name it will use —
+/// an inherited, already EXPORTED `__pulse_b` (an R8 shell under `set -a`
+/// exported them to its children) would otherwise keep its export attribute
+/// through `set +a` and hand the encoded body (the token) to every external
+/// the reader runs. Nothing is read, assigned or run before that.
+#[test]
+fn the_reader_clears_inherited_staging_first() {
+    let r = bootstrap::nested_injection("cafebabe12345678").reader;
+    let names = ["a", "b", "c", "z", "e", "h", "r", "k", "s", "d"];
+    let clear = format!(" unset {};", names.iter().map(|n| format!("__pulse_{n}")).collect::<Vec<_>>().join(" "));
+    assert!(r.starts_with(&clear), "the reader starts by clearing its staging: {}", &r[..120]);
+    let after = clear.len();
+    for n in names {
+        let v = format!("__pulse_{n}");
+        if let Some(i) = r[after..].find(&format!("{v}=")) {
+            assert!(i > 0, "{v} is assigned only after it was cleared");
+        }
+    }
+    assert!(r.find("stty -echo").unwrap() > clear.len() - 1, "no external runs before the clear");
+}
+
+/// R10 (Astra, Neon 1/2): every executable payload runs NOTHING before its
+/// guard — the history scrub included (R9 prepended it outside: a wrong
+/// bash shell had a `__tc_hscrub` of its own replaced and unset).
+#[test]
+fn a_payload_runs_nothing_before_its_guard() {
+    let tok = "cafebabe12345678";
+    let held = bootstrap::HeldSpawn {
+        id: uuid::Uuid::new_v4(),
+        htok: "0123456789abcdef".into(),
+        since: None,
+        hashes: vec!["abc123def456".into()],
+        reap_days: 14,
+    };
+    let promo = bootstrap::typed_promotion_script(tok, "5555666677778888", &held, &bootstrap::TypedExtras::default());
+    let bodies = [
+        ("guarded payload", bootstrap::nested_payload_for(tok, "echo X").expect("payload"), format!("if [ \"${{__TC_TOK-}}\" = '{tok}' ]; then\n")),
+        ("promotion", bootstrap::nested_injection_with(&promo), format!("if [ \"${{__TC_TOK-}}\" = {tok} ]; then ")),
+    ];
+    for (what, inj, guard) in bodies {
+        let body = String::from_utf8(b64_decode(&inj.bash_b64)).unwrap();
+        assert!(body.starts_with(&guard), "{what}: the guard comes first: {:?}", &body[..80.min(body.len())]);
+        assert!(body[guard.len()..].starts_with("__tc_hscrub()"), "{what}: the history scrub runs first INSIDE the guard");
+        assert_eq!(body.matches("__tc_hscrub()").count(), 1, "{what}: one scrub");
+    }
+    // The promotion keeps its own variables out of the holder's
+    // environment under allexport (off while it runs, restored after).
+    assert!(promo.contains("case $- in *a*)set +a;__pra=1;;*)__pra=;;esac;"), "allexport off for the promotion");
+    assert!(promo.contains("\nfi\n[ -n \"$__pra\" ]&&set -a; unset __pra; unset __pr __h; "), "restored when it does not exec");
+}
+
+/// R10 (Astra): the hook bodies run under `set -u` — every expansion of a
+/// variable the shell may not have (`COMP_LINE` outside completion, `USER`
+/// and `HOME` in a bare environment, `PS1`, the completion reader's second
+/// line) carries a default. (Executed under `set -u`, interactively and
+/// not, by `generated_scripts`.)
+#[test]
+fn the_hooks_never_trip_set_u() {
+    let inj = bootstrap::nested_injection("cafebabe12345678");
+    let bash = String::from_utf8(b64_decode(&inj.bash_b64)).unwrap();
+    let zsh = String::from_utf8(b64_decode(&inj.zsh_b64)).unwrap();
+    for (what, body) in [("bash", &bash), ("zsh", &zsh)] {
+        for bare in ["$COMP_LINE", "\"$USER\"", "\"$HOME\"", "=$HOME", "case $PS1 ", "${PS1}", "case $e in\n    ' #tce:'"] {
+            assert!(!body.contains(bare), "{what}: `{bare}` aborts a `set -u` shell when unset");
+        }
+    }
+    assert!(bash.contains("[ -n \"${COMP_LINE-}\" ] && return"), "the DEBUG trap's completion check");
+}
+
+/// Our own base64, decoded (the bytes the remote shell evaluates).
+fn b64_decode(s: &str) -> Vec<u8> {
+    const AL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0u32);
+    for c in s.bytes().take_while(|c| *c != b'=') {
+        acc = (acc << 6) | AL.iter().position(|a| *a == c).expect("base64 alphabet") as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}

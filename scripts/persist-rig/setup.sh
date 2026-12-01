@@ -6,6 +6,8 @@
 #   - pwuser: password auth (rig-pass-7731) for the in-band upload probes
 #     (a host without key auth — the side lane cannot be used there);
 #   - root's login shell is bash (the probes inject bash hooks into it);
+#   - zsh: generated_scripts runs the nested reader and hooks in it, and at
+#     an interactive zsh prompt through a pty (python3);
 #   - mallory: a second unprivileged account (cross-user refusals).
 # Never run this anywhere but a throwaway distro.
 set -eu
@@ -21,7 +23,7 @@ if ! grep -Eq '^nameserver [0-9]+\.' /etc/resolv.conf 2>/dev/null && [ "$dns" !=
     printf '[network]\ngenerateResolvConf = false\n' > /etc/wsl.conf
 fi
 apk update >/dev/null
-apk add --no-cache openssh bash sudo procps python3 coreutils >/dev/null
+apk add --no-cache openssh bash zsh sudo procps python3 coreutils >/dev/null
 id tester >/dev/null 2>&1 || adduser -D -s /bin/bash tester
 # An unlocked account with no password: key auth only.
 sed -i 's/^tester:!/tester:*/' /etc/shadow

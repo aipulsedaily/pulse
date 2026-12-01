@@ -14508,9 +14508,14 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     const H12: &str = "abc123def456";
     const TH: &str = "/srv/th/tester";
     let sid = Uuid::new_v4();
+    // R10 (Neon 1 R9-6): `attach` runs what it was handed after `--` (the
+    // promotion's `bash --rcfile <rc> -i`), as the holder's shell — or its
+    // plain-shell fallback — would: the rc the promotion WRITES is executed.
     let fixture = format!(
         "#!/bin/sh\ncase \"$1\" in version) echo pulse-hold-fixture;; ls) echo '{{\"id\":\"{sid}\",\"attached\":false}}';; \
-         kill) echo \"killed $3\";; self-check) echo ok fixture;; attach) echo ATTACHED-OK;; *) exit 3;; esac\n"
+         kill) echo \"killed $3\";; self-check) echo ok fixture;; \
+         attach) echo ATTACHED-OK ENVP=$(env | grep -c -e ^__p -e ^__h=); while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done; [ $# -gt 0 ] && shift; [ $# -gt 0 ] && exec \"$@\";; \
+         *) exit 3;; esac\n"
     );
     let sha = pulse_hold::sha256_hex(fixture.as_bytes());
     let reset = format!(
@@ -14574,8 +14579,14 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     for shell in ["bash", "zsh"] {
         let (_, out, err) = reader_run(shell, "", &hooks, "echo TOK=${__TC_TOK-none}")?;
         check(inited(&out) && out.contains(&format!("TOK={tok}")), format!("{shell}: the hooks install ({:?})", err.trim()));
-        let (_, out, _) = reader_run(shell, "set -u", &hooks, "echo DONE")?;
-        check(inited(&out), format!("{shell}: the hooks install under set -u"));
+        // R10 (Astra): and the shell then RUNS commands under set -u — the
+        // hooks' own expansions (the DEBUG trap's `COMP_LINE`, `USER`, `PS1`)
+        // never abort it: `DONE`, a zero exit, no unbound-variable error.
+        let (rc, out, err) = reader_run(shell, "set -u", &hooks, "echo DONE")?;
+        check(
+            inited(&out) && out.contains("DONE") && rc == Some(0) && !err.contains("unbound") && !err.contains("parameter not set"),
+            format!("{shell}: the hooks install under set -u, and commands run after (rc {rc:?}, {:?})", err.trim()),
+        );
         let (_, out, _) = reader_run(shell, "__TC_TOK=OLD", &hooks, "echo TOK=$__TC_TOK")?;
         check(!inited(&out) && out.contains("TOK=OLD"), format!("{shell}: a shell with a token is never re-tokened"));
         // A body line cut short (its tag survives): never evaluated.
@@ -14603,6 +14614,31 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     check(inited(&out) && out.contains("LEAK=0"), format!("bash set -a: nothing exported ({:?})", out.lines().last()));
     let (_, out, _) = reader_run("zsh", "setopt allexport", &hooks, "echo LEAK=$(env | grep -c -e '^__pulse_' -e '^__TC_TOK=')")?;
     check(inited(&out) && out.contains("LEAK=0"), format!("zsh allexport: nothing exported ({:?})", out.lines().last()));
+    // R10 (Astra): nor DURING the staging, in bash and zsh — not under
+    // allexport, and not when the staging names arrive already EXPORTED
+    // (`set +a` alone would leave their export attribute: the encoded body
+    // reached every external the reader runs). Every external the reader
+    // runs by name (`stty`, `cksum`, `base64`) logs what of ours its
+    // environment holds.
+    rig_exec(
+        &rig,
+        "rm -rf /tmp/gs-wrap; mkdir -p /tmp/gs-wrap; for b in stty cksum base64; do r=$(command -v $b); \
+         printf '#!/bin/sh\\nenv | grep -c -e ^__pulse_ -e ^__TC_TOK= >> /tmp/gs-wrap.log\\nexec %s \"$@\"\\n' \"$r\" > /tmp/gs-wrap/$b; chmod 755 /tmp/gs-wrap/$b; done",
+        b"",
+    )?;
+    for (shell, prelude) in [
+        ("bash", "export __pulse_b=OLD __pulse_h=OLD __pulse_k=OLD __pulse_d=OLD"),
+        ("zsh", "export __pulse_b=OLD __pulse_h=OLD __pulse_k=OLD __pulse_d=OLD"),
+        ("bash", "set -a"),
+        ("zsh", "setopt allexport"),
+    ] {
+        rig_exec(&rig, "rm -f /tmp/gs-wrap.log", b"")?;
+        let (_, out, _) = run_lines(shell, prelude, &hooks.reader, &hooks.payload_lines(), "echo SEEN=$(sort -u /tmp/gs-wrap.log | tr '\\n' ,)", Some("/tmp/gs-wrap:/usr/local/bin:/usr/bin:/bin"))?;
+        check(
+            inited(&out) && out.contains("SEEN=0,"),
+            format!("{shell} `{prelude}`: no external the reader runs sees its staging ({:?})", out.lines().last()),
+        );
+    }
     // ...nor to a child the BODY starts (the promotion execs the holder):
     // during the eval, none of the reader's staging is exported.
     let inner = bs::nested_payload_for("1111222233334444", "echo INNER=$(env | grep -c -e '^__pulse_')").expect("payload");
@@ -14614,12 +14650,29 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     let held = bs::HeldSpawn { id: Uuid::new_v4(), htok: "0123456789abcdef".into(), since: None, hashes: hashes.clone(), reap_days: 14 };
     let promo = bs::typed_promotion_script("1111222233334444", "5555666677778888", &held, &bs::TypedExtras::default());
     let promo_inj = bs::nested_injection_with(&promo);
+    // The shell the promotion leaves (the holder's, or the fallback's) runs
+    // the rc it wrote: hooked with the NEW incarnation's token, never the
+    // login shell's (N7).
+    let created_init = "7717;5555666677778888;init;";
     let (_, out, err) = reader_run("bash", "__TC_TOK=1111222233334444", &promo_inj, "echo NOT-EXECED")?;
-    check(out.contains("ATTACHED-OK") && !out.contains("NOT-EXECED"), format!("promotion in its own shell execs the holder ({:?} {:?})", out.trim(), err.trim()));
+    check(
+        out.contains("ATTACHED-OK") && !out.contains("NOT-EXECED") && out.contains(created_init) && !out.contains("7717;1111222233334444;init;"),
+        format!("promotion in its own shell execs the holder, whose shell runs the rc hooked with the created token ({:?} {:?})", out.trim(), err.trim()),
+    );
     let (_, out, _) = reader_run("bash", "set -u; __TC_TOK=1111222233334444", &promo_inj, "echo NOT-EXECED")?;
-    check(out.contains("ATTACHED-OK"), "promotion under set -u".into());
-    let (_, out, _) = reader_run("bash", "set -u; pt() { echo user-pt; }", &promo_inj, "echo AFTER=$(pt)")?;
-    check(!out.contains("ATTACHED-OK") && out.contains("AFTER=user-pt"), format!("promotion in another shell runs nothing ({:?})", out.trim()));
+    check(out.contains("ATTACHED-OK") && out.contains(created_init), "promotion under set -u".into());
+    // Another shell: nothing runs, nothing is defined or REPLACED (R10: the
+    // history scrub is inside the guard — a `__tc_hscrub` of that shell's
+    // own survives).
+    let (_, out, _) = reader_run("bash", "set -u; pt() { echo user-pt; }; __tc_hscrub() { echo user-hs; }", &promo_inj, "echo AFTER=$(pt) HS=$(__tc_hscrub)")?;
+    check(
+        !out.contains("ATTACHED-OK") && out.contains("AFTER=user-pt") && out.contains("HS=user-hs"),
+        format!("promotion in another shell runs nothing ({:?})", out.trim()),
+    );
+    // Under allexport, none of the promotion's own variables reaches the
+    // holder's (so the held shell's) environment.
+    let (_, out, _) = reader_run("bash", "set -a; __TC_TOK=1111222233334444", &promo_inj, "")?;
+    check(out.contains("ATTACHED-OK ENVP=0") && out.contains(created_init), format!("promotion under set -a: none of its variables in the holder's environment ({:?})", out.trim()));
     // The kill phase and the arch step (token-guarded payloads).
     let ack = "a1a2a3a4a5a6a7a8";
     let ks = bs::typed_kill_script(&hashes, &[kid], ack, false);
@@ -14627,8 +14680,11 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     let killed = pulse_hold::hex(format!(r#"{{"kind":"kill","text":"killed {kid}"}}"#).as_bytes());
     let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &kinj, "")?;
     check(out.contains(&format!("7717;{ack};hnote;{killed}")), "kill phase: the kill acknowledged".into());
-    let (_, out, _) = reader_run("bash", "__TC_TOK=WRONGTOKEN", &kinj, "")?;
-    check(!out.contains(&format!("7717;{ack};hnote;")), "kill phase in another shell: nothing".into());
+    let (_, out, _) = reader_run("bash", "__TC_TOK=WRONGTOKEN; __tc_hscrub() { echo user-hs; }", &kinj, "echo HS=$(__tc_hscrub)")?;
+    check(
+        !out.contains(&format!("7717;{ack};hnote;")) && out.contains("HS=user-hs"),
+        format!("kill phase in another shell: nothing ({:?})", out.trim()),
+    );
     let utok = "b1b2b3b4b5b6b7b8";
     let ainj = bs::nested_payload_for("1111222233334444", &bs::inband_arch_script(utok)).expect("payload");
     let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &ainj, "")?;
@@ -14640,25 +14696,46 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     // reader went unseen. Here a real interactive shell runs on a pty and
     // every line is typed into it exactly as Pulse types it.
     for (label, rc) in interactive_legs(TH) {
-        let r = pty_session(&rig, &rc, &[], Some(&hooks.reader), &hooks.payload_lines())?;
+        let r = pty_session(&rig, &rc, &[], Some(&hooks.reader), &hooks.payload_lines(), &[])?;
         check(
             r.reader_ran && r.out.contains(&format!("7717;{tok};init;")) && r.out.contains(&format!("TOK=42{tok}")),
             format!("{label} (interactive): the hooks install (reader ran {}, {})", r.reader_ran, r.tail()),
+        );
+        // Under `set -u` the installed hooks run at every command and prompt
+        // of an interactive shell (the DEBUG trap, precmd/preexec) without
+        // an unbound-variable error (R10, Astra: bash's trap read
+        // `$COMP_LINE`).
+        let r = pty_session(&rig, &rc, &["set -u".to_string()], Some(&hooks.reader), &hooks.payload_lines(), &["echo AFTER$((1+1))".to_string()])?;
+        check(
+            r.reader_ran && r.out.contains(&format!("TOK=42{tok}")) && r.out.contains("AFTER2") && !r.out.contains("unbound") && !r.out.contains("parameter not set"),
+            format!("{label} (interactive, set -u): the hooks install and every later command runs clean ({})", r.tail()),
         );
     }
     // A desync's stray payload lines at an interactive zsh prompt (no
     // interactive comments there): they are not comments, and still nothing
     // of Pulse's runs — no hooks, no token, the shell carries on.
     let zsh_f = interactive_legs(TH).into_iter().find(|(l, _)| *l == "zsh -f").expect("leg").1;
-    let r = pty_session(&rig, &zsh_f, &[], None, &hooks.payload_lines())?;
+    let r = pty_session(&rig, &zsh_f, &[], None, &hooks.payload_lines(), &[])?;
     check(
         r.answered && r.out.contains("TOK=42none") && !r.out.contains("7717;"),
         format!("zsh (interactive): stray payload lines at the prompt run nothing ({})", r.tail()),
     );
     // The promotion, typed into an interactive bash that carries its token.
     let bash_i = interactive_legs(TH).into_iter().find(|(l, _)| *l == "bash").expect("leg").1;
-    let r = pty_session(&rig, &bash_i, &["__TC_TOK=1111222233334444".to_string()], Some(&promo_inj.reader), &promo_inj.payload_lines())?;
-    check(r.reader_ran && r.out.contains("ATTACHED-OK"), format!("bash (interactive): the promotion execs the holder ({})", r.tail()));
+    // ...and the shell it leaves runs the rc the promotion wrote: hooked
+    // with the created token (N7), the rc deleted once read.
+    let r = pty_session(
+        &rig,
+        &bash_i,
+        &["__TC_TOK=1111222233334444".to_string()],
+        Some(&promo_inj.reader),
+        &promo_inj.payload_lines(),
+        &["[ -e \"$TC_RC\" ] || echo RC$((1+1))GONE".to_string()],
+    )?;
+    check(
+        r.reader_ran && r.out.contains("ATTACHED-OK") && r.out.contains(created_init) && r.out.contains("TOK=425555666677778888") && r.out.contains("RC2GONE"),
+        format!("bash (interactive): the promotion execs the holder, whose shell is hooked with the created token ({})", r.tail()),
+    );
     rig_script(&rig, &format!("rm -rf {TH}/.pulse /tmp/gs-*"), true)?;
     if bad.is_empty() {
         Ok(())
@@ -14747,6 +14824,8 @@ if spec["reader"] is not None:
     res["reader_ran"] = until(cooked_silent, 15)
 for l in spec["lines"]:
     typed(l)
+for l in spec["post"]:
+    typed(l)
 typed("echo TOK=$((40+2))${__TC_TOK-none}")
 res["answered"] = until(lambda: re.search(rb"TOK=42[0-9a-z]", out) is not None, 20)
 if not eof[0]:
@@ -14759,8 +14838,8 @@ print(json.dumps(res))
 
 /// R10: run `shell` interactively on the rig's pty (HOME = the test home),
 /// type `pre`, then the reader (when given) and `lines` the way Pulse types
-/// a nested injection, then `echo TOK=42${__TC_TOK-none}`.
-fn pty_session(rig: &[String], shell: &str, pre: &[String], reader: Option<&str>, lines: &[String]) -> anyhow::Result<PtyRun> {
+/// a nested injection, then `post`, then `echo TOK=42${__TC_TOK-none}`.
+fn pty_session(rig: &[String], shell: &str, pre: &[String], reader: Option<&str>, lines: &[String], post: &[String]) -> anyhow::Result<PtyRun> {
     let b64 = crate::daemon::bootstrap::base64_encode(PTY_DRIVER.as_bytes());
     let spec = serde_json::json!({
         "shell": shell,
@@ -14768,6 +14847,7 @@ fn pty_session(rig: &[String], shell: &str, pre: &[String], reader: Option<&str>
         "pre": pre,
         "reader": reader,
         "lines": lines,
+        "post": post,
     });
     let (rc, out, err) = rig_exec(rig, &format!("printf %s {b64} | base64 -d > /tmp/gs-pty.py && python3 /tmp/gs-pty.py"), spec.to_string().as_bytes())?;
     let v: serde_json::Value = serde_json::from_str(out.trim())

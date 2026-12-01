@@ -344,8 +344,8 @@ const COMP_FN: &str = r#"__tc_comp() {
   [ -n "$d" ] || d=$PWD
   case $d in
     /*) ;;
-    '~') d=$HOME ;;
-    '~/'*) d=$HOME/${d#'~/'} ;;
+    '~') d=${HOME-} ;;
+    '~/'*) d=${HOME-}/${d#'~/'} ;;
     *) d=${PWD%/}/$d ;;
   esac
   l=$(command -p ls -A -p -L -- "$d" 2>/dev/null | command -p head -c {CBYTES1} 2>/dev/null; echo x)
@@ -434,7 +434,7 @@ const COMP_QUERY_FN: &str = r#"__tc_cq() {
   stty echo 2>/dev/null
   h=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)
   case $h in *__tc_cq*) h=${h#"${h%%[! ]*}"}; n=${h%%[!0-9]*}; [ -n "$n" ] && builtin history -d "$n" 2>/dev/null ;; esac
-  case $e in
+  case ${e-} in
     ' #tce:'*) ;;
     *) [ -n "$q" ] && builtin history -s -- "$q" 2>/dev/null; return $__tc_rc ;;
   esac
@@ -506,9 +506,9 @@ __tc_json_str() {
   printf %s "$s"
 }
 __tc_wrap_ps1() {
-  case $PS1 in
+  case ${PS1-} in
     '\[\033]133;A\007\]'*) ;;
-    *) PS1="\[\033]133;A\007\]${PS1}\[\033]133;B\007\]" ;;
+    *) PS1="\[\033]133;A\007\]${PS1-}\[\033]133;B\007\]" ;;
   esac
 }
 __tc_pre() {
@@ -536,7 +536,7 @@ __tc_arm() {
 }
 __tc_debug() {
   case "$BASH_COMMAND" in __tc_*) return ;; esac
-  [ -n "$COMP_LINE" ] && return
+  [ -n "${COMP_LINE-}" ] && return
   [ "$__tc_at_prompt" = 1 ] || return
   local c; c=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null); c=${c#*[0-9]  }
   if [ "$__tc_wit" = 1 ] && [ "$(__tc_histn)" = "$__tc_hn" ]; then
@@ -553,7 +553,7 @@ else
   PROMPT_COMMAND="__tc_pre${PROMPT_COMMAND:+;$PROMPT_COMMAND}"$'\n'"__tc_arm"
 fi
 trap '__tc_debug' DEBUG
-__tc_emit init "{\"v\":1,\"pid\":$$,\"shell\":\"bash\",\"home\":\"$(__tc_json_str "$HOME")\",\"user\":\"$(__tc_json_str "$USER")\"}"
+__tc_emit init "{\"v\":1,\"pid\":$$,\"shell\":\"bash\",\"home\":\"$(__tc_json_str "${HOME-}")\",\"user\":\"$(__tc_json_str "${USER-}")\"}"
 "#;
 
 /// Resolve the remote-completion placeholders in a hook body. `query` adds
@@ -1092,7 +1092,12 @@ pub fn typed_promotion_script(token: &str, created: &str, held: &HeldSpawn, extr
     // own later `export __TC_TOK` would). In any other shell in front when
     // it lands, nothing runs and nothing is defined; `${__TC_TOK-}` keeps
     // it silent under `set -u`. The temp file is the LAST condition, so a
-    // refused promotion never leaves one behind.
+    // refused promotion never leaves one behind. R10: the history scrub
+    // runs inside the guard too (first: the promotion may end in `exec`),
+    // and under `set -a` none of its own variables (`__PH`, `__pr`, `__h`…)
+    // is exported into the holder's — and so the held shell's —
+    // environment: allexport is off for the promotion and restored when it
+    // does not exec (Neon 1 R9-6).
     let tok_ok = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric());
     if hashes.is_empty() || htok.is_empty() || !tok_ok(token) || !tok_ok(created) || created == token {
         return String::new();
@@ -1108,11 +1113,11 @@ pub fn typed_promotion_script(token: &str, created: &str, held: &HeldSpawn, extr
     let root_ok = if extras.login_root { "1" } else { "" };
     let runs = runs_check("$__h");
     format!(
-        "if [ \"${{__TC_TOK-}}\" = {token} ]; then {SH_TRUST}if [ -z \"${{PULSE_HOLD_ID-}}\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }} && __pr=$(mktemp 2>/dev/null); then\n\
+        "if [ \"${{__TC_TOK-}}\" = {token} ]; then {BASH_HIST_SCRUB}case $- in *a*)set +a;__pra=1;;*)__pra=;;esac; {SH_TRUST}if [ -z \"${{PULSE_HOLD_ID-}}\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }} && __pr=$(mktemp 2>/dev/null); then\n\
          cat > \"$__pr\" <<'__PULSE_RC_EOF__'\n{rc}__PULSE_RC_EOF__\n\
          for __h in {}; do if [ -x \"$__h\" ] && __phok \"$__h\" && {runs}; then export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
          exec \"$__h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
-         rm -f -- \"$__pr\"\nfi\nunset __pr __h; {SH_TRUST_END}\nfi\n",
+         rm -f -- \"$__pr\"\nfi\n[ -n \"$__pra\" ]&&set -a; unset __pra; unset __pr __h; {SH_TRUST_END}\nfi\n",
         hashes.join(" "),
         held.id,
         held.reap_days
@@ -1234,13 +1239,19 @@ pub fn nested_payload_for(token: &str, body: &str) -> Option<NestedInjection> {
     if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
-    Some(nested_injection_with(&format!("if [ \"${{__TC_TOK-}}\" = '{token}' ]; then\n{body}\nfi\n")))
+    // The reader line is scrubbed from the history FIRST (a body may end in
+    // `exec`) — and, R10 (Astra, Neon 1/2), only INSIDE the guard: in any
+    // other shell the payload defines, runs and deletes nothing (R9 ran the
+    // scrub before the guard: a wrong bash shell had a `__tc_hscrub` of its
+    // own replaced and unset, and a history entry deleted).
+    Some(nested_injection_with(&format!("if [ \"${{__TC_TOK-}}\" = '{token}' ]; then\n{BASH_HIST_SCRUB}{body}\nfi\n")))
 }
 
+/// The injection framing (the reader, the tagged lines) for a bash `body`
+/// that guards itself: `nested_payload_for`'s guarded body, or the
+/// self-guarded promotion — each runs `BASH_HIST_SCRUB` inside its guard.
+/// zsh is given nothing to evaluate.
 pub fn nested_injection_with(body: &str) -> NestedInjection {
-    // The reader line is scrubbed from the history FIRST (the promotion
-    // ends in `exec`, so nothing after it would run).
-    let body = format!("{BASH_HIST_SCRUB}{body}");
     NestedInjection {
         reader: NESTED_READER.to_string(),
         bash_b64: base64_encode(body.as_bytes()),
@@ -1303,7 +1314,7 @@ __tc_pre() {
 typeset -ga precmd_functions preexec_functions
 precmd_functions=(__tc_pre ${precmd_functions:#__tc_pre})
 preexec_functions=(${preexec_functions:#__tc_preexec} __tc_preexec)
-__tc_emit init "{\"v\":1,\"pid\":$$,\"shell\":\"zsh\",\"home\":\"$(__tc_json_str "$HOME")\",\"user\":\"$(__tc_json_str "$USER")\"}"
+__tc_emit init "{\"v\":1,\"pid\":$$,\"shell\":\"zsh\",\"home\":\"$(__tc_json_str "${HOME-}")\",\"user\":\"$(__tc_json_str "${USER-}")\"}"
 "#;
 
 /// The bash tail appended to `BASH_HOOKS` for an INJECTED (nested) shell:
@@ -1454,7 +1465,7 @@ pub const NESTED_LINE_MAX: usize = 3800;
 ///     discipline silently truncates would eval to garbage. The arity is
 ///     FIXED at four lines in every branch — an empty continuation is still a
 ///     line `read` consumes — so an unknown shell can never fall out of step.
-const NESTED_READER: &str = " stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#' #pz:'}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
+const NESTED_READER: &str = " unset __pulse_a __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d;stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#' #pz:'}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
 
 /// N9: the reader lines earlier Pulse builds typed, still recognized as
 /// Pulse's own noise in a journal recorded before an upgrade (a typed
@@ -1766,7 +1777,7 @@ mod tests {
             assert!(body.contains("__tc_emit comp "), "{name}: no comp verb");
             // The SHELL resolves `~` and relative requests: the GUI must
             // never guess a remote $HOME.
-            assert!(body.contains("d=$HOME"), "{name}: ~ must resolve shell-side");
+            assert!(body.contains("d=${HOME-}"), "{name}: ~ must resolve shell-side");
             assert!(body.contains("d=${PWD%/}/$d"), "{name}: relative must anchor at $PWD");
             // Prefetch: on a cwd CHANGE only — never a filesystem operation
             // at every prompt (a dead mount would then hang every prompt).
@@ -2167,7 +2178,7 @@ mod tests {
         assert!(body.contains("command -p sleep 0.015"));
         assert!(!body.contains(" od -v -An -tx1 | tr "), "bare od|tr regressed");
         // Idempotent per-prompt PS1 wrap: 133;A prefix, 133;B suffix.
-        assert!(body.contains(r#"PS1="\[\033]133;A\007\]${PS1}\[\033]133;B\007\]""#));
+        assert!(body.contains(r#"PS1="\[\033]133;A\007\]${PS1-}\[\033]133;B\007\]""#));
         assert!(body.contains(r"'\[\033]133;A\007\]'*"));
         // ARRAY-AWARE install (v0.1.1, the systemd-257 osc-context clobber):
         // an array PROMPT_COMMAND keeps every foreign element, spliced
