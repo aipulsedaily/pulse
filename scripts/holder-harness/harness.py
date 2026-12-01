@@ -756,6 +756,12 @@ def s9_skew():
              f"touch -d '2020-06-01' $HOME/.pulse/rt/{H12}/pulse-hold $HOME/.pulse/rt/{H12} && "
              f"{nbin} gc; ls $HOME/.pulse/rt/; rm -rf $d")
     check(H12 in gc, f"S9 gc by the next build keeps the live holder's binary: {gc.strip()!r}")
+    # The default build's date is restored: back-dated, it is no longer the
+    # newest "other" build once its session ends, and a later gc of another
+    # build (S15's next-build attach) would collect it whenever the rig still
+    # holds any newer build (an earlier run's) — every later scenario would
+    # then exec a missing binary (round 8: s15–s22 `hattach` timeouts).
+    rsh(f"touch $HOME/.pulse/rt/{H12}/pulse-hold $HOME/.pulse/rt/{H12}")
     L.send("exit\r")
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
     rsh(f"rm -rf $HOME/.pulse/rt/{nsha[:12]}")
