@@ -23,6 +23,8 @@ mod import;
 mod legacy_snapshot;
 pub mod daemon_gate;
 pub mod portowner;
+#[cfg(test)]
+mod r11_e_tests;
 /// Public within the crate: the launcher_claude_cwd probe composes its
 /// Claude-kind create through the REAL `claude_dir_spec` path.
 pub mod launcher;

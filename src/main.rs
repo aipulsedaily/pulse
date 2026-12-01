@@ -91,30 +91,158 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Ask a running daemon to exit and wait (bounded, ~5s + the 3s bounded
-/// shutdown read) until the single-instance `daemon.lock` is releasable —
-/// the reliable "daemon fully exited, binary replaceable" signal. Returns
-/// `true` when the daemon is gone (or was never running). Shared by
-/// `install()`, the updater's apply path (gui::update), backup restore, and
-/// the Velopack uninstall hook. `request_shutdown` keeps its
-/// read-until-close discipline — dropping the socket early RSTs the
-/// Shutdown frame away (documented live incident, gui/ipc.rs).
-pub fn quiesce_daemon() -> bool {
-    quiesce_daemon_in(&state::data_dir())
-}
-
-/// `quiesce_daemon` against an explicit data dir. Exists for the one-time
-/// legacy-dir migration, which must hand-shake the OLD daemon (whose
+/// Ask the daemon of `dir` to exit and wait (bounded) until the
+/// single-instance `daemon.lock` is releasable. Exists for the one-time
+/// legacy-dir migration only, which must hand-shake the OLD daemon (whose
 /// daemon.json / daemon.lock live in the old dir) while `state::data_dir()`
-/// already resolves to the new location.
-///
-/// R10-E: under the cross-process service gate (`gui::daemon_gate`): a start
-/// under way in any process is waited out to its ready-or-exit first, so
-/// the service it started is the one stopped. The gate is released on
-/// return; callers that must keep services from starting across later work
-/// hold `gui::daemon_gate::quiesce`'s guard instead.
+/// already resolves to the new location. Its gate (a file IN the old dir) is
+/// released on return, before the dir is renamed; no current Pulse starts
+/// a service of the pre-rebrand dir. Every deploy of the CURRENT dir holds
+/// the gate across its copy or delete (`install_in`, `uninstall_bin_in`,
+/// `bin_sync_in`).
 fn quiesce_daemon_in(dir: &std::path::Path) -> bool {
     gui::daemon_gate::quiesce(dir).is_some()
+}
+
+/// Bounded-retry copy: a quiesced daemon's exe IMAGE lock outlives
+/// daemon.lock by milliseconds (v0.1.2, fix f, and the staging finding).
+fn copy_retry(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<u64> {
+    let mut last = None;
+    for _ in 0..30 {
+        match std::fs::copy(src, dst) {
+            Ok(n) => return Ok(n),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err(last.expect("at least one attempt"))
+}
+
+/// One file a deploy copies: source, target, and whether its failure fails
+/// the deploy (pulse.exe) or is only said (pulse-ctl.exe).
+pub(crate) struct DeployCopy {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub required: bool,
+}
+
+fn deploy_copies(copies: &[DeployCopy]) -> std::io::Result<()> {
+    for c in copies {
+        if let Some(dir) = c.dst.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        if c.src == c.dst {
+            continue;
+        }
+        match copy_retry(&c.src, &c.dst) {
+            Ok(_) => {}
+            Err(e) if c.required => return Err(e),
+            Err(e) => {
+                log::warn!("deploy: {} not copied: {e}", c.dst.display());
+                println!("warning: {} copy failed: {e}", c.dst.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// R11-E (N10-5): `--install`'s deploy of `dir`, under the service gate
+/// from its quiesce through the copies AND the start: no Pulse process
+/// starts the old `bin\pulse.exe` between the quiesce and the copy, and the
+/// installed service is started through `spawn_acked` (ready-or-exit) before
+/// the gate is released. `mid` runs with the gate held, after the quiesce,
+/// before the copies (tests).
+pub(crate) fn install_in(
+    dir: &std::path::Path,
+    copies: &[DeployCopy],
+    daemon: &mut std::process::Command,
+    mid: &dyn Fn(),
+) -> anyhow::Result<gui::daemon_gate::Ack> {
+    use gui::daemon_gate::{quiesce_held, spawn_acked, ACK_WAIT, QUIESCE_GATE_WAIT};
+    let (gate, stopped) = quiesce_held(dir, QUIESCE_GATE_WAIT, &|| {})?;
+    if let Err(why) = stopped {
+        // The copy below is the honest failure point.
+        println!("warning: {why}; copy may fail");
+    }
+    mid();
+    deploy_copies(copies)?;
+    gate.deployed(env!("CARGO_PKG_VERSION"));
+    spawn_acked(&gate, daemon, ACK_WAIT)
+}
+
+/// R11-E (N10-5): the uninstall hook's removal of `dir\bin`, under the
+/// service gate from its quiesce through the delete. Without the gate (it
+/// stayed busy past the hook's bound) bin\ is left in place: deleting it
+/// under a start in progress would strand a half-deleted dir anyway. `mid`
+/// as in `install_in`. True when bin\ is gone.
+pub(crate) fn uninstall_bin_in(dir: &std::path::Path, mid: &dyn Fn()) -> bool {
+    use gui::daemon_gate::{quiesce_held, UNINSTALL_GATE_WAIT};
+    let gate = match quiesce_held(dir, UNINSTALL_GATE_WAIT, &|| {}) {
+        Ok((gate, stopped)) => {
+            if let Err(why) = stopped {
+                log::warn!("uninstall: {why}; removing bin\\ may fail");
+            }
+            gate
+        }
+        Err(e) => {
+            log::error!("uninstall: {e:#}: bin\\ left in place");
+            return false;
+        }
+    };
+    mid();
+    // Bounded retry (staging-proof finding): the daemon's exe IMAGE lock
+    // lives until the process fully terminates — a single remove_dir_all
+    // fired in that window deletes pulse-ctl.exe/.version and then fails on
+    // pulse.exe, stranding a half-deleted bin\.
+    let bin = dir.join("bin");
+    let mut gone = false;
+    for _ in 0..30 {
+        if std::fs::remove_dir_all(&bin).is_ok() || !bin.exists() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    drop(gate);
+    gone
+}
+
+/// R11-E: bin-sync's deploy of `version` (from `current`, plus its sibling
+/// pulse-ctl.exe) into `dir\bin`, under the service gate from the quiesce
+/// through the copies and the sidecar; a successful deploy ends an update's
+/// hold on starts (`GateHeld::deployed`). Without the gate nothing is
+/// copied (the next boot retries). Ok(true): deployed now; Ok(false):
+/// already deployed.
+pub(crate) fn bin_sync_in(dir: &std::path::Path, current: &std::path::Path, version: &str) -> Result<bool, String> {
+    let target = dir.join("bin").join("pulse.exe");
+    let sidecar = target.with_file_name(".version");
+    let deployed = std::fs::read_to_string(&sidecar).unwrap_or_default();
+    if deployed.trim() == version {
+        return Ok(false);
+    }
+    log::info!("bin-sync: deployed '{}' != packaged '{version}' — deploying into {}", deployed.trim(), target.display());
+    let (gate, stopped) = gui::daemon_gate::quiesce_held(dir, gui::daemon_gate::QUIESCE_GATE_WAIT, &|| {})
+        .map_err(|e| format!("bin-sync: {e:#}; nothing copied, will retry next boot"))?;
+    if let Err(why) = stopped {
+        // The copy below fails on a locked file; the next boot retries
+        // (the sidecar is not written).
+        log::warn!("bin-sync: {why}; copy may fail");
+    }
+    let ctl_source = current.with_file_name("pulse-ctl.exe");
+    if !ctl_source.exists() {
+        log::warn!("bin-sync: no sibling pulse-ctl.exe; controller CLI not deployed");
+    }
+    let mut copies = vec![DeployCopy { src: current.to_path_buf(), dst: target.clone(), required: true }];
+    if ctl_source.exists() {
+        copies.push(DeployCopy { src: ctl_source, dst: target.with_file_name("pulse-ctl.exe"), required: true });
+    }
+    deploy_copies(&copies).map_err(|e| format!("bin-sync: copy failed ({e}); will retry next boot"))?;
+    // Sidecar written LAST, only after a successful copy — a failed sync
+    // must retry next boot, never lie about the deployed version.
+    std::fs::write(&sidecar, version).map_err(|e| format!("bin-sync: sidecar write failed: {e}"))?;
+    gate.deployed(version);
+    log::info!("bin-sync: deployed v{version}");
+    Ok(true)
 }
 
 /// One-time rebrand migration: move the ENTIRE pre-rebrand data dir
@@ -255,78 +383,28 @@ pub fn sync_bin_install() {
     // with a pre-rebrand --install must inherit its sessions, not orphan
     // them. The Velopack-context gate above keeps dev/portable runs inert.
     let migrated = migrate_legacy_data_dir();
-    let Some(target) = installed_exe_path() else {
-        return;
+    let current = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("bin-sync: no current exe ({e}); will retry next boot");
+            return;
+        }
     };
-    let sidecar = target.with_file_name(".version");
-    let deployed = std::fs::read_to_string(&sidecar).unwrap_or_default();
-    if deployed.trim() == env!("CARGO_PKG_VERSION") {
-        return;
-    }
-    log::info!(
-        "bin-sync: deployed '{}' != packaged '{}' — deploying into {}",
-        deployed.trim(),
-        env!("CARGO_PKG_VERSION"),
-        target.display()
-    );
-    // R10-E: the service gate is held across the copies below, so no Pulse
-    // process starts the OLD bin\pulse.exe between this quiesce and them.
-    let quiesced = gui::daemon_gate::quiesce(&state::data_dir());
-    if quiesced.is_none() {
-        // Copy below will fail on a locked file; warn-and-continue matches
-        // install(). The next boot retries (sidecar was not written).
-        log::warn!("bin-sync: daemon still holds daemon.lock; copy may fail");
-    }
-    // Bounded-retry copies (v0.1.2, fix f — install()'s exact race): the
-    // quiesced daemon's exe IMAGE lock outlives daemon.lock by milliseconds,
-    // and the post-update boot quiesces then immediately copies over
-    // bin\pulse.exe — a lost race left bin\ (and the daemon) at the OLD
-    // version until the next boot, with only a log line to show for it.
-    let copy_retry = |src: &std::path::Path, dst: &std::path::Path| -> std::io::Result<u64> {
-        let mut last = None;
-        for _ in 0..30 {
-            match std::fs::copy(src, dst) {
-                Ok(n) => return Ok(n),
-                Err(e) => last = Some(e),
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        Err(last.expect("at least one attempt"))
-    };
-    let copy = || -> std::io::Result<()> {
-        let current = std::env::current_exe()?;
-        if let Some(dir) = target.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        if current != target {
-            copy_retry(&current, &target)?;
-        }
-        let ctl_source = current.with_file_name("pulse-ctl.exe");
-        let ctl_target = target.with_file_name("pulse-ctl.exe");
-        if ctl_source.exists() && ctl_source != ctl_target {
-            copy_retry(&ctl_source, &ctl_target)?;
-        } else if !ctl_source.exists() {
-            log::warn!("bin-sync: no sibling pulse-ctl.exe; controller CLI not deployed");
-        }
-        Ok(())
-    };
-    match copy() {
-        Ok(()) => {
-            // Sidecar written LAST, only after a successful copy — a failed
-            // sync must retry next boot, never lie about the deployed version.
-            if let Err(e) = std::fs::write(&sidecar, env!("CARGO_PKG_VERSION")) {
-                log::error!("bin-sync: sidecar write failed: {e}");
-            } else {
-                log::info!("bin-sync: deployed v{}", env!("CARGO_PKG_VERSION"));
-            }
-            if migrated {
-                // A migration just retired <old>\bin\tc.exe — the user's
-                // consented ~/.codex hook entry (if any) still names it.
-                // Point it at the freshly deployed pulse-ctl.exe.
+    // R10-E/R11-E: the service gate is held from the quiesce through the
+    // copies and the sidecar (`bin_sync_in`), so no Pulse process starts the
+    // OLD bin\pulse.exe in between; a deploy after an update ends the
+    // update's hold on starts.
+    match bin_sync_in(&state::data_dir(), &current, env!("CARGO_PKG_VERSION")) {
+        Ok(true) if migrated => {
+            // A migration just retired <old>\bin\tc.exe — the user's
+            // consented ~/.codex hook entry (if any) still names it.
+            // Point it at the freshly deployed pulse-ctl.exe.
+            if let Some(target) = installed_exe_path() {
                 repair_codex_hook_command(&target.with_file_name("pulse-ctl.exe"));
             }
         }
-        Err(e) => log::error!("bin-sync: copy failed ({e}); will retry next boot"),
+        Ok(_) => {}
+        Err(e) => log::error!("{e}"),
     }
 }
 
@@ -400,7 +478,6 @@ fn uninstall_cleanup() {
     .map(|l| l.get_root_dir().to_string_lossy().into_owned())
     .unwrap_or_default();
     spawn_lifecycle_helper(&["--uninstall-ui", &root]);
-    let _ = quiesce_daemon();
     // The Run key is a real-profile global: a TC_DATA_DIR sandbox never
     // wrote one (install_autostart is gated), so never delete it from one.
     if !state::data_dir_overridden() {
@@ -414,18 +491,10 @@ fn uninstall_cleanup() {
             let _ = key.delete_value(LEGACY_RUN_KEY_VALUE);
         }
     }
-    // Bounded retry (staging-proof finding): quiesce_daemon() returns the
-    // instant daemon.lock is releasable, but the daemon's exe IMAGE lock
-    // lives until the process fully terminates — a single remove_dir_all
-    // fired in that window deletes pulse-ctl.exe/.version and then fails on
-    // pulse.exe, stranding a half-deleted bin\.
-    let bin = state::data_dir().join("bin");
-    for _ in 0..30 {
-        if std::fs::remove_dir_all(&bin).is_ok() || !bin.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    // R11-E (N10-5): quiesce, then delete bin\ with the service gate held
+    // throughout (an open GUI's reconnect cannot start bin\pulse.exe in
+    // between).
+    let _ = uninstall_bin_in(&state::data_dir(), &|| {});
 }
 
 /// Copy this exe to %TEMP% and run it detached with `args` (#34 lifecycle
@@ -474,50 +543,46 @@ fn install() -> anyhow::Result<()> {
     // there; everything after this line operates on the new layout.
     let migrated = migrate_legacy_data_dir();
 
-    // Ask a running daemon to exit so we can replace the binary and re-own
-    // the lock (shared helper, #34). Warn-and-continue: the copy below is
-    // the honest failure point.
-    if !quiesce_daemon() {
-        println!("warning: daemon still holds daemon.lock; copy may fail");
-    }
-
-    if let Some(dir) = target.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // Bounded-retry copies: quiesce_daemon() returns the instant daemon.lock
-    // is releasable, but the quiesced daemon's exe IMAGE lock lives until the
-    // process fully terminates — a re-run of --install (target exe = the
-    // running daemon's image) raced it and failed with "file in use" (staging
-    // finding; same race the uninstall hook retries around).
-    let copy_retry = |src: &std::path::Path, dst: &std::path::Path| -> std::io::Result<u64> {
-        let mut last = None;
-        for _ in 0..30 {
-            match std::fs::copy(src, dst) {
-                Ok(n) => return Ok(n),
-                Err(e) => last = Some(e),
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        Err(last.expect("at least one attempt"))
-    };
-    if current != target {
-        copy_retry(&current, &target)?;
-    }
-
     // The controller CLI ships alongside: copy a sibling pulse-ctl.exe when
     // the build produced one (missing = a single-bin `cargo run` build — warn
     // and continue, the main exe still works).
     let ctl_target = target.with_file_name("pulse-ctl.exe");
     let ctl_source = current.with_file_name("pulse-ctl.exe");
-    if ctl_source.exists() && ctl_source != ctl_target {
-        match copy_retry(&ctl_source, &ctl_target) {
-            Ok(_) => println!("Installed controller CLI to {}", ctl_target.display()),
-            Err(e) => println!("warning: pulse-ctl.exe copy failed: {e}"),
-        }
-    } else if !ctl_source.exists() {
+    let mut copies = vec![DeployCopy { src: current.clone(), dst: target.clone(), required: true }];
+    if ctl_source.exists() {
+        copies.push(DeployCopy { src: ctl_source, dst: ctl_target.clone(), required: false });
+    } else {
         println!(
             "warning: no sibling pulse-ctl.exe next to this binary; controller CLI not installed"
         );
+    }
+
+    // Launch the daemon from the installed path. DETACHED_PROCESS only —
+    // CREATE_NEW_PROCESS_GROUP would start the daemon with Ctrl+C disabled,
+    // and ConPTY children inherit that: native commands in every terminal
+    // would ignore Ctrl+C (see gui::ipc::spawn_daemon).
+    let mut daemon = std::process::Command::new(&target);
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        daemon
+            .arg("--daemon")
+            // v0.1.2 field bug A (hygiene): never let the long-lived daemon
+            // inherit a CWD inside the Velopack `current\` dir — an open CWD
+            // handle there blocks the update swap / uninstall rmdir. The
+            // data dir exists (created above) and outlives every install.
+            .current_dir(state::data_dir())
+            .creation_flags(DETACHED_PROCESS);
+    }
+
+    // R11-E (N10-5): ask a running daemon to exit, replace the binaries and
+    // start the installed daemon (acked: ready-or-exit) all under the
+    // service gate — no Pulse GUI's reconnect starts the old bin\pulse.exe in
+    // between. Warn-and-continue on a service that did not stop: the copy is
+    // the honest failure point.
+    let ack = install_in(&state::data_dir(), &copies, &mut daemon, &|| {})?;
+    if ctl_target.exists() {
+        println!("Installed controller CLI to {}", ctl_target.display());
     }
 
     // A migration retired the old-named controller the user's consented
@@ -544,29 +609,16 @@ fn install() -> anyhow::Result<()> {
         println!("sandbox (TC_DATA_DIR): autostart not registered");
     }
 
-    // Launch the daemon from the installed path. DETACHED_PROCESS only —
-    // CREATE_NEW_PROCESS_GROUP would start the daemon with Ctrl+C disabled,
-    // and ConPTY children inherit that: native commands in every terminal
-    // would ignore Ctrl+C (see gui::ipc::spawn_daemon).
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        std::process::Command::new(&target)
-            .arg("--daemon")
-            // v0.1.2 field bug A (hygiene): never let the long-lived daemon
-            // inherit a CWD inside the Velopack `current\` dir — an open CWD
-            // handle there blocks the update swap / uninstall rmdir. The
-            // data dir exists (created above) and outlives every install.
-            .current_dir(state::data_dir())
-            .creation_flags(DETACHED_PROCESS)
-            .spawn()?;
-    }
-
     println!("Installed to {}", target.display());
+    let launched = match ack {
+        gui::daemon_gate::Ack::Ready => "daemon launched".to_string(),
+        gui::daemon_gate::Ack::Exited => "the daemon exited at once (another instance holds its lock? see daemon.log)".to_string(),
+        gui::daemon_gate::Ack::Killed(why) | gui::daemon_gate::Ack::Unended(why) => format!("the daemon did not start: {why}"),
+    };
     if state::data_dir_overridden() {
-        println!("Daemon launched.");
+        println!("{launched}.");
     } else {
-        println!("Autostart registered; daemon launched.");
+        println!("Autostart registered; {launched}.");
     }
     Ok(())
 }
