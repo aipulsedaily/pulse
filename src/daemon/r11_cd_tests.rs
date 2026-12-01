@@ -167,6 +167,29 @@ fn the_hook_window_starts_when_the_spawn_is_bound() {
     end_running(&core, id);
 }
 
+/// C-2 (Astra 7): a fired rung whose launch is still queued (no spawn
+/// bound) is a RESERVATION, not an attempt sitting at an auth prompt — the
+/// hook window does not stop it. Only a reservation no launch ever reported
+/// back on (its worker died) is re-queued, at the same rung, after the
+/// reservation bound.
+#[test]
+fn a_queued_reservation_is_never_stopped_as_an_auth_wall() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    if let Some(t) = core.state.lock().terminal_mut(id) {
+        t.status = TermStatus::Dead;
+    }
+    reconnect::test_watch(&core, id);
+    reconnect::test_backdate(&core, id, reconnect::RECONNECT_HOOK_WINDOW + Duration::from_secs(1));
+    core.pump_reconnects();
+    assert_eq!(reconnect::test_rung(&core, id), Some((1, true)), "a queued launch's reservation outlives the hook window");
+    reconnect::test_backdate(&core, id, Duration::from_secs(121));
+    core.pump_reconnects();
+    assert!(reconnect::test_waiting(&core, id), "an unreported reservation goes back to waiting — the ladder stays in charge");
+    assert_eq!(reconnect::test_rung(&core, id), Some((0, false)), "at the same rung");
+}
+
 /// C-3 (Opus A low 1): a rung whose launch launched nothing because the
 /// terminal had been restored meanwhile ADOPTS the spawn running now —
 /// that spawn's exit then advances it. R10 left the rung watching and
