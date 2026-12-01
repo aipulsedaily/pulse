@@ -74,36 +74,9 @@ fn typed_lines_survive_an_interactive_shell() {
     assert!(reader.contains("case $__pulse_r in ''|*[^0-9]*);;"), "the erase row is checked digits-only with `[^0-9]`");
 }
 
-/// R10 (Opus B R9-3): a stray tagged payload line is inert where it can
-/// land — a comment where interactive comments exist, and in zsh (none by
-/// default) ONE command word per line, never anything that runs Pulse's
-/// code: no `;`, `&`, `$`, backquote, quote, parenthesis, brace or
-/// redirection in any line — only the erase line's `|` pipeline of words
-/// that name no command (`#pe:<row>`, then decimal checksums).
-#[test]
-fn stray_payload_lines_are_inert_in_zsh_too() {
-    let mut inj = bootstrap::nested_injection("cafebabe12345678");
-    inj.erase_row = Some(17);
-    let lines = inj.payload_lines();
-    for (i, l) in lines.iter().enumerate() {
-        assert!(l.starts_with(bootstrap::NESTED_TAGS[i]), "line {i} carries its tag");
-        let word = l.trim_start();
-        assert!(word.starts_with('#'), "a comment where interactive comments exist");
-        for c in [';', '&', '$', '`', '\'', '"', '(', ')', '{', '}', '<', '>', '\\', '*', '?', '[', '~'] {
-            assert!(!word.contains(c), "line {i}: {c:?} could make a stray line more than an unknown command word");
-        }
-        if i < 3 {
-            assert!(!word.contains(' ') && !word.contains('|'), "line {i} is one word");
-        }
-    }
-    // The erase line: `#pe:<row>|<crc> <len>|<crc> <len>` — a pipeline whose
-    // commands are `#pe:17` and decimal numbers: none can name a command.
-    let e = lines[3].trim_start();
-    for stage in e.split('|') {
-        let cmd = stage.split(' ').next().unwrap_or_default();
-        assert!(cmd.starts_with("#pe:") || cmd.bytes().all(|b| b.is_ascii_digit()), "{cmd:?}");
-    }
-}
+// (R10's `stray_payload_lines_are_inert_in_zsh_too` pinned the R10 framing
+// — a `#`-led word, an erase-line pipeline — which R11 replaced; its
+// successor is `r11_a_tests::stray_payload_lines_are_a_no_op_in_every_shell`.)
 
 fn excerpt(l: &str, c: char) -> String {
     let i = l.find(c).unwrap_or(0);

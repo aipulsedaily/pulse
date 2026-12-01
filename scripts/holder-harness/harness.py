@@ -1579,7 +1579,117 @@ def s33_a_running_build_is_held():
     rsh_ok(f"rm -rf {rt}/{b} {rt}/666666666666 {rt}/777777777777")
 
 
-SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5b": s5b_one_responder, "s10": s10_halfopen_query, "s11": s11_agent_socket, "s6": s6_security,
+HAUTH_ALL = re.compile(rb"\x1b\]7717;([0-9a-z]+);hauth;([0-9a-f]*)\x07")
+
+
+def s34_auth_read_owns_the_tty():
+    """Round 11 (A3, Astra 3): the attach client's read for the secret owns
+    its tty until Pulse says which — the credential or the refusal of THIS
+    read — and a plain shell never gets a tty a credential can still be
+    typed into. Pulse is played here and PAUSED: it answers nothing until the
+    real reader's own wait is over (the barrier: its close notice,
+    `hauth {"closed":1}`). The session's command, and so the plain-shell
+    fallback's, is a RECORDER: a raw tty, every byte it receives into a file
+    named for where it runs (the holder's shell or `plain`).
+      A: the credential typed late (after the close notice) is still the
+         reader's — the session attaches; the fallback never runs.
+      B: the refusal ends the read: the fallback runs, and every byte it
+         receives is exactly what was typed after it — nothing of Pulse's.
+      C: Pulse silent: the reader ENDS the connection (exit 6), no shell.
+    (R10 exec'd the plain shell when its 20 s were up: a late credential
+    landed in it.)"""
+    rec_cmd = ("sh -c 'stty raw -echo; echo FB-$((40+2))-${PULSE_HOLD_ID:-plain}-ready; "
+               "exec cat > /tmp/s34-${PULSE_HOLD_ID:-plain}.bytes'")
+    plain = "/tmp/s34-plain.bytes"
+
+    def notices(L):
+        out = []
+        for m in HAUTH_ALL.finditer(bytes(L.stream)):
+            try:
+                j = json.loads(bytes.fromhex(m.group(2).decode()).decode() or "{}")
+            except ValueError:
+                j = {}
+            out.append((m.group(1).decode(), j))
+        return out
+
+    def closed(L):
+        return any(n == L.nonce and j.get("closed") == 1 for n, j in notices(L))
+
+    def fb_ran(L):
+        return b"FB-42-plain-ready" in bytes(L.stream)
+
+    def start(sid):
+        rsh(f"{BIN} kill --id {sid} >/dev/null 2>&1; rm -f {plain}")
+        on_cleanup(f"{BIN} kill --id {sid} >/dev/null 2>&1; rm -f {plain} /tmp/s34-{sid}.bytes")
+        L = Local(sid)
+        L.answer_auth = False
+        L.cmd = rec_cmd
+        L.connect(expect=False)
+        on_cleanup_fn(L.kill)
+        L.wait(lambda: any(n == L.nonce for n, _ in notices(L)), 20, "S34 the reader asks (hauth)", proc_must_live=True)
+        first = [j for n, j in notices(L) if n == L.nonce][0]
+        check(first.get("ack") == 1, f"S34 the reader announces the refusal handshake (ack): {first}")
+        # The barrier: the reader's own wait is over — or (a regression)
+        # the plain shell started instead.
+        L.wait(lambda: closed(L) or fb_ran(L) or L.proc.poll() is not None, 40, "S34 the reader's wait ends")
+        return L
+
+    # A: the credential, late.
+    A = start("a0000000-0000-0000-0000-000000000341")
+    check(closed(A) and not fb_ran(A), f"S34A the reader said its wait was over and still holds the tty (closed {closed(A)}, plain shell {fb_ran(A)})")
+    A.send(b"PULSE-SECRET:" + A.use_secret.hex().encode() + b":" + A.tok.encode() + b"\x15x\x15")
+    try:
+        A.wait(lambda: A.cut or fb_ran(A), 20, "S34A hattach")
+    except (TimeoutError, RuntimeError):
+        pass
+    got = rsh(f"cat {plain} 2>/dev/null | od -An -c | head -c 400").strip()
+    check(A.cut and A.info.get("created") is True and not fb_ran(A) and got == "",
+          f"S34A a late credential is the reader's: the session attached, no plain shell, nothing reached one (attached {A.cut}, fallback bytes {got!r})")
+
+    # B: the refusal.
+    B = start("a0000000-0000-0000-0000-000000000342")
+    check(closed(B) and not fb_ran(B), "S34B premise: the reader's wait is over, the tty still its own")
+    B.send(f"typed-while-waiting PULSE-NOAUTH:ffff\x15".encode())
+    B.send(f"PULSE-NOAUTH:{B.nonce}\x15".encode())
+    B.wait(lambda: fb_ran(B), 20, "S34B the fallback runs after the refusal", proc_must_live=True)
+    B.send(b"AFTER-REFUSAL\r")
+    seen = ""
+    t0 = time.time()
+    while time.time() - t0 < 10 and "AFTER-REFUSAL" not in seen:
+        seen = rsh(f"cat {plain} 2>/dev/null")
+    check(seen == "AFTER-REFUSAL\r", f"S34B every byte the fallback received is what was typed after the refusal: {seen!r}")
+    B.kill()
+
+    # C: Pulse silent.
+    C = start("a0000000-0000-0000-0000-000000000343")
+    check(closed(C) and not fb_ran(C), "S34C premise: the reader's wait is over, the tty still its own")
+    C.wait(lambda: C.proc.poll() is not None, 40, "S34C the reader ends")
+    C.drain_pumps(5)
+    tail = bytes(C.stream).decode(errors="replace")
+    check(C.proc.returncode == 6 and not fb_ran(C) and "ending this connection" in tail,
+          f"S34C with neither the credential nor a refusal the connection ENDS (rc {C.proc.returncode}), no plain shell: {tail.strip()[-200:]!r}")
+    got = rsh(f"test -e {plain} && echo EXISTS || echo NONE").strip()
+    check(got == "NONE", "S34C no plain shell ever ran")
+
+
+def h0_harness_self():
+    """R11 (A5, Astra): the harness's exit diagnosis establishes whether each
+    output pump reached EOF, within ONE bounded deadline — an undrained pump
+    is named, never assumed drained. (Local only; no rig.)"""
+    L = Local("h0000000-0000-0000-0000-000000000000")
+    stall = threading.Event()
+    L.pumps = [threading.Thread(target=stall.wait, daemon=True), threading.Thread(target=lambda: None, daemon=True)]
+    for t in L.pumps:
+        t.start()
+    t0 = time.time()
+    und = L.drain_pumps(0.3)
+    took = time.time() - t0
+    stall.set()
+    check(und == ["stdout"] and took < 2, f"H0 an output pump that never reached EOF is named, within the bound ({und}, {took:.2f}s)")
+    check(L.drain_pumps(5) == [], "H0 control: drained pumps name nothing")
+
+
+SCEN = {"h0": h0_harness_self, "s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5b": s5b_one_responder, "s10": s10_halfopen_query, "s11": s11_agent_socket, "s6": s6_security,
         "s7": s7_ink, "s8": s8_flood, "s9": s9_skew, "s12": s12_stale_sidecar, "s13": s13_osc_flood, "s14": s14_query_then_disconnect, "s15": s15_faults,
         "s16": s16_machines_and_ctl, "s17": s17_query_matching, "s18": s18_idle_mark_after_reattach,
         "s19": s19_long_string_attached, "s20": s20_typeahead_before_secret, "s21": s21_reopened_tty,
@@ -1589,6 +1699,7 @@ SCEN = {"s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_bytes, "s5": s5_dsr, "s5
         "s31": s31_physical_home_survives_an_alias_swap,
         "s32": s32_an_unchecked_session_is_never_gone,
         "s33": s33_a_running_build_is_held,
+        "s34": s34_auth_read_owns_the_tty,
         "exit": exit_kill}
 
 if __name__ == "__main__":

