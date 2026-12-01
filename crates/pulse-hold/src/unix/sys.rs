@@ -311,6 +311,18 @@ pub fn self_sha() -> String {
         .unwrap_or_default()
 }
 
+/// N10: this build's binary was used now (its mtime is the last attach):
+/// a gc of ANY build keeps a build used within its window. Best effort.
+pub fn mark_used() {
+    if let Ok(exe) = std::env::current_exe() {
+        let p = cstr(&exe.to_string_lossy());
+        // SAFETY: a NULL times pointer sets both times to now.
+        unsafe {
+            libc::utimensat(libc::AT_FDCWD, p.as_ptr(), std::ptr::null(), 0);
+        }
+    }
+}
+
 /// Seconds since the epoch (sidecar timestamps).
 pub fn now_s() -> u64 {
     std::time::SystemTime::now()

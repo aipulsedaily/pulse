@@ -166,6 +166,7 @@ pub fn run(run: &Path, a: AttachArgs) -> i32 {
         }
     }
     std::thread::spawn(|| {
+        super::sys::mark_used();
         let _ = super::ctl::gc();
     });
     // pulse.exe → holder.

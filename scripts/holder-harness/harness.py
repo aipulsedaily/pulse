@@ -53,6 +53,18 @@ def rsh(cmd, stdin=None, timeout=60):
     return (r.stdout + r.stderr).decode(errors="replace")
 
 
+def rsh_ok(cmd, stdin=None, timeout=60):
+    """N11: `rsh` for a fixture's SETUP — its exit status must be 0 and its
+    stderr empty, or the scenario fails here (R8: a failed `cp` let later
+    substring checks pass on error text)."""
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", *SSH_ARGS, "sh -c " + shlex.quote(cmd)],
+                       input=stdin, capture_output=True, timeout=timeout)
+    out, err = r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
+    if r.returncode != 0 or err.strip():
+        raise RuntimeError(f"fixture setup failed (rc {r.returncode}): {err.strip()[-300:]!r} — {cmd[:160]!r}")
+    return out
+
+
 def as_user(user, cmd):
     if not AS_USER:
         return None
@@ -167,7 +179,7 @@ class Local:
         threading.Thread(target=self._pump, args=(self.proc,), daemon=True).start()
         threading.Thread(target=self._errpump, args=(self.proc,), daemon=True).start()
         if expect:
-            self.wait(lambda: self.cut, 20, "hattach")
+            self.wait(lambda: self.cut, 20, "hattach", proc_must_live=True)
             log(f"[{self.sid}] hattach {self.info} after {time.time()-self.t0:.2f}s")
             self.inst = self.info.get("inst")
         return mid
@@ -223,11 +235,16 @@ class Local:
     def text(self):
         return re.sub(rb"\x1b\][^\x07]*\x07|\x1b\[[0-9;?]*[ -/]*[@-~]|\r", b"", self.journal()).decode(errors="replace")
 
-    def wait(self, pred, timeout, what):
+    def wait(self, pred, timeout, what, proc_must_live=False):
         t = time.time()
         while time.time() - t < timeout:
             if pred():
                 return True
+            # N11: a client that exited is said at once, with what it said
+            # (R8: a missing binary timed out 20 s as "hattach").
+            if proc_must_live and self.proc is not None and self.proc.poll() is not None and not pred():
+                err = bytes(getattr(self, "err", b"")).decode(errors="replace")
+                raise RuntimeError(f"{what}: the client exited ({self.proc.returncode}) — {err.strip()[-300:]!r}")
             time.sleep(0.05)
         raise TimeoutError(what)
 
@@ -837,7 +854,7 @@ def s16_machines_and_ctl():
     the other machine's sessions, and their builds are protected. A ctl
     client that sends its frame and half-closes still gets the reply. A
     NEWER build's `kill` ends an older session (it re-execs that build)."""
-    other = rsh("d=$HOME/.pulse/run/ffffffffffffffff; mkdir -p $d && chmod 700 $d && "
+    other = rsh_ok("d=$HOME/.pulse/run/ffffffffffffffff; mkdir -p $d && chmod 700 $d && "
                 "printf '{\"pid\":999999,\"proto\":1,\"build\":\"%s\"}' " + "0" * 64 + " > $d/a0000000-0000-0000-0000-0000000000ff.json && "
                 ": > $d/a0000000-0000-0000-0000-0000000000ff.sock && mkdir -p $HOME/.pulse/rt/000000000000 && "
                 "cp " + BIN + " $HOME/.pulse/rt/000000000000/pulse-hold && touch -d '2020-01-01' $HOME/.pulse/rt/000000000000/pulse-hold && "
@@ -848,7 +865,8 @@ def s16_machines_and_ctl():
                 # anyway, so the protected one must not be that one
                 "mkdir -p $HOME/.pulse/rt/111111111111 && cp " + BIN + " $HOME/.pulse/rt/111111111111/pulse-hold && "
                 "touch -d '2021-01-01' $HOME/.pulse/rt/111111111111 && "
-                + BIN + " gc; ls $d; ls $HOME/.pulse/rt; rm -rf $HOME/.pulse/rt/111111111111")
+                + BIN + " gc && ls $d && ls $HOME/.pulse/rt && rm -rf $HOME/.pulse/rt/111111111111")
+    check("gc: removed" in other, f"S16 premise: gc ran: {other.strip()!r}")
     check("a0000000-0000-0000-0000-0000000000ff.json" in other and "a0000000-0000-0000-0000-0000000000ff.sock" in other,
           f"S16 another machine's sidecar and socket survive this machine's gc: {other.strip()!r}")
     check("000000000000" in other, "S16 a build another machine's session runs is protected by gc")
@@ -1031,9 +1049,12 @@ def s23_gc_races():
     setup = (f"for b in 333333333333 444444444444; do mkdir -p {rt}/$b && cp {BIN} {rt}/$b/pulse-hold; done; "
              f"touch -d '2020-01-01' {rt}/333333333333/pulse-hold; touch -d '2021-01-01' {rt}/444444444444/pulse-hold; "
              f": > {rt}/333333333333/.up.AbC123; touch -d '2020-01-01' {rt}/333333333333 {rt}/444444444444")
-    out = rsh(f"{setup}; {BIN} gc >/dev/null; ls -a {rt}/333333333333 2>&1")
+    rsh_ok(setup)
+    out = rsh_ok(f"{BIN} gc && ls -a {rt}/333333333333")
+    check("gc: removed" in out, f"S23 premise: gc ran: {out.split()!r}")
     check("pulse-hold" in out and ".up.AbC123" in out, f"S23 an upload in flight (.up. temp) keeps its build directory: {out.split()!r}")
-    out = rsh(f"touch -d '2020-01-01' {rt}/333333333333/.up.AbC123 {rt}/333333333333; {BIN} gc >/dev/null; ls -a {rt}/333333333333 2>&1")
+    out = rsh_ok(f"touch -d '2020-01-01' {rt}/333333333333/.up.AbC123 {rt}/333333333333 && {BIN} gc && (ls -a {rt}/333333333333 2>/dev/null || true)")
+    check("gc: removed" in out, f"S23 premise: gc ran: {out.split()!r}")
     check(".up.AbC123" not in out, f"S23 an abandoned upload temp is aged out: {out.split()!r}")
     rsh(f"rm -rf {rt}/333333333333 {rt}/444444444444")
 

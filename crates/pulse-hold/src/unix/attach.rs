@@ -586,8 +586,10 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
             }
         }
     }
-    // Every attach tidies up: stale sockets and old binary versions.
+    // Every attach tidies up: stale sockets and old binary versions — this
+    // build marked used first (N10).
     std::thread::spawn(|| {
+        sys::mark_used();
         let _ = super::ctl::gc();
     });
     if !early.is_empty() && !send(&w, &C2H::Input(early)) {

@@ -436,18 +436,41 @@ fn live_builds(run_root: &Path) -> Option<Vec<String>> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         }
+        let mut names: Vec<String> = Vec::new();
         for e in std::fs::read_dir(&d).ok()? {
-            let n = e.ok()?.file_name().to_string_lossy().into_owned();
+            names.push(e.ok()?.file_name().to_string_lossy().into_owned());
+        }
+        for n in &names {
             if let Some(id) = n.strip_suffix(".json") {
-                if let Some(sc) = sidecar_read(&d, id).ok()? {
-                    if let Some(name) = sys::build_dir_name(&sc.build) {
-                        v.push(name.to_string());
-                    }
+                // N10: a session whose build cannot be named (no build
+                // recorded — its holder could not hash itself — or an
+                // unusable one) may run ANY build: nothing is known unused.
+                let sc = sidecar_read(&d, id).ok()??;
+                v.push(sys::build_dir_name(&sc.build)?.to_string());
+            } else if let Some(id) = n.strip_suffix(".sock") {
+                // N10: a socket without a sidecar (a holder that has not
+                // written it yet, or lost it) names no build: unknown.
+                if !names.iter().any(|m| m.strip_suffix(".json") == Some(id)) {
+                    return None;
                 }
             }
         }
     }
     Some(v)
+}
+
+/// N10: a build whose binary ran an attach within this window is kept —
+/// whichever Pulse install uses it, however many builds share the home
+/// (R8 kept only the newest "other" build: a third build's gc deleted one
+/// another install still attached with).
+const RECENT_USE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
+fn recently_used(bin: &Path) -> bool {
+    std::fs::metadata(bin)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < RECENT_USE)
 }
 
 /// Remove stale sockets/sidecars, then content-addressed binaries that are
@@ -467,6 +490,14 @@ pub fn cmd_gc() -> i32 {
 /// The collection itself (silent: every attach runs it in the background).
 pub fn gc() -> Option<usize> {
     let (Ok(root), Ok(run), Ok(rt)) = (sys::run_root(), sys::run_dir(), sys::rt_dir()) else { return None };
+    gc_at(&root, &run, &rt, std::env::current_exe().ok())
+}
+
+/// The collection, over explicit directories and this executable's path
+/// (`me`; None — it cannot be told which build is this one — collects no
+/// build).
+fn gc_at(root: &Path, run: &Path, rt: &Path, me: Option<PathBuf>) -> Option<usize> {
+    let (root, run, rt) = (root.to_path_buf(), run.to_path_buf(), rt.to_path_buf());
     if let Ok(rd) = std::fs::read_dir(&run) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
@@ -480,9 +511,10 @@ pub fn gc() -> Option<usize> {
             }
         }
     }
-    let me = std::env::current_exe().ok();
+    let Some(me) = me else { return Some(0) };
     let Some(live) = live_builds(&root) else { return Some(0) };
     let mut others: Vec<(u64, PathBuf)> = Vec::new();
+    let mut recent_other = false;
     if let Ok(rd) = std::fs::read_dir(&rt) {
         for e in rd.flatten() {
             let p = e.path();
@@ -510,7 +542,9 @@ pub fn gc() -> Option<usize> {
                     }
                 }
             }
-            let in_use = me.as_ref().is_some_and(|m| m.starts_with(&p)) || live.contains(&name);
+            let recent = !me.starts_with(&p) && recently_used(&bin);
+            recent_other |= recent;
+            let in_use = me.starts_with(&p) || live.contains(&name) || recent;
             // A directory made in the last few minutes may be an upload in
             // its mkdir → mktemp window: not yet.
             if in_use || busy || young(&md) {
@@ -521,8 +555,12 @@ pub fn gc() -> Option<usize> {
         }
     }
     others.sort();
-    // Keep the newest "other" version: the previous Pulse may still attach.
-    others.pop();
+    // Keep the newest "other" version: the previous Pulse may still attach
+    // (N10: unless a recently used other build is kept already — that is
+    // the one an install still attaches with).
+    if !recent_other {
+        others.pop();
+    }
     let mut n = 0;
     for (_, p) in others {
         let _ = std::fs::remove_file(p.join("pulse-hold"));
@@ -780,6 +818,80 @@ mod listing_tests {
         assert!(out.contains(r#""attached":false"#) && !out.contains("unknown"), "listed live, by its holder: {out}");
         assert!(!out.contains("incomplete"), "the listing is complete: {out}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A build directory `rt/name` with a binary last used `days` ago (its
+    /// directory itself old enough to be judged).
+    fn build_dir(rt: &Path, name: &str, days: u64) -> PathBuf {
+        let d = rt.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        let bin = d.join("pulse-hold");
+        std::fs::write(&bin, b"bin").unwrap();
+        let age = |p: &Path, secs: u64| {
+            let t = libc::timespec { tv_sec: (sys::now_s() - secs) as _, tv_nsec: 0 };
+            let c = sys::cstr(&p.to_string_lossy());
+            unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [t, t].as_ptr(), 0) };
+        };
+        age(&bin, days * 86_400);
+        age(&d, 3600);
+        bin
+    }
+
+    /// N10: build gc never collects a build that could be live. A session
+    /// the gc cannot attribute to a build — a socket whose holder has not
+    /// written its sidecar, or a sidecar with no usable build (its holder
+    /// could not hash itself) — means NO build is known unused: nothing is
+    /// collected. Control: every session attributed — the newest other build
+    /// is kept, the older one collected.
+    #[test]
+    fn gc_never_collects_a_build_behind_an_unidentified_session() {
+        for case in ["socket only", "unusable build", "control"] {
+            let base = tmp(&format!("gcb-{}", case.replace(' ', "")));
+            let (root, rt) = (base.join("run"), base.join("rt"));
+            let run = root.join("m1");
+            std::fs::create_dir_all(&run).unwrap();
+            let me = build_dir(&rt, "aaaaaaaaaaaa", 0);
+            let newer = build_dir(&rt, "bbbbbbbbbbbb", 100);
+            let older = build_dir(&rt, "cccccccccccc", 200);
+            let id = "e0000000-0000-0000-0000-0000000000e1";
+            let _l = (case != "control").then(|| hang_up_listener(&run, id));
+            if case == "unusable build" {
+                std::fs::write(run.join(format!("{id}.json")), format!(r#"{{"pid":1,"proto":{PROTO},"build":""}}"#)).unwrap();
+            }
+            let n = gc_at(&root, &run, &rt, Some(me.clone()));
+            assert!(me.exists() && newer.exists(), "{case}: this build and the newest other are kept");
+            if case == "control" {
+                assert_eq!(n, Some(1), "control: the older build is collected");
+                assert!(!older.exists());
+            } else {
+                assert_eq!(n, Some(0), "{case}: nothing is collected");
+                assert!(older.exists(), "{case}: a build that could be live stays");
+            }
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// N10: a build used by an attach within its window is kept, whatever
+    /// "newest other" says (R8 kept one other build: with three or more
+    /// builds in a home, one install's gc deleted a build another install
+    /// still attached with). And with no way to tell which build is this
+    /// one, nothing is collected.
+    #[test]
+    fn gc_keeps_every_recently_used_build() {
+        let base = tmp("gcr");
+        let (root, rt) = (base.join("run"), base.join("rt"));
+        let run = root.join("m1");
+        std::fs::create_dir_all(&run).unwrap();
+        let me = build_dir(&rt, "aaaaaaaaaaaa", 0);
+        let used_yesterday = build_dir(&rt, "bbbbbbbbbbbb", 1);
+        let used_last_week = build_dir(&rt, "cccccccccccc", 7);
+        let unused = build_dir(&rt, "dddddddddddd", 200);
+        assert_eq!(gc_at(&root, &run, &rt, None), Some(0), "no known self: nothing collected");
+        assert!(unused.exists());
+        assert_eq!(gc_at(&root, &run, &rt, Some(me.clone())), Some(1));
+        assert!(me.exists() && used_yesterday.exists() && used_last_week.exists(), "every recently used build is kept");
+        assert!(!unused.exists(), "an unused old build is collected");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// M6: "absent" on an unanswerable session needs PROOF its holder is
