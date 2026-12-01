@@ -2600,10 +2600,10 @@ impl Core {
     pub(super) fn persist_capture_held(&self, id: Uuid, tokens: (String, Vec<String>), read_gen: Option<ShellsVer>, typed_only: bool) {
         #[cfg(test)]
         super::testpoint::hit_for("capture", id);
-        let applies = self.persist.lock().get(&id).is_some_and(|r| {
+        let eligible = |r: &PersistRt| {
             r.attached.is_some() && r.hexit.is_none() && r.held_shells.is_none() && (!typed_only || r.typed.is_some())
-        });
-        if !applies {
+        };
+        if !self.persist.lock().get(&id).is_some_and(eligible) {
             return;
         }
         let depth = self.persist_held_depth(id);
@@ -2615,7 +2615,15 @@ impl Core {
         let shells = HeldShells { outer: tokens.0, nested: tokens.1, verified, comp, nested_open, cli_block };
         let mut deferred: Option<SaveJob> = None;
         if let Some(rt) = self.persist.lock().get_mut(&id) {
-            if rt.held_shells.is_none() && read_gen.is_some_and(|v| v != (rt.epoch, rt.shells_gen)) {
+            if !eligible(rt) {
+                // M3: re-checked under the final guard (the runtime may have
+                // exited, been captured or replaced since the first look).
+            } else if read_gen.map(|v| v.0) != Some(rt.epoch) {
+                // M3: these tokens were read from ANOTHER runtime (a
+                // replaced one): they never freeze, or commit into, this
+                // one (R7 froze the successor's identity).
+                log::info!("terminal {id}: a retirement capture of a replaced runtime is dropped");
+            } else if read_gen != Some((rt.epoch, rt.shells_gen)) {
                 // J4: a NEWER identity was committed after these tokens were
                 // read — it is what the shells carry: freeze that one.
                 rt.held_shells = Some(HeldShells {
@@ -2626,7 +2634,7 @@ impl Core {
                     nested_open: rt.file.nested_open,
                     cli_block: rt.file.cli_block,
                 });
-            } else if rt.held_shells.is_none() {
+            } else {
                 // Into the checkpoint NOW, not only with the next mark: the
                 // tokens are which hooks to accept, not a byte position — the
                 // shells carry them whether or not a newer mark ever made it
@@ -4451,6 +4459,13 @@ pub(super) fn test_checkpoint_path(id: Uuid) -> std::path::PathBuf {
 #[cfg(test)]
 pub(super) fn test_file(core: &super::Core, id: Uuid) -> PersistFile {
     core.persist.lock().get(&id).map(|r| r.file.clone()).unwrap_or_default()
+}
+
+/// TEST ONLY: terminal `id`'s held runtime has frozen its shells (a
+/// retirement capture).
+#[cfg(test)]
+pub(super) fn test_frozen(core: &super::Core, id: Uuid) -> bool {
+    core.persist.lock().get(&id).is_some_and(|r| r.held_shells.is_some())
 }
 
 /// TEST ONLY: terminal `id`'s held identity generation.

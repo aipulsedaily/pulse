@@ -1442,6 +1442,37 @@ fn a_snapshot_of_a_replaced_runtime_never_commits_into_its_successor() {
     persist::PersistFile::delete(id);
 }
 
+/// M3: a retirement capture of runtime A — its version read, then held at
+/// its contested point — never freezes runtime B that replaced A meanwhile
+/// (R7 took the epoch mismatch for "a newer identity": B's identity froze,
+/// and every later sync of B was refused). Control: a capture of the
+/// current runtime freezes it.
+#[test]
+fn a_stale_capture_never_freezes_the_replacement_runtime() {
+    for replaced in [true, false] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        add_ssh_terminal(&core, id);
+        add_session(&core, id, 4);
+        add_journal(&core, id);
+        persist::test_install_held(&core, id, 4);
+        core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec![], true);
+        let read_gen = core.persist_shells_gen(id);
+        let (at, go) = testpoint::pause_for("capture", id);
+        let c2 = core.clone();
+        let capture = std::thread::spawn(move || c2.persist_capture_held(id, ("OUT".into(), vec![]), read_gen, false));
+        at.recv_timeout(Duration::from_secs(10)).expect("premise: A's capture is at its contested point");
+        if replaced {
+            persist::test_install_held(&core, id, 5);
+            assert!(core.persist_shells_gen(id).is_some_and(|v| Some(v) != read_gen), "premise: B replaced A");
+        }
+        go.send(()).expect("go");
+        join_within(capture, 10, "capture");
+        assert_eq!(persist::test_frozen(&core, id), !replaced, "replaced {replaced}: frozen exactly when the capture is of the current runtime");
+        persist::PersistFile::delete(id);
+    }
+}
+
 /// G3: when a nested shell retires (its outer prompt returns — depth
 /// shrinks), the checkpoint stops naming it at once, mark or no mark: a
 /// power cut a moment later must not restore a dead subtree. Through the
