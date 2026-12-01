@@ -2194,12 +2194,13 @@ fn a_rejection_still_in_the_ingest_queue_stops_the_ladder() {
     let core = test_core();
     let id = Uuid::new_v4();
     rejected_attempt_terminal(&core, id);
-    reconnect::test_watch(&core, id);
+    let rung = reconnect::test_watch(&core, id);
     let (queued, release) = testpoint::pause_for("ingest-rejection", id);
     let draining = testpoint::arm_for("exit-before-drain", id);
     let exited = testpoint::arm_for("on-exit-done", id);
     let c2 = core.clone();
-    let launcher = std::thread::spawn(move || c2.launch(id));
+    // R10: launched AS that rung (only its own spawn's exit judges it).
+    let launcher = std::thread::spawn(move || c2.launch_with(id, Some(rung), true));
     queued.recv_timeout(Duration::from_secs(20)).expect("premise: the rejection is in the ingest, unparsed");
     draining.recv_timeout(Duration::from_secs(20)).expect("premise: on_exit reached its drain with the rejection unparsed");
     release.send(()).expect("release");
