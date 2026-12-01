@@ -180,9 +180,28 @@ pub(crate) struct PersistFile {
     /// never set for an adopted orphan (its file is built from the vault).
     #[serde(default)]
     pub hooks_verified: bool,
+    /// N6: the EXACT tokens whose shells authenticated a hook (a subset of
+    /// the tokens recorded here). `hooks_verified` = any of them; a file
+    /// written before this field credits only its held session's top shell
+    /// (`verified_for`).
+    #[serde(default)]
+    pub verified_tokens: Vec<String>,
 }
 
 impl PersistFile {
+    /// N6: the verified tokens a restore may credit. A file from before
+    /// per-token verification (`verified_tokens` empty, `hooks_verified`
+    /// set) proved only its held session's TOP shell: `top`.
+    pub fn verified_for(&self, top: &str) -> Vec<String> {
+        if !self.verified_tokens.is_empty() {
+            self.verified_tokens.clone()
+        } else if self.hooks_verified && !top.is_empty() {
+            vec![top.to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// The remote session id to attach / end (`fid` = this file's id: the
     /// remote id of files written before incarnation ids existed).
     pub fn hold_id_or(&self, fid: Uuid) -> Uuid {
@@ -215,6 +234,7 @@ impl PersistFile {
         self.outer_token.clear();
         self.nested_tokens.clear();
         self.hooks_verified = false;
+        self.verified_tokens.clear();
         self.nested_open = false;
         self.cli_block = None;
         self.comp_shells.clear();
@@ -1110,13 +1130,25 @@ pub(super) struct PersistRt {
 /// incarnation), and a CHANGE advances the identity generation — every
 /// other snapshot read before it is then stale.
 fn commit_shells(rt: &mut PersistRt, shells: &HeldShells) {
-    let verified = rt.file.hooks_verified || shells.verified;
+    // N6: verification is per EXACT token. It accumulates within an
+    // incarnation for the tokens the shells still carry, and a token that
+    // left (its shell exited, or was replaced) takes its verification with
+    // it. R8 kept one sticky bool, and a restore credited it to every token.
+    let carried: Vec<&String> = std::iter::once(&shells.outer).chain(shells.nested.iter()).filter(|t| !t.is_empty()).collect();
+    let mut verified: Vec<String> = Vec::new();
+    for t in rt.file.verified_tokens.iter().chain(shells.verified.iter()) {
+        if carried.contains(&t) && !verified.contains(t) {
+            verified.push(t.clone());
+        }
+    }
+    let any = !verified.is_empty();
     let same = rt.file.outer_token == shells.outer
         && rt.file.nested_tokens == shells.nested
         && rt.file.comp_shells == shells.comp
         && rt.file.nested_open == shells.nested_open
         && rt.file.cli_block == shells.cli_block
-        && rt.file.hooks_verified == verified;
+        && rt.file.verified_tokens == verified
+        && rt.file.hooks_verified == any;
     if same {
         return;
     }
@@ -1125,7 +1157,8 @@ fn commit_shells(rt: &mut PersistRt, shells: &HeldShells) {
     rt.file.comp_shells = shells.comp.clone();
     rt.file.nested_open = shells.nested_open;
     rt.file.cli_block = shells.cli_block;
-    rt.file.hooks_verified = verified;
+    rt.file.verified_tokens = verified;
+    rt.file.hooks_verified = any;
     rt.shells_gen += 1;
 }
 
@@ -1134,8 +1167,9 @@ fn commit_shells(rt: &mut PersistRt, shells: &HeldShells) {
 pub(crate) struct HeldShells {
     pub outer: String,
     pub nested: Vec<String>,
-    /// The shells authenticated a hook with these tokens (J3).
-    pub verified: bool,
+    /// N6: the exact tokens (of `outer`/`nested`) whose shells
+    /// authenticated a hook (J3).
+    pub verified: Vec<String>,
     pub comp: Vec<(usize, String, bool)>,
     pub nested_open: bool,
     pub cli_block: Option<(u32, u64)>,
@@ -1977,6 +2011,7 @@ impl Core {
                 rt.file.cli_block = None;
                 // K12: a NEW typed session is verified by its own hooks only.
                 rt.file.hooks_verified = false;
+                rt.file.verified_tokens.clear();
                 rt.shells_gen += 1;
                 rt.file.typed_start = Some((abs, rev));
             }
@@ -2039,6 +2074,7 @@ impl Core {
                     rt.file.outer_token = tok.clone();
                     rt.file.nested_tokens.clear();
                     rt.file.hooks_verified = false;
+                    rt.file.verified_tokens.clear();
                     rt.shells_gen += 1;
                 }
             }
@@ -2133,7 +2169,8 @@ impl Core {
                 // J3/K12: the tab's own shell stays exactly as live as it
                 // was (never cleared by the remote subtree's state); the held
                 // subtree is verified when its shells were verified before.
-                store.restore_subtree(nested, depth, file.hooks_verified);
+                let top = typed_subtree(&file, depth).first().cloned().unwrap_or_default();
+                store.restore_subtree(nested, depth, &file.verified_for(&top));
                 store.epoch
             };
             if !file.comp_shells.is_empty() {
@@ -2217,10 +2254,10 @@ impl Core {
             // never for unknown identity (an adopted orphan, a cut before
             // any init, an empty token — G2).
             if same_inst_tokens || outer.is_empty() {
-                let verified = same_inst_tokens && file.hooks_verified;
-                store.restore_tokens(file.outer_token.clone(), file.nested_tokens.clone(), verified);
+                let verified = if same_inst_tokens { file.verified_for(&file.outer_token) } else { Vec::new() };
+                store.restore_tokens(file.outer_token.clone(), file.nested_tokens.clone(), &verified);
             } else {
-                store.restore_tokens(outer, nested, false);
+                store.restore_tokens(outer, nested, &[]);
             }
             store.restore_open();
             store.epoch
@@ -2611,13 +2648,20 @@ impl Core {
         // K12: a typed runtime's shells are the subtree at its depth — their
         // own hooks verify them, never the local tab's.
         let depth = self.persist_held_depth(id);
+        // N6: the exact verified tokens; of a typed runtime, only its
+        // subtree's (depth and in) — never the local tab's own.
         let (outer, nested, verified) = self
             .blocks
             .lock()
             .get(&id)
             .map(|s| {
                 let (o, n) = s.tokens();
-                (o, n, s.subtree_verified(depth))
+                let mut v = s.verified_tokens();
+                if depth > 0 {
+                    let sub: Vec<&String> = n.iter().skip(depth - 1).collect();
+                    v.retain(|t| sub.contains(&t));
+                }
+                (o, n, v)
             })
             .unwrap_or_default();
         // K14: one leaf at a time — each read is its own statement (a
@@ -2718,7 +2762,20 @@ impl Core {
             return;
         }
         let depth = self.persist_held_depth(id);
-        let verified = self.blocks.lock().get(&id).is_some_and(|s| s.subtree_verified(depth));
+        // N6: the exact verified tokens (of a typed runtime: its subtree's).
+        let verified: Vec<String> = self
+            .blocks
+            .lock()
+            .get(&id)
+            .map(|s| {
+                let sub: Vec<String> = s.tokens().1.into_iter().skip(depth.saturating_sub(1)).collect();
+                let mut v = s.verified_tokens();
+                if depth > 0 {
+                    v.retain(|t| sub.contains(t));
+                }
+                v
+            })
+            .unwrap_or_default();
         // K14: one leaf at a time (see `persist_live_shells_read`).
         let comp = self.comp_snapshot(id);
         let nested_open = self.nested_open.lock().contains(&id);
@@ -2740,7 +2797,7 @@ impl Core {
                 rt.held_shells = Some(HeldShells {
                     outer: rt.file.outer_token.clone(),
                     nested: rt.file.nested_tokens.clone(),
-                    verified: rt.file.hooks_verified,
+                    verified: rt.file.verified_tokens.clone(),
                     comp: rt.file.comp_shells.clone(),
                     nested_open: rt.file.nested_open,
                     cli_block: rt.file.cli_block,

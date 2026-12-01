@@ -498,7 +498,7 @@ pub struct BlockStore {
     /// this spawn (0: none) — a held subtree (a typed ssh at depth d) is
     /// verified by ITS shells' hooks (`subtree_verified(d)`), never by the
     /// local tab's. Runtime truth only, like `hooks_live`.
-    pub nested_verified: usize,
+    pub verified_nested: std::collections::HashSet<String>,
     /// D2: the currently open block was opened SYNTHETICALLY (SubmitCommand
     /// lane — no exec hook exists where it ran: cmd.exe, or a heuristic
     /// nested-shell episode). The closing `pre` then closes it with
@@ -629,7 +629,7 @@ impl BlockStore {
             open: None,
             last_cwd: None,
             hooks_live: false,
-            nested_verified: 0,
+            verified_nested: Default::default(),
             synthetic_open: false,
             pending_close: None,
             nested_tokens: Vec::new(),
@@ -648,7 +648,7 @@ impl BlockStore {
             open: None,
             last_cwd: None,
             hooks_live: false,
-            nested_verified: 0,
+            verified_nested: Default::default(),
             synthetic_open: false,
             pending_close: None,
             nested_tokens: Vec::new(),
@@ -692,8 +692,9 @@ impl BlockStore {
     pub fn classify_token(&mut self, token: &str) -> Option<HookScope> {
         let scope = self.scope_of(token)?;
         self.hooks_live = true;
-        if let HookScope::Nested { depth } = scope {
-            self.nested_verified = self.nested_verified.max(depth);
+        if let HookScope::Nested { .. } = scope {
+            // N6: THIS token's shell spoke — exactly it is verified.
+            self.verified_nested.insert(token.to_string());
         }
         Some(scope)
     }
@@ -885,7 +886,7 @@ impl BlockStore {
     pub fn pop_nested_below(&mut self, depth: usize) -> usize {
         let before = self.nested_tokens.len();
         self.nested_tokens.truncate(depth);
-        self.nested_verified = self.nested_verified.min(depth);
+        self.retain_verified();
         before - self.nested_tokens.len()
     }
 
@@ -903,7 +904,7 @@ impl BlockStore {
         self.epoch += 1;
         self.token = token;
         self.hooks_live = false;
-        self.nested_verified = 0;
+        self.verified_nested.clear();
         self.synthetic_open = false;
         // nested-shell-hooks: a fresh spawn has no nested world yet — the
         // old nested shells died with the old process tree.
@@ -926,25 +927,58 @@ impl BlockStore {
     /// idle reattach (no hook re-delivered) is automatable. Unknown identity
     /// (G2: an adopted orphan, a cut before any init, an empty token) stays
     /// unautomated until an authenticated hook arrives (`classify_token`).
-    pub fn restore_tokens(&mut self, outer: String, nested: Vec<String>, verified: bool) {
+    ///
+    /// N6: `verified` names the EXACT tokens whose shells authenticated a
+    /// hook (persisted per token) — a token registered but never hooked
+    /// (a crash between its durable registration and its first hook) is
+    /// never verified by its neighbours'.
+    pub fn restore_tokens(&mut self, outer: String, nested: Vec<String>, verified: &[String]) {
         if !outer.is_empty() {
             self.token = outer;
         }
         self.nested_tokens = nested;
         self.nested_tokens.truncate(NESTED_TOKEN_MAX);
-        self.hooks_live = verified && !self.token.is_empty();
-        self.nested_verified = if self.hooks_live { self.nested_tokens.len() } else { 0 };
+        self.hooks_live = !self.token.is_empty() && verified.contains(&self.token);
+        self.verified_nested = self.nested_tokens.iter().filter(|t| verified.contains(t)).cloned().collect();
+    }
+
+    /// TEST ONLY: `restore_tokens` crediting every token (`all`) or none.
+    #[cfg(test)]
+    pub fn restore_tokens_all(&mut self, outer: String, nested: Vec<String>, all: bool) {
+        let v: Vec<String> = if all { std::iter::once(outer.clone()).chain(nested.iter().cloned()).collect() } else { Vec::new() };
+        self.restore_tokens(outer, nested, &v);
+    }
+
+    /// N6: the verified tokens among the ones the shells carry now.
+    fn retain_verified(&mut self) {
+        let live: std::collections::HashSet<&String> = self.nested_tokens.iter().collect();
+        self.verified_nested.retain(|t| live.contains(t));
+    }
+
+    /// N6: the exact tokens verified so far (the outer one when its hooks
+    /// are live, and every nested one whose own shell spoke).
+    pub fn verified_tokens(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        if self.hooks_live && !self.token.is_empty() {
+            v.push(self.token.clone());
+        }
+        v.extend(self.nested_tokens.iter().filter(|t| self.verified_nested.contains(*t)).cloned());
+        v
     }
 
     /// K12: a typed reattach restores the held SUBTREE (depth `depth` and
     /// in) — the tab's own shell stays exactly as live as it was (its hooks
     /// are its own business); the subtree is verified when its shells were
     /// before (`verified`), and otherwise waits for their own hooks.
-    pub fn restore_subtree(&mut self, nested: Vec<String>, depth: usize, verified: bool) {
+    pub fn restore_subtree(&mut self, nested: Vec<String>, depth: usize, verified: &[String]) {
         self.nested_tokens = nested;
         self.nested_tokens.truncate(NESTED_TOKEN_MAX);
         let keep = depth.saturating_sub(1).min(self.nested_tokens.len());
-        self.nested_verified = if verified { self.nested_tokens.len() } else { self.nested_verified.min(keep) };
+        // The tab's own shells (above the subtree) keep what they had; the
+        // subtree's are verified token by token (N6).
+        let above: std::collections::HashSet<String> = self.nested_tokens[..keep].iter().filter(|t| self.verified_nested.contains(*t)).cloned().collect();
+        let sub = self.nested_tokens[keep..].iter().filter(|t| verified.contains(t)).cloned();
+        self.verified_nested = above.into_iter().chain(sub).collect();
     }
 
     /// M7: a NEW shell took the place of the one at `depth` (a created typed
@@ -952,7 +986,10 @@ impl BlockStore {
     /// shell's own hook speaks (`classify_token`). The tab's own shell, and
     /// any shell between it and `depth`, keep their verification.
     pub fn unverify_from(&mut self, depth: usize) {
-        self.nested_verified = self.nested_verified.min(depth.saturating_sub(1));
+        let from = depth.saturating_sub(1).min(self.nested_tokens.len());
+        for t in self.nested_tokens[from..].to_vec() {
+            self.verified_nested.remove(&t);
+        }
     }
 
     /// M7: is the shell IN FRONT verified by its own hooks? (The automation
@@ -962,13 +999,13 @@ impl BlockStore {
         self.subtree_verified(self.nested_depth())
     }
 
-    /// K12: has a shell at depth `depth` or deeper authenticated a hook (a
-    /// held subtree's own verification)? Depth 0 is the tab's own shell.
+    /// N6: has THE shell at depth `depth` authenticated a hook with its own
+    /// token? Depth 0 is the tab's own shell.
     pub fn subtree_verified(&self, depth: usize) -> bool {
         if depth == 0 {
             self.hooks_live
         } else {
-            self.nested_verified >= depth
+            self.nested_tokens.get(depth - 1).is_some_and(|t| self.verified_nested.contains(t))
         }
     }
 
@@ -1764,7 +1801,7 @@ mod tests {
         let mut r = BlockStore::load(Uuid::new_v4());
         r.recs = s.recs.clone();
         r.epoch = s.epoch;
-        r.restore_tokens(outer.clone(), nested.clone(), false);
+        r.restore_tokens_all(outer.clone(), nested.clone(), false);
         r.restore_open();
         assert_eq!(r.classify_token("outer1"), Some(HookScope::Outer));
         assert_eq!(r.classify_token("nest1"), Some(HookScope::Nested { depth: 1 }));
@@ -1800,7 +1837,7 @@ mod tests {
             open: Some(2),
             last_cwd: None,
             hooks_live: false,
-            nested_verified: 0,
+            verified_nested: Default::default(),
             synthetic_open: false,
             pending_close: None,
             nested_tokens: Vec::new(),
@@ -1830,7 +1867,7 @@ mod tests {
             open: None,
             last_cwd: None,
             hooks_live: false,
-            nested_verified: 0,
+            verified_nested: Default::default(),
             synthetic_open: false,
             pending_close: None,
             nested_tokens: Vec::new(),
@@ -1986,7 +2023,7 @@ mod tests {
             open: None,
             last_cwd: None,
             hooks_live: false,
-            nested_verified: 0,
+            verified_nested: Default::default(),
             synthetic_open: false,
             pending_close: None,
             nested_tokens: Vec::new(),
