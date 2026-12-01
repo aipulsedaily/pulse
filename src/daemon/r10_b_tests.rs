@@ -387,7 +387,9 @@ fn typed_held_input_goes_only_to_the_settled_shell() {
 /// before ssh.exe started) has NO evidence: its held input is discarded
 /// (R9 read the empty list as alive). Control: a nested shell with no
 /// transport of its own (`sudo su` in a Pulse ssh terminal — the spawn is
-/// the evidence) gets it.
+/// the evidence) gets it. R11: released right after the injection's own
+/// payload (the spawn vouches for a nested shell only there — see
+/// `r11_b2_tests` for the stand-down).
 #[test]
 fn held_input_needs_positive_evidence_of_its_transport() {
     for (typed, opener) in [(true, "ssh u@h"), (false, "sudo su")] {
@@ -413,7 +415,7 @@ fn held_input_needs_positive_evidence_of_its_transport() {
         let written = capture_writes(&core, id);
         let held = core.write_user_input(id, b"rm -rf build\r", "test").expect("input");
         assert_eq!(held, nesthook::Delivery::Held, "premise: held in the injection's reads");
-        core.cancel_nesthook(id, "test stand-down");
+        core.test_send_payload(id);
         assert_eq!(text(&written).contains("rm -rf build"), !typed, "typed={typed}: released only on positive transport evidence");
     }
 }

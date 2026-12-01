@@ -2830,9 +2830,18 @@ impl Core {
             // driving the shell — no chain re-establish may type after it
             // (today's rule for input typed after a spawn).
             self.cancel_reestablish(id, "input typed while connecting");
-            let _ = w.write_all(&held);
-            let _ = w.flush();
-            log::info!("terminal {id}: {} byte(s) of input typed while (re)attaching delivered ({why})", held.len());
+            // R11 (Astra 4): the write's outcome, not an assumption — a
+            // failed write or flush is said, never logged as delivered.
+            let delivered = w.write_all(&held).and_then(|_| w.flush());
+            #[cfg(test)]
+            TEST_RELEASE_WRITTEN.lock().get_or_insert_with(HashMap::new).insert(id, delivered.is_ok());
+            match delivered {
+                Ok(()) => log::info!("terminal {id}: {} byte(s) of input typed while (re)attaching delivered ({why})", held.len()),
+                Err(e) => log::warn!(
+                    "terminal {id}: {} byte(s) of input typed while (re)attaching could NOT be delivered ({why}): {e}",
+                    held.len()
+                ),
+            }
         }
         drop(w);
         self.persist_history_adopt(id, scratch);
@@ -3443,10 +3452,28 @@ impl Core {
     pub(super) fn payload_guard(&self, id: Uuid, depth: usize, token: String, opener: &str) -> Option<super::nesthook::PayloadGuard> {
         let (gen, root) = self.sessions.lock().get(&id).map(|s| (s.gen, s.root_pid))?;
         let (program, args) = tracker::typed_ssh_argv(opener)?;
+        let (since, win32) = {
+            let state = self.state.lock();
+            let t = state.terminal(id)?;
+            let win32 = matches!(crate::state::shell_family(&t.kind, &t.program, &t.args), crate::state::ShellFamily::Pwsh | crate::state::ShellFamily::Cmd);
+            (episode_opener(t).map_or(0, |(_, at)| at), win32)
+        };
+        // R11 (Astra lock row): the consent verdict the writer-time check
+        // reads from memory is loaded HERE, with no lock held.
+        let _ = consent_get(&host_key(&program, &args));
+        // The transport evidence (a process-table walk) with no lock held.
+        // R11 (Astra 4): the episode's OWN ssh. A pwsh/cmd tab reaches the
+        // host only through it: none running (it ended), or no telling which
+        // one it is — the episode is not identifiable, nothing is armed.
+        // (Elsewhere — a WSL tab, or a shell whose process is not known —
+        // none is observable: not judged.)
+        let ssh = episode_ssh_watch(root, opener, since).unwrap_or_default();
+        if win32 && root.is_some() && ssh.len() != 1 {
+            return None;
+        }
         Some(super::nesthook::PayloadGuard {
             gen,
-            // The transport evidence (a process-table walk) with no lock held.
-            ssh: ssh_transport_watch(root),
+            ssh,
             depth,
             token,
             opener: opener.trim().to_string(),
@@ -3465,7 +3492,9 @@ impl Core {
             .lock()
             .terminal(id)
             .and_then(|t| t.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()));
-        guard_episode_verdict(g, now_gen, now_opener.as_deref(), consent_get(&g.key))?;
+        // R11 (Astra lock row): called under the terminal's writer — the
+        // consent verdict comes from memory only, never from disk.
+        guard_episode_verdict(g, now_gen, now_opener.as_deref(), consent_cached(&g.key))?;
         // J7: the same transport evidence an upload write needs.
         if !transport_alive(&g.ssh) {
             return Err("the episode's ssh client is gone".into());
@@ -3964,7 +3993,14 @@ impl Core {
         match family {
             Some(crate::state::ShellFamily::Pwsh | crate::state::ShellFamily::Cmd) => {
                 let root = self.sessions.lock().get(&id).and_then(|s| s.root_pid);
-                nesthook::Evidence::Watched(gen, ssh_transport_watch(root))
+                let Some((opener, since)) = self.state.lock().terminal(id).and_then(episode_opener) else {
+                    return nesthook::Evidence::Unknown;
+                };
+                // R11 (Astra 4): the episode's OWN ssh — ambiguous: Unknown.
+                match episode_ssh_watch(root, &opener, since) {
+                    Some(w) => nesthook::Evidence::Watched(gen, w),
+                    None => nesthook::Evidence::Unknown,
+                }
             }
             _ => nesthook::Evidence::Unknown,
         }
@@ -4297,27 +4333,60 @@ fn consent_path() -> std::path::PathBuf {
     crate::state::data_dir().join("holder-consent.json")
 }
 
+/// R11 (Astra lock row): the consent verdict from MEMORY only — never a
+/// disk read, never a wait on a disk write (callers hold a terminal's
+/// writer). Not loaded yet: unknown (None — fail closed); `consent_get`
+/// loads it, with no writer held.
+pub(crate) fn consent_cached(key: &str) -> Option<bool> {
+    CONSENT.lock().as_ref().and_then(|c| c.hosts.get(key).copied())
+}
+
+/// R11: orders the consent store's disk writes (each writes the snapshot
+/// taken under it, so the last write carries the newest store); never held
+/// with `CONSENT`.
+static CONSENT_SAVE: Mutex<()> = Mutex::new(());
+
 pub(crate) fn consent_get(key: &str) -> Option<bool> {
-    let mut g = CONSENT.lock();
-    let c = g.get_or_insert_with(|| {
-        std::fs::read(consent_path())
+    if CONSENT.lock().is_none() {
+        // R11: the cold load reads the disk with NO lock held (a
+        // writer-time `consent_cached` never waits on it); the first load
+        // to finish wins, a later one is dropped.
+        let loaded: ConsentStore = std::fs::read(consent_path())
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
-    });
-    c.hosts.get(key).copied()
+            .unwrap_or_default();
+        CONSENT.lock().get_or_insert(loaded);
+    }
+    consent_cached(key)
 }
 
 pub(crate) fn consent_set(key: &str, allow: bool) {
     let _ = consent_get(key);
-    let mut g = CONSENT.lock();
-    let c = g.get_or_insert_with(ConsentStore::default);
-    c.hosts.insert(key.to_string(), allow);
-    if let Ok(data) = serde_json::to_vec(&*c) {
+    {
+        let mut g = CONSENT.lock();
+        let c = g.get_or_insert_with(ConsentStore::default);
+        c.hosts.insert(key.to_string(), allow);
+    }
+    // R11 (Astra lock row): the verdict is in memory NOW; the disk write
+    // runs without `CONSENT` held (a writer-time check never waits on it).
+    let _save = CONSENT_SAVE.lock();
+    #[cfg(test)]
+    super::testpoint::hit_for("consent-saving", consent_tp(key));
+    let data = CONSENT.lock().as_ref().and_then(|c| serde_json::to_vec(c).ok());
+    if let Some(data) = data {
         if let Err(e) = super::privfile::write_durable(&consent_path(), &data, false) {
             log::warn!("persistence consent not saved: {e}");
         }
     }
+}
+
+/// TEST ONLY: the testpoint id of consent key `key`'s save.
+#[cfg(test)]
+pub(super) fn consent_tp(key: &str) -> Uuid {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    Uuid::from_u128(h.finish() as u128)
 }
 
 /// The typed session's id: stable per (terminal, host), so a reconnect of
@@ -4965,6 +5034,26 @@ enum UpPhase {
     Sending(&'static str),
 }
 
+/// R11 (Astra 6): which step of an upload an injection carries — the
+/// phase that step answers (the platform probe answers `Arch`; the upload
+/// script answers `Ready`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UpStep {
+    Arch,
+    Script,
+}
+
+/// R11 (Astra 6): is upload `tok` of terminal `id` still waiting for
+/// `step`, of spawn `gen` (the step's guard; None: not judged here)? The
+/// upload table is a leaf: callers may hold the injection map.
+pub(super) fn inband_step_current(id: Uuid, tok: &str, step: UpStep, gen: Option<u64>) -> bool {
+    uploads().get(&id).is_some_and(|u| {
+        u.tok == tok
+            && gen.is_none_or(|g| u.ep.gen == g)
+            && matches!((step, u.phase), (UpStep::Arch, UpPhase::Arch) | (UpStep::Script, UpPhase::Ready(_)))
+    })
+}
+
 static UPLOADS: Mutex<Option<HashMap<Uuid, Upload>>> = Mutex::new(None);
 
 /// A lock on the upload table (lazily created).
@@ -5034,6 +5123,13 @@ pub(super) fn test_start_upload(id: Uuid, gen: u64, token: &str) -> String {
 #[cfg(test)]
 pub(super) fn test_end_upload(id: Uuid) {
     uploads().remove(&id);
+}
+
+/// TEST ONLY (R11): terminal `id`'s upload in flight as the step its
+/// current phase waits for.
+#[cfg(test)]
+pub(super) fn test_upload_step(id: Uuid) -> Option<(String, UpStep)> {
+    uploads().get(&id).map(|u| (u.tok.clone(), if matches!(u.phase, UpPhase::Arch) { UpStep::Arch } else { UpStep::Script }))
 }
 
 /// TEST ONLY: the token of terminal `id`'s upload in flight.
@@ -5120,6 +5216,11 @@ pub(super) fn test_epoch(core: &super::Core, id: Uuid) -> u64 {
 /// TEST ONLY: held input a persist release discarded (terminal -> bytes).
 #[cfg(test)]
 pub(super) static TEST_RELEASE_DISCARDED: Mutex<Option<HashMap<Uuid, usize>>> = Mutex::new(None);
+
+/// TEST ONLY (R11): whether a persist release's write of held input (and
+/// its flush) succeeded (terminal -> outcome).
+#[cfg(test)]
+pub(super) static TEST_RELEASE_WRITTEN: Mutex<Option<HashMap<Uuid, bool>>> = Mutex::new(None);
 
 /// TEST ONLY: terminal `id`'s held runtime is connecting, holding `held`.
 #[cfg(test)]
@@ -5363,6 +5464,10 @@ fn uploads() -> UploadsGuard {
 /// at ~22 KB/s through ConPTY) gets this long before it is abandoned.
 const INBAND_MAX: Duration = Duration::from_secs(150);
 
+/// R11 (Astra 4): how long an upload reply's proof that its shell is in
+/// front stands (see `inband_finish_as`).
+const PROOF_TTL: Duration = Duration::from_secs(2);
+
 /// The status note of a held session whose exit could not be classified.
 pub(crate) const UNCONFIRMED_NOTE: &str = "the remote session's end could not be confirmed — Retry reattaches if it is still running";
 /// Base64 characters per line (well under any tty's canonical limit).
@@ -5373,14 +5478,146 @@ const INBAND_LINE: usize = 1000;
 /// and ssh when ssh dies can no longer be recalled — one batch bounds that.
 const INBAND_BATCH: usize = 4;
 
-/// Does the tab's shell (`root`) still have an ssh client below it? The
-/// typed episode's transport: once it is gone, the tty belongs to the
-/// local shell again (whatever Pulse has not yet seen of its prompt).
-/// Unknown root: no evidence either way — say yes.
-/// The Win32 ssh.exe processes in `root`'s subtree now (the upload's
-/// transport evidence, captured when it starts).
+/// The Win32 ssh.exe processes in `root`'s subtree now (TEST ONLY: a
+/// premise check — production binds an episode's OWN ssh, `episode_ssh`).
+#[cfg(test)]
 pub(super) fn ssh_transport_pids(root: u32) -> Vec<u32> {
     ssh_pids_below(root, &super::procinfo::snapshot_processes())
+}
+
+/// R11 (Astra 4): how long before the episode's opener was witnessed its
+/// ssh.exe may have been created (the opener's exec hook reaches the daemon
+/// AFTER the shell started the process). A process older than that belongs
+/// to an earlier command — never to this hop.
+const EPISODE_SSH_SLACK_MS: u64 = 3_000;
+
+/// One ssh.exe of a tab's process subtree, as the binding judges it.
+#[derive(Debug, Clone)]
+pub(crate) struct SshRow {
+    pub pid: u32,
+    pub ppid: u32,
+    /// Its command line, split (None: it could not be read).
+    pub argv: Option<Vec<String>>,
+    /// Its creation time, Unix ms (None: it could not be read).
+    pub created_ms: Option<u64>,
+}
+
+/// R11 (Astra 4): which ssh.exe is the episode's OWN transport — the one
+/// its typed opener spawned for that hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SshPick {
+    /// Exactly one: this pid (with its creation time, to bind the handle).
+    One(u32, u64),
+    /// None (yet): no evidence.
+    Pending,
+    /// More than one could be it (or one could not be identified): the
+    /// attribution is ambiguous — nothing it would vouch for is released.
+    Ambiguous,
+}
+
+/// R11 (Astra 4), pure: the episode's own ssh among `rows` (every ssh.exe
+/// in the tab's subtree) — the one whose argv is the typed opener's
+/// (`want`, after the program), created no earlier than the episode's
+/// opener (`since_ms`, less `EPISODE_SSH_SLACK_MS`). A background tunnel
+/// (other arguments, or older) is never it; a wrapper's own ssh.exe child
+/// (a shim) collapses into the wrapper. Two candidates, or an ssh.exe that
+/// could be the one but cannot be read: ambiguous.
+pub(crate) fn pick_episode_ssh(rows: &[SshRow], want: &[String], since_ms: u64) -> SshPick {
+    let floor = since_ms.saturating_sub(EPISODE_SSH_SLACK_MS);
+    let mut unknown = false;
+    let mut cands: Vec<&SshRow> = Vec::new();
+    for r in rows {
+        match (r.created_ms, &r.argv) {
+            (Some(c), _) if c < floor => {}
+            (Some(_), Some(argv)) => {
+                if argv.get(1..).is_some_and(|a| a == want) {
+                    cands.push(r);
+                }
+            }
+            _ => unknown = true,
+        }
+    }
+    // A candidate below another candidate is that one's own child (a shim
+    // running the real client): one transport.
+    let below = |r: &SshRow, cands: &[&SshRow]| {
+        let mut p = r.ppid;
+        for _ in 0..16 {
+            if cands.iter().any(|c| c.pid == p) {
+                return true;
+            }
+            match rows.iter().find(|x| x.pid == p) {
+                Some(x) => p = x.ppid,
+                None => return false,
+            }
+        }
+        false
+    };
+    let tops: Vec<&SshRow> = cands.iter().copied().filter(|r| !below(r, &cands)).collect();
+    if unknown {
+        return SshPick::Ambiguous;
+    }
+    match tops.as_slice() {
+        [] => SshPick::Pending,
+        [one] => SshPick::One(one.pid, one.created_ms.unwrap_or_default()),
+        _ => SshPick::Ambiguous,
+    }
+}
+
+// R11 section B2's production-path tests (a child of `persist`, as
+// `r10_b_tests`: the upload table and the runtime are reached directly).
+#[cfg(test)]
+#[path = "r11_b2_tests.rs"]
+mod r11_b2_tests;
+
+/// FILETIME (100 ns since 1601) → Unix ms.
+fn filetime_ms(ft: u64) -> u64 {
+    (ft / 10_000).saturating_sub(11_644_473_600_000)
+}
+
+/// R11 (Astra 4): the typed episode `opener`'s OWN ssh.exe below the tab's
+/// shell `root`, the episode opened at `since_ms` (a process-table walk —
+/// call with no lock held). Never "any ssh.exe alive": see
+/// `pick_episode_ssh`. An opener that is not a typed ssh has none to bind.
+pub(super) fn episode_ssh(root: Option<u32>, opener: &str, since_ms: u64) -> SshPick {
+    let Some((_, want)) = tracker::typed_ssh_argv(opener) else { return SshPick::Ambiguous };
+    let Some(root) = root else { return SshPick::Pending };
+    let procs = super::procinfo::snapshot_processes();
+    let rows: Vec<SshRow> = ssh_pids_below(root, &procs)
+        .into_iter()
+        .map(|pid| SshRow {
+            pid,
+            ppid: procs.iter().find(|p| p.0 == pid).map_or(0, |p| p.1),
+            argv: super::procinfo::read_process_cmdline(pid),
+            created_ms: super::procinfo::process_start_filetime(pid).map(filetime_ms),
+        })
+        // One that could not be read because it has EXITED since the
+        // snapshot is no transport at all (not an ambiguity); one that runs
+        // but cannot be read stays — it could be the hop's.
+        .filter(|r| (r.argv.is_some() && r.created_ms.is_some()) || super::procinfo::process_image(r.pid) != super::procinfo::ProcImage::Gone)
+        .collect();
+    pick_episode_ssh(&rows, &want, since_ms)
+}
+
+/// `episode_ssh`, watched: the one process (its handle opened, then its
+/// creation time read AGAIN through the pid the open handle pins — a pid
+/// reused in between is not it). Pending: an empty list (no evidence);
+/// ambiguous: None.
+pub(super) fn episode_ssh_watch(root: Option<u32>, opener: &str, since_ms: u64) -> Option<Vec<Arc<super::procinfo::ProcWatch>>> {
+    match episode_ssh(root, opener, since_ms) {
+        SshPick::One(pid, created) => {
+            let w = super::procinfo::ProcWatch::new(pid);
+            let same = super::procinfo::process_start_filetime(pid).map(filetime_ms) == Some(created);
+            Some(if same && w.alive() { vec![Arc::new(w)] } else { Vec::new() })
+        }
+        SshPick::Pending => Some(Vec::new()),
+        SshPick::Ambiguous => None,
+    }
+}
+
+/// The typed episode's opener and when it was witnessed (the chain's first
+/// command and its `opened_ms`), for `episode_ssh`.
+pub(super) fn episode_opener(meta: &crate::state::TerminalMeta) -> Option<(String, u64)> {
+    meta.nested_chain.as_ref().and_then(|c| c.cmds.first().map(|o| (o.clone(), c.opened_ms)))
 }
 
 /// Is the upload's transport still there (G5)? No process evidence at its
@@ -5394,21 +5631,16 @@ pub(crate) fn transport_alive(started: &[Arc<super::procinfo::ProcWatch>]) -> bo
 
 /// R10: POSITIVE transport evidence — what authorizes a write of something
 /// that is not Pulse's own inert line (the user's held input, the session
-/// secret): one of the watched processes still runs. No process evidence is
-/// never evidence (`transport_alive` reads it as "not judged by process",
-/// which only Pulse's own comment lines may rely on).
+/// secret): the watched process still runs. No process evidence is never
+/// evidence (`transport_alive` reads it as "not judged by process", which
+/// only Pulse's own comment lines may rely on).
+///
+/// R11 (Astra 4): the watch is the episode's OWN ssh — exactly one process
+/// (`episode_ssh_watch`); a list of several is not attributable to one hop
+/// and proves nothing (R10 took `any` alive: a background tunnel vouched for
+/// the foreground connection after it ended).
 pub(crate) fn transport_proven(started: &[Arc<super::procinfo::ProcWatch>]) -> bool {
-    started.iter().any(|w| w.alive())
-}
-
-/// Watches on the ssh.exe processes below `root` now (taken with no lock
-/// held: a process-table snapshot).
-pub(super) fn ssh_transport_watch(root: Option<u32>) -> Vec<Arc<super::procinfo::ProcWatch>> {
-    root.map(ssh_transport_pids)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| Arc::new(super::procinfo::ProcWatch::new(p)))
-        .collect()
+    matches!(started, [one] if one.alive())
 }
 
 /// Pure: the ssh.exe pids in `root`'s process subtree.
@@ -5559,7 +5791,9 @@ impl Core {
         // The transport evidence (a process-table walk) is taken with NO
         // lock held — never under the upload table (J1).
         let root = self.sessions.lock().get(&id).and_then(|s| s.root_pid);
-        let ssh_pids = ssh_transport_watch(root);
+        let since = self.state.lock().terminal(id).and_then(episode_opener).map_or(0, |(_, at)| at);
+        // R11 (Astra 4): the episode's OWN ssh (ambiguous: no evidence).
+        let ssh_pids = episode_ssh_watch(root, &ep.opener, since).unwrap_or_default();
         {
             let mut map = uploads();
             if map.contains_key(&id) {
@@ -5573,27 +5807,39 @@ impl Core {
         log::info!("terminal {id}: this host has no key auth — installing the session holder through the ssh session (one-time)");
         self.persist_status(id, |s| s.note = "setting up: keep running when this PC is off (one-time)".into());
         let script = bootstrap::inband_arch_script(&tok);
-        self.inband_inject_for(id, &tok, depth, &script, token);
+        self.inband_inject_for(id, &tok, UpStep::Arch, depth, &script, token);
     }
 
-    /// `inband_inject_for` the upload in flight now (its token read once,
-    /// here).
+    /// `inband_inject_for` the upload in flight now (its token and the step
+    /// its phase waits for, read once, here).
     #[cfg(test)]
     pub(super) fn inband_inject(&self, id: Uuid, depth: usize, script: &str, token: String) {
-        let Some(tok) = uploads().get(&id).map(|u| u.tok.clone()) else { return };
-        self.inband_inject_for(id, &tok, depth, script, token);
+        let Some((tok, step)) = test_upload_step(id) else { return };
+        self.inband_inject_for(id, &tok, step, depth, script, token);
     }
 
     /// Arm the next step of upload `tok` (R10: the step carries the upload's
     /// token — its stand-down, or its failure to arm, ends THAT upload).
-    fn inband_inject_for(&self, id: Uuid, tok: &str, depth: usize, script: &str, token: String) {
+    ///
+    /// R11 (Astra 6): the step is `step` — what the upload's phase must
+    /// still be waiting for. An upload that is gone (a timeout or a
+    /// cancellation ended it since the note that led here) ENDS this
+    /// callback: nothing is armed (R10 fell through to the arm when the
+    /// upload was missing). The installation re-checks token, phase and
+    /// spawn in the injection map's hold, and the writer-time send again.
+    fn inband_inject_for(&self, id: Uuid, tok: &str, step: UpStep, depth: usize, script: &str, token: String) {
         // Its spawn only (the full episode is re-checked under the writer
         // lock right before the step is typed — see `PayloadGuard`).
-        let ep_gen = uploads().get(&id).filter(|u| u.tok == tok).map(|u| u.ep.gen);
-        if ep_gen.is_some() && ep_gen != self.sessions.lock().get(&id).map(|s| s.gen) {
-            self.inband_on_teardown(id, ep_gen);
+        let Some(ep_gen) = uploads().get(&id).filter(|u| u.tok == tok).map(|u| u.ep.gen) else {
+            log::info!("terminal {id}: an install step for an upload that has ended — not armed");
+            return;
+        };
+        if Some(ep_gen) != self.sessions.lock().get(&id).map(|s| s.gen) {
+            self.inband_on_teardown(id, Some(ep_gen));
             return;
         }
+        #[cfg(test)]
+        super::testpoint::hit_for("step-arming", id);
         let opener = self
             .state
             .lock()
@@ -5602,7 +5848,7 @@ impl Core {
             .unwrap_or_default();
         // K5: the step runs only in the shell carrying the episode's token.
         let armed = bootstrap::nested_payload_for(&token, script)
-            .is_some_and(|inj| self.arm_nesthook_tagged(id, depth, inj, &opener, Some(token), Some(tok.to_string())));
+            .is_some_and(|inj| self.arm_nesthook_tagged(id, depth, inj, &opener, Some(token), Some((tok.to_string(), step))));
         if !armed {
             // A step that is never typed never answers: the upload (and the
             // input it holds) ends now, not at the 150 s timeout.
@@ -5683,7 +5929,7 @@ impl Core {
         #[cfg(test)]
         super::testpoint::hit_for("note-checked", id);
         match step {
-            Ok(Some((depth, script, shell_token))) => self.inband_inject_for(id, token, depth, &script, shell_token),
+            Ok(Some((depth, script, shell_token))) => self.inband_inject_for(id, token, UpStep::Script, depth, &script, shell_token),
             Ok(None) => self.inband_stream(id, token),
             Err(why) if why.is_empty() => self.inband_done(id, token),
             Err(why) => {
@@ -5910,7 +6156,15 @@ impl Core {
     /// R10: the end line's write is checked — when it fails, nothing held is
     /// released (the remote `sed` may still be reading: the held bytes would
     /// go into the upload). Returns whether THIS upload was ended here.
+    ///
+    /// R11 (Astra 4): `proven` is a claim about the moment the reply was
+    /// read, not about later. It EXPIRES when the writer had to be waited
+    /// for (someone else wrote to the tty meanwhile — the user's typing, a
+    /// blocked write — and the shell in front may have changed) or when
+    /// more than `PROOF_TTL` passed before the held bytes are written; the
+    /// release then needs positive process evidence like any other.
     fn inband_finish_as(&self, id: Uuid, tok: &str, why: &str, unblock: bool, deliver: bool, proven: bool) -> bool {
+        let proof_at = Instant::now();
         let Some(gen) = uploads().get(&id).filter(|u| u.tok == tok).map(|u| u.ep.gen) else { return false };
         let writer = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| s.writer.clone());
         let spawn_live = writer.is_some();
@@ -5919,7 +6173,23 @@ impl Core {
         // hook ingest) never waits on a PTY write in progress. Stream writes
         // re-check the upload table under their writer, so its removal
         // below stops them either way.
-        let mut guard = if unblock || deliver { writer.as_ref().map(|w| w.lock()) } else { None };
+        let mut waited = false;
+        let mut guard = if unblock || deliver {
+            writer.as_ref().map(|w| {
+                w.try_lock().unwrap_or_else(|| {
+                    waited = true;
+                    #[cfg(test)]
+                    super::testpoint::hit_for("finish-writer-contended", id);
+                    w.lock()
+                })
+            })
+        } else {
+            None
+        };
+        let fresh = |proven: bool| proven && !waited && proof_at.elapsed() <= PROOF_TTL;
+        if proven && !fresh(proven) {
+            log::info!("terminal {id}: the remote shell's reply no longer vouches for it — the writer was busy since (held input needs process evidence now)");
+        }
         // Only the upload this was called for: one that replaced it while
         // the writer was awaited is not ended by it.
         let u = {
@@ -5933,7 +6203,7 @@ impl Core {
         let Some(u) = u else { return false };
         let owner = if spawn_live { self.inband_owner_locked(id, &u) } else { UpOwner::SpawnGone };
 
-        let evidenced = proven || transport_proven(&u.ssh_pids);
+        let evidenced = fresh(proven) || transport_proven(&u.ssh_pids);
         let deliver = deliver && evidenced;
         let mut delivered = false;
         if let (Some(w), UpOwner::Owns) = (guard.as_mut(), owner) {
@@ -5953,7 +6223,7 @@ impl Core {
             super::testpoint::hit_for("upload-terminator-written", id);
             // N2: judged AGAIN after the terminator's (blocking) write: the
             // held bytes go only to a shell still established in front.
-            let still = self.inband_owner_locked(id, &u) == UpOwner::Owns && (proven || transport_proven(&u.ssh_pids));
+            let still = self.inband_owner_locked(id, &u) == UpOwner::Owns && (fresh(proven) || transport_proven(&u.ssh_pids));
             if !u.held.is_empty() && deliver && still && terminated {
                 delivered = w.write_all(&u.held).and_then(|_| w.flush()).is_ok();
                 if delivered {
