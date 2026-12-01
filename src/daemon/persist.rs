@@ -2233,6 +2233,8 @@ impl Core {
         let mut killed_on_logout = false;
         let rev = self.journal(id).map(|j| j.lock().revision()).unwrap_or(0);
         let deferred: Option<SaveJob>;
+        // R-C1: the spawn this runtime is bound to (what the attach proves).
+        let spawn_gen: u64;
         let (created, staged, cut, file, launch_off, typed, same_inst) = {
             let mut map = self.persist.lock();
             // R10: the attach settles the runtime that asked for it, and
@@ -2243,6 +2245,7 @@ impl Core {
                 log::info!("terminal {id}: a holder attach for a replaced session runtime ignored");
                 return 0;
             };
+            spawn_gen = rt.gen;
             // M7: a NEW typed session's shell replaced the login shell at
             // its depth — the live store's verification of that subtree
             // (the login shell's) is reset BEFORE the checkpoint's is
@@ -2385,8 +2388,12 @@ impl Core {
             let _ = self.persist_run(j);
         }
         // Only an attach that settled its own runtime proves the link (R10:
-        // a superseded one returned above, before touching the ladder).
-        self.resolve_reconnect(id);
+        // a superseded one returned above, before touching the ladder) —
+        // and only for its own spawn's supervision (R-C1: the spawn may
+        // have died since the settle above, its death starting a new one).
+        #[cfg(test)]
+        super::testpoint::hit_for("attach-settled", id);
+        self.resolve_reconnect_for(id, spawn_gen);
         self.probe_rt.clear_auth_dead(id);
         // E3: look for this PC's orphans once the attach recorded the build
         // the host runs (the listing goes through it).

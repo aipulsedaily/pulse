@@ -658,7 +658,9 @@ struct NestedLife {
 /// `cli_blocks` — never two at once, K14). R10: the lifecycle static
 /// `LIFE` under `sessions` (an exit's claim and its retirement are one
 /// step); reconnect's `SHOWN_LAST` under `state` (a ladder publication is
-/// judged and applied in one state hold). Nothing is acquired under either.
+/// judged and applied in one state hold); the `reconnects` map under
+/// `sessions` (R-C1: a link proof resolves a supervision judged against the
+/// spawn running now, in one hold). Nothing is acquired under any of them.
 /// Waits with no lock held: a launch waiting out a retirement (`LIFE`'s
 /// condvar releases it) — on a worker, never a connection thread.
 ///
@@ -1249,14 +1251,23 @@ impl Core {
     /// the absolute journal offset just after the hook's OSC terminator.
     /// Runs AFTER ingest returned (journal lock released); takes only the
     /// leaf blocks lock, then notifies attached clients lock-free of it.
+    /// (Tests: a hook of the session running now.)
+    #[cfg(test)]
     pub fn on_block_event(&self, id: Uuid, abs_off: u64, ev: blocks::BlockEvent) {
+        self.on_block_event_of(id, None, abs_off, ev);
+    }
+
+    /// `gen`: the spawn whose output carried the hook (the ingest's own;
+    /// `None` = the session running now). R10 (R-C1): what the hook proves
+    /// about the link resolves only that spawn's supervision.
+    pub fn on_block_event_of(&self, id: Uuid, gen: Option<u64>, abs_off: u64, ev: blocks::BlockEvent) {
         // J2: a markless reattach's re-delivered past rebuilds records in
         // its own scratch and has NO live effect (completion, checkpoint,
         // cwd, waiters, CLI blocks, liveness, retirement, typing).
         if self.persist_history_apply(id, abs_off, &ev) {
             return;
         }
-        self.on_block_event_inner(id, abs_off, ev);
+        self.on_block_event_inner(id, gen, abs_off, ev);
         // remote-persistence (G3): a hook can change the held shells'
         // identity — a nested shell retiring (depth shrinks), the nested
         // marker, the CLI block key. Into the checkpoint as it changes
@@ -1266,7 +1277,7 @@ impl Core {
         }
     }
 
-    fn on_block_event_inner(&self, id: Uuid, abs_off: u64, ev: blocks::BlockEvent) {
+    fn on_block_event_inner(&self, id: Uuid, gen: Option<u64>, abs_off: u64, ev: blocks::BlockEvent) {
         // PromptEnd (OSC 133;B) is a GUI-side prompt-end marker: it carries
         // no token, mutates nothing, notifies nothing — return BEFORE the
         // token comparison so it can never log a spoof warning (P3 §5.1).
@@ -1525,7 +1536,10 @@ impl Core {
         // probe auth-dead cache (§4.6: a spawn that hooked without anyone
         // typing proves non-interactive auth). Reaching here implies
         // accept_token passed — spoofed hooks returned above.
-        self.resolve_reconnect(id);
+        // R10 (R-C1): the supervision of THIS hook's spawn only.
+        if let Some(g) = gen.or_else(|| self.sessions.lock().get(&id).map(|s| s.gen)) {
+            self.resolve_reconnect_for(id, g);
+        }
         self.probe_rt.clear_auth_dead(id);
         // Token-checked init: remember the shell's home for the WSL
         // claude-registry scan (runtime-only, re-reported every spawn).
@@ -1838,11 +1852,16 @@ impl Core {
         // (A held spawn that ATTACHED proved the same: its attach client
         // authenticated over this very link without interaction — hooks
         // are no longer marked live by a reattach alone, G2.)
+        // R10 (integration): ANY shell's token-checked hook is the witness —
+        // a nested shell's hook crossed this same link. `hooks_live` now
+        // means only "the outer shell's own token is verified" (R10-D);
+        // reading it here would stop qualifying a link whose nested shell
+        // spoke while its outer one had not (R9 qualified it).
         let hooks_were_live = self
             .blocks
             .lock()
             .get(&id)
-            .is_some_and(|s| s.hooks_live)
+            .is_some_and(|s| s.any_verified())
             || self.persist_attached_spawn(id, gen);
         self.spawn_times
             .lock()

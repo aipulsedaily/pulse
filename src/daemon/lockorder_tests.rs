@@ -3639,3 +3639,6 @@ fn the_debug_dump_never_holds_sessions_while_waiting_for_a_master() {
 
 #[path = "r10_d_tests.rs"]
 mod r10_d_tests;
+
+#[path = "r10_int_tests.rs"]
+mod r10_int_tests;

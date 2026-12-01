@@ -1179,7 +1179,7 @@ pub fn spawn(
                                 | super::blocks::HookVerb::Comp { .. }
                                 | super::blocks::HookVerb::Holder { .. } => {}
                             }
-                            ingest_core.on_block_event(id, ev_abs, ev);
+                            ingest_core.on_block_event_of(id, Some(gen), ev_abs, ev);
                         }
                         ingest_to(chunk.len(), &mut done, &mut base);
                     }

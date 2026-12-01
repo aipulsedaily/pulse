@@ -755,13 +755,35 @@ impl Core {
         }
     }
 
-    /// A token-checked `pre` hook arrived for `id`: if a reconnect
-    /// supervision exists, the link is interactively alive again — success.
-    /// (Also adopts manual restores: any hooked comeback resolves it.)
-    pub(super) fn resolve_reconnect(&self, id: Uuid) {
+    /// A token-checked hook (or a settled holder attach) of spawn `gen`
+    /// arrived for `id`: if a reconnect supervision of THAT spawn exists,
+    /// the link is interactively alive again — success. (Also adopts manual
+    /// restores: a hooked comeback of the session running now resolves an
+    /// unbound supervision.)
+    ///
+    /// R10 (R-C1): judged for the spawn the evidence came from, never by id
+    /// alone. A supervision resolves only when its rung is bound to `gen`,
+    /// or it is unbound and `gen` is the session running now. Judged and
+    /// applied in ONE hold of `sessions` with the leaf map under it: a
+    /// spawn's exit removes its session before it can schedule a new
+    /// supervision, so a late proof of a spawn that died (an attach settled
+    /// just before its link fell, a drained hook) never resolves the
+    /// supervision its own death started, nor a successor's rung.
+    pub(super) fn resolve_reconnect_for(&self, id: Uuid, gen: u64) {
         let resolved = {
+            let sessions = self.sessions.lock();
+            let live = sessions.get(&id).map(|s| s.gen);
             let mut map = self.reconnects.lock();
-            map.remove(&id).map(|rc| (rc.attempt, Shown::off()))
+            match map.get(&id) {
+                Some(rc) if rc.spawn == Some(gen) || (rc.spawn.is_none() && live == Some(gen)) => {
+                    map.remove(&id).map(|rc| (rc.attempt, Shown::off()))
+                }
+                Some(_) => {
+                    log::info!("terminal {id}: a link proof of spawn {gen} left another spawn's reconnect supervision alone");
+                    None
+                }
+                None => None,
+            }
         };
         if let Some((attempt, shown)) = resolved {
             log::info!("terminal {id}: ssh reconnected (attempt {})", attempt.max(1));
