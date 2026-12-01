@@ -1150,6 +1150,47 @@ fn typed_held_attach(core: &Arc<Core>, id: Uuid, verified: bool, created: bool) 
     sid
 }
 
+/// K6: a typed tab whose held session (same instance, tokens known) is
+/// REATTACHED markless with an incomplete image — its splice does not run.
+fn typed_held_markless_attach(core: &Arc<Core>, id: Uuid) -> Uuid {
+    let port = 30000 + (id.as_u128() % 20000) as u32;
+    let opener = format!("ssh -p {port} u@localhost");
+    let args: Vec<String> = vec!["-p".into(), port.to_string(), "u@localhost".into()];
+    let key = persist::host_key("ssh", &args);
+    require_embedded_holders(&args);
+    add_typed_tab(core, id, &opener);
+    add_session(core, id, 5);
+    add_journal(core, id);
+    core.nested_open.lock().insert(id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["T1".into()], true);
+    let sid = persist::typed_session_id(id, &key);
+    persist::PersistFile {
+        v: 1,
+        hold_id: Some(Uuid::new_v4()),
+        secret: "ab".repeat(32),
+        session_live: true,
+        typed_host: key.clone(),
+        typed_token: "T0".into(),
+        nested_tokens: vec!["T0".into()],
+        outer_token: "OUT".into(),
+        inst: "o1".into(),
+        hooks_verified: true,
+        owner: Some(id),
+        ..Default::default()
+    }
+    .save(sid);
+    persist::test_ask_about_episode(core, id, "u@localhost", &key);
+    persist::test_hooked_bash(id, "T1");
+    assert!(core.persist_set_host_consent(id, true, Some("u@localhost"), None).is_ok(), "premise: the answer is valid");
+    let json = br#"{"v":2,"created":false,"pid":1,"inst":"o1","since_found":false,"since_bytes":0,"hooks":3,"gap":false,"alt":false,"cols":80,"rows":24,"build_ms":0,"persist":"","build":"","complete":false}"#;
+    core.on_holder_event(id, 5, persist::HolderAt { abs: 0, alt: false }, &blocks::BlockEvent {
+        token: persist::test_htok(core, id),
+        verb: blocks::HookVerb::Holder { verb: "hattach".into(), json: json.to_vec() },
+        offset_in_chunk: 0,
+    });
+    sid
+}
+
 /// K12: a typed REATTACH never un-verifies the LOCAL tab (its own shell
 /// spoke; R6 cleared its liveness for the whole tab when the held subtree
 /// was unverified — local `pulse-ctl run` refused until a hook fired) —
@@ -2403,6 +2444,97 @@ fn a_markless_replay_rebuilds_only_what_the_splice_removed() {
     persist::PersistFile::delete(id);
 }
 
+
+fn pre_x(exit: i64) -> blocks::HookVerb {
+    blocks::HookVerb::Pre { exit: Some(exit), n: 1, cwd: "/".into(), native: None }
+}
+
+fn cmds_of(core: &Core, id: Uuid) -> Vec<String> {
+    core.blocks.lock().get(&id).map(|s| s.recs.iter().map(|r| r.cmd.clone()).collect()).unwrap_or_default()
+}
+
+/// K6: a command run WHILE DETACHED (never seen by Pulse) is adopted from
+/// the history although the splice removed nothing (the Pulse lane's
+/// markless cut at the launch point keeps every record — R6 adopted
+/// "the last 0").
+#[test]
+fn a_markless_replay_adopts_commands_run_while_detached() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    markless_held(&core, id, &[("ls", 2, Some(5))]);
+    markless_attach(&core, id);
+    assert_eq!(cmds_of(&core, id), vec!["ls"], "premise: nothing was removed");
+    replay(&core, id, 50, exec("ls"));
+    replay(&core, id, 55, pre("/"));
+    replay(&core, id, 56, blocks::HookVerb::PromptStart);
+    replay(&core, id, 60, exec("deploy"));
+    replay(&core, id, 65, pre("/"));
+    replay(&core, id, 66, blocks::HookVerb::PromptStart);
+    core.persist_end_replay(id, "complete");
+    assert_eq!(cmds_of(&core, id), vec!["ls", "deploy"], "the unseen command is adopted, nothing duplicated");
+    persist::PersistFile::delete(id);
+}
+
+/// K6: a retained OPEN record (claude) whose command ENDED while Pulse was
+/// away is closed as the history says — not left open forever.
+#[test]
+fn a_markless_replay_closes_a_command_that_ended_while_detached() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    markless_held(&core, id, &[("ls", 2, Some(5)), ("claude", 6, None)]);
+    markless_attach(&core, id);
+    replay(&core, id, 50, exec("ls"));
+    replay(&core, id, 55, pre("/"));
+    replay(&core, id, 56, blocks::HookVerb::PromptStart);
+    replay(&core, id, 60, exec("claude"));
+    replay(&core, id, 65, pre_x(3));
+    replay(&core, id, 66, blocks::HookVerb::PromptStart);
+    core.persist_end_replay(id, "complete");
+    let (recs, open) = core.blocks.lock().get(&id).map(|s| (s.recs.clone(), s.open)).expect("store");
+    assert_eq!(recs.iter().map(|r| r.cmd.as_str()).collect::<Vec<_>>(), vec!["ls", "claude"], "nothing duplicated");
+    assert_eq!((recs[1].exit, recs[1].end_off.is_some(), open), (Some(3), true, None), "claude is closed with its real exit");
+    persist::PersistFile::delete(id);
+}
+
+/// K6: a record the splice removed AND a newer one never seen: both are
+/// adopted, in order (R6 took "the last 1" — the unseen one in the
+/// removed one's place).
+#[test]
+fn a_markless_replay_rebuilds_the_removed_and_adds_the_unseen() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    markless_held(&core, id, &[("ls", 2, Some(5)), ("build", 7, Some(12)), ("make", 13, Some(15))]);
+    markless_attach(&core, id);
+    assert_eq!(cmds_of(&core, id), vec!["ls", "build"], "premise: the splice removed make");
+    for (at, c) in [(50, "ls"), (57, "build"), (60, "make"), (70, "deploy")] {
+        replay(&core, id, at, exec(c));
+        replay(&core, id, at + 3, pre("/"));
+        replay(&core, id, at + 4, blocks::HookVerb::PromptStart);
+    }
+    core.persist_end_replay(id, "complete");
+    assert_eq!(cmds_of(&core, id), vec!["ls", "build", "make", "deploy"], "the removed one rebuilt, the unseen one added");
+    persist::PersistFile::delete(id);
+}
+
+/// K6: a TYPED reattach whose splice does not run (an incomplete image):
+/// its history still keeps the commands run while detached (R6: no
+/// scratch existed, every replayed hook was dropped).
+#[test]
+fn a_typed_markless_replay_without_a_splice_keeps_unseen_commands() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let sid = typed_held_markless_attach(&core, id);
+    assert!(core.persist_history_hook(id), "premise: a markless history replay is in progress");
+    let before = cmds_of(&core, id);
+    let token = core.blocks.lock().get(&id).and_then(|s| s.tokens().1.last().cloned()).expect("premise: the subtree's token");
+    core.on_block_event(id, 90, blocks::BlockEvent { token: token.clone(), verb: exec("deploy"), offset_in_chunk: 0 });
+    core.on_block_event(id, 93, blocks::BlockEvent { token, verb: pre("/"), offset_in_chunk: 0 });
+    core.persist_end_replay(id, "complete");
+    let after = cmds_of(&core, id);
+    assert_eq!(after.len(), before.len() + 1, "one record added: {after:?}");
+    assert_eq!(after.last().map(String::as_str), Some("deploy"), "the command run while detached is kept");
+    persist::PersistFile::delete(sid);
+}
 
 fn state_on_disk(core: &Core) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(&core.state_file).expect("state file")).expect("state json")

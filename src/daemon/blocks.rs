@@ -716,9 +716,9 @@ impl BlockStore {
     }
 
     /// J2: the splice of a markless reattach (its hooks are history). The
-    /// records that started after the cut are gone with their bytes — how
-    /// many is returned: exactly that many are rebuilt from the history's
-    /// tail (`adopt_history`). Everything before the cut is kept AS IS: a
+    /// records that started after the cut are gone with their bytes (how
+    /// many is returned); the history brings them back by identity
+    /// (`adopt_history`, K6). Everything before the cut is kept AS IS: a
     /// restored open block stays open; a record whose close fell after the
     /// cut ends at the cut (its tail bytes are gone; it is not re-opened —
     /// no live shell will close it again).
@@ -737,24 +737,68 @@ impl BlockStore {
         before - self.recs.len()
     }
 
-    /// J2: the history ended — the last `n` records it rebuilt are the ones
-    /// the splice removed (the most recent commands of the session) and join
-    /// the live store; nothing else from the past does. Returns whether
-    /// anything was added.
-    pub fn adopt_history(&mut self, scratch: &BlockStore, n: usize) -> bool {
-        let take = n.min(scratch.recs.len());
-        if take == 0 {
-            return false;
+    /// K6: the history (a markless reattach's re-delivered past, rebuilt in
+    /// a scratch store) joins the live store by IDENTITY, never by count.
+    ///
+    /// The history and the store overlap where the store kept records of
+    /// this session: a record is the same one when its command matches and,
+    /// when both are closed, its prompt counter `n` does. The longest run of
+    /// consecutive store records found consecutively in the history (the
+    /// latest such run in the store, the earliest in the history) is the
+    /// RETAINED boundary. Everything in the history after it is either a
+    /// record the splice removed or one never seen (run while detached) —
+    /// all of it is appended, in order. A retained record that was still
+    /// open and whose history counterpart CLOSED (it ended while Pulse was
+    /// away) is closed as the history says. No overlap at all: the whole
+    /// history is new to the store. Returns how many records changed.
+    pub fn adopt_history(&mut self, scratch: &BlockStore) -> usize {
+        let hist = &scratch.recs;
+        if hist.is_empty() {
+            return 0;
         }
-        for r in &scratch.recs[scratch.recs.len() - take..] {
-            let mut r = r.clone();
+        let same = |a: &BlockRec, h: &BlockRec| {
+            a.cmd == h.cmd && (a.end_off.is_none() || h.end_off.is_none() || a.n == h.n)
+        };
+        let lo = self.recs.len().saturating_sub(64);
+        // (run length, store end index, history end index) — both inclusive.
+        let mut best: Option<(usize, usize, usize)> = None;
+        for e in (lo..self.recs.len()).rev() {
+            for j in 0..hist.len() {
+                let mut k = 0;
+                while k <= e - lo && k <= j && same(&self.recs[e - k], &hist[j - k]) {
+                    k += 1;
+                }
+                if k > 0 && best.is_none_or(|(bk, _, _)| k > bk) {
+                    best = Some((k, e, j));
+                }
+            }
+        }
+        let mut changed = 0;
+        let from = match best {
+            Some((_, e, j)) => {
+                // A retained open record its history closed: it ended
+                // while away.
+                if self.recs[e].end_off.is_none() && hist[j].end_off.is_some() {
+                    let h = &hist[j];
+                    let r = &mut self.recs[e];
+                    r.end_off = h.end_off;
+                    r.exit = h.exit;
+                    r.n = h.n;
+                    r.ended_ms = h.ended_ms;
+                    changed += 1;
+                }
+                j + 1
+            }
+            None => 0,
+        };
+        for h in &hist[from..] {
+            let mut r = h.clone();
             r.epoch = self.epoch;
             self.recs.push(r);
+            changed += 1;
         }
-        if self.open.is_none() {
-            self.open = self.recs.iter().rposition(|r| r.end_off.is_none());
-        }
-        true
+        self.open = self.recs.iter().rposition(|r| r.end_off.is_none());
+        changed
     }
 
     /// Register a freshly minted token for a nested shell about to be

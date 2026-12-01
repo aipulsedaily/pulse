@@ -1027,7 +1027,7 @@ pub(super) struct PersistRt {
     history_hooks_off: bool,
     /// J2: the history's record scratch, and how many records the splice
     /// removed (that many are rebuilt from its tail when the window ends).
-    history: Option<(blocks::BlockStore, usize)>,
+    history: Option<blocks::BlockStore>,
     /// Input typed while the connection is still coming up (before the
     /// holder's `hattach`) is held too: the attach client reads its tty for
     /// the secret line in that window, so type-ahead would otherwise be
@@ -1557,8 +1557,21 @@ impl Core {
             return true; // not the session's own shells: dropped
         }
         let now = super::now_ms();
+        // K6: a history window whose splice did not run (a typed reattach
+        // the splice was not allowed for, an incomplete image) still keeps
+        // its past — in a scratch made now (the store is read first, the
+        // persist lock after: never both).
+        let fresh = if self.persist.lock().get(&id).is_some_and(|r| r.history.is_none()) {
+            self.blocks.lock().get(&id).map(|s| s.history_scratch())
+        } else {
+            None
+        };
         let mut map = self.persist.lock();
-        let Some((scratch, _)) = map.get_mut(&id).and_then(|r| r.history.as_mut()) else { return true };
+        let Some(rt) = map.get_mut(&id) else { return true };
+        if rt.history.is_none() {
+            rt.history = fresh;
+        }
+        let Some(scratch) = rt.history.as_mut() else { return true };
         match &ev.verb {
             blocks::HookVerb::Exec { cmd } => {
                 scratch.open_block(cmd.clone(), abs_off, now);
@@ -1574,19 +1587,27 @@ impl Core {
         true
     }
 
-    /// J2: the history window ended: the records the splice removed are
-    /// rebuilt from the history's tail (the most recent commands), into the
-    /// live store — never anything already in it.
-    fn persist_history_adopt(&self, id: Uuid, scratch: Option<(blocks::BlockStore, usize)>) {
-        let Some((mut scratch, n)) = scratch else { return };
+    /// J2/K6: the history window ended: its records join the live store
+    /// by identity (`BlockStore::adopt_history`) — the ones the splice
+    /// removed AND the ones never seen (run while Pulse was away), a
+    /// retained open record closed if it ended meanwhile — never anything
+    /// the store already has.
+    fn persist_history_adopt(&self, id: Uuid, scratch: Option<blocks::BlockStore>) {
+        let Some(mut scratch) = scratch else { return };
         scratch.flush_pending_close();
-        let snap = {
+        let (snap, n) = {
             let mut map = self.blocks.lock();
-            map.get_mut(&id).and_then(|s| s.adopt_history(&scratch, n).then(|| s.clone()))
+            match map.get_mut(&id) {
+                Some(s) => {
+                    let n = s.adopt_history(&scratch);
+                    ((n > 0).then(|| s.clone()), n)
+                }
+                None => (None, 0),
+            }
         };
         if let Some(s) = snap {
             s.save(id);
-            log::info!("terminal {id}: {} command record(s) the splice removed were rebuilt from the session's past", n.min(scratch.recs.len()));
+            log::info!("terminal {id}: {n} command record(s) rebuilt or closed from the session's past");
             self.notify_blocks(id, s.epoch, true, s.recs.clone());
         }
     }
@@ -2209,8 +2230,8 @@ impl Core {
             let mut map = self.blocks.lock();
             match map.get_mut(&id) {
                 Some(s) if history => {
-                    let removed = s.splice_history(cut);
-                    (Some(s.clone()), Some((s.history_scratch(), removed)))
+                    s.splice_history(cut);
+                    (Some(s.clone()), Some(s.history_scratch()))
                 }
                 Some(s) => (s.splice_at(cut).then(|| s.clone()), None),
                 None => (None, None),
