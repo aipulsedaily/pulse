@@ -493,7 +493,7 @@ pub fn comp_query_supported(shell: &str) -> bool {
     shell == "bash"
 }
 
-const BASH_HOOKS: &str = r#"__TC_TOK='{TOKEN}'; __TC_N=0; __tc_at_prompt=0; __TC_CD=
+const BASH_HOOKS: &str = r#"__TC_TOK='{TOKEN}'; export -n __TC_TOK 2>/dev/null; __TC_N=0; __tc_at_prompt=0; __TC_CD=
 __tc_emit() {
   local hex; hex=$(printf %s "$2" | command -p od -v -An -tx1 | command -p tr -d ' \n')
   printf '\033]7717;%s;%s;%s\007' "$__TC_TOK" "$1" "$hex"
@@ -902,7 +902,7 @@ pub struct HeldSpawn {
 /// first, in the SAME shell command as the exec, in plain POSIX sh with none
 /// of ' ! \ (the remote-body charset). No other account may be able to
 /// rename or replace any path component between the check and the exec:
-/// - `pt P`: P is ours, not a symlink, and not group/other-writable (the
+/// - `__ppt P`: P is ours, not a symlink, and not group/other-writable (the
 ///   holder's own tree: ~/.pulse, ~/.pulse/rt, the build dir, the binary);
 /// - `__pdok D`: D is owned by root or by us, and not group/other-writable
 ///   unless sticky (where only an entry's owner may rename it);
@@ -914,10 +914,10 @@ pub struct HeldSpawn {
 ///   symlinked home in a sticky or writable dir) can be re-pointed by its
 ///   owner at any time, but nothing after the resolution goes through it.
 ///   SH_TRUST runs it once on definition (`__PH` empty = untrusted);
-/// - `hok BIN` = BIN lies under `__PH` and the holder tree there passes
-///   `pt`. A group-writable home without the sticky bit is refused like a
+/// - `__phok BIN` = BIN lies under `__PH` and the holder tree there passes
+///   `__ppt`. A group-writable home without the sticky bit is refused like a
 ///   world-writable one.
-pub const SH_TRUST: &str = "pt() { [ -L \"$1\" ] && return 1; [ -n \"$(find \"$1\" -prune -user \"$(id -u)\" 2>/dev/null)\" ] || return 1; \
+pub const SH_TRUST: &str = "__ppt() { [ -L \"$1\" ] && return 1; [ -n \"$(find \"$1\" -prune -user \"$(id -u)\" 2>/dev/null)\" ] || return 1; \
 [ -n \"$(find \"$1\" -prune -perm -020 2>/dev/null)$(find \"$1\" -prune -perm -002 2>/dev/null)\" ] && return 1; return 0; }; \
 __pdok() { [ -n \"$(find \"$1\" -prune -user 0 2>/dev/null)$(find \"$1\" -prune -user \"$(id -u)\" 2>/dev/null)\" ] || return 1; \
 [ -n \"$(find \"$1\" -prune -perm -1000 2>/dev/null)\" ] && return 0; \
@@ -926,8 +926,8 @@ __panc() { __pa_=\"$1\"; while :; do __pdok \"$__pa_\" || return 1; [ \"$__pa_\"
 __pa_=\"${__pa_%/*}\"; [ -n \"$__pa_\" ] || __pa_=/; done; }; \
 __phome() { __PH=; case \"$HOME\" in /*) ;; *) return 1;; esac; __ph_=$(cd \"$HOME/\" 2>/dev/null && pwd -P) || return 1; \
 case \"$__ph_\" in /*) ;; *) return 1;; esac; __panc \"$__ph_\" || return 1; __PH=\"$__ph_\"; export PULSE_HOME=\"$__PH\"; }; \
-hok() { [ -n \"$__PH\" ] || return 1; case \"$1\" in \"$__PH\"/*) ;; *) return 1;; esac; \
-pt \"$__PH/.pulse\" && pt \"$__PH/.pulse/rt\" && pt \"${1%/*}\" && pt \"$1\"; }; __phome; ";
+__phok() { [ -n \"$__PH\" ] || return 1; case \"$1\" in \"$__PH\"/*) ;; *) return 1;; esac; \
+__ppt \"$__PH/.pulse\" && __ppt \"$__PH/.pulse/rt\" && __ppt \"${1%/*}\" && __ppt \"$1\"; }; __phome; ";
 
 /// The holder runs at all (noexec home, wrong arch, a corrupt file): proven
 /// by a harmless run right before the `exec`, in the same command — a
@@ -939,7 +939,11 @@ fn runs_check(h: &str) -> String {
 
 /// sha256 of file `$1` with whatever the host has (coreutils, perl's
 /// shasum, openssl), first field only; empty when none exists.
-pub const SH_SHA256: &str = "sha() { ( sha256sum \"$1\" || shasum -a 256 \"$1\" || openssl dgst -sha256 -r \"$1\" ) 2>/dev/null | cut -c1-64; }; ";
+/// M5: what a script typed into the user's own INTERACTIVE shell leaves
+/// behind: nothing — its trust helpers and their variables go at its end.
+pub const SH_TRUST_END: &str = "unset -f __ppt __pdok __panc __phome __phok 2>/dev/null; unset __PH __ph_ __pa_ PULSE_HOME";
+
+pub const SH_SHA256: &str = "__psha() { ( sha256sum \"$1\" || shasum -a 256 \"$1\" || openssl dgst -sha256 -r \"$1\" ) 2>/dev/null | cut -c1-64; }; ";
 
 
 /// remote-persistence: the held bootstrap body. Same contract and charset as
@@ -971,7 +975,7 @@ pub fn ssh_bootstrap_body_held(rc: &[u8], held: &HeldSpawn) -> String {
     } else {
         format!(
             "if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then {SH_TRUST}\
-             for h in {}; do if [ -x \"$h\" ] && hok \"$h\" && {runs}; then export TC_RC=\"$f\" PULSE_HTOK={htok}; \
+             for h in {}; do if [ -x \"$h\" ] && __phok \"$h\" && {runs}; then export TC_RC=\"$f\" PULSE_HTOK={htok}; \
              exec \"$h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
              unset PULSE_HTOK PULSE_HOME; ",
             hashes.join(" "),
@@ -1016,7 +1020,7 @@ pub fn ssh_pipe_command_held(rc: &[u8], held: &HeldSpawn) -> String {
     let body = format!(
         "f=$(mktemp); printf %s {b64} | base64 -d > \"$f\" 2>/dev/null; \
          if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then {SH_TRUST}\
-         for h in {}; do if [ -x \"$h\" ] && hok \"$h\" && {runs}; then export TC_RC=\"$f\" PULSE_HTOK={}; \
+         for h in {}; do if [ -x \"$h\" ] && __phok \"$h\" && {runs}; then export TC_RC=\"$f\" PULSE_HTOK={}; \
          exec \"$h\" attach --pipe --id {} --create --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
          rm -f -- \"$f\"; echo PULSE-NO-PIPE; exit 5",
         hashes.join(" "),
@@ -1074,12 +1078,15 @@ pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtra
         .map(|s| format!(" --since {s}"))
         .unwrap_or_default();
     let htok = if safe(&held.htok) { held.htok.as_str() } else { "" };
-    // K5: the promotion is self-authenticating — everything it does runs
-    // under one condition that starts with "this shell carries `token`"
-    // (`__TC_TOK`, set by Pulse's hooks): in any other shell in front when
-    // it lands, nothing runs (not even its temp file). Inside the script's
-    // own `if` (not an outer wrapper): the reattach promotion is the
-    // longest payload and has no line budget to spare.
+    // K5/M5: the promotion is self-authenticating — EVERYTHING it does
+    // (the trust helpers' definitions included, and its final `unset`) runs
+    // inside one `if` whose condition is "this shell carries `token`"
+    // (`__TC_TOK`, which only Pulse's hooks set, and un-export right after
+    // setting it — so `set -a` does not hand it to a child shell; a user's
+    // own later `export __TC_TOK` would). In any other shell in front when
+    // it lands, nothing runs and nothing is defined; `${__TC_TOK-}` keeps
+    // it silent under `set -u`. The temp file is the LAST condition, so a
+    // refused promotion never leaves one behind.
     let tok_ok = !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric());
     if hashes.is_empty() || htok.is_empty() || !tok_ok {
         return String::new();
@@ -1095,11 +1102,11 @@ pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtra
     let root_ok = if extras.login_root { "1" } else { "" };
     let runs = runs_check("$__h");
     format!(
-        "{SH_TRUST}if [ \"$__TC_TOK\" = {token} ] && __pr=$(mktemp 2>/dev/null) && [ -z \"$PULSE_HOLD_ID\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }}; then\n\
+        "if [ \"${{__TC_TOK-}}\" = {token} ]; then {SH_TRUST}if [ -z \"${{PULSE_HOLD_ID-}}\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }} && __pr=$(mktemp 2>/dev/null); then\n\
          cat > \"$__pr\" <<'__PULSE_RC_EOF__'\n{rc}__PULSE_RC_EOF__\n\
-         for __h in {}; do if [ -x \"$__h\" ] && hok \"$__h\" && {runs}; then export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
+         for __h in {}; do if [ -x \"$__h\" ] && __phok \"$__h\" && {runs}; then export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
          exec \"$__h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
-         rm -f -- \"$__pr\"\nfi\nunset __pr __h PULSE_HOME\n",
+         rm -f -- \"$__pr\"\nfi\nunset __pr __h; {SH_TRUST_END}\nfi\n",
         hashes.join(" "),
         held.id,
         held.reap_days
@@ -1136,8 +1143,8 @@ pub fn typed_kill_script(hashes: &[String], kills: &[Uuid], ack: &str, login_roo
     let root_ok = if login_root { "1" } else { "" };
     let runs = runs_check("$__h");
     format!(
-        "{SH_TRUST}if [ -z \"$PULSE_HOLD_ID\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }}; then\n\
-         for __h in {}; do if [ -x \"$__h\" ] && hok \"$__h\" && {runs}; then {each}break; fi; done\nfi\n{}\nunset __h __r PULSE_HOME\n",
+        "{SH_TRUST}if [ -z \"${{PULSE_HOLD_ID-}}\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }}; then\n\
+         for __h in {}; do if [ -x \"$__h\" ] && __phok \"$__h\" && {runs}; then {each}break; fi; done\nfi\n{}\nunset __h __r; {SH_TRUST_END}\n",
         bins.join(" "),
         inband_note(ack, "kill", "done")
     )
@@ -1192,14 +1199,14 @@ pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
     }
     format!(
         "{SH_TRUST}{SH_SHA256}umask 077; __pd=; __pt=; __pr=0\n\
-         if [ -n \"$__PH\" ] && __pd=\"$__PH/.pulse/rt/{h12}\" && mkdir -p \"$__pd\" 2>/dev/null && pt \"$__PH/.pulse\" && pt \"$__PH/.pulse/rt\" && pt \"$__pd\" && __pt=$(mktemp \"$__pd/.up.XXXXXX\" 2>/dev/null); then\n\
+         if [ -n \"$__PH\" ] && __pd=\"$__PH/.pulse/rt/{h12}\" && mkdir -p \"$__pd\" 2>/dev/null && __ppt \"$__PH/.pulse\" && __ppt \"$__PH/.pulse/rt\" && __ppt \"$__pd\" && __pt=$(mktemp \"$__pd/.up.XXXXXX\" 2>/dev/null); then\n\
          stty -echo 2>/dev/null; {ready}\n\
          awk -v t={utok} -v h={ackhex} '/^{end}/ {{ exit }} {{ sub(/^#/, \"\"); sub(/ [)] <$/, \"\"); print; if (NR % {every} == 0) {{ printf \"\\033]7717;%s;hnote;%s\\007\", t, h > \"/dev/tty\"; fflush(\"/dev/tty\") }} }}' | base64 -d 2>/dev/null | gzip -dc > \"$__pt\" 2>/dev/null\n\
          stty echo 2>/dev/null\n\
-         [ \"$(sha \"$__pt\")\" = \"{sha}\" ] && chmod 700 \"$__pt\" 2>/dev/null && \"$__pt\" self-check {sha} >/dev/null 2>&1 && mv -f \"$__pt\" \"$__pd/pulse-hold\" && __pr=1\n\
+         [ \"$(__psha \"$__pt\")\" = \"{sha}\" ] && chmod 700 \"$__pt\" 2>/dev/null && \"$__pt\" self-check {sha} >/dev/null 2>&1 && mv -f \"$__pt\" \"$__pd/pulse-hold\" && __pr=1\n\
          rm -f \"$__pt\"\nfi\n\
          if [ \"$__pr\" = 1 ]; then {ok}; else {fail}; fi\n\
-         unset __pd __pt __pr PULSE_HOME\n",
+         unset __pd __pt __pr; unset -f __psha 2>/dev/null; {SH_TRUST_END}\n",
         ready = inband_note(utok, "ready", ""),
         end = INBAND_END,
         ackhex = pulse_hold::hex(br#"{"kind":"ack","text":""}"#),
@@ -1264,7 +1271,7 @@ pub fn ssh_remote_command(rc: &[u8]) -> String {
 ///     arithmetic stays correct.
 ///
 /// Only ever delivered by the nested injection: Pulse's own spawns exec bash.
-const ZSH_HOOKS: &str = r#"__TC_TOK='{TOKEN}'; __TC_N=0; __TC_CD=
+const ZSH_HOOKS: &str = r#"__TC_TOK='{TOKEN}'; typeset +x __TC_TOK 2>/dev/null; __TC_N=0; __TC_CD=
 __tc_emit() {
   local hex; hex=$(printf %s "$2" | command -p od -v -An -tx1 | command -p tr -d ' \n')
   printf '\033]7717;%s;%s;%s\007' "$__TC_TOK" "$1" "$hex"
@@ -1423,13 +1430,21 @@ pub struct NestedInjection {
 /// Build the injection for `token` — the hook token the daemon registered
 /// for THIS nested shell (its own, alongside the outer shell's; see
 /// `blocks::BlockStore::push_nested_token`).
+/// M5: the head of a hook injection's body — it installs only into a shell
+/// that carries no Pulse token yet.
+const HOOK_GUARD: &str = "if [ -z \"${__TC_TOK-}\" ]; then\n";
+
 pub fn nested_injection(token: &str) -> NestedInjection {
+    // M5 (HookFirst hardening): a hook injection installs into a shell that
+    // carries NO Pulse token yet — a shell that already has one (the local
+    // shell left in front after a link died) is not the one it was meant
+    // for, and must never be handed this episode's token.
     let bash = format!(
-        "{}{}",
+        "{HOOK_GUARD}{}fi\n{}",
         bash_hooks_body().replace("{TOKEN}", token),
         BASH_HIST_SCRUB
     );
-    let zsh = zsh_hooks_body().replace("{TOKEN}", token);
+    let zsh = format!("{HOOK_GUARD}{}fi\n", zsh_hooks_body().replace("{TOKEN}", token));
     NestedInjection {
         reader: NESTED_READER.to_string(),
         bash_b64: base64_encode(bash.as_bytes()),
@@ -1852,9 +1867,9 @@ mod tests {
             assert!(!body.contains("{TOKEN}"), "unsubstituted placeholder");
         }
         // The bash body is the SHIPPED hook body verbatim (no second copy to
-        // drift), plus the history scrub.
+        // drift) inside the M5 "no token yet" guard, plus the history scrub.
         assert!(
-            bash.starts_with(&bash_hooks_body().replace("{TOKEN}", "cafebabe12345678")),
+            bash.starts_with(&format!("{HOOK_GUARD}{}fi\n", bash_hooks_body().replace("{TOKEN}", "cafebabe12345678"))),
             "the injected bash body must be the SHIPPED bash hook body verbatim"
         );
         assert!(bash.contains("builtin history -d"), "history scrub missing");
@@ -1901,6 +1916,25 @@ mod tests {
             }
         }
         out
+    }
+
+    /// M5: a hook injection installs only into a shell that has NO Pulse
+    /// token yet — it can never hand this episode's token to a shell that
+    /// already carries one (the local shell left in front). And the token
+    /// Pulse's hooks set is never exported: a child shell (`set -a`, or any
+    /// later `export`) does not inherit it, so it never passes a guard.
+    #[test]
+    fn hooks_never_retoken_a_shell_and_never_export_the_token() {
+        let inj = nested_injection("cafebabe12345678");
+        for (sh, b64) in [("bash", &inj.bash_b64), ("zsh", &inj.zsh_b64)] {
+            let body = String::from_utf8(b64_decode(b64)).unwrap();
+            assert!(body.starts_with("if [ -z \"${__TC_TOK-}\" ]; then\n"), "{sh}: the body starts with the no-token guard");
+            let assign = body.find("__TC_TOK='cafebabe12345678'").unwrap();
+            let fi = body.find("\nfi\n").unwrap();
+            assert!(assign < fi, "{sh}: the token is set only inside the guard");
+        }
+        assert!(BASH_HOOKS.starts_with("__TC_TOK='{TOKEN}'; export -n __TC_TOK 2>/dev/null;"), "bash: un-exported right after it is set");
+        assert!(ZSH_HOOKS.starts_with("__TC_TOK='{TOKEN}'; typeset +x __TC_TOK 2>/dev/null;"), "zsh: un-exported right after it is set");
     }
 
     /// U4: template/quoting goldens — token substitution, hook grammar bytes,

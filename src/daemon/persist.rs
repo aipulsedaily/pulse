@@ -634,7 +634,7 @@ fn classify_side_failure(out: &std::process::Output) -> DeliverErr {
 /// and hash checked in the SAME command, right before the run.
 pub(crate) fn have_check_body(h12: &str, sha: &str) -> String {
     format!(
-        "{}{}h=\"$__PH/.pulse/rt/{h12}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && [ \"$(sha \"$h\")\" = {sha} ] || {{ echo FAIL untrusted; exit 9; }}; \
+        "{}{}h=\"$__PH/.pulse/rt/{h12}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && [ \"$(__psha \"$h\")\" = {sha} ] || {{ echo FAIL untrusted; exit 9; }}; \
          exec \"$h\" self-check {sha}",
         bootstrap::SH_TRUST,
         bootstrap::SH_SHA256,
@@ -648,9 +648,9 @@ pub(crate) fn have_check_body(h12: &str, sha: &str) -> String {
 pub(crate) fn upload_body(h12: &str, sha: &str) -> String {
     format!(
         "{trust}{sha_fn}umask 077; __phome || {{ echo FAIL unsafe-home; exit 9; }}; d=\"$__PH/.pulse/rt/{h12}\"; mkdir -p \"$d\" || exit 9; \
-         pt \"$__PH/.pulse\" && pt \"$__PH/.pulse/rt\" && pt \"$d\" || {{ echo FAIL unsafe-dir; exit 9; }}; \
+         __ppt \"$__PH/.pulse\" && __ppt \"$__PH/.pulse/rt\" && __ppt \"$d\" || {{ echo FAIL unsafe-dir; exit 9; }}; \
          t=$(mktemp \"$d/.up.XXXXXX\") || exit 9; \
-         cat > \"$t\" && [ \"$(sha \"$t\")\" = {sha} ] || {{ rm -f \"$t\"; echo FAIL sha-mismatch; exit 8; }}; \
+         cat > \"$t\" && [ \"$(__psha \"$t\")\" = {sha} ] || {{ rm -f \"$t\"; echo FAIL sha-mismatch; exit 8; }}; \
          chmod 700 \"$t\" && \"$t\" self-check {sha} && mv -f \"$t\" \"$d/pulse-hold\"; r=$?; rm -f \"$t\"; exit $r",
         trust = bootstrap::SH_TRUST,
         sha_fn = bootstrap::SH_SHA256,
@@ -669,14 +669,14 @@ pub(crate) fn deliver(program: &str, meta_args: &[String]) -> Result<HolderBin, 
             .filter(|b| !b.sha.is_empty())
             .map(|b| {
                 format!(
-                    "h=\"$__PH/.pulse/rt/{0}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && [ \"$(sha \"$h\")\" = {1} ] && echo HAVE {0}",
+                    "h=\"$__PH/.pulse/rt/{0}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && [ \"$(__psha \"$h\")\" = {1} ] && echo HAVE {0}",
                     b.h12(),
                     b.sha
                 )
             })
             .collect();
         format!(
-            "{}{}uname -sm; {}; sha /dev/null | grep -q . && echo SHATOOL; true",
+            "{}{}uname -sm; {}; __psha /dev/null | grep -q . && echo SHATOOL; true",
             bootstrap::SH_TRUST,
             bootstrap::SH_SHA256,
             checks.join("; ")
@@ -793,7 +793,7 @@ pub(crate) fn remote_kill(program: &str, meta_args: &[String], id: Uuid, hashes:
     let tries: Vec<String> = hashes
         .iter()
         .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(|h| format!("h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && \"$h\" version >/dev/null 2>&1 && exec \"$h\" kill --id {id}"))
+        .map(|h| format!("h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && \"$h\" version >/dev/null 2>&1 && exec \"$h\" kill --id {id}"))
         .collect();
     if tries.is_empty() {
         return Err(KillErr::NoHolder);
@@ -817,7 +817,7 @@ pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) 
     let tries: Vec<String> = hashes
         .iter()
         .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(|h| format!("h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && hok \"$h\" && \"$h\" version >/dev/null 2>&1 && exec \"$h\" ls"))
+        .map(|h| format!("h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && \"$h\" version >/dev/null 2>&1 && exec \"$h\" ls"))
         .collect();
     if tries.is_empty() {
         return Err("no holder build known for this host yet".into());
@@ -5824,7 +5824,7 @@ mod tests {
         assert!(!cmd.contains(&pulse_hold::hex(&rt.secret)), "the secret is never on argv");
         assert!(!cmd.contains(&rt.htok), "the verb token is never on argv");
         assert!(cmd.contains(&rt.nonce) && rt.nonce != rt.htok, "argv carries only the nonce");
-        assert!(cmd.find("hok \"$h\"").unwrap() < cmd.find("exec \"$h\" attach").unwrap(), "the path is trusted before the exec");
+        assert!(cmd.find("__phok \"$h\"").unwrap() < cmd.find("exec \"$h\" attach").unwrap(), "the path is trusted before the exec");
         // Round 2 (A2): nothing ever asks the host to end "whatever holds
         // this id" — a new session gets a new id instead.
         assert!(!cmd.contains("--fresh"));
@@ -5894,9 +5894,9 @@ mod tests {
         assert!(!script.contains(&pulse_hold::hex(&rt.secret)), "the real secret is nowhere in the payload");
         assert!(!script.contains(&rt.htok), "nor the verb token");
         assert!(script.contains(r#"[ "$(id -u)" != 0 ] || [ -n "" ]"#), "a root shell is not promoted for a non-root login");
-        assert!(script.find("hok \"$__h\"").unwrap() < script.find("exec \"$__h\"").unwrap());
+        assert!(script.find("__phok \"$__h\"").unwrap() < script.find("exec \"$__h\"").unwrap());
         assert!(
-            script.contains(r#"[ -z "$PULSE_HOLD_ID" ]"#),
+            script.contains(r#"[ -z "${PULSE_HOLD_ID-}" ]"#),
             "a shell already inside a holder is never promoted again"
         );
         // K5 (found by the probes): the REATTACH promotion is the longest —
@@ -5910,7 +5910,22 @@ mod tests {
             reap_days: 14,
         };
         let long = bootstrap::typed_promotion_script("feedfacecafebeef", &worst, &bootstrap::TypedExtras { login_root: true });
-        assert!(long.contains(r#"if [ "$__TC_TOK" = feedfacecafebeef ] && __pr=$(mktemp"#), "K5: the promotion checks its own shell first");
+        // M5: NOTHING runs before the token check — not the trust helpers'
+        // definitions, not the final `unset` — and it is silent under `set -u`.
+        for s in [&script, &long] {
+            assert!(s.starts_with(r#"if [ "${__TC_TOK-}" = feedfacecafebeef ]; then "#), "M5: the promotion starts with its own shell's check: {s}");
+            assert!(s.ends_with(&format!("unset __pr __h; {}\nfi\n", bootstrap::SH_TRUST_END)), "M5: everything, the final unset included, is inside the check");
+            // (found by the M5 live check) the temp file is the LAST
+            // condition: a root shell refused promotion created it and
+            // never reached the branch that removes it.
+            let mk = s.find("&& __pr=$(mktemp 2>/dev/null); then\n").expect("mktemp is the last condition");
+            assert!(s.find("[ -z \"${PULSE_HOLD_ID-}\" ]").unwrap() < mk && s.find("[ \"$(id -u)\" != 0 ]").unwrap() < mk, "every refusal is decided before the temp file exists");
+            let trust = s.find("__ppt()").expect("the trust helpers");
+            assert!(trust > s.find("; then ").unwrap(), "M5: the helpers are defined only inside the check");
+            for user_name in [" pt()", "\npt()", " hok()", "\nhok()", "{ pt ", " hok \""] {
+                assert!(!s.contains(user_name), "M5: no un-namespaced helper ({user_name:?}) clobbers a user function");
+            }
+        }
         let linj = bootstrap::nested_injection_with(&long);
         assert!(
             linj.within_line_limit(),
@@ -5937,7 +5952,7 @@ mod tests {
         }
         let done = pulse_hold::hex(r#"{"kind":"kill","text":"done"}"#.as_bytes());
         assert!(ks.contains(&format!("hnote;{done}")), "the kill phase says when it is done");
-        assert!(ks.find("hok \"$__h\"").unwrap() < ks.find("kill --id").unwrap(), "trusted before it runs");
+        assert!(ks.find("__phok \"$__h\"").unwrap() < ks.find("kill --id").unwrap(), "trusted before it runs");
         assert!(bootstrap::nested_injection_with(&ks).within_line_limit(), "the kill phase fits the line budget");
         assert!(bootstrap::typed_kill_script(&held.hashes, &killed, "", false).is_empty(), "no unacknowledgeable kills");
         assert!(!script.contains("kill --id"), "the promotion itself carries no kills");
@@ -6554,9 +6569,9 @@ mod tests {
     fn scripts_trust_paths_and_hashes_before_exec() {
         let sha = "ab".repeat(32);
         let up = bootstrap::inband_upload_script("0123456789abcdef", "abababababab", &sha);
-        let check = up.find(&format!("[ \"$(sha \"$__pt\")\" = \"{sha}\" ]")).expect("sha checked");
+        let check = up.find(&format!("[ \"$(__psha \"$__pt\")\" = \"{sha}\" ]")).expect("sha checked");
         assert!(check < up.find("chmod 700").unwrap(), "hash before chmod/exec");
-        assert!(up.find("pt \"$__pd\"").unwrap() < up.find("mktemp").unwrap(), "the dir is trusted before the temp is made");
+        assert!(up.find("__ppt \"$__pd\"").unwrap() < up.find("mktemp").unwrap(), "the dir is trusted before the temp is made");
         assert!(up.contains("mktemp \"$__pd/.up.XXXXXX\""), "the temp is created exclusively in it");
     }
 
