@@ -14373,6 +14373,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("typed_tui_detached_exit", case_typed_tui_detached_exit),
         ("typed_inband_kill", case_typed_inband_kill),
         ("persist_trust_hostile", case_persist_trust_hostile),
+        ("generated_scripts", case_generated_scripts),
         ("inband_restart_isolated", case_inband_restart_isolated),
         ("typed_consent_binding", case_typed_consent_binding),
         ("wsl_inband_upload", case_wsl_inband_upload),
@@ -14465,6 +14466,178 @@ fn rig_script(rig: &[String], script: &str, root: bool) -> anyhow::Result<String
     let b64 = crate::daemon::bootstrap::base64_encode(script.as_bytes());
     let sudo = if root { "sudo " } else { "" };
     rig_run(rig, &format!("printf %s {b64} | base64 -d > /tmp/.pr2s.sh && {sudo}sh /tmp/.pr2s.sh; rm -f /tmp/.pr2s.sh"), b"")
+}
+
+/// `cmd` run on the rig as the test user: (exit status, stdout, stderr).
+fn rig_exec(rig: &[String], cmd: &str, stdin: &[u8]) -> anyhow::Result<(Option<i32>, String, String)> {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("ssh.exe")
+        .args(["-o", "BatchMode=yes", "-T"])
+        .args(rig)
+        .arg(cmd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut i) = child.stdin.take() {
+        let _ = i.write_all(stdin);
+    }
+    let out = child.wait_with_output()?;
+    Ok((out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()))
+}
+
+/// ROUND 9 — N1/N9: EVERY generated shell script is EXECUTED here, in real
+/// shells (busybox sh, bash, zsh) on the rig, against a fixture holder —
+/// exit status and output checked, never the script's text.
+/// - Side lane (`ssh … sh -c '<body>'`, as Pulse runs them): the listing,
+///   the kill, the presence probe, the present-check and the upload.
+/// - In-band (typed into the user's shell through the GENERATED reader): the
+///   hook injection (bash, zsh; under `set -u`, under `set -a`; into a shell
+///   that already has a token; without `cksum`; with the completeness line
+///   cut), the typed promotion (its own shell; another shell), the kill
+///   phase and the arch step.
+/// (The held/plain ssh bootstrap bodies run in `persist_trust_hostile` and
+/// every held probe; the in-band upload stream in `wsl_inband_upload`.)
+fn case_generated_scripts() -> anyhow::Result<()> {
+    use crate::daemon::bootstrap as bs;
+    use crate::daemon::persist as ps;
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with passwordless sudo)".into()));
+    };
+    const H12: &str = "abc123def456";
+    const TH: &str = "/srv/th/tester";
+    let sid = Uuid::new_v4();
+    let fixture = format!(
+        "#!/bin/sh\ncase \"$1\" in version) echo pulse-hold-fixture;; ls) echo '{{\"id\":\"{sid}\",\"attached\":false}}';; \
+         kill) echo \"killed $3\";; self-check) echo ok fixture;; attach) echo ATTACHED-OK;; *) exit 3;; esac\n"
+    );
+    let sha = pulse_hold::sha256_hex(fixture.as_bytes());
+    let reset = format!(
+        "mkdir -p {TH}; chown root:root /srv /srv/th; chmod 755 /srv /srv/th; chown tester:tester {TH}; chmod 755 {TH}; \
+         rm -rf {TH}/.pulse /tmp/gs-*; mkdir -p {TH}/.pulse/rt/{H12}; \
+         printf %s {} | base64 -d > {TH}/.pulse/rt/{H12}/pulse-hold; \
+         chown -R tester:tester {TH}/.pulse; chmod 700 {TH}/.pulse {TH}/.pulse/rt {TH}/.pulse/rt/{H12} {TH}/.pulse/rt/{H12}/pulse-hold\n",
+        bs::base64_encode(fixture.as_bytes())
+    );
+    rig_script(&rig, &reset, true)?;
+    let mut bad: Vec<String> = Vec::new();
+    let mut check = |ok: bool, what: String| {
+        println!("[probe]   {} {what}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            bad.push(what);
+        }
+    };
+    let side = |body: &str, stdin: &[u8]| rig_exec(&rig, &format!("env HOME={TH} {}", ps::sh_c(body)), stdin);
+    let hashes = vec![H12.to_string()];
+
+    // ── the side lane ──
+    let (rc, out, err) = side(&ps::ls_body(&hashes).expect("body"), b"")?;
+    let lines = ps::ls_lines(&out);
+    check(rc == Some(0) && lines.as_ref().is_ok_and(|l| l.len() == 1 && l[0].contains(&sid.to_string())),
+          format!("ls: rc {rc:?}, parsed {lines:?} (stderr {:?})", err.trim()));
+    let (rc, out, _) = rig_exec(&rig, &format!("env HOME=/tmp {}", ps::sh_c(&ps::ls_body(&hashes).expect("body"))), b"")?;
+    check(rc == Some(0) && ps::ls_lines(&out).is_err(), format!("ls with no holder: an error, never an empty list (rc {rc:?}, {:?})", out.trim()));
+    let kid = Uuid::new_v4();
+    let (rc, out, err) = side(&ps::kill_body(kid, &hashes).expect("body"), b"")?;
+    check(rc == Some(0) && ps::kill_verdict(rc, &out, kid).is_ok(), format!("kill: rc {rc:?} {:?} {:?}", out.trim(), err.trim()));
+    let (rc, out, err) = side(&ps::probe_body_for(&[(H12.to_string(), sha.clone())]), b"")?;
+    check(rc == Some(0) && out.contains(&format!("HAVE {H12}")) && out.contains("SHATOOL"), format!("presence probe: rc {rc:?} {:?} {:?}", out.trim(), err.trim()));
+    let (rc, out, err) = side(&ps::have_check_body(H12, &sha), b"")?;
+    check(rc == Some(0) && out.contains("ok fixture"), format!("present-check: rc {rc:?} {:?} {:?}", out.trim(), err.trim()));
+    let up = "0123456789ab";
+    let (rc, out, err) = side(&ps::upload_body(up, &sha), fixture.as_bytes())?;
+    check(rc == Some(0) && out.contains("ok fixture"), format!("upload: rc {rc:?} {:?} {:?}", out.trim(), err.trim()));
+
+    // ── in-band, through the generated reader ──
+    // `shell` runs `prelude`, then the READER, then `after`; the payload
+    // lines arrive on stdin exactly as Pulse types them after the reader.
+    let run_lines = |shell: &str, prelude: &str, reader: &str, lines: &[String], after: &str, path: Option<&str>| {
+        let script = format!("{prelude}\n{reader}\n{after}\n");
+        let b64 = bs::base64_encode(script.as_bytes());
+        let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let run = match path {
+            Some(p) => format!("env HOME={TH} PATH={p} $(command -v {shell}) /tmp/gs-r.sh"),
+            None => format!("env HOME={TH} {shell} /tmp/gs-r.sh"),
+        };
+        rig_exec(&rig, &format!("printf %s {b64} | base64 -d > /tmp/gs-r.sh; {run}"), input.as_bytes())
+    };
+    let reader_run = |shell: &str, prelude: &str, inj: &bs::NestedInjection, after: &str| {
+        run_lines(shell, prelude, &inj.reader, &inj.payload_lines(), after, None)
+    };
+    let tok = "c0ffee0011223344";
+    let hooks = bs::nested_injection(tok);
+    let inited = |out: &str| out.contains(&format!("7717;{tok};init;"));
+    rig_exec(&rig, "mkdir -p /tmp/gs-bin; for b in base64 stty cat env; do ln -sf $(command -v $b) /tmp/gs-bin/$b; done", b"")?;
+    for shell in ["bash", "zsh"] {
+        let (_, out, err) = reader_run(shell, "", &hooks, "echo TOK=${__TC_TOK-none}")?;
+        check(inited(&out) && out.contains(&format!("TOK={tok}")), format!("{shell}: the hooks install ({:?})", err.trim()));
+        let (_, out, _) = reader_run(shell, "set -u", &hooks, "echo DONE")?;
+        check(inited(&out), format!("{shell}: the hooks install under set -u"));
+        let (_, out, _) = reader_run(shell, "__TC_TOK=OLD", &hooks, "echo TOK=$__TC_TOK")?;
+        check(!inited(&out) && out.contains("TOK=OLD"), format!("{shell}: a shell with a token is never re-tokened"));
+        // A body line cut short (its tag survives): never evaluated.
+        let mut cut = hooks.payload_lines().to_vec();
+        let i = if shell == "bash" { 1 } else { 2 };
+        let keep = cut[i].len() - 20;
+        cut[i].truncate(keep);
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &cut, "echo END", None)?;
+        check(!inited(&out) && out.contains("END"), format!("{shell}: a truncated body is never evaluated"));
+        // The completeness line cut to its tag (no sums at all).
+        let mut nosum = hooks.payload_lines().to_vec();
+        nosum[3] = bs::NESTED_TAGS[3].to_string();
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &nosum, "echo END", None)?;
+        check(!inited(&out) && out.contains("END"), format!("{shell}: a completeness line without sums is never evaluated"));
+        // No sums AND no cksum (R8: both sides empty compared equal).
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &nosum, "echo END", Some("/tmp/gs-bin"))?;
+        check(!inited(&out) && out.contains("END"), format!("{shell}: no sums and no cksum: never evaluated"));
+        // A host without cksum: nothing is evaluated (fails closed).
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &hooks.payload_lines(), "echo END", Some("/tmp/gs-bin"))?;
+        check(!inited(&out) && out.contains("END"), format!("{shell}: without cksum nothing is evaluated"));
+    }
+    // set -a: nothing of the reader (its encoded body carries the token),
+    // and not the token, reaches a child's environment.
+    let (_, out, _) = reader_run("bash", "set -a", &hooks, "echo LEAK=$(env | grep -c -e '^__pulse_' -e '^__TC_TOK=')")?;
+    check(inited(&out) && out.contains("LEAK=0"), format!("bash set -a: nothing exported ({:?})", out.lines().last()));
+    let (_, out, _) = reader_run("zsh", "setopt allexport", &hooks, "echo LEAK=$(env | grep -c -e '^__pulse_' -e '^__TC_TOK=')")?;
+    check(inited(&out) && out.contains("LEAK=0"), format!("zsh allexport: nothing exported ({:?})", out.lines().last()));
+    // ...nor to a child the BODY starts (the promotion execs the holder):
+    // during the eval, none of the reader's staging is exported.
+    let inner = bs::nested_payload_for("1111222233334444", "echo INNER=$(env | grep -c -e '^__pulse_')").expect("payload");
+    // (Payloads are bash bodies — zsh is given none to evaluate.)
+    for (shell, prelude) in [("bash", "set -a; __TC_TOK=1111222233334444")] {
+        let (_, out, _) = reader_run(shell, prelude, &inner, "")?;
+        check(out.contains("INNER=0"), format!("{shell} allexport: the body's children inherit none of the reader's staging ({:?})", out.trim()));
+    }
+    // The typed promotion, through the reader: in its own shell it execs
+    // the holder; in another shell it runs nothing (a user's `pt` intact).
+    let held = bs::HeldSpawn { id: Uuid::new_v4(), htok: "0123456789abcdef".into(), since: None, hashes: hashes.clone(), reap_days: 14 };
+    let promo = bs::typed_promotion_script("1111222233334444", "5555666677778888", &held, &bs::TypedExtras::default());
+    let promo_inj = bs::nested_injection_with(&promo);
+    let (_, out, err) = reader_run("bash", "__TC_TOK=1111222233334444", &promo_inj, "echo NOT-EXECED")?;
+    check(out.contains("ATTACHED-OK") && !out.contains("NOT-EXECED"), format!("promotion in its own shell execs the holder ({:?} {:?})", out.trim(), err.trim()));
+    let (_, out, _) = reader_run("bash", "set -u; __TC_TOK=1111222233334444", &promo_inj, "echo NOT-EXECED")?;
+    check(out.contains("ATTACHED-OK"), "promotion under set -u".into());
+    let (_, out, _) = reader_run("bash", "set -u; pt() { echo user-pt; }", &promo_inj, "echo AFTER=$(pt)")?;
+    check(!out.contains("ATTACHED-OK") && out.contains("AFTER=user-pt"), format!("promotion in another shell runs nothing ({:?})", out.trim()));
+    // The kill phase and the arch step (token-guarded payloads).
+    let ack = "a1a2a3a4a5a6a7a8";
+    let ks = bs::typed_kill_script(&hashes, &[kid], ack, false);
+    let kinj = bs::nested_payload_for("1111222233334444", &ks).expect("payload");
+    let killed = pulse_hold::hex(format!(r#"{{"kind":"kill","text":"killed {kid}"}}"#).as_bytes());
+    let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &kinj, "")?;
+    check(out.contains(&format!("7717;{ack};hnote;{killed}")), "kill phase: the kill acknowledged".into());
+    let (_, out, _) = reader_run("bash", "__TC_TOK=WRONGTOKEN", &kinj, "")?;
+    check(!out.contains(&format!("7717;{ack};hnote;")), "kill phase in another shell: nothing".into());
+    let utok = "b1b2b3b4b5b6b7b8";
+    let ainj = bs::nested_payload_for("1111222233334444", &bs::inband_arch_script(utok)).expect("payload");
+    let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &ainj, "")?;
+    check(out.contains(&format!("7717;{utok};hnote;")), "arch step reports".into());
+    rig_script(&rig, &format!("rm -rf {TH}/.pulse /tmp/gs-*"), true)?;
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{} generated script check(s) failed: {}", bad.len(), bad.join("; "))
+    }
 }
 
 /// REVIEW ROUND 2 — A11 (+ Opus-B L7): the holder trust predicate is the

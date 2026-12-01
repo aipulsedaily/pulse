@@ -682,31 +682,28 @@ pub(crate) fn upload_body(h12: &str, sha: &str) -> String {
     )
 }
 
+/// The side lane's presence probe: the platform, which of `builds` (h12,
+/// sha) are present and trusted, and whether a sha256 tool exists.
+pub(crate) fn probe_body_for(builds: &[(String, String)]) -> String {
+    let checks: Vec<String> = builds
+        .iter()
+        .map(|(h12, sha)| format!("h=\"$__PH/.pulse/rt/{h12}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && [ \"$(__psha \"$h\")\" = {sha} ] && echo HAVE {h12}"))
+        .collect();
+    format!(
+        "{}{}uname -sm; {}; __psha /dev/null | grep -q . && echo SHATOOL; true",
+        bootstrap::SH_TRUST,
+        bootstrap::SH_SHA256,
+        checks.join("; ")
+    )
+}
+
 /// Probe + (if needed) upload. Ok = the arch and the full sha now verified
 /// on the host.
 pub(crate) fn deliver(program: &str, meta_args: &[String]) -> Result<HolderBin, DeliverErr> {
     // "Present" means: the path is ours and private all the way down AND
     // the bytes hash to the build — checked by the host's own sha256 tool,
     // never by running the binary we are not sure of yet.
-    let probe_body = {
-        let checks: Vec<String> = bins()
-            .iter()
-            .filter(|b| !b.sha.is_empty())
-            .map(|b| {
-                format!(
-                    "h=\"$__PH/.pulse/rt/{0}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && [ \"$(__psha \"$h\")\" = {1} ] && echo HAVE {0}",
-                    b.h12(),
-                    b.sha
-                )
-            })
-            .collect();
-        format!(
-            "{}{}uname -sm; {}; __psha /dev/null | grep -q . && echo SHATOOL; true",
-            bootstrap::SH_TRUST,
-            bootstrap::SH_SHA256,
-            checks.join("; ")
-        )
-    };
+    let probe_body = probe_body_for(&bins().iter().filter(|b| !b.sha.is_empty()).map(|b| (b.h12().to_string(), b.sha.to_string())).collect::<Vec<_>>());
     let out = crate::ssh_transport::run_hidden(program, &side_args(meta_args, &sh_c(&probe_body)), None, Duration::from_secs(25))
         .map_err(|e| DeliverErr::Transient(format!("ssh: {e}")))?;
     if !out.status.success() {
@@ -814,16 +811,20 @@ pub(crate) fn kill_verdict(code: Option<i32>, stdout: &str, id: Uuid) -> Result<
 /// End a session over the side lane (closes its PTY: everything on it is
 /// hung up, root processes included). Ok = the holder acknowledged, or its
 /// absence was verified on the host — nothing less.
-pub(crate) fn remote_kill(program: &str, meta_args: &[String], id: Uuid, hashes: &[String]) -> Result<(), KillErr> {
+/// The side lane's kill body for session `id` (None: no usable build).
+pub(crate) fn kill_body(id: Uuid, hashes: &[String]) -> Option<String> {
     let tries: Vec<String> = hashes
         .iter()
         .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
         .map(|h| format!("h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && \"$h\" version >/dev/null 2>&1 && exec \"$h\" kill --id {id}"))
         .collect();
-    if tries.is_empty() {
+    (!tries.is_empty()).then(|| format!("{}{}; echo nohold; exit 7", bootstrap::SH_TRUST, tries.join("; ")))
+}
+
+pub(crate) fn remote_kill(program: &str, meta_args: &[String], id: Uuid, hashes: &[String]) -> Result<(), KillErr> {
+    let Some(body) = kill_body(id, hashes) else {
         return Err(KillErr::NoHolder);
-    }
-    let body = format!("{}{}; echo nohold; exit 7", bootstrap::SH_TRUST, tries.join("; "));
+    };
     let out = crate::ssh_transport::run_hidden(program, &side_args(meta_args, &sh_c(&body)), None, Duration::from_secs(25))
         .map_err(|e| KillErr::Failed(e.to_string()))?;
     if out.status.code() == Some(255) {
@@ -839,15 +840,9 @@ pub(crate) fn remote_kill(program: &str, meta_args: &[String], id: Uuid, hashes:
 pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) -> Result<Vec<String>, String> {
     // (Lines as the holder printed them; `listing_complete` reads its
     // `incomplete` record.)
-    let tries: Vec<String> = hashes
-        .iter()
-        .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(|h| ls_try(h))
-        .collect();
-    if tries.is_empty() {
+    let Some(body) = ls_body(hashes) else {
         return Err("no holder build known for this host yet".into());
-    }
-    let body = format!("{}{}; echo NOHOLD", bootstrap::SH_TRUST, tries.join("; "));
+    };
     let out = crate::ssh_transport::run_hidden(program, &side_args(meta_args, &sh_c(&body)), None, Duration::from_secs(25))
         .map_err(|e| e.to_string())?;
     if out.status.code() == Some(255) {
@@ -865,6 +860,16 @@ pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) 
 /// A plain shell word (found by the probes: `echo #pulse-ls` printed an
 /// EMPTY line — `#` starts a comment — so no listing ever "started").
 pub(crate) const LS_MARK: &str = "PULSE-LS-BEGIN";
+
+/// The side lane's `ls` body (None: no usable build).
+pub(crate) fn ls_body(hashes: &[String]) -> Option<String> {
+    let tries: Vec<String> = hashes
+        .iter()
+        .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|h| ls_try(h))
+        .collect();
+    (!tries.is_empty()).then(|| format!("{}{}; echo NOHOLD", bootstrap::SH_TRUST, tries.join("; ")))
+}
 
 /// One build's attempt in the side lane's `ls` body: trusted and runnable,
 /// then the marker, then the holder's own listing.
