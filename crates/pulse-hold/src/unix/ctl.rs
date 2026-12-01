@@ -175,17 +175,26 @@ fn ls_at(run: &Path, out: &mut impl Write) {
                     Liveness::Stale => {
                         let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "stale": true }));
                         gc_session_if_dead(&run, &id);
+                        continue;
                     }
-                    Liveness::Live => {
-                        let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unknown": true }));
-                        incomplete.push(format!("{id}: a socket without a sidecar"));
-                    }
+                    // A holder binds its socket, then writes its sidecar: a
+                    // session being created is seen here for a moment. It
+                    // gets that moment (bounded); a sidecar that does not
+                    // come is unknown — never a default session.
+                    Liveness::Live => match await_sidecar(&run, &id) {
+                        Some(sc) => sc,
+                        None => {
+                            let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unknown": true }));
+                            incomplete.push(format!("{id}: a socket without a sidecar"));
+                            continue;
+                        }
+                    },
                     Liveness::Unknown(why) => {
                         let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unknown": true }));
                         incomplete.push(format!("{id}: {why}"));
+                        continue;
                     }
                 }
-                continue;
             }
             Err(why) => {
                 // K10: an unreadable sidecar is an unknown session, never
@@ -233,6 +242,32 @@ fn ls_at(run: &Path, out: &mut impl Write) {
     if !incomplete.is_empty() {
         let _ = writeln!(out, "{}", serde_json::json!({ "incomplete": incomplete.join("; ") }));
     }
+}
+
+/// The sidecar of a session whose socket ANSWERS but whose sidecar was not
+/// there yet (its holder writes it right after binding): re-read for up to
+/// a second. None: it did not come (or could not be read).
+fn await_sidecar(run: &Path, id: &str) -> Option<Sidecar> {
+    for _ in 0..40 {
+        #[cfg(test)]
+        TEST_AWAIT_SIDECAR.with(|h| {
+            if let Some(f) = h.borrow_mut().take() {
+                f();
+            }
+        });
+        if let Ok(Some(sc)) = sidecar_read(run, id) {
+            return Some(sc);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: run once when `await_sidecar` first waits (a holder
+    /// finishing its start-up at exactly that point).
+    static TEST_AWAIT_SIDECAR: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
 
 pub fn cmd_kill(id: &str) -> i32 {
@@ -715,6 +750,35 @@ mod listing_tests {
         gc_session_if_dead(&d, id);
         assert!(!d.join(format!("{id}.json")).exists(), "control: a provably dead session is collected");
         sys::TEST_BOOT.with(|t| *t.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// M6 (found by the harness, S30): a session being CREATED — its socket
+    /// bound, its sidecar written a moment later — is listed as what it is
+    /// once its sidecar comes (here: written exactly when `ls` first waits
+    /// for it): live and answering, the listing complete. Not "unknown".
+    #[test]
+    fn a_session_being_created_is_listed_once_its_sidecar_comes() {
+        let d = tmp("lsnew");
+        let id = "d0000000-0000-0000-0000-0000000000dd";
+        let l = std::os::unix::net::UnixListener::bind(d.join(format!("{id}.sock"))).unwrap();
+        // The holder: answers `Ls` with its own record.
+        let reply = format!(r#"{{"id":"{id}","attached":false}}"#);
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                if wire::read_frame::<C2H>(&mut c).is_ok() {
+                    let _ = wire::write_frame(&mut c, &H2C::Reply(reply.clone()));
+                }
+            }
+        });
+        let side = d.join(format!("{id}.json"));
+        let body = format!(r#"{{"pid":1,"proto":{PROTO}}}"#);
+        TEST_AWAIT_SIDECAR.with(|h| *h.borrow_mut() = Some(Box::new(move || std::fs::write(&side, body).unwrap())));
+        let mut out = Vec::new();
+        ls_at(&d, &mut out);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(r#""attached":false"#) && !out.contains("unknown"), "listed live, by its holder: {out}");
+        assert!(!out.contains("incomplete"), "the listing is complete: {out}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
