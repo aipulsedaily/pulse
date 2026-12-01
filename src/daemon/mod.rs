@@ -2548,12 +2548,29 @@ impl Core {
                 // held ingest's release: an exit reported before this point
                 // was recorded and is finalized now, off this thread (its
                 // drain wait never runs on a launching connection thread).
+                // N3: what the suspended clients' resync needs is captured
+                // BEFORE the exit is published: the finalizer's `on_exit`
+                // removes the session at once, and a resync that looked it
+                // up afterwards skipped every client (left detached for
+                // good) — whichever thread won.
+                let resync = if suspended.is_empty() {
+                    None
+                } else {
+                    let arcs = self
+                        .sessions
+                        .lock()
+                        .get(&id)
+                        .map(|s| (s.term.clone(), s.preface.clone(), s.win32_input.clone()));
+                    arcs.zip(self.journal(id).ok())
+                };
                 #[cfg(test)]
                 testpoint::hit_for("exit-publish", id);
                 if let Some(code) = session::resolve_gate(&exit_gate, session::Publication::Published) {
                     self.finalize_exit_async(id, spawned_gen, code);
                 }
                 gate_guard.gates.clear();
+                #[cfg(test)]
+                testpoint::hit_for("exit-resync", id);
                 // Re-sync the suspended clients onto the rewritten world:
                 // discard-and-replace via Reset + a serialized Replay, ordered
                 // against live output by the journal lock (same guarantee as
@@ -2578,17 +2595,15 @@ impl Core {
                     // Hint inputs (proto 7), snapshotted under the journal
                     // lock exactly like Attach's; computed after it drops.
                     let mut hint_job: Option<(Vec<u8>, u64, Vec<u8>)> = None;
-                    let arcs = self
-                        .sessions
-                        .lock()
-                        .get(&id)
-                        .map(|s| (s.term.clone(), s.preface.clone(), s.win32_input.clone()));
-                    if let (Some((term, preface, win32)), Ok(journal)) = (arcs, self.journal(id)) {
-                        if let Some(f) = frame_bytes(&D2C::Reset { id }) {
-                            for c in suspended.iter().filter(|c| c.proto >= 12) {
-                                c.enqueue(&f);
-                            }
+                    // N3: a modern client re-attaches itself on Reset (the
+                    // attach arm serves a dead terminal's replay too): it
+                    // needs nothing of the live session — sent whatever.
+                    if let Some(f) = frame_bytes(&D2C::Reset { id }) {
+                        for c in suspended.iter().filter(|c| c.proto >= 12) {
+                            c.enqueue(&f);
                         }
+                    }
+                    if let Some(((term, preface, win32), journal)) = resync {
                         if !legacy.is_empty() {
                             let j = journal.lock();
                             let mut raw_tail_replay = false;

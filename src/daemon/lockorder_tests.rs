@@ -2015,13 +2015,25 @@ fn an_early_exit_never_detaches_an_attached_gui() {
     let (tx, rx) = sync_channel::<Arc<[u8]>>(256);
     let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::from([id])), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto: crate::protocol::PROTO });
     core.clients.lock().push(client.clone());
+    // N3: a LEGACY client too (proto < 12: pushed a Replay, re-attached).
+    let (ltx, lrx) = sync_channel::<Arc<[u8]>>(256);
+    let legacy = Arc::new(ClientConn { tx: ltx, attached: Mutex::new(HashSet::from([id])), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto: 11 });
+    core.clients.lock().push(legacy.clone());
     let (at, go) = testpoint::pause_for("publish", id);
     let deferred = testpoint::arm_for("exit-deferred", id);
+    // N3: the finalizer WINS — the resync is held until `on_exit` has run
+    // (and removed the session).
+    let (resync_at, resync_go) = testpoint::pause_for("exit-resync", id);
+    let finalized = testpoint::arm_for("on-exit-done", id);
     let c2 = core.clone();
     let launcher = std::thread::spawn(move || c2.launch(id));
     at.recv_timeout(Duration::from_secs(20)).expect("premise: launch reached its publication");
     deferred.recv_timeout(Duration::from_secs(20)).expect("premise: the exit was reported before publication");
     go.send(()).expect("go");
+    resync_at.recv_timeout(Duration::from_secs(20)).expect("premise: the exit was published, the resync not yet run");
+    finalized.recv_timeout(Duration::from_secs(20)).expect("premise: on_exit ran first");
+    assert!(!core.sessions.lock().contains_key(&id), "premise: the session was removed before the resync");
+    resync_go.send(()).expect("go");
     assert_eq!(join_within(launcher, 20, "launch"), LaunchOutcome::Spawned);
     let mut got_reset = false;
     while let Ok(f) = rx.try_recv() {
@@ -2030,6 +2042,13 @@ fn an_early_exit_never_detaches_an_attached_gui() {
         }
     }
     assert!(got_reset, "the attached GUI was re-synced (Reset) although the child exited early");
+    let mut got_replay = false;
+    while let Ok(f) = lrx.try_recv() {
+        if let Ok(D2C::Replay { id: rid, .. }) = crate::protocol::read_frame::<_, D2C>(&mut std::io::Cursor::new(&f[..])) {
+            got_replay |= rid == id;
+        }
+    }
+    assert!(got_replay && legacy.attached.lock().contains(&id), "the legacy GUI was replayed and re-attached");
 }
 
 /// M2: a spawn that fails part-way CLAIMS its exit before its gates
