@@ -1304,6 +1304,30 @@ mod listing_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The pid of a child that exited and was reaped (so `kill` gives
+    /// ESRCH), made WITHOUT copying this process's descriptor table: the
+    /// child is cloned with CLONE_FILES (it shares the table) and exits at
+    /// once. R11 (integration): a `Command` spawn here copied the whole
+    /// table into the child until its exec, so for that instant a
+    /// CONCURRENT test's `flock` or listener outlived its own close —
+    /// `an_unreadable_boot_id_is_not_another_boot` then found its session
+    /// lock still held (gc skipped: "control: a provably dead session is
+    /// collected") and `ls_never_lists_an_unknown_as_complete` found a
+    /// dropped listener still accepting. Measured on full-binary runs:
+    /// 4/400 and 5/400 failing with the spawn, 0/400 with this test skipped.
+    fn reaped_pid() -> i64 {
+        // SAFETY: a fork-like clone (no CLONE_VM: the child runs on a copy
+        // of this stack) whose child only calls `_exit` — async-signal-safe.
+        let pid = unsafe { libc::syscall(libc::SYS_clone, (libc::CLONE_FILES | libc::SIGCHLD) as libc::c_long, 0, 0, 0, 0) };
+        if pid == 0 {
+            unsafe { libc::_exit(0) };
+        }
+        assert!(pid > 0, "clone: {}", std::io::Error::last_os_error());
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) }, pid as libc::pid_t, "the child is reaped");
+        pid as i64
+    }
+
     /// M6: "absent" on an unanswerable session needs PROOF its holder is
     /// gone: ESRCH. EPERM (a live process of another user) and a pid of 0
     /// (a default sidecar) prove nothing. Control: a reaped child's pid.
@@ -1314,9 +1338,7 @@ mod listing_tests {
         assert!(!sys::gone_from(0, 0));
         assert!(!sys::proven_gone(0) && !sys::proven_gone(-1), "no usable pid proves nothing");
         assert!(!sys::proven_gone(std::process::id() as i64), "a live process is not gone");
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let reaped = child.id() as i64;
-        child.wait().unwrap();
+        let reaped = reaped_pid();
         assert!(sys::proven_gone(reaped), "premise: a reaped child is gone");
         let d = tmp("kill");
         let id = "f0000000-0000-0000-0000-00000000000f";
