@@ -291,34 +291,13 @@ impl Core {
         steps: Vec<String>,
         resume: Option<(String, String)>,
     ) {
-        if steps.is_empty() {
-            return;
-        }
-        let (resume, hint) = match resume {
-            Some((step, hint)) => (Some(step), Some(hint)),
-            None => (None, None),
-        };
-        log::info!(
-            "terminal {id}: nested chain re-establish armed ({} step(s): {}{}) — waiting for the hooked prompt",
-            steps.len(),
-            steps.join("; "),
-            if resume.is_some() { "; then the inner-CLI resume" } else { "" }
-        );
         // `SPAWN_GEN` starts at 1, so 0 is never a live generation: an arm
         // with no session in the map (impossible today — launch inserts
         // first) fails CLOSED, aborting rather than typing blind.
         let spawn_gen = self.sessions.lock().get(&id).map(|s| s.gen).unwrap_or(0);
-        self.reestablish.lock().insert(
-            id,
-            Reestablish {
-                steps,
-                idx: 0,
-                phase: Phase::AwaitPrompt,
-                resume,
-                hint,
-                spawn_gen,
-            },
-        );
+        if let Some(e) = reestablish_entry(id, steps, resume, spawn_gen) {
+            self.reestablish.lock().insert(id, e);
+        }
     }
 
 
@@ -428,7 +407,7 @@ impl Core {
     /// info line (visible on the next attach/replay — live clients already
     /// have the same command inline in the seam notice) and log it. No-op
     /// for hint-less sequences and dead sessions.
-    fn push_resume_hint(&self, id: Uuid, e: &Reestablish) {
+    pub(super) fn push_resume_hint(&self, id: Uuid, e: &Reestablish) {
         let Some(hint) = &e.hint else { return };
         if let Some(s) = self.sessions.lock().get(&id) {
             s.preface.lock().push_info_line(hint);
@@ -914,6 +893,27 @@ impl Core {
             None => Vec::new(),
         }
     }
+}
+
+/// A launch-time chain re-establish for spawn `spawn_gen` of terminal `id`
+/// (`arm_reestablish`'s entry, logged; None for no steps). R11 (B1-4,
+/// cross-section): also built by a held attach's continuation, which inserts
+/// it only in the hold that proves its runtime is still the terminal's.
+pub(super) fn reestablish_entry(id: Uuid, steps: Vec<String>, resume: Option<(String, String)>, spawn_gen: u64) -> Option<Reestablish> {
+    if steps.is_empty() {
+        return None;
+    }
+    let (resume, hint) = match resume {
+        Some((step, hint)) => (Some(step), Some(hint)),
+        None => (None, None),
+    };
+    log::info!(
+        "terminal {id}: nested chain re-establish armed ({} step(s): {}{}) — waiting for the hooked prompt",
+        steps.len(),
+        steps.join("; "),
+        if resume.is_some() { "; then the inner-CLI resume" } else { "" }
+    );
+    Some(Reestablish { steps, idx: 0, phase: Phase::AwaitPrompt, resume, hint, spawn_gen })
 }
 
 /// The last `n` non-blank lines of a mirror screen, oldest first. Free of

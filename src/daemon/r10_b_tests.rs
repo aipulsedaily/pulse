@@ -238,10 +238,12 @@ fn auth_rig(transport: nesthook::Evidence) -> (Arc<Core>, Uuid, Uuid, Arc<Mutex<
     (core, id, sid, written)
 }
 
-/// B3 (Astra 3, Neon 2 N9-2, Opus B R9-2): the secret is typed only into
-/// the attach client's pending read — the login shell EXACTLY in front,
-/// its transport positively alive, the request still inside its window —
-/// and, where no transport can be observed, only as the inert line.
+/// B3 (Astra 3, Neon 2 N9-2, Opus B R9-2), as revised by R11 B1-3: the
+/// secret is typed only into the attach client's pending read — the login
+/// shell EXACTLY in front, its transport not known dead — and only for a
+/// reader that waits for Pulse's refusal before any fallback (`ack`): a
+/// legacy reader (`{}`, R10's `inert`) is never answered. The answer is
+/// always the inert line plus its second kill, never submitted.
 #[test]
 fn the_auth_secret_goes_only_to_the_read_waiting_for_it() {
     type Setup = fn(&Core, Uuid);
@@ -249,54 +251,34 @@ fn the_auth_secret_goes_only_to_the_read_waiting_for_it() {
     let deeper: Setup = |c, id| {
         c.blocks.lock().get_mut(&id).map(|s| s.push_nested_token("D2".into()));
     };
-    let cases: Vec<(&str, nesthook::Evidence, Setup, &str, Option<&str>)> = vec![
-        // (case, transport, setup, hauth json, expected line end — None: nothing typed)
-        ("control", live(5), none, "{}", Some("\r")),
-        ("a deeper shell in front", live(5), deeper, "{}", None),
-        ("its ssh is gone", nesthook::Evidence::Watched(5, vec![Arc::new(procinfo::dead_watch())]), none, "{}", None),
-        ("no ssh found", nesthook::Evidence::Watched(5, Vec::new()), none, "{}", None),
-        ("unobservable, legacy line", nesthook::Evidence::Unknown, none, "{}", None),
-        ("unobservable, inert line", nesthook::Evidence::Unknown, none, r#"{"inert":1}"#, Some("\x15")),
-        ("observed, inert line", live(5), none, r#"{"inert":true,"wait_ms":20000}"#, Some("\x15")),
+    let ack = r#"{"inert":1,"wait_ms":20000,"ack":1}"#;
+    let cases: Vec<(&str, nesthook::Evidence, Setup, &str, bool)> = vec![
+        // (case, transport, setup, hauth json, answered)
+        ("control", live(5), none, ack, true),
+        ("a deeper shell in front", live(5), deeper, ack, false),
+        ("its ssh is gone", nesthook::Evidence::Watched(5, vec![Arc::new(procinfo::dead_watch())]), none, ack, false),
+        ("no ssh found", nesthook::Evidence::Watched(5, Vec::new()), none, ack, false),
+        ("unobservable, legacy reader", nesthook::Evidence::Unknown, none, "{}", false),
+        ("unobservable, R10 inert reader", nesthook::Evidence::Unknown, none, r#"{"inert":1,"wait_ms":20000}"#, false),
+        ("observed, legacy reader", live(5), none, "{}", false),
+        ("unobservable, ack reader", nesthook::Evidence::Unknown, none, ack, true),
     ];
-    for (case, transport, setup, json, expect) in cases {
+    for (case, transport, setup, json, answered) in cases {
         let (core, id, sid, written) = auth_rig(transport);
         setup(&core, id);
         holder(&core, id, "hauth", json);
         let out = text(&written);
-        match expect {
-            Some(end) => {
-                assert!(out.contains(pulse_hold::verbs::SECRET_PREFIX) && out.ends_with(end), "{case}: answered, ending {end:?}: {out:?}");
-                if end == "\x15" {
-                    assert!(!out.contains('\r') && !out.contains('\n'), "{case}: the inert line never submits: {out:?}");
-                }
-                assert!(test_auth_answered(&core, id), "{case}");
-            }
-            None => {
-                assert!(out.is_empty(), "{case}: nothing typed: {out:?}");
-                assert!(!test_auth_answered(&core, id), "{case}");
-            }
+        if answered {
+            assert!(out.starts_with(pulse_hold::verbs::SECRET_PREFIX) && out.as_bytes().ends_with(pulse_hold::verbs::SECRET_INERT_TRAILER), "{case}: answered with the inert line and its second kill: {out:?}");
+            assert!(!out.contains('\r') && !out.contains('\n'), "{case}: the inert line never submits: {out:?}");
+            assert!(test_auth_answered(&core, id), "{case}");
+        } else {
+            assert!(out.is_empty(), "{case}: nothing typed: {out:?}");
+            assert!(!test_auth_answered(&core, id), "{case}");
         }
         PersistFile::delete(sid);
     }
 }
-
-/// B3: an answer that comes too late for the attach client's read (which
-/// then execs a plain shell that would run the line) is never typed — the
-/// production answer, given a request taken in 6 s ago. Control: the same
-/// request taken in now is answered.
-#[test]
-fn a_late_auth_answer_is_never_typed() {
-    for stale in [true, false] {
-        let (core, id, sid, written) = auth_rig(live(5));
-        let epoch = test_epoch(&core, id);
-        let asked = if stale { Instant::now().checked_sub(Duration::from_secs(6)).expect("uptime") } else { Instant::now() };
-        core.persist_answer_auth(id, epoch, asked, AuthAsk::default());
-        assert_eq!(!written.lock().is_empty(), !stale, "stale={stale}: typed only inside the read's window");
-        PersistFile::delete(sid);
-    }
-}
-
 /// B3: a runtime not bound to its spawn yet (generation 0) answers nothing
 /// (R9 accepted 0 as any spawn). Control: bound, it answers.
 #[test]
@@ -312,7 +294,7 @@ fn an_unbound_runtime_answers_no_auth() {
         let token = test_htok(&core, id);
         core.on_holder_event(id, 4, HolderAt { abs: 0, alt: false }, &blocks::BlockEvent {
             token,
-            verb: blocks::HookVerb::Holder { verb: "hauth".into(), json: b"{}".to_vec() },
+            verb: blocks::HookVerb::Holder { verb: "hauth".into(), json: br#"{"ack":1}"#.to_vec() },
             offset_in_chunk: 0,
         });
         assert_eq!(!written.lock().is_empty(), gen != 0, "gen {gen}");
@@ -320,18 +302,15 @@ fn an_unbound_runtime_answers_no_auth() {
     }
 }
 
-/// B3: what a holder's `hauth` announces (pure).
+/// B3/R11: what a holder's `hauth` announces (pure).
 #[test]
 fn auth_requests_announce_their_read() {
     assert_eq!(AuthAsk::of(b"{}"), AuthAsk::default());
-    assert_eq!(AuthAsk::of(b"{}").window(), AUTH_ANSWER_MAX);
-    let a = AuthAsk::of(br#"{"inert":1,"wait_ms":8000}"#);
-    assert!(a.inert);
-    assert_eq!(a.window(), Duration::from_secs(2), "a quarter of the client's own window");
-    assert_eq!(AuthAsk::of(br#"{"wait_ms":60000}"#).window(), AUTH_ANSWER_MAX, "never more than the bound");
-    assert!(!AuthAsk::of(b"garbage").inert);
+    assert_eq!(AuthAsk::of(br#"{"inert":1,"wait_ms":8000}"#), AuthAsk::default(), "R10's reader does not wait for a refusal");
+    assert_eq!(AuthAsk::of(br#"{"inert":1,"wait_ms":20000,"ack":1}"#), AuthAsk { ack: true, closed: false });
+    assert_eq!(AuthAsk::of(br#"{"closed":1,"ack":1}"#), AuthAsk { ack: true, closed: true });
+    assert!(!AuthAsk::of(b"garbage").ack);
 }
-
 // ───────────────────── item 4: raw held input ─────────────────────
 
 /// B4 (Astra 3, Neon 1 R9-3): input held while a typed session reattached
@@ -698,7 +677,7 @@ fn a_reattach_history_joins_only_its_own_spawns_store() {
         let epoch = test_epoch(&core, id);
         if let Some(rt) = core.persist.lock().get_mut(&id) {
             rt.replaying = Some(Instant::now());
-            rt.history = Some(scratch);
+            rt.history = Some(HistoryScratch { epoch, store: scratch });
         }
         if rotated {
             if let Some(s) = core.blocks.lock().get_mut(&id) {

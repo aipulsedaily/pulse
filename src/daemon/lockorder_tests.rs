@@ -1661,7 +1661,7 @@ fn an_auth_answer_only_ever_goes_to_its_own_runtime() {
         let asker = std::thread::spawn(move || {
             c2.on_holder_event(id, 4, persist::HolderAt { abs: 0, alt: false }, &blocks::BlockEvent {
                 token: htok,
-                verb: blocks::HookVerb::Holder { verb: "hauth".into(), json: b"{}".to_vec() },
+                verb: blocks::HookVerb::Holder { verb: "hauth".into(), json: br#"{"ack":1}"#.to_vec() },
                 offset_in_chunk: 0,
             });
         });
