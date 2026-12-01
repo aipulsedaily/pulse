@@ -43,12 +43,16 @@ pub fn is_holder_verb(verb: &str) -> bool {
 pub const SECRET_PREFIX: &str = "PULSE-SECRET:";
 
 /// R11 (A3): the credential's inert terminator plus a second, harmless kill:
-/// `^U x ^U`. Pulse types the secret line (no CR) followed by these three
+/// `^U x ^E ^U`. Pulse types the secret line (no CR) followed by these four
 /// bytes in ONE write; the attach client consumes them. A shell's line
 /// editor that receives the line instead erases it (never run, never in
 /// history), then erases a lone `x` — its kill ring's top entry is that `x`,
-/// so a plain `^Y` does not bring the secret back.
-pub const SECRET_INERT_TRAILER: &[u8] = b"\x15x\x15";
+/// so a plain `^Y` does not bring the secret back. The `^E` (end-of-line, a
+/// motion) is load-bearing: readline APPENDS consecutive kills, and a
+/// typed-ahead `x` alone did not end the chain (`^U x ^U` yanked back
+/// `x<secret>` in an emacs-mode bash — measured on the rig); `^E` ends it in
+/// bash's emacs and vi modes and in zsh.
+pub const SECRET_INERT_TRAILER: &[u8] = b"\x15x\x05\x15";
 
 /// R11 (A3): the refusal line — Pulse's promise that no credential follows
 /// for the read that announced `nonce`: `NOAUTH_PREFIX` + the nonce the
@@ -239,7 +243,7 @@ mod tests {
     #[test]
     fn the_refusal_and_trailer_bytes_are_fixed() {
         assert_eq!(noauth_line("0a1b"), "PULSE-NOAUTH:0a1b");
-        assert_eq!(SECRET_INERT_TRAILER, b"\x15x\x15");
+        assert_eq!(SECRET_INERT_TRAILER, b"\x15x\x05\x15");
         assert!(!noauth_line("ab").contains(SECRET_PREFIX), "a refusal is never a secret line");
         assert_eq!((HAUTH_ACK, HAUTH_CLOSED), ("ack", "closed"));
     }
