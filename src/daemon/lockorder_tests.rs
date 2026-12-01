@@ -2087,6 +2087,38 @@ fn a_cancel_before_a_failed_attempt_advances_is_never_resurrected() {
     assert!(!core.reconnects.lock().contains_key(&id), "the cancelled ladder stays cancelled");
 }
 
+/// N5: an exit is RETIRED before any successor spawn of the terminal
+/// begins. Forced order: A's exit is held right after the terminal was
+/// published Dead (before its retirement reads anything by id), and B's
+/// launch is started then — B begins only after A's retirement has ended.
+/// (R8: B could attach in that window, and A's retirement froze B's
+/// identity and cleaned B up by id.)
+#[test]
+fn a_successor_never_begins_inside_an_exits_retirement() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    quick_exit_terminal(&core, id);
+    let (dead, go) = testpoint::pause_for("exit-dead-published", id);
+    let a = core.clone();
+    assert_eq!(join_within(std::thread::spawn(move || a.launch(id)), 20, "launch A"), LaunchOutcome::Spawned);
+    dead.recv_timeout(Duration::from_secs(20)).expect("premise: A's exit published the terminal Dead");
+    assert_eq!(status_of(&core, id), Some(TermStatus::Dead), "premise: launchable again");
+    let waiting = testpoint::arm_for("launch-awaits-retirement", id);
+    let exited = testpoint::arm_for("on-exit-done", id);
+    let b = core.clone();
+    let launcher = std::thread::spawn(move || b.launch(id));
+    waiting.recv_timeout(Duration::from_secs(20)).expect("premise: B's launch started");
+    go.send(()).expect("release A");
+    exited.recv_timeout(Duration::from_secs(20)).expect("A's retirement ended");
+    join_within(launcher, 20, "launch B");
+    let trace = testpoint::trace_for(id);
+    let last = |p: &str| trace.iter().rposition(|t| *t == p).unwrap_or_else(|| panic!("{p} never hit: {trace:?}"));
+    assert!(
+        last("on-exit-done") < last("launch-past-retirement"),
+        "B began only after A's retirement ended: {trace:?}"
+    );
+}
+
 /// M2: an attached GUI stays attached across a launch whose child exited
 /// before publication (the deferred-exit path): it is re-synced (Reset) and
 /// the snapshot is broadcast (R7 returned early and left it detached).

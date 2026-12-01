@@ -69,9 +69,18 @@ pub(crate) mod testpoint {
         (rrx, gtx)
     }
 
+    /// Every point hit, in order (tests assert orderings on it).
+    static TRACE: Mutex<Vec<Key>> = Mutex::new(Vec::new());
+
+    /// The order in which terminal `id`'s points were hit so far.
+    pub fn trace_for(id: Uuid) -> Vec<&'static str> {
+        TRACE.lock().iter().filter(|(_, i)| *i == id).map(|(n, _)| *n).collect()
+    }
+
     /// Terminal `id`'s path is at `name`.
     pub fn hit_for(name: &'static str, id: Uuid) {
         let k = (name, id);
+        TRACE.lock().push(k);
         let tx = POINTS.lock().as_mut().and_then(|m| m.remove(&k));
         if let Some(tx) = tx {
             let _ = tx.send(());
@@ -796,6 +805,49 @@ impl<'a> LaunchGuard<'a> {
             None
         }
     }
+}
+
+/// N5: terminals whose exit is being RETIRED (id → that spawn's gen).
+/// From the moment an exit is claimed until its last cleanup step, no new
+/// spawn of the terminal may begin: every step of the retirement acts on
+/// the terminal by id (captures its shells, cancels its injection, forgets
+/// its completion, settles its held runtime) and must only ever see the
+/// spawn that exited — never a successor launched in between (R8: the
+/// terminal was published Dead, a restore could attach B, and A's
+/// retirement then froze B's identity and cleaned B up).
+static RETIRING: parking_lot::Mutex<Option<HashMap<Uuid, u64>>> = parking_lot::Mutex::new(None);
+static RETIRED: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// The retirement of one exit; ends (and wakes waiting launches) on drop,
+/// on every path out of `on_exit`.
+struct Retiring(Uuid);
+
+impl Retiring {
+    fn begin(id: Uuid, gen: u64) -> Self {
+        RETIRING.lock().get_or_insert_with(HashMap::new).insert(id, gen);
+        Retiring(id)
+    }
+}
+
+impl Drop for Retiring {
+    fn drop(&mut self) {
+        if let Some(m) = RETIRING.lock().as_mut() {
+            m.remove(&self.0);
+        }
+        RETIRED.notify_all();
+    }
+}
+
+/// Wait (at most `max`) until no exit of terminal `id` is being retired.
+fn await_retired(id: Uuid, max: Duration) -> bool {
+    let deadline = Instant::now() + max;
+    let mut g = RETIRING.lock();
+    while g.as_ref().is_some_and(|m| m.contains_key(&id)) {
+        if RETIRED.wait_until(&mut g, deadline).timed_out() {
+            return !g.as_ref().is_some_and(|m| m.contains_key(&id));
+        }
+    }
+    true
 }
 
 impl Drop for LaunchGuard<'_> {
@@ -1575,6 +1627,10 @@ impl Core {
             }
             removed = sessions.remove(&id);
         }
+        // N5: from here to the end of this function, no successor spawn of
+        // the terminal begins (`launch` waits) — every by-id step below acts
+        // on THIS spawn only.
+        let _retiring = Retiring::begin(id, gen);
         // The dying session's screen, kept past its drop: the reconnect
         // ladder stops on an auth wall it can only see there — N4: read
         // AFTER the drain below (R8 read it before, so a "Permission denied"
@@ -1650,6 +1706,8 @@ impl Core {
             self.report_error(&format!("failed to save state on exit: {e}"));
             self.state_save.mark();
         }
+        #[cfg(test)]
+        testpoint::hit_for("exit-dead-published", id);
         // remote-persistence: a held session's shells outlive this process —
         // capture what they carry before the local teardown below (the
         // completion cache, the chain, the injections) forgets it.
@@ -1855,6 +1913,15 @@ impl Core {
         // Coalesce concurrent launches (see `Core::launching`): the loser
         // returns immediately; the winner's Snapshot broadcast updates
         // everyone once the spawn lands.
+        // N5: an exit of this terminal still being retired finishes first.
+        #[cfg(test)]
+        testpoint::hit_for("launch-awaits-retirement", id);
+        if !await_retired(id, Duration::from_secs(15)) {
+            log::warn!("launch({id}) refused: the previous spawn's exit is still being retired after 15s");
+            return LaunchOutcome::Coalesced;
+        }
+        #[cfg(test)]
+        testpoint::hit_for("launch-past-retirement", id);
         let Some(_launch_guard) = LaunchGuard::try_begin(&self.launching, id) else {
             log::info!("launch({id}) coalesced: another launch is in flight");
             return LaunchOutcome::Coalesced;
