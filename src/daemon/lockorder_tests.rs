@@ -1960,20 +1960,28 @@ fn the_newest_size_wins_whichever_resize_applies_last() {
 /// Forced order: the attempt's exit is finalized (and its ladder stopped —
 /// what an auth wall does) BEFORE the launch returns; the ladder stays
 /// stopped (R7 inferred a synchronous failure from Dead and re-armed it).
+/// The attempt's ssh prints a REAL rejection and exits 255 (N4: no
+/// shortcut through the map — `on_exit` itself must stop the ladder).
+fn rejected_attempt_terminal(core: &Core, id: Uuid) {
+    quick_exit_terminal(core, id);
+    if let Some(t) = core.state.lock().terminal_mut(id) {
+        t.args = vec!["/d".into(), "/c".into(), "echo Permission denied (publickey).& exit 255".into()];
+    }
+}
+
 #[test]
 fn a_spawned_attempt_never_re_arms_a_stopped_ladder() {
     let core = test_core();
     let id = Uuid::new_v4();
-    quick_exit_terminal(&core, id);
-    reconnect::test_watch(&core, id);
+    rejected_attempt_terminal(&core, id);
+    let rung = reconnect::test_watch(&core, id);
     let exited = testpoint::arm_for("on-exit-done", id);
     let (returning, go) = testpoint::pause_for("launch-return", id);
     let done = testpoint::arm_for("probe-launch-done", id);
-    core.probe_aware_launch(id, Some(1));
+    core.probe_aware_launch(id, Some(rung));
     returning.recv_timeout(Duration::from_secs(20)).expect("premise: the launch is about to return");
     exited.recv_timeout(Duration::from_secs(20)).expect("premise: the exit was finalized before the launch returned");
-    // What an auth wall does in on_exit: the ladder is stopped.
-    core.reconnects.lock().remove(&id);
+    assert!(!core.reconnects.lock().contains_key(&id), "premise: on_exit stopped the ladder on the real rejection");
     go.send(()).expect("go");
     done.recv_timeout(Duration::from_secs(20)).expect("the probe-aware launch finished");
     assert!(!core.reconnects.lock().contains_key(&id), "a stopped ladder stays stopped");
@@ -1989,19 +1997,94 @@ fn a_failed_attempt_advances_only_its_own_ladder() {
     if let Some(t) = core.state.lock().terminal_mut(id) {
         t.program = "C:\\no\\such\\program-pulse-test.exe".into();
     }
-    reconnect::test_watch(&core, id);
+    let rung = reconnect::test_watch(&core, id);
     // (Released: the worker also gave up its `probing` claim — the next
     // attempt below must not coalesce into this one.)
     let done = testpoint::arm_for("probe-launch-released", id);
-    core.probe_aware_launch(id, Some(1));
+    core.probe_aware_launch(id, Some(rung));
     done.recv_timeout(Duration::from_secs(20)).expect("finished");
     assert!(reconnect::test_waiting(&core, id), "a synchronous failure advances the ladder to its next rung");
-    // Not current any more (another path moved it): never resurrected.
-    core.reconnects.lock().remove(&id);
+    // Not current any more (the user cancelled): never resurrected.
+    assert!(core.cancel_reconnect(id), "premise: a supervision was cancelled");
     let done = testpoint::arm_for("probe-launch-done", id);
-    core.probe_aware_launch(id, Some(1));
+    core.probe_aware_launch(id, Some(rung));
     done.recv_timeout(Duration::from_secs(20)).expect("finished");
     assert!(!core.reconnects.lock().contains_key(&id), "a failure of an attempt that is no longer current advances nothing");
+}
+
+/// N4: a rejection line still in the ingest queue when the exit is
+/// reported is SEEN: the exit's tail is read after the drain. Forced order:
+/// the ingest is held at the chunk carrying the rejection until `on_exit`
+/// has reached its drain (R8 read the tail before it — the ladder retried a
+/// rejected login).
+#[test]
+fn a_rejection_still_in_the_ingest_queue_stops_the_ladder() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    rejected_attempt_terminal(&core, id);
+    reconnect::test_watch(&core, id);
+    let (queued, release) = testpoint::pause_for("ingest-rejection", id);
+    let draining = testpoint::arm_for("exit-before-drain", id);
+    let exited = testpoint::arm_for("on-exit-done", id);
+    let c2 = core.clone();
+    let launcher = std::thread::spawn(move || c2.launch(id));
+    queued.recv_timeout(Duration::from_secs(20)).expect("premise: the rejection is in the ingest, unparsed");
+    draining.recv_timeout(Duration::from_secs(20)).expect("premise: on_exit reached its drain with the rejection unparsed");
+    release.send(()).expect("release");
+    exited.recv_timeout(Duration::from_secs(20)).expect("the exit was finalized");
+    join_within(launcher, 20, "launch");
+    assert!(!core.reconnects.lock().contains_key(&id), "the ladder stopped on the rejection the drain delivered");
+}
+
+/// N4: the pump's transition applies only to the entry it SELECTED. A
+/// Cancel between selection and transition is never resurrected (no
+/// attempt fires); a NEW supervision started in that window is left as it
+/// is (not fired early, not overwritten).
+#[test]
+fn a_cancel_between_selection_and_transition_stays_cancelled() {
+    for successor in [false, true] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        add_ssh_terminal(&core, id);
+        if let Some(t) = core.state.lock().terminal_mut(id) {
+            t.status = TermStatus::Dead;
+            // (An attempt, should one fire, fails at once: no network.)
+            t.program = r"C:\no-such-dir-pulse-test\ssh.exe".into();
+        }
+        reconnect::test_wait_due(&core, id);
+        let (selected, go) = testpoint::pause_for("reconnect-selected", id);
+        let c2 = core.clone();
+        let pump = std::thread::spawn(move || c2.pump_reconnects());
+        selected.recv_timeout(Duration::from_secs(10)).expect("premise: the pump selected the due rung");
+        assert!(core.cancel_reconnect(id), "premise: cancelled in between");
+        if successor {
+            assert!(core.manual_reconnect(id).is_ok(), "premise: a new supervision at the same rung");
+        }
+        go.send(()).expect("go");
+        join_within(pump, 10, "pump");
+        assert!(core.sessions.lock().get(&id).is_none(), "{successor}: no attempt was launched");
+        let after = reconnect::test_rung(&core, id);
+        assert_eq!(after, successor.then_some((0, false)), "{successor}: the cancel stands; a successor stays at its first rung, waiting");
+    }
+}
+
+/// N4: a synchronous spawn failure advances its ladder only if, at the
+/// moment of the transition, it is still the SAME supervision at that
+/// rung — compared and written in one hold (R8 checked, released the map,
+/// then inserted unconditionally: a Cancel in between was resurrected).
+#[test]
+fn a_cancel_before_a_failed_attempt_advances_is_never_resurrected() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let rung = reconnect::test_watch(&core, id);
+    let (at, go) = testpoint::pause_for("reconnect-transition", id);
+    let c2 = core.clone();
+    let t = std::thread::spawn(move || c2.advance_reconnect_current(id, rung));
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: the transition is about to run");
+    assert!(core.cancel_reconnect(id), "premise: cancelled in between");
+    go.send(()).expect("go");
+    assert!(!join_within(t, 10, "advance"), "not advanced");
+    assert!(!core.reconnects.lock().contains_key(&id), "the cancelled ladder stays cancelled");
 }
 
 /// M2: an attached GUI stays attached across a launch whose child exited

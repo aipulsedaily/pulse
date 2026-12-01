@@ -29,6 +29,31 @@ pub(super) struct Reconnect {
     /// attempts continue until success, Cancel, or the auth-wall stop. The
     /// automatic (`hooks_were_live`) path keeps its 3-attempt cap.
     manual: bool,
+    /// N4: this supervision's own identity — a new supervision (after a
+    /// Cancel, a success, a deletion) never shares it, even at the same
+    /// rung. Every transition compares it (with the rung) under the ONE
+    /// lock hold that applies it.
+    sup: u64,
+}
+
+/// N4: which supervision and which rung an in-flight attempt belongs to.
+pub(super) type Rung = (u64, u32);
+
+static NEXT_SUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn new_sup() -> u64 {
+    NEXT_SUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// N4 (pure): advance a watched entry past a failed attempt `attempts_done`
+/// IN PLACE (same supervision); the delay to publish, or None (the
+/// defensive give-up — the caller removes it).
+fn advance_entry(rc: &mut Reconnect, attempts_done: u32, now: Instant) -> Option<Duration> {
+    let delay = reconnect_backoff_after(attempts_done, rc.manual)?;
+    rc.attempt = attempts_done;
+    rc.at = now + delay;
+    rc.watching = false;
+    Some(delay)
 }
 
 /// SSH reconnect backoff table (seconds after death/failure). Tests pin it.
@@ -196,8 +221,24 @@ pub(super) fn test_waiting(core: &Core, id: uuid::Uuid) -> bool {
 
 /// TEST ONLY: terminal `id`'s current spawn is a watched reconnect attempt.
 #[cfg(test)]
-pub(super) fn test_watch(core: &Core, id: uuid::Uuid) {
-    core.reconnects.lock().insert(id, Reconnect { attempt: 1, at: Instant::now(), watching: true, manual: false });
+pub(super) fn test_watch(core: &Core, id: uuid::Uuid) -> Rung {
+    let sup = new_sup();
+    core.reconnects.lock().insert(id, Reconnect { attempt: 1, at: Instant::now(), watching: true, manual: false, sup });
+    (sup, 1)
+}
+
+/// TEST ONLY: terminal `id`'s ladder: (attempts fired, in flight).
+#[cfg(test)]
+pub(super) fn test_rung(core: &Core, id: uuid::Uuid) -> Option<(u32, bool)> {
+    core.reconnects.lock().get(&id).map(|r| (r.attempt, r.watching))
+}
+
+/// TEST ONLY: terminal `id` has a ladder WAITING to fire at once.
+#[cfg(test)]
+pub(super) fn test_wait_due(core: &Core, id: uuid::Uuid) -> Rung {
+    let sup = new_sup();
+    core.reconnects.lock().insert(id, Reconnect { attempt: 0, at: Instant::now(), watching: false, manual: true, sup });
+    (sup, 0)
 }
 
 pub(super) fn ladder_still_live(ladder_live: bool, episode_age: Duration) -> bool {
@@ -258,23 +299,49 @@ impl Core {
     ) {
         // An existing supervision: the death of a watched attempt advances
         // the backoff; a waiting entry is untouched (the pump owns it).
-        let prior = self.reconnects.lock().get(&id).copied();
-        if let Some(rc) = prior {
-            if rc.watching {
-                // An attempt the server REJECTED dies just as fast as one
-                // that found no route, and is never cured by waiting: stop
-                // the ladder instead of feeding fail2ban (`ssh_auth_wall`).
-                if let Some(wall) = ssh_auth_wall(tail) {
+        // N4: judged and applied in ONE hold of the map — a Cancel (or a
+        // new supervision) can never land between the look and the write.
+        enum Step {
+            Untouched,
+            Stopped(&'static str),
+            Advanced(u32, Option<Duration>),
+        }
+        let step = {
+            let mut map = self.reconnects.lock();
+            match map.get_mut(&id) {
+                None => None,
+                Some(rc) if !rc.watching => Some(Step::Untouched),
+                Some(rc) => Some(match ssh_auth_wall(tail) {
+                    // An attempt the server REJECTED dies just as fast as one
+                    // that found no route, and is never cured by waiting: stop
+                    // the ladder instead of feeding fail2ban (`ssh_auth_wall`).
+                    Some(wall) => {
+                        map.remove(&id);
+                        Step::Stopped(wall)
+                    }
+                    None => {
+                        let attempt = rc.attempt;
+                        let delay = advance_entry(rc, attempt, Instant::now());
+                        if delay.is_none() {
+                            map.remove(&id);
+                        }
+                        Step::Advanced(attempt, delay)
+                    }
+                }),
+            }
+        };
+        if let Some(step) = step {
+            match step {
+                Step::Untouched => {}
+                Step::Stopped(wall) => {
                     log::info!(
                         "terminal {id}: ssh reconnect stopped — the server refused the attempt ({wall}); \
                          retrying would only repeat a failed login"
                     );
-                    self.reconnects.lock().remove(&id);
                     self.set_reconnecting_flag(id, false);
                     self.set_retry_progress(id, 0, 0);
-                    return;
                 }
-                self.advance_reconnect(id, rc.attempt, rc.manual);
+                Step::Advanced(attempt, delay) => self.publish_advance(id, attempt, delay),
             }
             return;
         }
@@ -299,15 +366,23 @@ impl Core {
             "terminal {id}: unexpected ssh death (exit {code:?}) — auto-reconnect in {:?}",
             RECONNECT_BACKOFF[0]
         );
-        self.reconnects.lock().insert(
-            id,
-            Reconnect {
-                attempt: 0,
-                at: Instant::now() + reconnect_backoff_after(0, false).unwrap_or(RECONNECT_BACKOFF[0]),
-                watching: false,
-                manual: false,
-            },
-        );
+        {
+            // N4: a supervision another path started meanwhile is kept.
+            let mut map = self.reconnects.lock();
+            if map.contains_key(&id) {
+                return;
+            }
+            map.insert(
+                id,
+                Reconnect {
+                    attempt: 0,
+                    at: Instant::now() + reconnect_backoff_after(0, false).unwrap_or(RECONNECT_BACKOFF[0]),
+                    watching: false,
+                    manual: false,
+                    sup: new_sup(),
+                },
+            );
+        }
         self.set_reconnecting_flag(id, true);
     }
 
@@ -365,6 +440,7 @@ impl Core {
                     at: Instant::now() + first,
                     watching: false,
                     manual: true,
+                    sup: new_sup(),
                 },
             );
         }
@@ -390,26 +466,16 @@ impl Core {
     /// per-attempt auth-wall stop fires. The `None` arm is kept as the
     /// defensive path: a ladder that somehow yields no delay must stop
     /// cleanly rather than spin.
-    pub(super) fn advance_reconnect(&self, id: Uuid, attempts_done: u32, manual: bool) {
-        let Some(delay) = reconnect_backoff_after(attempts_done, manual) else {
+    pub(super) fn publish_advance(&self, id: Uuid, attempts_done: u32, delay: Option<Duration>) {
+        let Some(delay) = delay else {
             log::info!(
                 "terminal {id}: ssh reconnect gave up after {attempts_done} attempts"
             );
-            self.reconnects.lock().remove(&id);
             self.set_reconnecting_flag(id, false);
             self.set_retry_progress(id, 0, 0);
             return;
         };
         log::info!("terminal {id}: ssh reconnect attempt {attempts_done} failed — next in {delay:?}");
-        self.reconnects.lock().insert(
-            id,
-            Reconnect {
-                attempt: attempts_done,
-                at: Instant::now() + delay,
-                watching: false,
-                manual,
-            },
-        );
         // Honest lane: `retrying — attempt N · next in Ss`. The AUTOMATIC
         // ladder reports too, now that it no longer gives up: an unbounded
         // supervision the user cannot see would be worse than the old
@@ -441,14 +507,30 @@ impl Core {
                 .collect()
         };
         for (id, rc) in due {
+            #[cfg(test)]
+            testpoint::hit_for("reconnect-selected", id);
+            // N4: the entry SELECTED above is transitioned only if it is still
+            // exactly that entry (same supervision, rung, phase) — compared
+            // and written in one hold. A Cancel, a success or a new
+            // supervision in between is never overwritten or resurrected.
+            let same = |x: &Reconnect| x.sup == rc.sup && x.attempt == rc.attempt && x.watching == rc.watching;
             if rc.watching {
-                log::info!(
-                    "terminal {id}: ssh reconnect attempt {} running without hooks for {:?} — supervision stopped (interactive auth?)",
-                    rc.attempt,
-                    RECONNECT_HOOK_WINDOW
-                );
-                self.reconnects.lock().remove(&id);
-                self.set_reconnecting_flag(id, false);
+                let stopped = {
+                    let mut map = self.reconnects.lock();
+                    let hit = map.get(&id).is_some_and(same);
+                    if hit {
+                        map.remove(&id);
+                    }
+                    hit
+                };
+                if stopped {
+                    log::info!(
+                        "terminal {id}: ssh reconnect attempt {} running without hooks for {:?} — supervision stopped (interactive auth?)",
+                        rc.attempt,
+                        RECONNECT_HOOK_WINDOW
+                    );
+                    self.set_reconnecting_flag(id, false);
+                }
                 continue;
             }
             let status = {
@@ -458,28 +540,51 @@ impl Core {
             match status {
                 None => {
                     // Deleted while waiting.
-                    self.reconnects.lock().remove(&id);
+                    let mut map = self.reconnects.lock();
+                    if map.get(&id).is_some_and(same) {
+                        map.remove(&id);
+                    }
                 }
                 Some((_, true)) => {
                     // Slept while waiting — sleep is the stronger intent.
-                    self.reconnects.lock().remove(&id);
-                    self.set_reconnecting_flag(id, false);
+                    let removed = {
+                        let mut map = self.reconnects.lock();
+                        let hit = map.get(&id).is_some_and(same);
+                        if hit {
+                            map.remove(&id);
+                        }
+                        hit
+                    };
+                    if removed {
+                        self.set_reconnecting_flag(id, false);
+                    }
                 }
                 Some((TermStatus::Running, _)) => {
                     // Manually restored while waiting: adopt the running
                     // process as the attempt and watch for its hooks.
-                    self.reconnects.lock().insert(
-                        id,
-                        Reconnect {
-                            attempt: rc.attempt,
-                            at: now,
-                            watching: true,
-                            manual: rc.manual,
-                        },
-                    );
+                    if let Some(x) = self.reconnects.lock().get_mut(&id).filter(|x| same(x)) {
+                        x.at = now;
+                        x.watching = true;
+                    }
                 }
                 Some((TermStatus::Dead, _)) => {
                     let attempt = rc.attempt + 1;
+                    let claimed = {
+                        let mut map = self.reconnects.lock();
+                        match map.get_mut(&id).filter(|x| same(x)) {
+                            Some(x) => {
+                                x.attempt = attempt;
+                                x.at = now;
+                                x.watching = true;
+                                true
+                            }
+                            None => false,
+                        }
+                    };
+                    if !claimed {
+                        log::info!("terminal {id}: ssh reconnect attempt {attempt} not fired — its supervision changed meanwhile");
+                        continue;
+                    }
                     if rc.manual {
                         log::info!(
                             "terminal {id}: ssh reconnect attempt {attempt} (manual, unlimited)"
@@ -489,17 +594,8 @@ impl Core {
                             "terminal {id}: ssh reconnect attempt {attempt} (auto, unlimited)"
                         );
                     }
-                    self.reconnects.lock().insert(
-                        id,
-                        Reconnect {
-                            attempt,
-                            at: now,
-                            watching: true,
-                            manual: rc.manual,
-                        },
-                    );
                     // In flight: `retrying — attempt N…` (next_s = 0). Both
-                    // ladders report; see `advance_reconnect`.
+                    // ladders report; see `publish_advance`.
                     self.set_retry_progress(id, attempt, 0);
                     // This pump rides the 250ms journal-fsync tick, and the
                     // launch may run a remote CLI-resume probe (a blocking
@@ -508,7 +604,7 @@ impl Core {
                     // EVERY terminal's flush for the whole connect timeout,
                     // so a probe-due launch moves to the probe-launch worker;
                     // the still-dead accounting travels with it.
-                    self.probe_aware_launch(id, Some(attempt));
+                    self.probe_aware_launch(id, Some((rc.sup, attempt)));
                 }
             }
         }
@@ -526,25 +622,37 @@ impl Core {
     /// ladder is still AT that attempt (in flight). An entry another path
     /// removed (an auth wall stopped it, Cancel, delete) or moved on is
     /// never resurrected. Returns whether it advanced.
-    pub(super) fn advance_reconnect_current(&self, id: Uuid, attempt: u32) -> bool {
-        let manual = {
-            let map = self.reconnects.lock();
-            match map.get(&id) {
-                Some(rc) if rc.watching && rc.attempt == attempt => rc.manual,
+    /// N4: compared and advanced in ONE hold of the map (R8 dropped the
+    /// lock between the check and an unconditional insert).
+    pub(super) fn advance_reconnect_current(&self, id: Uuid, rung: Rung) -> bool {
+        #[cfg(test)]
+        testpoint::hit_for("reconnect-transition", id);
+        let (sup, attempt) = rung;
+        let delay = {
+            let mut map = self.reconnects.lock();
+            match map.get_mut(&id) {
+                Some(rc) if rc.watching && rc.sup == sup && rc.attempt == attempt => {
+                    let delay = advance_entry(rc, attempt, Instant::now());
+                    if delay.is_none() {
+                        map.remove(&id);
+                    }
+                    delay
+                }
                 _ => {
                     log::info!("terminal {id}: reconnect attempt {attempt} is no longer current — not advanced");
                     return false;
                 }
             }
         };
-        self.advance_reconnect(id, attempt, manual);
+        self.publish_advance(id, attempt, delay);
         true
     }
 
-    pub(super) fn requeue_reconnect(&self, id: Uuid, attempt: u32) {
+    pub(super) fn requeue_reconnect(&self, id: Uuid, rung: Rung) {
+        let (sup, attempt) = rung;
         let mut map = self.reconnects.lock();
         if let Some(rc) = map.get_mut(&id) {
-            if rc.watching && rc.attempt == attempt {
+            if rc.watching && rc.sup == sup && rc.attempt == attempt {
                 let attempts_done = attempt.saturating_sub(1);
                 rc.watching = false;
                 rc.attempt = attempts_done;

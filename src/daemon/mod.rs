@@ -1575,15 +1575,17 @@ impl Core {
             }
             removed = sessions.remove(&id);
         }
-        // The dying session's last screen lines, read before it drops: the
-        // reconnect ladder stops on an auth wall it can only see here.
-        let tail = removed
-            .as_ref()
-            .map(|s| reestablish::term_tail(&s.term, 8))
-            .unwrap_or_default();
+        // The dying session's screen, kept past its drop: the reconnect
+        // ladder stops on an auth wall it can only see there — N4: read
+        // AFTER the drain below (R8 read it before, so a "Permission denied"
+        // still in the ingest queue was never seen, and the ladder retried a
+        // rejected login — fail2ban).
+        let dying_term = removed.as_ref().map(|s| s.term.clone());
         // Session drop closes the ConPTY (cross-process) — do it OUTSIDE the
         // sessions mutex, like every other blockable per-session syscall.
         drop(removed);
+        #[cfg(test)]
+        testpoint::hit_for("exit-before-drain", id);
         // The DRAIN BARRIER: closing the ConPTY flushes conhost's last frames
         // and ends the reader with EOF; nothing below runs until THIS
         // generation's ingest has consumed all of it. A held session's
@@ -1593,6 +1595,12 @@ impl Core {
         // and classified as "not proven ended", never as drained.
         let outcome = session::wait_drain(&drain, session::drain_max());
         let drain_ok = outcome == session::DrainState::Drained;
+        // N4: the tail of everything the pipeline delivered. (A CANCELLED
+        // ingest parses nothing, and needs no tail: a held child cannot
+        // write before its publication — the console's startup query is
+        // answered only then — and a spawn that failed part-way has its
+        // exit claimed by its guard, never diagnosed here.)
+        let tail = dying_term.map(|t| reestablish::term_tail(&t, 8)).unwrap_or_default();
         if !drain_ok {
             log::warn!(
                 "terminal {id}: its output pipeline {} — its final output was not all seen",
@@ -1770,7 +1778,7 @@ impl Core {
     /// ever will (a spawned-but-dying attempt is advanced by
     /// maybe_schedule_reconnect when it exits). That accounting must run
     /// with the launch, wherever the launch runs.
-    fn probe_aware_launch(self: &Arc<Self>, id: Uuid, reconnect_attempt: Option<u32>) {
+    fn probe_aware_launch(self: &Arc<Self>, id: Uuid, reconnect_attempt: Option<reconnect::Rung>) {
         let run = move |core: &Arc<Self>| {
             let outcome = core.launch(id);
             // M2: only a SYNCHRONOUS spawn failure is this attempt's to
@@ -1779,12 +1787,12 @@ impl Core {
             // it may have stopped the ladder (an auth wall) before this
             // line runs; R7 inferred failure from "Dead" here and re-armed
             // it.
-            if let Some(attempt) = reconnect_attempt {
+            if let Some(rung) = reconnect_attempt {
                 match outcome {
                     LaunchOutcome::SpawnFailed => {
-                        core.advance_reconnect_current(id, attempt);
+                        core.advance_reconnect_current(id, rung);
                     }
-                    LaunchOutcome::Coalesced => core.requeue_reconnect(id, attempt),
+                    LaunchOutcome::Coalesced => core.requeue_reconnect(id, rung),
                     LaunchOutcome::NotLaunched | LaunchOutcome::Spawned => {}
                 }
             }
@@ -1817,8 +1825,8 @@ impl Core {
             // launch doesn't revive the terminal the entry would just expire
             // 30s later ("interactive auth?") and supervision stops. Put the
             // rung back so the backoff engine stays in charge.
-            if let Some(attempt) = reconnect_attempt {
-                self.requeue_reconnect(id, attempt);
+            if let Some(rung) = reconnect_attempt {
+                self.requeue_reconnect(id, rung);
             }
             return;
         }

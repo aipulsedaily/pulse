@@ -1003,6 +1003,10 @@ pub fn spawn(
                             Err(_) => break,
                         }
                     };
+                    #[cfg(test)]
+                    if first.windows(10).any(|w| w == b"Permission") {
+                        super::testpoint::hit_for("ingest-rejection", id);
+                    }
                     batch.clear();
                     batch.extend_from_slice(&first);
                     drain(&mut batch, &chunk_rx);
