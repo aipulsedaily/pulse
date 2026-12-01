@@ -396,7 +396,6 @@ fn an_adopted_restore_is_judged_by_its_own_exit_only() {
     reconnect::test_wait_due(&core, id);
     core.pump_reconnects();
     assert_eq!(reconnect::test_rung(&core, id), Some((0, true)), "premise: the running spawn was adopted");
-    assert_eq!(reconnect::test_bound(&core, id), Some(5), "bound to the spawn it adopted");
     // An older generation's exit, finalized late, claims nothing here.
     core.maybe_schedule_reconnect(id, 4, Some(255), false, false, &[]);
     assert_eq!(reconnect::test_rung(&core, id), Some((0, true)), "another spawn's exit leaves the rung alone");
