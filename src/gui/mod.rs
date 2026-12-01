@@ -1508,6 +1508,8 @@ pub struct App {
     last_daemon_pid: Option<u32>,
     /// Transient restart notice and throttled error banner (R8a / R4).
     notice: Option<(String, Instant)>,
+    /// M4: a connect in flight on its own thread (`ipc::connect_async`).
+    connecting: Option<std::sync::mpsc::Receiver<anyhow::Result<ipc::IpcClient>>>,
     /// K1: the last connect found an OLDER running service. Its notice is
     /// the explanation; the generic "unreachable — reconnecting" banner
     /// would contradict it, so it stays down while this holds.
@@ -1874,9 +1876,15 @@ impl App {
 
         // K1: an older running service is said from the first frame, not
         // swallowed until the reconnect loop's next pass.
-        let (ipc, startup_notice) = match ipc::connect_or_spawn(cc.egui_ctx.clone()) {
-            Ok(c) => (Some(c), None),
-            Err(e) => (None, ipc::skew_notice(&e).map(|m| (m, Instant::now()))),
+        // M4: the connect runs OFF this thread (a wedged older service once
+        // held the GUI ~107 s per attempt). A fast answer is waited for
+        // briefly so a normal start shows its terminals in the first frame;
+        // anything slower lands on a later frame (`reconnect_if_needed`).
+        let connecting = ipc::connect_async(cc.egui_ctx.clone());
+        let (ipc, startup_notice, connecting) = match connecting.recv_timeout(Duration::from_millis(1500)) {
+            Ok(Ok(c)) => (Some(c), None, None),
+            Ok(Err(e)) => (None, ipc::skew_notice(&e).map(|m| (m, Instant::now())), None),
+            Err(_) => (None, None, Some(connecting)),
         };
         let last_daemon_pid = ipc.as_ref().map(|c| c.pid);
         if perf3.is_some() {
@@ -1895,6 +1903,7 @@ impl App {
             last_ping: Instant::now(),
             last_daemon_pid,
             skew_refused: startup_notice.is_some(),
+            connecting,
             notice: startup_notice,
             last_error: None,
             state: SharedState::default(),
@@ -2710,13 +2719,36 @@ impl App {
         if alive {
             return;
         }
+        // M4: a connect in flight is polled, never waited on.
+        if let Some(rx) = &self.connecting {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.connecting = None;
+                    self.apply_connect(ctx, res);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(200)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.connecting = None,
+            }
+            return;
+        }
         if self.last_connect.elapsed() < Duration::from_secs(2) {
             ctx.request_repaint_after(Duration::from_millis(500));
             return;
         }
         self.last_connect = Instant::now();
-        match ipc::connect_or_spawn(ctx.clone()) {
+        self.connecting = Some(ipc::connect_async(ctx.clone()));
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+
+    /// The result of a connect (see `reconnect_if_needed`).
+    fn apply_connect(&mut self, ctx: &egui::Context, res: anyhow::Result<ipc::IpcClient>) {
+        self.last_connect = Instant::now();
+        match res {
             Ok(client) => {
+                // A refusal's notice is not left up once a service answers.
+                if self.skew_refused {
+                    self.notice = None;
+                }
                 self.skew_refused = false;
                 // A different pid means the daemon was restarted; its terminals
                 // were restored from journals (R8a).

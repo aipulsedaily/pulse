@@ -258,6 +258,36 @@ impl ProcWatch {
     }
 }
 
+/// M4: what runs as `pid` now: None when no process has that pid (or it has
+/// exited); otherwise its image file name, lowercased ("" when the name
+/// cannot be read — a process exists, but it is not identified).
+pub fn running_image(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    use windows::Win32::System::Threading::{
+        QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_SYNCHRONIZE,
+    };
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: OpenProcess / wait / query / close on a handle owned here.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid).ok()?;
+        let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let named = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if !running {
+            return None;
+        }
+        if !named {
+            return Some(String::new());
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        Some(path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase())
+    }
+}
+
 /// TEST ONLY: a watch on a process that has EXITED (watched while it ran,
 /// then waited for) — deterministic "the ssh is gone" evidence. (A made-up
 /// pid is not: Windows ignores a pid's low two bits, so 4242 may name a

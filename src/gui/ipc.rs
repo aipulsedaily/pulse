@@ -220,49 +220,112 @@ impl std::fmt::Display for ProtoSkew {
 
 impl std::error::Error for ProtoSkew {}
 
-/// The notice a failed connect shows: only an older running service has
-/// one (anything else is retried in silence by the reconnect loop).
-pub fn skew_notice(e: &anyhow::Error) -> Option<String> {
-    e.downcast_ref::<ProtoSkew>().map(|s| s.0.clone())
+/// M4: the recorded older service is a LIVE Pulse process that does not
+/// answer (wedged — a frozen daemon still accepts connections). Never
+/// spawned over (it holds the single-instance lock); the user is told which
+/// process to end.
+#[derive(Debug)]
+pub struct StuckService(pub String);
+
+impl std::fmt::Display for StuckService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
-/// K1: does the service recorded in `info` answer as that service? Only
-/// asked of a record of an OLDER protocol, over a stream already connected
-/// to its port. The legacy `Hello` (variant 0, decoded by every generation)
-/// carries the record's token; a Pulse service holding that token answers
-/// with a frame, anything else (a reused port, a wedged process) does not.
-/// The answer's content is never decoded — an older layout cannot be.
-fn answers_as_recorded(mut stream: TcpStream, info: &DaemonInfo) -> bool {
+impl std::error::Error for StuckService {}
+
+/// The notice a failed connect shows: an older running service, or one
+/// that is not responding (anything else is retried in silence by the
+/// reconnect loop).
+pub fn skew_notice(e: &anyhow::Error) -> Option<String> {
+    e.downcast_ref::<ProtoSkew>()
+        .map(|s| s.0.clone())
+        .or_else(|| e.downcast_ref::<StuckService>().map(|s| s.0.clone()))
+}
+
+/// M4: what the pid a daemon.json records is now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedPid {
+    /// No such process: the record is stale.
+    Gone,
+    /// A process of another program reused the pid: stale too.
+    NotPulse,
+    /// A live Pulse process.
+    Pulse,
+}
+
+/// The production judgement: the process with that pid, by its image name.
+pub fn judge_recorded_pid(pid: u32) -> RecordedPid {
+    match crate::daemon::procinfo::running_image(pid) {
+        None => RecordedPid::Gone,
+        Some(name) if name == "pulse.exe" => RecordedPid::Pulse,
+        Some(_) => RecordedPid::NotPulse,
+    }
+}
+
+/// How long a live older Pulse gets to answer its own token (bounded; the
+/// whole connect runs off the GUI thread anyway).
+const OLDER_ANSWER_WAIT: Duration = Duration::from_millis(1500);
+
+/// M4: does the stream answer the legacy `Hello` (variant 0, decoded by
+/// every generation) with a VALID Pulse frame? A plausible frame length
+/// (4..=MAX_FRAME, little-endian) followed by a small enum variant tag (an
+/// older daemon answers its Snapshot, variant 0; a newer one Error). Any
+/// other bytes — an HTTP error, a banner, a truncated frame — or silence
+/// within the bound is not an answer. The answer's body is never decoded:
+/// an older layout cannot be.
+fn answers_as_pulse(mut stream: TcpStream, token: &str, wait: Duration) -> bool {
     use std::io::Read;
-    if write_frame(&mut stream, &C2D::Hello { token: info.token.clone() }).is_err() {
+    if write_frame(&mut stream, &C2D::Hello { token: token.to_string() }).is_err() {
         return false;
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut hdr = [0u8; 4];
-    stream.read_exact(&mut hdr).is_ok()
+    let _ = stream.set_read_timeout(Some(wait));
+    let mut hdr = [0u8; 8];
+    if stream.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let tag = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    (4..=MAX_FRAME).contains(&len) && tag <= 64
 }
 
-fn try_connect(ctx: egui::Context, info_path: &std::path::Path) -> anyhow::Result<IpcClient> {
+fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Fn(u32) -> RecordedPid) -> anyhow::Result<IpcClient> {
     let info: DaemonInfo = serde_json::from_slice(&std::fs::read(info_path)?)?;
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], info.port));
-    // K1: connect FIRST. A record nobody answers is a stale file (the
-    // service it names exited — every upgrade leaves one behind), never a
-    // reason to refuse: its plain error lets the caller start a service.
-    let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
     if let Err(msg) = crate::protocol::daemon_proto_verdict(info.proto) {
-        // An older record AND something listening on its port: refuse only
-        // when it is that service (it answers its own token). Spawning
-        // over a live older service would not help — say so instead.
-        if answers_as_recorded(stream, &info) {
-            log::warn!("{msg}");
-            return Err(ProtoSkew(msg).into());
+        // M4: an OLDER record. Its pid decides first — never "whatever
+        // answers on the port" (a reused port's server answers too):
+        // - no such process, or another program: a stale file (every
+        //   upgrade leaves one) — its plain error lets the caller start a
+        //   service at once, no probe;
+        // - a live Pulse: it answers its own token with a valid frame (the
+        //   older-service notice), or it is wedged (accepting, never
+        //   answering — the frozen-daemon case): it is said by pid, and
+        //   nothing is ever spawned over a live Pulse.
+        match judge(info.pid) {
+            RecordedPid::Gone | RecordedPid::NotPulse => anyhow::bail!(
+                "daemon.json names protocol {} and pid {}, which is not a running Pulse: a stale record",
+                info.proto,
+                info.pid
+            ),
+            RecordedPid::Pulse => {
+                let answered = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+                    .is_ok_and(|stream| answers_as_pulse(stream, &info.token, OLDER_ANSWER_WAIT));
+                if answered {
+                    log::warn!("{msg}");
+                    return Err(ProtoSkew(msg).into());
+                }
+                let stuck = format!(
+                    "an older Pulse service (pid {}) is not responding: end it in Task Manager (pulse.exe, pid {}), then reopen Pulse",
+                    info.pid, info.pid
+                );
+                log::warn!("{stuck}");
+                return Err(StuckService(stuck).into());
+            }
         }
-        anyhow::bail!(
-            "daemon.json names protocol {} on port {}, but no Pulse service answers there",
-            info.proto,
-            info.port
-        );
     }
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
     stream.set_nodelay(true)?;
     // TCP keepalive so a dead daemon eventually errors our reads (R7).
     let sock = socket2::SockRef::from(&stream);
@@ -428,26 +491,47 @@ pub fn request_shutdown_at(info_path: &std::path::Path) -> anyhow::Result<()> {
 
 /// Connect to the daemon, launching it if needed.
 pub fn connect_or_spawn(ctx: egui::Context) -> anyhow::Result<IpcClient> {
-    connect_or_spawn_with(ctx, &daemon_info_path(), spawn_daemon)
+    connect_or_spawn_with(ctx, &daemon_info_path(), spawn_daemon, &judge_recorded_pid)
 }
 
-/// `connect_or_spawn` against an explicit daemon.json and service starter
-/// (the tests pass a fake service; production passes `spawn_daemon`).
+/// M4: `connect_or_spawn` on its own thread — the GUI never blocks on a
+/// connect, a probe or a spawn (a wedged older daemon once held it ~107 s
+/// per attempt). The result arrives on the returned channel.
+pub fn connect_async(ctx: egui::Context) -> std::sync::mpsc::Receiver<anyhow::Result<IpcClient>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("ipc-connect".into()).spawn(move || {
+        let _ = tx.send(connect_or_spawn(ctx));
+    });
+    if let Err(e) = spawned {
+        // No thread: the result says so at once (the reconnect loop
+        // retries); the GUI thread never connects itself.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let _ = tx2.send(Err(anyhow::anyhow!("could not start the connect thread: {e}")));
+        return rx2;
+    }
+    rx
+}
+
+/// `connect_or_spawn` against an explicit daemon.json, service starter and
+/// pid judgement (the tests pass fakes; production `spawn_daemon` and
+/// `judge_recorded_pid`).
 fn connect_or_spawn_with(
     ctx: egui::Context,
     info_path: &std::path::Path,
     spawn: impl FnOnce() -> anyhow::Result<()>,
+    judge: &dyn Fn(u32) -> RecordedPid,
 ) -> anyhow::Result<IpcClient> {
-    match try_connect(ctx.clone(), info_path) {
+    match try_connect(ctx.clone(), info_path, judge) {
         Ok(client) => return Ok(client),
-        // An older service answered: spawning another would not help.
-        Err(e) if e.is::<ProtoSkew>() => return Err(e),
+        // An older service answered, or a live older Pulse is wedged:
+        // spawning another would not help (it holds the instance lock).
+        Err(e) if e.is::<ProtoSkew>() || e.is::<StuckService>() => return Err(e),
         Err(_) => {}
     }
     spawn()?;
     for _ in 0..50 {
         std::thread::sleep(Duration::from_millis(100));
-        if let Ok(client) = try_connect(ctx.clone(), info_path) {
+        if let Ok(client) = try_connect(ctx.clone(), info_path, judge) {
             return Ok(client);
         }
     }
@@ -619,7 +703,7 @@ mod tests {
             spawned.fetch_add(1, Ordering::SeqCst);
             seen = Some(fake_current_service(info_path.clone(), "new-token"));
             Ok(())
-        })
+        }, &judge_recorded_pid)
         .expect("a stale v0.1.22 record must not stop the GUI from starting");
         assert_eq!(spawned.load(Ordering::SeqCst), 1, "a new service was started");
         assert_eq!(client.proto, crate::protocol::PROTO);
@@ -651,7 +735,7 @@ mod tests {
             spawned.fetch_add(1, Ordering::SeqCst);
             seen = Some(fake_current_service(info_path.clone(), "new-token"));
             Ok(())
-        })
+        }, &judge_recorded_pid)
         .expect("a stale older record must not stop the GUI from starting");
         assert_eq!(spawned.load(Ordering::SeqCst), 1);
         assert_eq!(client.proto, crate::protocol::PROTO);
@@ -689,7 +773,7 @@ mod tests {
             spawned.fetch_add(1, Ordering::SeqCst);
             seen = Some(fake_current_service(info_path.clone(), "new-token"));
             Ok(())
-        })
+        }, &judge_recorded_pid)
         .expect("a port that does not answer as Pulse is a stale record");
         assert_eq!(spawned.load(Ordering::SeqCst), 1);
         assert_eq!(client.proto, crate::protocol::PROTO);
@@ -726,10 +810,12 @@ mod tests {
             while std::io::Read::read(&mut s, &mut buf).is_ok_and(|n| n > 0) {}
         });
         let spawned = AtomicUsize::new(0);
+        // The recorded pid is a live Pulse (the judgement is injected:
+        // the test process is not pulse.exe).
         let res = connect_or_spawn_with(egui::Context::default(), &info_path, || {
             spawned.fetch_add(1, Ordering::SeqCst);
             Ok(())
-        });
+        }, &|_| RecordedPid::Pulse);
         let err = res.err().expect("a live older service must be refused");
         // The notice App::new and the reconnect loop show.
         let notice = skew_notice(&err).expect("refused as a protocol skew, with a notice");
@@ -741,6 +827,138 @@ mod tests {
             C2D::Hello { .. }
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- M4: an older record is judged by its pid, then by a VALID answer ----
+
+    /// An older record on a port that answers like this listener (`reply`
+    /// written after reading the client's first frame; None = accept and
+    /// never answer — the wedged case).
+    fn older_record_on(reply: Option<Vec<u8>>) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = k1_dir();
+        let info_path = dir.join("daemon.json");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let rec = DaemonInfo { port: l.local_addr().unwrap().port(), token: "old-token".into(), pid: 4_000_000_000, proto: 14 };
+        std::fs::write(&info_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { break };
+                let reply = reply.clone();
+                std::thread::spawn(move || {
+                    let _ = crate::protocol::read_frame::<_, C2D>(&mut s);
+                    if let Some(r) = reply {
+                        let _ = std::io::Write::write_all(&mut s, &r);
+                    }
+                    let mut buf = [0u8; 64];
+                    while std::io::Read::read(&mut s, &mut buf).is_ok_and(|n| n > 0) {}
+                });
+            }
+        });
+        (dir, info_path)
+    }
+
+    /// M4: a REUSED port whose server answers with bytes (an HTTP error, a
+    /// banner) — the recorded pid is gone: a stale record, a new service
+    /// starts at once (R7 took any 4 bytes for an older Pulse and never
+    /// started one).
+    #[test]
+    fn a_squatter_answering_bytes_behind_a_dead_pid_starts_a_new_service() {
+        let (dir, info_path) = older_record_on(Some(b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec()));
+        let spawned = AtomicUsize::new(0);
+        let mut seen = None;
+        let client = connect_or_spawn_with(egui::Context::default(), &info_path, || {
+            spawned.fetch_add(1, Ordering::SeqCst);
+            seen = Some(fake_current_service(info_path.clone(), "new-token"));
+            Ok(())
+        }, &judge_recorded_pid)
+        .expect("a squatter's bytes behind a dead pid must not stop the GUI from starting");
+        assert_eq!(spawned.load(Ordering::SeqCst), 1, "a new service was started");
+        assert_eq!(client.proto, crate::protocol::PROTO);
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M4: even when the recorded pid IS a live Pulse, only a VALID frame
+    /// is its answer — an HTTP error and a truncated frame are not (it is
+    /// then said as not responding, and nothing is spawned over it).
+    #[test]
+    fn only_a_valid_frame_is_an_older_pulses_answer() {
+        let mut valid = 4u32.to_le_bytes().to_vec();
+        valid.extend_from_slice(&0u32.to_le_bytes());
+        let cases: Vec<(&str, Vec<u8>, bool)> = vec![
+            ("http", b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec(), false),
+            ("truncated", vec![8, 0], false),
+            ("huge length", u32::MAX.to_le_bytes().to_vec().into_iter().chain([0, 0, 0, 0]).collect(), false),
+            ("valid legacy frame", valid, true),
+        ];
+        for (what, reply, is_pulse) in cases {
+            let (dir, info_path) = older_record_on(Some(reply));
+            let spawned = AtomicUsize::new(0);
+            let err = connect_or_spawn_with(egui::Context::default(), &info_path, || {
+                spawned.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }, &|_| RecordedPid::Pulse)
+            .err()
+            .unwrap_or_else(|| panic!("{what}: a live older Pulse is never connected to"));
+            assert_eq!(spawned.load(Ordering::SeqCst), 0, "{what}: nothing spawned over a live Pulse");
+            assert_eq!(err.is::<ProtoSkew>(), is_pulse, "{what}: the older-service notice only for a valid frame ({err})");
+            assert_eq!(err.is::<StuckService>(), !is_pulse, "{what}: otherwise not responding ({err})");
+            assert!(skew_notice(&err).is_some(), "{what}: either way the user is told");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// M4: a WEDGED older Pulse (accepts, never answers — the frozen-daemon
+    /// case) is said as not responding, by pid, within the bound, and
+    /// nothing is spawned over it (R7: ~107 s per attempt on the GUI
+    /// thread, then a doomed spawn, forever, no notice). Behind a dead pid
+    /// the same silent listener is a stale record: a new service starts
+    /// without waiting on it.
+    #[test]
+    fn a_wedged_older_pulse_is_said_and_never_spawned_over() {
+        let (dir, info_path) = older_record_on(None);
+        let spawned = AtomicUsize::new(0);
+        let t0 = Instant::now();
+        let err = connect_or_spawn_with(egui::Context::default(), &info_path, || {
+            spawned.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }, &|_| RecordedPid::Pulse)
+        .err()
+        .expect("a wedged older Pulse is never connected to");
+        assert!(t0.elapsed() < Duration::from_secs(5), "bounded: {:?}", t0.elapsed());
+        assert!(err.is::<StuckService>(), "{err}");
+        let notice = skew_notice(&err).expect("said");
+        assert!(notice.contains("not responding") && notice.contains("4000000000"), "{notice}");
+        assert_eq!(spawned.load(Ordering::SeqCst), 0, "nothing spawned over a live Pulse");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Behind a dead pid: stale, a new service at once (no probe).
+        let (dir, info_path) = older_record_on(None);
+        let spawned = AtomicUsize::new(0);
+        let t0 = Instant::now();
+        let mut seen = None;
+        let client = connect_or_spawn_with(egui::Context::default(), &info_path, || {
+            spawned.fetch_add(1, Ordering::SeqCst);
+            seen = Some(fake_current_service(info_path.clone(), "new-token"));
+            Ok(())
+        }, &judge_recorded_pid)
+        .expect("a silent listener behind a dead pid is a stale record");
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        assert!(t0.elapsed() < Duration::from_millis(1500), "no probe of a stale record: {:?}", t0.elapsed());
+        assert_eq!(client.proto, crate::protocol::PROTO);
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M4: the production pid judgement — this test process is running but
+    /// is not pulse.exe; a finished child is gone.
+    #[test]
+    fn the_recorded_pid_is_judged_by_its_process() {
+        assert_eq!(judge_recorded_pid(std::process::id()), RecordedPid::NotPulse);
+        let mut child = std::process::Command::new("cmd.exe").args(["/d", "/c", "exit 0"]).spawn().expect("child");
+        let pid = child.id();
+        let _ = child.wait();
+        assert_eq!(judge_recorded_pid(pid), RecordedPid::Gone);
+        assert_eq!(judge_recorded_pid(0), RecordedPid::Gone);
     }
 
     /// Accumulated small frames that add up to flood volume within one window
