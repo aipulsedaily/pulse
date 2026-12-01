@@ -141,9 +141,11 @@ impl UpdateProvider for VelopackUpdateProvider {
     /// the existing reconnect loop and reloads the restored state.json.
     fn restore_backup(&mut self, backup_dir: &Path) -> Result<(), String> {
         verify_backup_parses(backup_dir)?;
-        if !crate::quiesce_daemon() {
+        // R10-E: the service gate is held across the copy, so no process
+        // starts a service that loads the old state.json mid-restore.
+        let Some(_quiesced) = crate::gui::daemon_gate::quiesce(&crate::state::data_dir()) else {
             return Err("the daemon didn't stop — nothing was changed".into());
-        }
+        };
         copy_backup_into(backup_dir, &crate::state::data_dir())
     }
 
@@ -437,11 +439,16 @@ fn apply(um: &UpdateManager, shared: &Arc<Mutex<EngineShared>>, ctx: &egui::Cont
     // race: the 2s loop would resurrect the OLD daemon between quiesce and
     // process exit).
     std::thread::sleep(Duration::from_millis(200));
-    if !crate::quiesce_daemon() {
+    // R10-E: the quiesce takes the CROSS-PROCESS service gate (it waits out
+    // a start under way in any Pulse process, up to that start's ready-or-
+    // exit, then stops what started) and this thread keeps it until the
+    // process exits for the handoff: no process starts a service behind the
+    // apply. An aborted apply drops it on return.
+    let Some(_quiesced) = crate::gui::daemon_gate::quiesce(&crate::state::data_dir()) else {
         push_msg(shared, ctx, true, "Couldn't stop the daemon — update cancelled", "sessions are untouched".into());
         set_state(shared, ctx, UpdateUiState::Ready { version });
         return;
-    }
+    };
     log::info!("update: daemon quiesced; handing off to Update.exe (target v{version})");
     // v0.1.2 (field bug A/B): SILENT handoff. `apply_updates_and_restart`
     // hardcodes silent=false, which makes Update.exe show its stock

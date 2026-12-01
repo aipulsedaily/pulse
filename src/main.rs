@@ -107,16 +107,14 @@ pub fn quiesce_daemon() -> bool {
 /// legacy-dir migration, which must hand-shake the OLD daemon (whose
 /// daemon.json / daemon.lock live in the old dir) while `state::data_dir()`
 /// already resolves to the new location.
+///
+/// R10-E: under the cross-process service gate (`gui::daemon_gate`): a start
+/// under way in any process is waited out to its ready-or-exit first, so
+/// the service it started is the one stopped. The gate is released on
+/// return; callers that must keep services from starting across later work
+/// hold `gui::daemon_gate::quiesce`'s guard instead.
 fn quiesce_daemon_in(dir: &std::path::Path) -> bool {
-    let _ = gui::ipc::request_shutdown_at(&dir.join("daemon.json")); // may simply not be running
-    let lock_path = dir.join("daemon.lock");
-    for _ in 0..50 {
-        if !lock_path.exists() || std::fs::remove_file(&lock_path).is_ok() {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    false
+    gui::daemon_gate::quiesce(dir).is_some()
 }
 
 /// One-time rebrand migration: move the ENTIRE pre-rebrand data dir
@@ -271,7 +269,10 @@ pub fn sync_bin_install() {
         env!("CARGO_PKG_VERSION"),
         target.display()
     );
-    if !quiesce_daemon() {
+    // R10-E: the service gate is held across the copies below, so no Pulse
+    // process starts the OLD bin\pulse.exe between this quiesce and them.
+    let quiesced = gui::daemon_gate::quiesce(&state::data_dir());
+    if quiesced.is_none() {
         // Copy below will fail on a locked file; warn-and-continue matches
         // install(). The next boot retries (sidecar was not written).
         log::warn!("bin-sync: daemon still holds daemon.lock; copy may fail");

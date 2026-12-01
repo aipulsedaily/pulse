@@ -20,6 +20,9 @@ mod highlight;
 /// Blocks lists through the same build_index/filter the popup uses.
 pub mod history;
 mod import;
+mod legacy_snapshot;
+pub mod daemon_gate;
+pub mod portowner;
 /// Public within the crate: the launcher_claude_cwd probe composes its
 /// Claude-kind create through the REAL `claude_dir_spec` path.
 pub mod launcher;
