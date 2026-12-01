@@ -677,6 +677,51 @@ fn an_incomplete_listing_never_prunes_a_kept_secret() {
     assert!(persist::vault_secret(gone, &key).is_none(), "a complete listing without it drops it");
 }
 
+/// M6: the side lane's RAW stdout, malformed every way it can be, through
+/// the whole path — parse (`ls_lines`) → listing (`remote_listing`: prune,
+/// the dialog's list) → the orphan scan's retry. Nothing malformed is ever
+/// an authoritative list: no marker is an error; a line after it that is
+/// not a session record, a record without a usable id, a truncated line —
+/// each makes the listing incomplete: the kept secret survives, the dialog
+/// is told, the scan looks again. Control: a banner before the marker and
+/// a well-formed listing without the session — complete, pruned.
+#[test]
+fn malformed_ls_output_is_never_an_authoritative_list() {
+    test_data_dir();
+    let key = format!("ssh\u{1f}m6-{}", Uuid::new_v4());
+    let gone = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let later = now_ms() + 3_600_000;
+    let mark = persist::LS_MARK;
+    for raw in ["", "Welcome to host\n", "NOHOLD\n"] {
+        assert!(persist::ls_lines(raw).is_err(), "{raw:?}: no listing is an error, never an empty one");
+    }
+    let malformed = [
+        format!("{mark}\n{{\"id\":\"{other}\",\"attached\":false}}\nsome stray output\n"),
+        format!("{mark}\n{{\"attached\":false}}\n"),
+        format!("{mark}\n{{\"id\":\"not-a-session\",\"attached\":false}}\n"),
+        format!("{mark}\n{{\"id\":\"{other}\",\"attac"),
+    ];
+    for raw in &malformed {
+        persist::vault_put(gone, &"ef".repeat(32), &key);
+        let lines = persist::ls_lines(raw).expect("premise: the listing started");
+        let l = persist::remote_listing("h".into(), &key, &lines, &HashMap::new(), |_| true, later);
+        assert!(!l.incomplete.is_empty(), "{raw:?}: incomplete (the dialog says so)");
+        assert!(persist::vault_secret(gone, &key).is_some(), "{raw:?}: the kept secret survives");
+        assert!(l.list.iter().all(|s| Uuid::parse_str(&s.session).is_ok()), "{raw:?}: the dialog lists no unusable session");
+        assert!(!persist::orphan_scan_settled::<()>(&Ok(l)), "{raw:?}: the orphan scan looks again");
+    }
+    // Control: a banner, then a well-formed listing that does not have it.
+    let raw = format!("Welcome to host\n{mark}\n{{\"id\":\"{other}\",\"attached\":false}}\n");
+    let lines = persist::ls_lines(&raw).expect("listing");
+    assert_eq!(lines.len(), 1, "the banner is not the listing");
+    let l = persist::remote_listing("h".into(), &key, &lines, &HashMap::new(), |_| true, later);
+    assert!(l.incomplete.is_empty(), "control: complete ({})", l.incomplete);
+    assert_eq!(l.list.len(), 1);
+    assert!(persist::vault_secret(gone, &key).is_none(), "control: a complete listing without it drops it");
+    assert!(persist::orphan_scan_settled::<()>(&Ok(l)));
+}
+
 /// E3: an orphan is surfaced ONCE — a later scan of the same host does not
 /// raise it again.
 #[test]

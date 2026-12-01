@@ -72,8 +72,12 @@ pub fn connect_verdict(r: &std::io::Result<()>) -> Liveness {
 }
 
 pub fn liveness(run: &Path, id: &str, sc: &Sidecar) -> Liveness {
-    if !(sc.boot.is_empty() || sc.boot == sys::boot_id()) {
-        return Liveness::Stale;
+    // M6: "another boot" only when BOTH boot ids are known and differ — a
+    // boot id that could not be read here proves nothing: the socket decides.
+    if let Some(now) = sys::boot_id() {
+        if !sc.boot.is_empty() && sc.boot != now {
+            return Liveness::Stale;
+        }
     }
     connect_verdict(&UnixStream::connect(run.join(format!("{id}.sock"))).map(|_| ()))
 }
@@ -90,7 +94,9 @@ pub fn scan_ids(run: &Path) -> (Vec<String>, Vec<String>) {
                 match e {
                     Ok(e) => {
                         let n = e.file_name().to_string_lossy().into_owned();
-                        if let Some(id) = n.strip_suffix(".json").filter(|id| sys::valid_id(id)) {
+                        // (L) a session is found through its socket too: a
+                        // socket whose sidecar is missing is never invisible.
+                        if let Some(id) = n.strip_suffix(".json").or_else(|| n.strip_suffix(".sock")).filter(|id| sys::valid_id(id)) {
                             ids.push(id.to_string());
                         }
                     }
@@ -101,6 +107,7 @@ pub fn scan_ids(run: &Path) -> (Vec<String>, Vec<String>) {
         Err(err) => incomplete.push(format!("the runtime directory could not be read: {err}")),
     }
     ids.sort();
+    ids.dedup();
     (ids, incomplete)
 }
 
@@ -146,14 +153,40 @@ pub fn cmd_ls() -> i32 {
             return 4;
         }
     };
+    ls_at(&run, &mut std::io::stdout().lock());
+    0
+}
+
+/// The listing of run dir `run` (one JSON object per line).
+fn ls_at(run: &Path, out: &mut impl Write) {
+    let run = run.to_path_buf();
     // J11: an enumeration that failed (or a liveness that could not be
     // checked) is reported as such — a final `incomplete` record — never as
     // absence: the reader must not prune anything on an incomplete listing.
     let (ids, mut incomplete) = scan_ids(&run);
-    let mut out = std::io::stdout().lock();
     for id in ids {
         let sc = match sidecar_read(&run, &id) {
-            Ok(sc) => sc.unwrap_or_default(),
+            Ok(Some(sc)) => sc,
+            Ok(None) => {
+                // M6: no sidecar (only a socket, or it vanished since the
+                // scan): never a default (proto 0) session. Only a socket
+                // proven dead is stale; anything else is unknown.
+                match connect_verdict(&UnixStream::connect(run.join(format!("{id}.sock"))).map(|_| ())) {
+                    Liveness::Stale => {
+                        let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "stale": true }));
+                        gc_session_if_dead(&run, &id);
+                    }
+                    Liveness::Live => {
+                        let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unknown": true }));
+                        incomplete.push(format!("{id}: a socket without a sidecar"));
+                    }
+                    Liveness::Unknown(why) => {
+                        let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unknown": true }));
+                        incomplete.push(format!("{id}: {why}"));
+                    }
+                }
+                continue;
+            }
             Err(why) => {
                 // K10: an unreadable sidecar is an unknown session, never
                 // a default one (proto 0 would read as a skew).
@@ -190,14 +223,16 @@ pub fn cmd_ls() -> i32 {
                 let _ = writeln!(out, "{r}");
             }
             _ => {
+                // M6: alive, but what runs in it is not known — listed (its
+                // id is never pruned) AND the listing is not complete.
                 let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unreachable": true }));
+                incomplete.push(format!("{id}: its holder did not answer"));
             }
         }
     }
     if !incomplete.is_empty() {
         let _ = writeln!(out, "{}", serde_json::json!({ "incomplete": incomplete.join("; ") }));
     }
-    0
 }
 
 pub fn cmd_kill(id: &str) -> i32 {
@@ -212,72 +247,58 @@ pub fn cmd_kill(id: &str) -> i32 {
             return 4;
         }
     };
+    let (line, code) = kill_at(&run, id);
+    println!("{line}");
+    code
+}
+
+/// The kill of session `id` in run dir `run`: the one line it answers
+/// (`killed`, `absent` or `error`) and the exit code.
+fn kill_at(run: &Path, id: &str) -> (String, i32) {
     // Pulse counts a kill done only on one of two positive answers on
     // stdout: "killed <id>" (the holder acknowledged) or "absent <id>" (no
     // holder for it exists — verified, not assumed). Anything else exits
     // non-zero and the kill stays queued.
     // K10: "absent" only on PROOF (no socket, nobody listening, another
     // boot, the holder's process gone) — a check that failed is an error.
-    let sc = match sidecar_read(&run, id) {
+    let sc = match sidecar_read(run, id) {
         Ok(Some(sc)) => sc,
         Ok(None) => {
             return match connect_verdict(&UnixStream::connect(run.join(format!("{id}.sock"))).map(|_| ())) {
                 Liveness::Stale => {
-                    gc_session_if_dead(&run, id);
-                    println!("absent {id}");
-                    0
+                    gc_session_if_dead(run, id);
+                    (format!("absent {id}"), 0)
                 }
-                Liveness::Live => {
-                    println!("error {id}: a socket without a sidecar");
-                    3
-                }
-                Liveness::Unknown(why) => {
-                    println!("error {id}: its socket could not be checked ({why})");
-                    3
-                }
+                Liveness::Live => (format!("error {id}: a socket without a sidecar"), 3),
+                Liveness::Unknown(why) => (format!("error {id}: its socket could not be checked ({why})"), 3),
             };
         }
-        Err(why) => {
-            println!("error {id}: {why}");
-            return 3;
-        }
+        Err(why) => return (format!("error {id}: {why}"), 3),
     };
-    match liveness(&run, id, &sc) {
+    match liveness(run, id, &sc) {
         Liveness::Live => {}
         Liveness::Stale => {
-            gc_session_if_dead(&run, id);
-            println!("absent {id}");
-            return 0;
+            gc_session_if_dead(run, id);
+            return (format!("absent {id}"), 0);
         }
         Liveness::Unknown(why) => {
-            if !sys::alive(sc.pid as i32) {
-                // Its holder process is gone (this boot): the session is.
-                // (Its files stay until a check can prove the socket dead.)
-                println!("absent {id}");
-                return 0;
+            if sys::proven_gone(sc.pid) {
+                // Its holder process is PROVEN gone (ESRCH, this boot): the
+                // session is. (Its files stay until a check can prove the
+                // socket dead.) M6: EPERM, or no usable pid, proves nothing.
+                return (format!("absent {id}"), 0);
             }
-            println!("error {id}: holder {} alive but not answering ({why})", sc.pid);
-            return 3;
+            return (format!("error {id}: holder {} not proven gone and not answering ({why})", sc.pid), 3);
         }
     }
     if skewed(&sc) {
         let why = reexec_build(&sc).unwrap_or_default();
-        println!("error {id}: the session runs another build ({why})");
-        return 3;
+        return (format!("error {id}: the session runs another build ({why})"), 3);
     }
-    match ctl(&run, id, &C2H::Kill) {
-        Ok(H2C::Reply(r)) if r == "ok" => {
-            println!("killed {id}");
-            0
-        }
-        Ok(other) => {
-            println!("error {id}: {other:?}");
-            3
-        }
-        Err(e) => {
-            println!("error {id}: {e}");
-            3
-        }
+    match ctl(run, id, &C2H::Kill) {
+        Ok(H2C::Reply(r)) if r == "ok" => (format!("killed {id}"), 0),
+        Ok(other) => (format!("error {id}: {other:?}"), 3),
+        Err(e) => (format!("error {id}: {e}"), 3),
     }
 }
 
@@ -367,19 +388,25 @@ fn young(md: &std::fs::Metadata) -> bool {
 /// K10: None when a sidecar could not be read — then no build is known
 /// unused, and none is collected.
 fn live_builds(run_root: &Path) -> Option<Vec<String>> {
+    // M6: ANY failure to enumerate (the root, a machine directory, an entry)
+    // means some live build may be unknown: None, and nothing is collected.
     let mut v = Vec::new();
-    let dirs: Vec<PathBuf> = std::fs::read_dir(run_root)
-        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
-        .unwrap_or_default();
-    for d in dirs {
-        if let Ok(rd) = std::fs::read_dir(&d) {
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().into_owned();
-                if let Some(id) = n.strip_suffix(".json") {
-                    if let Some(sc) = sidecar_read(&d, id).ok()? {
-                        if let Some(name) = sys::build_dir_name(&sc.build) {
-                            v.push(name.to_string());
-                        }
+    for e in std::fs::read_dir(run_root).ok()? {
+        let d = e.ok()?.path();
+        match std::fs::metadata(&d) {
+            Ok(md) if md.is_dir() => {}
+            Ok(_) => continue,
+            // A dangling link names no directory; any other failure
+            // (permissions, a loop, resources) hides what it holds.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+        for e in std::fs::read_dir(&d).ok()? {
+            let n = e.ok()?.file_name().to_string_lossy().into_owned();
+            if let Some(id) = n.strip_suffix(".json") {
+                if let Some(sc) = sidecar_read(&d, id).ok()? {
+                    if let Some(name) = sys::build_dir_name(&sc.build) {
+                        v.push(name.to_string());
                     }
                 }
             }
@@ -635,6 +662,140 @@ mod listing_tests {
         assert_eq!(sidecar_read(&d, id).map(|s| s.is_none()), Ok(true), "missing: none");
         std::fs::create_dir_all(d.join(format!("{id}.json"))).unwrap();
         assert!(sidecar_read(&d, id).is_err(), "unreadable: an error");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pulse-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A listener on `<id>.sock` that accepts and hangs up at once (a
+    /// holder that does not answer), until the returned handle is dropped.
+    fn hang_up_listener(d: &Path, id: &str) -> std::os::unix::net::UnixListener {
+        let l = std::os::unix::net::UnixListener::bind(d.join(format!("{id}.sock"))).unwrap();
+        let l2 = l.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for c in l2.incoming() {
+                drop(c);
+            }
+        });
+        l
+    }
+
+    /// M6 (reproduced by Opus B): a boot id that could not be read HERE is
+    /// not "another boot" — the socket decides. A live session whose sidecar
+    /// recorded a real boot keeps its files, and kill never says "absent".
+    /// Premise: a KNOWN other boot is stale. Control: unreadable boot, no
+    /// socket — proven dead, collected.
+    #[test]
+    fn an_unreadable_boot_id_is_not_another_boot() {
+        assert_eq!(sys::boot_id_from(Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))), None);
+        assert_eq!(sys::boot_id_from(Ok(String::new())), None, "an empty read is unknown, not a boot");
+        assert_eq!(sys::boot_id_from(Ok(" b1\n".into())).as_deref(), Some("b1"));
+        let d = tmp("boot");
+        let id = "e0000000-0000-0000-0000-00000000000e";
+        std::fs::write(d.join(format!("{id}.json")), format!(r#"{{"boot":"an-earlier-boot","pid":1,"proto":{PROTO}}}"#)).unwrap();
+        let l = hang_up_listener(&d, id);
+        let sc = sidecar_read(&d, id).unwrap().unwrap();
+        sys::TEST_BOOT.with(|t| *t.borrow_mut() = Some(Some("this-boot".into())));
+        assert_eq!(liveness(&d, id, &sc), Liveness::Stale, "premise: a KNOWN other boot is stale");
+        sys::TEST_BOOT.with(|t| *t.borrow_mut() = Some(None));
+        assert_eq!(liveness(&d, id, &sc), Liveness::Live, "an unreadable boot id: the socket decides");
+        gc_session_if_dead(&d, id);
+        assert!(d.join(format!("{id}.json")).exists() && d.join(format!("{id}.sock")).exists(), "gc keeps a live session's files");
+        let (line, code) = kill_at(&d, id);
+        assert!(!line.starts_with("absent") && code != 0, "kill never says absent for a live session: {line}");
+        // (The accept thread keeps the listener open: remove its socket.)
+        drop(l);
+        std::fs::remove_file(d.join(format!("{id}.sock"))).unwrap();
+        assert_eq!(liveness(&d, id, &sc), Liveness::Stale, "control: no socket is proof");
+        gc_session_if_dead(&d, id);
+        assert!(!d.join(format!("{id}.json")).exists(), "control: a provably dead session is collected");
+        sys::TEST_BOOT.with(|t| *t.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// M6: "absent" on an unanswerable session needs PROOF its holder is
+    /// gone: ESRCH. EPERM (a live process of another user) and a pid of 0
+    /// (a default sidecar) prove nothing. Control: a reaped child's pid.
+    #[test]
+    fn kill_says_absent_only_when_its_holder_is_proven_gone() {
+        assert!(!sys::gone_from(-1, libc::EPERM), "EPERM is a live process");
+        assert!(sys::gone_from(-1, libc::ESRCH));
+        assert!(!sys::gone_from(0, 0));
+        assert!(!sys::proven_gone(0) && !sys::proven_gone(-1), "no usable pid proves nothing");
+        assert!(!sys::proven_gone(std::process::id() as i64), "a live process is not gone");
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let reaped = child.id() as i64;
+        child.wait().unwrap();
+        assert!(sys::proven_gone(reaped), "premise: a reaped child is gone");
+        let d = tmp("kill");
+        let id = "f0000000-0000-0000-0000-00000000000f";
+        // The socket check fails (ELOOP): Unknown — the pid alone decides.
+        std::os::unix::fs::symlink(format!("{id}.sock"), d.join(format!("{id}.sock"))).unwrap();
+        for (pid, absent) in [(0i64, false), (std::process::id() as i64, false), (reaped, true)] {
+            std::fs::write(d.join(format!("{id}.json")), format!(r#"{{"pid":{pid},"proto":{PROTO}}}"#)).unwrap();
+            let (line, code) = kill_at(&d, id);
+            assert_eq!(line.starts_with("absent"), absent, "pid {pid}: {line}");
+            assert_eq!(code == 0, absent);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// M6 (reproduced by Opus B): a machine directory that cannot be read
+    /// may hold a live holder's sidecar — no build is known unused then
+    /// (None: gc collects nothing). Here the failure is a symlink loop
+    /// (ELOOP: one root cannot bypass, unlike a mode). Control: every
+    /// directory readable — the live build is known.
+    #[test]
+    fn an_unreadable_machine_dir_keeps_every_build() {
+        let r = tmp("builds");
+        let m1 = r.join("m1");
+        std::fs::create_dir_all(&m1).unwrap();
+        std::fs::write(m1.join("a0000000-0000-0000-0000-0000000000a1.json"), r#"{"build":"0123456789abcdef"}"#).unwrap();
+        std::os::unix::fs::symlink("dangling-target", r.join("gone")).unwrap();
+        assert_eq!(live_builds(&r), Some(vec!["0123456789ab".to_string()]), "control: readable, a dangling link skipped");
+        std::os::unix::fs::symlink("m2", r.join("m2")).unwrap();
+        assert_eq!(live_builds(&r), None, "an unreadable machine dir: nothing is known unused");
+        assert_eq!(live_builds(&r.join("m1").join("a0000000-0000-0000-0000-0000000000a1.json")), None, "an unreadable root");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// M6 + L: `ls` never lists an unknown as complete. A socket without a
+    /// sidecar is found (L) and unknown — never a default (proto 0) session;
+    /// a live session whose holder does not answer stays listed AND makes
+    /// the listing incomplete. Control: a dead socket alone — stale, the
+    /// listing complete.
+    #[test]
+    fn ls_never_lists_an_unknown_as_complete() {
+        let d = tmp("lsx");
+        let (a, b, c) = (
+            "a0000000-0000-0000-0000-0000000000aa",
+            "b0000000-0000-0000-0000-0000000000bb",
+            "c0000000-0000-0000-0000-0000000000cc",
+        );
+        drop(std::os::unix::net::UnixListener::bind(d.join(format!("{b}.sock"))).unwrap());
+        let listing = |d: &Path| {
+            let mut out = Vec::new();
+            ls_at(d, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let ctl0 = listing(&d);
+        assert!(ctl0.contains(&format!(r#""id":"{b}""#)) && ctl0.contains(r#""stale":true"#), "control: a dead socket is stale: {ctl0}");
+        assert!(!ctl0.contains("incomplete"), "control: complete: {ctl0}");
+        let _la = hang_up_listener(&d, a);
+        let _lc = hang_up_listener(&d, c);
+        std::fs::write(d.join(format!("{c}.json")), format!(r#"{{"pid":1,"proto":{PROTO}}}"#)).unwrap();
+        let out = listing(&d);
+        let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        let why = last["incomplete"].as_str().unwrap_or_else(|| panic!("the listing must end incomplete: {out}"));
+        assert!(why.contains(a), "a socket without a sidecar makes it incomplete: {why}");
+        assert!(why.contains(c), "an unanswering holder makes it incomplete: {why}");
+        assert!(out.contains(&format!(r#""id":"{a}""#)) && !out.contains(r#""proto":0"#), "found through its socket, never a default session: {out}");
+        assert!(out.contains(r#""unreachable":true"#), "the unanswering session stays listed: {out}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

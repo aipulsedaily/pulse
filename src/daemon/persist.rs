@@ -817,7 +817,7 @@ pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) 
     let tries: Vec<String> = hashes
         .iter()
         .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(|h| format!("h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && \"$h\" version >/dev/null 2>&1 && exec \"$h\" ls"))
+        .map(|h| format!("h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && \"$h\" version >/dev/null 2>&1 && {{ echo {LS_MARK}; exec \"$h\" ls; }}"))
         .collect();
     if tries.is_empty() {
         return Err("no holder build known for this host yet".into());
@@ -833,18 +833,29 @@ pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) 
         // error, never an empty list.
         return Err(format!("ls failed (exit {:?})", out.status.code()));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    if text.lines().any(|l| l.trim() == "NOHOLD") {
-        // No known holder build answered: that says nothing about which
-        // sessions run there (G9) — an error, never an empty list.
-        return Err("no holder build Pulse knows is installed on the host".into());
+    ls_lines(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The line the side lane prints right before it execs the holder's `ls`.
+pub(crate) const LS_MARK: &str = "#pulse-ls";
+
+/// M6 (pure): the holder's listing in the side lane's stdout — EVERY
+/// non-empty line after [`LS_MARK`] (whatever a login script printed
+/// before it is not the listing). No marker: the listing never started —
+/// an error, never an empty list. Lines are kept as printed: one that is
+/// not a session record makes the listing incomplete
+/// ([`listing_incomplete`]), it is never filtered away.
+pub(crate) fn ls_lines(text: &str) -> Result<Vec<String>, String> {
+    let mut lines = text.lines().map(str::trim);
+    if !lines.any(|l| l == LS_MARK) {
+        if text.lines().any(|l| l.trim() == "NOHOLD") {
+            // No known holder build answered: that says nothing about which
+            // sessions run there (G9) — an error, never an empty list.
+            return Err("no holder build Pulse knows is installed on the host".into());
+        }
+        return Err("the host's session list never started".into());
     }
-    Ok(text
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with('{'))
-        .map(str::to_string)
-        .collect())
+    Ok(lines.filter(|l| !l.is_empty()).map(str::to_string).collect())
 }
 
 /// J11 (pure): did the holder enumerate EVERY session (no `incomplete`
@@ -865,6 +876,10 @@ pub(crate) fn listing_incomplete(lines: &[String]) -> Option<String> {
             Ok(v) if v.is_object() => {
                 if let Some(w) = v.get("incomplete") {
                     why.push(w.as_str().map(str::to_string).unwrap_or_else(|| w.to_string()));
+                } else if v["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).is_none() {
+                    // M6: every record names a usable session — one that
+                    // does not is not a session the listing accounted for.
+                    why.push("a record without a usable session id".into());
                 } else if v["unknown"].as_bool() == Some(true) {
                     why.push(format!("session {} could not be checked", v["id"].as_str().unwrap_or("?")));
                 }
@@ -889,6 +904,27 @@ pub(crate) struct RemoteListing {
     pub incomplete: String,
 }
 
+/// Phase 3: one host listing (`lines` as [`ls_lines`] read them) → the
+/// dialog's sessions, the kept secrets pruned ONLY on a complete listing
+/// (never young ones — a launch in flight — nor ones a local checkpoint
+/// names), and why it is incomplete. K10: the caller is TOLD (the dialog
+/// says so; the orphan scan looks again) — never a successful "nothing
+/// there".
+pub(crate) fn remote_listing(
+    host: String,
+    key: &str,
+    lines: &[String],
+    local: &HashMap<Uuid, Uuid>,
+    not_queued: impl Fn(Uuid) -> bool,
+    now: u64,
+) -> RemoteListing {
+    let list = classify_sessions(lines, local, |sid| not_queued(sid) && vault_secret(sid, key).is_some());
+    let named: HashSet<Uuid> = local.keys().copied().collect();
+    let incomplete = listing_incomplete(lines);
+    vault_after_listing(key, lines, &list, &named, now);
+    RemoteListing { host, list, incomplete: incomplete.unwrap_or_default() }
+}
+
 /// Phase 3 (pure): classify `ls` lines against the local terminals.
 /// `local` maps every session id Pulse owns — a Pulse ssh terminal's own
 /// id, and each typed session's id — to the terminal that owns it. A
@@ -906,10 +942,12 @@ pub(crate) fn classify_sessions(
                 return None;
             }
             let session = v["id"].as_str()?.to_string();
-            let sid = Uuid::parse_str(&session).ok();
-            let owner = sid.and_then(|u| local.get(&u).copied());
+            // M6: a record without a usable session id is no session (and
+            // makes the listing incomplete — `listing_incomplete`).
+            let sid = Uuid::parse_str(&session).ok()?;
+            let owner = local.get(&sid).copied();
             Some(crate::protocol::CtlRemoteSession {
-                adoptable: owner.is_none() && sid.is_some_and(&adoptable),
+                adoptable: owner.is_none() && adoptable(sid),
                 orphan: owner.is_none(),
                 owner,
                 attached: v["attached"].as_bool().unwrap_or(false),
@@ -3507,18 +3545,11 @@ impl Core {
         let lines = remote_ls(&program, &args, &hashes).map_err(|e| ("remote", e))?;
         let key = host_key(&program, &args);
         let queued = pending_ids();
-        let list = classify_sessions(&lines, &local, |sid| !queued.contains(&sid) && vault_secret(sid, &key).is_some());
-        // Secrets of sessions the host AUTHORITATIVELY no longer has are
-        // dropped — never young ones (a launch in flight) nor ones a local
-        // checkpoint names.
-        let named: HashSet<Uuid> = local.keys().copied().collect();
-        let incomplete = listing_incomplete(&lines);
-        if !vault_after_listing(&key, &lines, &list, &named, now_ms()) {
+        let listing = remote_listing(host, &key, &lines, &local, |sid| !queued.contains(&sid), now_ms());
+        if !listing.incomplete.is_empty() {
             log::info!("terminal {id}: the host's session list is incomplete — no kept secret is dropped on it");
         }
-        // K10: the caller is TOLD it is incomplete (the dialog says so; the
-        // orphan scan looks again) — never a successful "nothing there".
-        Ok(RemoteListing { host, list, incomplete: incomplete.unwrap_or_default() })
+        Ok(listing)
     }
 
     /// Every remote session id a local checkpoint names → its terminal.

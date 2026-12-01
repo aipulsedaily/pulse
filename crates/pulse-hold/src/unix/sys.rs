@@ -78,11 +78,26 @@ pub fn machine_key() -> String {
 }
 
 /// The current boot (a sidecar from an earlier boot names pids that may
-/// now belong to anything).
-pub fn boot_id() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+/// now belong to anything). M6: None when it cannot be read — an unknown
+/// boot is never "another boot".
+pub fn boot_id() -> Option<String> {
+    #[cfg(test)]
+    if let Some(b) = TEST_BOOT.with(|t| t.borrow().clone()) {
+        return b;
+    }
+    boot_id_from(std::fs::read_to_string("/proc/sys/kernel/random/boot_id"))
+}
+
+/// (pure) the boot id a read of `boot_id` gave: None on any failure or an
+/// empty file.
+pub fn boot_id_from(r: io::Result<String>) -> Option<String> {
+    r.ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: this thread's boot id read (Some(None): unreadable).
+    pub static TEST_BOOT: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// `~/.pulse/run`, validated: the parent of every machine's run dir.
@@ -148,8 +163,20 @@ pub fn set_cloexec(fd: RawFd) {
     }
 }
 
-pub fn alive(pid: i32) -> bool {
-    pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+/// M6: is process `pid` PROVEN gone? Only `kill(pid, 0)` failing with
+/// ESRCH proves it. EPERM is a live process of another user; a pid of 0 or
+/// below names no single process (a default sidecar) — neither is "gone".
+pub fn proven_gone(pid: i64) -> bool {
+    if pid <= 0 || pid > i32::MAX as i64 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    gone_from(rc, io::Error::last_os_error().raw_os_error().unwrap_or(0))
+}
+
+/// (pure) what one `kill(pid, 0)` result proves: gone only on ESRCH.
+pub fn gone_from(rc: i32, err: i32) -> bool {
+    rc == -1 && err == libc::ESRCH
 }
 
 pub fn set_winsize(fd: RawFd, cols: u16, rows: u16) {

@@ -364,7 +364,7 @@ impl Holder {
             "child": self.child,
             "started": sys::now_s(),
             "build": self.build,
-            "boot": sys::boot_id(),
+            "boot": sys::boot_id().unwrap_or_default(),
         })
         .to_string()
     }
