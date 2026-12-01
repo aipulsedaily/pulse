@@ -666,14 +666,16 @@ pub(crate) fn have_check_body(h12: &str, sha: &str) -> String {
 /// The side lane's upload: into a directory verified ours and private all
 /// the way up (home included), to a temp file created exclusively there;
 /// hash-checked with the host's own tool BEFORE it is ever executed; only
-/// then self-checked and renamed into place. Stdin = the binary.
+/// then self-checked and renamed into place (R11, A1: by itself —
+/// `pulse-hold publish`, under the publish lock gc honours). Stdin = the
+/// binary.
 pub(crate) fn upload_body(h12: &str, sha: &str) -> String {
     format!(
         "{trust}{sha_fn}umask 077; __phome || {{ echo FAIL unsafe-home; exit 9; }}; d=\"$__PH/.pulse/rt/{h12}\"; mkdir -p \"$d\" || exit 9; \
          __ppt \"$__PH/.pulse\" && __ppt \"$__PH/.pulse/rt\" && __ppt \"$d\" || {{ echo FAIL unsafe-dir; exit 9; }}; \
          t=$(mktemp \"$d/.up.XXXXXX\") || exit 9; \
          cat > \"$t\" && [ \"$(__psha \"$t\")\" = {sha} ] || {{ rm -f \"$t\"; echo FAIL sha-mismatch; exit 8; }}; \
-         chmod 700 \"$t\" && \"$t\" self-check {sha} && mv -f \"$t\" \"$d/pulse-hold\"; r=$?; rm -f \"$t\"; exit $r",
+         chmod 700 \"$t\" && \"$t\" self-check {sha} && \"$t\" publish \"$d\"; r=$?; rm -f \"$t\"; exit $r",
         trust = bootstrap::SH_TRUST,
         sha_fn = bootstrap::SH_SHA256,
     )
@@ -7298,7 +7300,7 @@ mod tests {
         let sha = "ab".repeat(32);
         let s = bootstrap::inband_upload_script("0123456789abcdef", "abababababab", &sha);
         let check = s.find(&format!("self-check {sha}")).expect("verified before install");
-        let mv = s.find("mv -f").expect("installs");
+        let mv = s.find("\"$__pt\" publish \"$__pd\"").expect("installs (R11: publishes itself under the publish lock)");
         assert!(check < mv, "installed only after the self-check");
         assert!(s.contains("stty -echo"), "the stream is never echoed");
         assert!(s.find("stty -echo").unwrap() < s.find("hnote").unwrap(), "ready only once echo is off");

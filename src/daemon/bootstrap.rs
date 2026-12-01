@@ -1200,7 +1200,9 @@ pub fn inband_arch_script(utok: &str) -> String {
 
 /// Phase 2, in-band upload step 2: with echo off, read base64 lines up to
 /// [`INBAND_END`] from the tty, gunzip into a private temp file, self-check
-/// it against the expected sha and only then rename it into place. Reports
+/// it against the expected sha and only then rename it into place — R11
+/// (A1, Astra 9): by the binary itself (`pulse-hold publish`), under the
+/// holder's publish lock, so no build collection interleaves. Reports
 /// `ready` (echo is off — the stream may start) and then `up` ok|fail.
 /// Input typed by the user meanwhile is held by Pulse, never read here.
 pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
@@ -1214,7 +1216,7 @@ pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
          stty -echo 2>/dev/null; {ready}\n\
          awk -v t={utok} -v h={ackhex} '/^{end}/ {{ exit }} {{ sub(/^#/, \"\"); sub(/ [)] <$/, \"\"); print; if (NR % {every} == 0) {{ printf \"\\033]7717;%s;hnote;%s\\007\", t, h > \"/dev/tty\"; fflush(\"/dev/tty\") }} }}' | base64 -d 2>/dev/null | gzip -dc > \"$__pt\" 2>/dev/null\n\
          stty echo 2>/dev/null\n\
-         [ \"$(__psha \"$__pt\")\" = \"{sha}\" ] && chmod 700 \"$__pt\" 2>/dev/null && \"$__pt\" self-check {sha} >/dev/null 2>&1 && mv -f \"$__pt\" \"$__pd/pulse-hold\" && __pr=1\n\
+         [ \"$(__psha \"$__pt\")\" = \"{sha}\" ] && chmod 700 \"$__pt\" 2>/dev/null && \"$__pt\" self-check {sha} >/dev/null 2>&1 && \"$__pt\" publish \"$__pd\" >/dev/null 2>&1 && __pr=1\n\
          rm -f \"$__pt\"\nfi\n\
          if [ \"$__pr\" = 1 ]; then {ok}; else {fail}; fi\n\
          unset __pd __pt __pr; unset -f __psha 2>/dev/null; {SH_TRUST_END}\n",
@@ -1527,7 +1529,6 @@ pub struct NestedInjection {
 /// M5: the head of a hook injection's body — it installs only into a shell
 /// that carries no Pulse token yet.
 const HOOK_GUARD: &str = "if [ -z \"${__TC_TOK-}\" ]; then\n";
-
 pub fn nested_injection(token: &str) -> NestedInjection {
     // M5 (HookFirst hardening): a hook injection installs into a shell that
     // carries NO Pulse token yet — a shell that already has one (the local

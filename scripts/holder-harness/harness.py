@@ -42,6 +42,47 @@ def check(cond, what):
         FAILS.append(what)
 
 
+CLEANUPS = []
+
+
+def on_cleanup(cmd):
+    """R11 (A5, Astra): register a remote restoration for the running
+    scenario; the runner executes it after the scenario WHATEVER happened
+    (a check failing, an exception) — not only when everything before it
+    succeeded."""
+    CLEANUPS.append(lambda: rsh(cmd))
+
+
+def on_cleanup_fn(f):
+    CLEANUPS.append(f)
+
+
+def run_cleanups():
+    while CLEANUPS:
+        f = CLEANUPS.pop()
+        try:
+            f()
+        except Exception as e:  # noqa: BLE001
+            check(False, f"cleanup raised {type(e).__name__}: {e}")
+
+
+def rig_intact(after):
+    """After every scenario: the default build every later scenario execs is
+    there, runnable, and not left back-dated (a back-dated default build is
+    what a later gc collects — round 8's s15–s22 `hattach` timeouts)."""
+    out = rsh(f"test -x {BIN} && echo PRESENT; echo AGE=$(( $(date +%s) - $(stat -c %Y {BIN} 2>/dev/null || echo 0) ))")
+    m = re.search(r"AGE=(-?\d+)", out)
+    age = int(m.group(1)) if m else 1 << 40
+    check("PRESENT" in out and age < 30 * 86400, f"rig intact after {after}: the default build present and not back-dated ({out.strip()!r})")
+
+
+def fault(name):
+    """TEST OF THE HARNESS ONLY (R11, A5): a fixture fault injected by name
+    through HARNESS_FAULT — proves a scenario reports (rather than masks) a
+    failed setup, and restores the rig even when it raises."""
+    return name in os.environ.get("HARNESS_FAULT", "").split(",")
+
+
 def unhex(h):
     return json.loads(bytes.fromhex(h.decode()).decode())
 
@@ -75,9 +116,11 @@ def as_user(user, cmd):
 
 def upload():
     data = open(HOLD_BIN, "rb").read()
+    # R11 (A1): installed the way Pulse's uploads now do it — the uploaded
+    # binary publishes ITSELF (`publish`, under the publish lock gc honours).
     cmd = (f"umask 077; d=$HOME/.pulse/rt/{H12}; mkdir -p $HOME/.pulse $d && chmod 700 $HOME/.pulse && "
-           f"cat > $d/pulse-hold.tmp.$$ && chmod 700 $d/pulse-hold.tmp.$$ && "
-           f"$d/pulse-hold.tmp.$$ self-check {SHA} && mv -f $d/pulse-hold.tmp.$$ $d/pulse-hold")
+           f"cat > $d/.up.harness$$ && chmod 700 $d/.up.harness$$ && "
+           f"$d/.up.harness$$ self-check {SHA} && $d/.up.harness$$ publish $d && test -x $d/pulse-hold")
     t0 = time.time()
     out = rsh(cmd, stdin=data)
     check(out.startswith("ok "), f"upload + self-check ({len(data)} B, {time.time()-t0:.2f}s): {out.strip()}")
@@ -119,6 +162,9 @@ class Local:
         self.extra = ""
         self.err = bytearray()
         self.cmd = "bash -l"
+        # R11 (A3): False — this Local plays a Pulse that has not answered
+        # (yet): the scenario types the credential or the refusal itself.
+        self.answer_auth = True
         # Bytes typed into the terminal right away, before the attach
         # client has even asked for the secret (B2).
         self.typeahead = b""
@@ -204,9 +250,11 @@ class Local:
                 if proc is not self.proc:
                     break
                 self.stream += b
-                if not answered and AUTH_RE.search(self.stream):
+                if not answered and self.answer_auth and AUTH_RE.search(self.stream):
                     answered = True
-                    proc.stdin.write(b"PULSE-SECRET:" + self.use_secret.hex().encode() + b":" + self.tok.encode() + b"\r")
+                    # R11 (A3): Pulse's form — the inert line plus the
+                    # second, harmless kill (`^U x ^U`), in one write.
+                    proc.stdin.write(b"PULSE-SECRET:" + self.use_secret.hex().encode() + b":" + self.tok.encode() + b"\x15x\x15")
                     proc.stdin.flush()
                 if not self.cut:
                     m = att_re(self.tok).search(self.stream)
@@ -249,15 +297,28 @@ class Local:
             # both streams are quoted (ssh -tt puts the remote diagnostic on
             # the pty, i.e. stdout).
             if proc_must_live and self.proc is not None and self.proc.poll() is not None and not pred():
-                for t in getattr(self, "pumps", []):
-                    t.join(5)
+                # R11 (A5, Astra): ONE bounded deadline for both pumps, and
+                # whether each reached EOF is established, not assumed: an
+                # undrained pump is said in the diagnostic (its last bytes
+                # may be missing), never silently judged on.
+                undrained = self.drain_pumps(5)
                 if pred():
                     return True
                 err = bytes(getattr(self, "err", b"")).decode(errors="replace")
                 out = bytes(self.stream).decode(errors="replace")
-                raise RuntimeError(f"{what}: the client exited ({self.proc.returncode}) — stderr {err.strip()[-300:]!r} stdout {out.strip()[-300:]!r}")
+                note = f" (NOT drained after 5 s: {', '.join(undrained)} — output may be incomplete)" if undrained else ""
+                raise RuntimeError(f"{what}: the client exited ({self.proc.returncode}){note} — stderr {err.strip()[-300:]!r} stdout {out.strip()[-300:]!r}")
             time.sleep(0.05)
         raise TimeoutError(what)
+
+    def drain_pumps(self, secs):
+        """Join both output pumps within ONE overall deadline; the names of
+        those that did not reach EOF (an empty list: both drained)."""
+        end = time.time() + secs
+        for t in getattr(self, "pumps", []):
+            t.join(max(0.0, end - time.time()))
+        names = ["stdout", "stderr"]
+        return [names[i] for i, t in enumerate(getattr(self, "pumps", [])) if t.is_alive()]
 
     def wait_text(self, s, timeout=20):
         return self.wait(lambda: s in self.text(), timeout, s)
@@ -788,10 +849,27 @@ def s9_skew():
     # last minutes (an upload may be setting it up), which would protect a
     # just-uploaded build whatever gc thought of it.
     rt = "$HOME/.pulse/rt"
-    rsh_ok(f"for b in 222222222222 dddddddddddd; do mkdir -p {rt}/$b && cp {BIN} {rt}/$b/pulse-hold; done && "
+    # The default build's date is restored: back-dated, it is no longer the
+    # newest "other" build once its session ends, and a later gc of another
+    # build (S15's next-build attach) would collect it whenever the rig still
+    # holds any newer build (an earlier run's) — every later scenario would
+    # then exec a missing binary (round 8: s15–s22 `hattach` timeouts).
+    # R11 (A5, Astra): registered BEFORE the setup and run whatever happens
+    # (R10 restored only when every check before it had run without
+    # raising); the harness then checks the rig's default build itself.
+    on_cleanup(f"touch {rt}/{H12}/pulse-hold {rt}/{H12}; rm -rf {rt}/222222222222 {rt}/dddddddddddd {rt}/{nsha[:12]}")
+    on_cleanup_fn(L.kill)
+    # R11 (A5, Astra): every iteration's failure ends the setup (R10's loop
+    # reported only its LAST iteration's status).
+    # (Harness fault "s9-loop": the FIRST iteration fails, silently.)
+    pre = "[ $b != 222222222222 ] && " if fault("s9-loop") else ""
+    rsh_ok(f"for b in 222222222222 dddddddddddd; do {pre}mkdir -p {rt}/$b && cp {BIN} {rt}/$b/pulse-hold || exit 1; done && "
+           f"test -f {rt}/222222222222/pulse-hold && test -f {rt}/dddddddddddd/pulse-hold && "
            f"touch -d '2021-01-01' {rt}/222222222222/pulse-hold {rt}/222222222222 && "
            f"touch -d '2019-01-01' {rt}/dddddddddddd/pulse-hold {rt}/dddddddddddd && "
            f"touch -d '2020-06-01' {rt}/{H12}/pulse-hold {rt}/{H12}")
+    if fault("s9-raise"):
+        raise RuntimeError("harness fault s9-raise (the restoration must still run)")
     gc = rsh_ok(f"{nbin} gc && (test -f {rt}/{H12}/pulse-hold && echo LIVE-BINARY-PRESENT; test -e {rt}/dddddddddddd || echo AGED-GONE)")
     # (Its own "collected" line is not required: the attach's background gc
     # may have taken the aged build first. A "kept … : <why>" line exists
@@ -800,17 +878,11 @@ def s9_skew():
           f"S9 premise: gc collected builds at all (the aged one is gone): {gc.strip()!r}")
     check(f"gc: kept {H12}: a session runs it" in gc and "LIVE-BINARY-PRESENT" in gc,
           f"S9 gc by the next build keeps the live holder's binary (pulse-hold itself): {gc.strip()!r}")
-    # The default build's date is restored: back-dated, it is no longer the
-    # newest "other" build once its session ends, and a later gc of another
-    # build (S15's next-build attach) would collect it whenever the rig still
-    # holds any newer build (an earlier run's) — every later scenario would
-    # then exec a missing binary (round 8: s15–s22 `hattach` timeouts).
     rsh_ok(f"touch {rt}/{H12}/pulse-hold {rt}/{H12} && rm -rf {rt}/222222222222 {rt}/dddddddddddd")
     hage = int(rsh_ok(f"echo $(( $(date +%s) - $(stat -c %Y {rt}/{H12}/pulse-hold) ))").strip())
     check(hage < 600, f"S9 the default build's date is restored ({hage}s ago)")
     L.send("exit\r")
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
-    rsh_ok(f"rm -rf {rt}/{nsha[:12]}")
 
 
 def s12_stale_sidecar():
@@ -883,6 +955,9 @@ def s16_machines_and_ctl():
     the other machine's sessions, and their builds are protected. A ctl
     client that sends its frame and half-closes still gets the reply. A
     NEWER build's `kill` ends an older session (it re-execs that build)."""
+    # R11 (A5): restored whatever happens below (R10 removed these only at
+    # the end of a setup chain that had to succeed first).
+    on_cleanup("rm -rf $HOME/.pulse/run/ffffffffffffffff $HOME/.pulse/rt/000000000000 $HOME/.pulse/rt/111111111111 $HOME/.pulse/rt/eeeeeeeeeeee")
     other = rsh_ok("d=$HOME/.pulse/run/ffffffffffffffff; mkdir -p $d && chmod 700 $d && "
                 "printf '{\"pid\":999999,\"proto\":1,\"build\":\"%s\"}' " + "0" * 64 + " > $d/a0000000-0000-0000-0000-0000000000ff.json && "
                 ": > $d/a0000000-0000-0000-0000-0000000000ff.sock && mkdir -p $HOME/.pulse/rt/000000000000 && "
@@ -902,14 +977,14 @@ def s16_machines_and_ctl():
                 "mkdir -p $HOME/.pulse/rt/eeeeeeeeeeee && cp " + BIN + " $HOME/.pulse/rt/eeeeeeeeeeee/pulse-hold && "
                 "touch -d '2019-01-01' $HOME/.pulse/rt/eeeeeeeeeeee/pulse-hold $HOME/.pulse/rt/eeeeeeeeeeee && "
                 + BIN + " gc && ls $d && (test -f $HOME/.pulse/rt/000000000000/pulse-hold && echo PROTECTED-BINARY-PRESENT; "
-                "test -e $HOME/.pulse/rt/eeeeeeeeeeee || echo AGED-GONE) && rm -rf $HOME/.pulse/rt/111111111111 $HOME/.pulse/rt/eeeeeeeeeeee")
+                "test -e $HOME/.pulse/rt/eeeeeeeeeeee || echo AGED-GONE)")
     check("gc: no build collected" not in other and "AGED-GONE" in other,
           f"S16 premise: gc collected builds at all (the aged one is gone): {other.strip()!r}")
     check("a0000000-0000-0000-0000-0000000000ff.json" in other and "a0000000-0000-0000-0000-0000000000ff.sock" in other,
           f"S16 another machine's sidecar and socket survive this machine's gc: {other.strip()!r}")
     check("gc: kept 000000000000: a session runs it" in other and "PROTECTED-BINARY-PRESENT" in other,
           f"S16 a build another machine's session runs is protected by gc (pulse-hold itself): {other.strip()!r}")
-    rsh_ok("rm -rf $HOME/.pulse/run/ffffffffffffffff $HOME/.pulse/rt/000000000000")
+    rsh_ok("rm -rf $HOME/.pulse/run/ffffffffffffffff $HOME/.pulse/rt/000000000000 $HOME/.pulse/rt/111111111111 $HOME/.pulse/rt/eeeeeeeeeeee")
     L = Local("a0000000-0000-0000-0000-000000000018")
     L.connect()
     L.wait_text("$ ")
@@ -1101,9 +1176,12 @@ def s23_gc_races():
     out = rsh_ok(f"{BIN} gc >/dev/null; ls {run}")
     check(f"{sid}.log" not in out, "S23 …and sweeps it once nobody holds the lock")
     rt = "$HOME/.pulse/rt"
-    setup = (f"for b in 333333333333 444444444444; do mkdir -p {rt}/$b && cp {BIN} {rt}/$b/pulse-hold; done; "
-             f"touch -d '2020-01-01' {rt}/333333333333/pulse-hold; touch -d '2021-01-01' {rt}/444444444444/pulse-hold; "
-             f": > {rt}/333333333333/.up.AbC123; touch -d '2020-01-01' {rt}/333333333333 {rt}/444444444444")
+    # R11 (A5): restored whatever happens below; and every setup step's
+    # failure is the setup's (R10: `;` and a loop hid all but the last).
+    on_cleanup(f"rm -rf {rt}/333333333333 {rt}/444444444444")
+    setup = (f"for b in 333333333333 444444444444; do mkdir -p {rt}/$b && cp {BIN} {rt}/$b/pulse-hold || exit 1; done && "
+             f"touch -d '2020-01-01' {rt}/333333333333/pulse-hold && touch -d '2021-01-01' {rt}/444444444444/pulse-hold && "
+             f": > {rt}/333333333333/.up.AbC123 && touch -d '2020-01-01' {rt}/333333333333 {rt}/444444444444")
     rsh_ok(setup)
     out = rsh_ok(f"{BIN} gc && ls -a {rt}/333333333333")
     check("gc: removed" in out, f"S23 premise: gc ran: {out.split()!r}")
@@ -1468,6 +1546,8 @@ def s33_a_running_build_is_held():
     b = "555555555555"
     sid = "a0000000-0000-0000-0000-000000000034"
     rsh(f"{BIN} kill --id {sid} >/dev/null 2>&1")
+    # R11 (A5): restored whatever happens below.
+    on_cleanup(f"{BIN} kill --id {sid} >/dev/null 2>&1; rm -rf {rt}/{b} {rt}/666666666666 {rt}/777777777777")
     rsh_ok(f"rm -rf {rt}/{b} {rt}/666666666666 {rt}/777777777777 && mkdir -p {rt}/{b} && cp {BIN} {rt}/{b}/pulse-hold && "
            f"chmod 700 {rt}/{b} {rt}/{b}/pulse-hold && touch -d '2020-01-01' {rt}/{b}/pulse-hold")
     L = Local(sid)
@@ -1479,7 +1559,7 @@ def s33_a_running_build_is_held():
     # as the newest other, so that is not what protects it) and an OLDER
     # aged one (collected: gc did collect builds).
     rsh_ok(f"touch -d '2020-01-01' {rt}/{b}/pulse-hold {rt}/{b} && "
-           f"for x in 666666666666 777777777777; do mkdir -p {rt}/$x && cp {BIN} {rt}/$x/pulse-hold; done && "
+           f"for x in 666666666666 777777777777; do mkdir -p {rt}/$x && cp {BIN} {rt}/$x/pulse-hold || exit 1; done && "
            f"touch -d '2021-01-01' {rt}/666666666666/pulse-hold {rt}/666666666666 && "
            f"touch -d '2019-01-01' {rt}/777777777777/pulse-hold {rt}/777777777777")
     out = rsh_ok(f"{BIN} gc && (test -f {rt}/{b}/pulse-hold && echo HELD-PRESENT; test -e {rt}/777777777777 || echo AGED-GONE)")
@@ -1520,6 +1600,10 @@ if __name__ == "__main__":
             SCEN[n]()
         except Exception as e:  # noqa: BLE001
             check(False, f"{n} raised {type(e).__name__}: {e}")
+        finally:
+            run_cleanups()
+        if n != "h0":
+            rig_intact(n)
     log("remote state:\n" + rsh(f"{BIN} ls; ls -la $HOME/.pulse/run/*"))
     log(f"{len(FAILS)} failure(s)" + (": " + "; ".join(FAILS) if FAILS else ""))
     sys.exit(1 if FAILS else 0)

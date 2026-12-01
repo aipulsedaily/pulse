@@ -345,7 +345,10 @@ pub fn hold_build_at(exe: &Path, rt: &Path) -> Option<BuildUse> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let dir = exe.parent()?;
-    if dir.parent()? != rt || exe.file_name()? != "pulse-hold" {
+    // R11 (A4, Neon 1 R10-3): compared as PHYSICAL paths — `current_exe()`
+    // is canonical while `rt` comes from `$HOME` when no `PULSE_HOME` is
+    // set: under a symlinked home R10 never held (or marked) its build.
+    if std::fs::canonicalize(dir.parent()?).ok()? != std::fs::canonicalize(rt).ok()? || exe.file_name()? != "pulse-hold" {
         return None;
     }
     let lockp = dir.join(BUILD_LOCK);
@@ -389,6 +392,40 @@ pub fn hold_build_at(exe: &Path, rt: &Path) -> Option<BuildUse> {
         return Some(BuildUse { _lock: f });
     }
     None
+}
+
+/// R11 (A1, Astra 9): the STABLE publication lock (`~/.pulse/rt/.publish.lock`,
+/// never removed — gc removes build directories only). An upload's
+/// `pulse-hold publish` holds it SHARED across its rename into place; gc
+/// holds it EXCLUSIVE across every build removal. A build R10's gc judged
+/// unused could have a fresh binary renamed into it between the judgement
+/// and the removal; under this lock it cannot.
+pub const PUBLISH_LOCK: &str = ".publish.lock";
+
+/// Open `rt/PUBLISH_LOCK` (never through a symlink) and `flock` it with
+/// `op` (`LOCK_SH`/`LOCK_EX`, possibly `| LOCK_NB`: then `WouldBlock`
+/// when taken). Released when the file is dropped.
+pub fn publish_lock(rt: &Path, op: i32) -> io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(rt.join(PUBLISH_LOCK))?;
+    loop {
+        // SAFETY: a valid descriptor this function owns.
+        if unsafe { libc::flock(f.as_raw_fd(), op) } == 0 {
+            return Ok(f);
+        }
+        let e = errno();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
 }
 
 #[cfg(test)]

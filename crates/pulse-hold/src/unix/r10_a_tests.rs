@@ -15,7 +15,7 @@ use super::ctl::{self, gc_at, live_builds, recently_used, GcReport};
 use super::sys::{self, BuildUse};
 
 /// A fresh scratch layout: (base, run root, this machine's run dir, rt).
-fn layout(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+pub(super) fn layout(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let base = std::env::temp_dir().join(format!("pulse-r10a-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (root, rt) = (base.join("run"), base.join("rt"));
@@ -26,7 +26,7 @@ fn layout(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
 }
 
 /// Set `p`'s times to `secs` ago (negative: in the future).
-fn age(p: &Path, secs: i64) {
+pub(super) fn age(p: &Path, secs: i64) {
     let t = libc::timespec { tv_sec: (sys::now_s() as i64 - secs) as _, tv_nsec: 0 };
     let c = sys::cstr(&p.to_string_lossy());
     assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [t, t].as_ptr(), 0) }, 0, "premise: dated {}", p.display());
@@ -34,7 +34,7 @@ fn age(p: &Path, secs: i64) {
 
 /// A build directory `rt/name` whose binary was last used `days` ago (the
 /// directory itself old enough to be judged).
-fn build(rt: &Path, name: &str, days: i64) -> PathBuf {
+pub(super) fn build(rt: &Path, name: &str, days: i64) -> PathBuf {
     let d = rt.join(name);
     std::fs::create_dir_all(&d).unwrap();
     let bin = d.join("pulse-hold");
@@ -44,12 +44,12 @@ fn build(rt: &Path, name: &str, days: i64) -> PathBuf {
     bin
 }
 
-fn kept_why(r: &GcReport, name: &str) -> Option<String> {
+pub(super) fn kept_why(r: &GcReport, name: &str) -> Option<String> {
     r.kept.iter().find(|(n, _)| n == name).map(|(_, w)| w.clone())
 }
 
 /// Run `f` at the named point of the next collections on this thread.
-fn at_point(point: &'static str, mut f: impl FnMut(&Path) + 'static) {
+pub(super) fn at_point(point: &'static str, mut f: impl FnMut(&Path) + 'static) {
     ctl::TEST_GC_POINT.with(|h| {
         *h.borrow_mut() = Some(Box::new(move |what: &str, p: &Path| {
             if what == point {
@@ -64,7 +64,7 @@ fn at_point_any(f: impl FnMut(&str, &Path) + 'static) {
     ctl::TEST_GC_POINT.with(|h| *h.borrow_mut() = Some(Box::new(f)));
 }
 
-fn no_point() {
+pub(super) fn no_point() {
     ctl::TEST_GC_POINT.with(|h| *h.borrow_mut() = None);
 }
 
@@ -174,7 +174,7 @@ fn the_collector_holds_the_build_until_it_is_gone() {
     no_point();
     assert_eq!(
         *probed.borrow(),
-        [("validated".to_string(), false), ("removed".to_string(), false)],
+        [("validated".to_string(), false), ("aside".to_string(), false), ("removed".to_string(), false)],
         "a use could begin while gc was deleting the build: {r:?}"
     );
     assert!(!old.exists(), "premise: it was collected: {r:?}");
