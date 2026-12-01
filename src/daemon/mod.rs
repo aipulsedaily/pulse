@@ -35,6 +35,8 @@ mod waiters;
 mod lockorder_tests;
 #[cfg(test)]
 mod r10_a_tests;
+#[cfg(test)]
+mod r10_c_tests;
 
 /// TEST ONLY: named contested points on production paths. A test ARMS a
 /// point and gets told the moment the production path reaches it (right
@@ -79,6 +81,41 @@ pub(crate) mod testpoint {
         TRACE.lock().iter().filter(|(_, i)| *i == id).map(|(n, _)| *n).collect()
     }
 
+    /// Generation-labelled events, in order (`hit_gen`).
+    static GTRACE: Mutex<Vec<(&'static str, Uuid, u64)>> = Mutex::new(Vec::new());
+
+    /// The generation-labelled events of terminal `id` so far, in order.
+    pub fn gtrace_for(id: Uuid) -> Vec<(&'static str, u64)> {
+        GTRACE.lock().iter().filter(|(_, i, _)| *i == id).map(|(n, _, g)| (*n, *g)).collect()
+    }
+
+    /// Record a generation-labelled event WITHOUT any pause or signal — for
+    /// points reached with a lock held (the record's place in the order is
+    /// then fixed by that lock).
+    pub fn note_gen(name: &'static str, id: Uuid, gen: u64) {
+        GTRACE.lock().push((name, id, gen));
+    }
+
+    /// `hit_for`, with the event also recorded under generation `gen`.
+    pub fn hit_gen(name: &'static str, id: Uuid, gen: u64) {
+        note_gen(name, id, gen);
+        hit_for(name, id);
+    }
+
+    /// One receiver told the NAME of whichever of `names` terminal `id`'s
+    /// path reaches first (then any later ones, in order).
+    static ANY: Mutex<Option<HashMap<Key, Sender<&'static str>>>> = Mutex::new(None);
+
+    pub fn arm_any(names: &[&'static str], id: Uuid) -> Receiver<&'static str> {
+        let (tx, rx) = channel();
+        let mut g = ANY.lock();
+        let m = g.get_or_insert_with(HashMap::new);
+        for n in names {
+            m.insert((*n, id), tx.clone());
+        }
+        rx
+    }
+
     /// Terminal `id`'s path is at `name`.
     pub fn hit_for(name: &'static str, id: Uuid) {
         let k = (name, id);
@@ -86,6 +123,10 @@ pub(crate) mod testpoint {
         let tx = POINTS.lock().as_mut().and_then(|m| m.remove(&k));
         if let Some(tx) = tx {
             let _ = tx.send(());
+        }
+        let any = ANY.lock().as_mut().and_then(|m| m.remove(&k));
+        if let Some(tx) = any {
+            let _ = tx.send(name);
         }
         let go = PAUSES.lock().as_mut().and_then(|m| m.remove(&k));
         if let Some((reached, go)) = go {
@@ -529,6 +570,14 @@ pub(super) enum LaunchOutcome {
     NotLaunched,
     /// Another launch of it is in flight.
     Coalesced,
+    /// R10: an exit of the terminal is still being retired, and this
+    /// launch was asked not to wait (a connection thread): nothing was done
+    /// — the caller hands the launch to a worker, which waits.
+    Retiring,
+    /// R10: the previous spawn's retirement did not end within the bound:
+    /// nothing was launched. Never silent — a ladder re-queues its rung, a
+    /// user's restore is told (`probe_aware_launch`).
+    RetireTimedOut,
     /// The spawn failed SYNCHRONOUSLY (no process ever ran).
     SpawnFailed,
     /// A process was spawned and published. Its exit — however fast — is
@@ -606,7 +655,12 @@ struct NestedLife {
 /// `state` (written with the size) and under `Session.master` (read by the
 /// resize that applies it, K13). The held-shells snapshot reads its leaves
 /// one statement at a time (`blocks`, `completion`, `nested_open`,
-/// `cli_blocks` — never two at once, K14).
+/// `cli_blocks` — never two at once, K14). R10: the lifecycle static
+/// `LIFE` under `sessions` (an exit's claim and its retirement are one
+/// step); reconnect's `SHOWN_LAST` under `state` (a ladder publication is
+/// judged and applied in one state hold). Nothing is acquired under either.
+/// Waits with no lock held: a launch waiting out a retirement (`LIFE`'s
+/// condvar releases it) — on a worker, never a connection thread.
 ///
 /// The deterministic tests in `lockorder_tests` hold one lock of each
 /// formerly inverted pair (or pause the production path inside its lock
@@ -809,47 +863,140 @@ impl<'a> LaunchGuard<'a> {
     }
 }
 
-/// N5: terminals whose exit is being RETIRED (id → that spawn's gen).
-/// From the moment an exit is claimed until its last cleanup step, no new
-/// spawn of the terminal may begin: every step of the retirement acts on
-/// the terminal by id (captures its shells, cancels its injection, forgets
-/// its completion, settles its held runtime) and must only ever see the
-/// spawn that exited — never a successor launched in between (R8: the
-/// terminal was published Dead, a restore could attach B, and A's
-/// retirement then froze B's identity and cleaned B up).
-static RETIRING: parking_lot::Mutex<Option<HashMap<Uuid, u64>>> = parking_lot::Mutex::new(None);
-static RETIRED: parking_lot::Condvar = parking_lot::Condvar::new();
+/// N5 / R10: each terminal's LIFECYCLE — the exit being retired (that
+/// spawn's generation) and the last generation whose retirement ended.
+///
+/// From the moment an exit is claimed (in the same `sessions` hold that
+/// removes its session) until its last cleanup step, no new spawn of the
+/// terminal may be ADMITTED: every step of the retirement acts on the
+/// terminal by id (captures its shells, cancels its injection, forgets its
+/// completion, settles its held runtime, decides its ladder) and must only
+/// ever see the spawn that exited (R8: a restore attached B in that window
+/// and A's retirement froze B's identity and cleaned B up).
+///
+/// Admission is ONE transition with the launch's own `Dead` read: the
+/// launch claims its id (`LaunchGuard`), reads `Dead`, and only THEN asks
+/// this record (`admit_launch`). `Dead` is written only inside a
+/// retirement, after its `begin`; so a launch that read `Dead` either finds
+/// that retirement still registered here (and waits, then reads the state
+/// again) or finds it ended. R9 asked this record FIRST and read `Dead`
+/// afterwards: a launch that passed the check while A was still running
+/// read the `Dead` A's retirement published moments later and started B
+/// inside A's cleanup (R9-2).
+///
+/// LEAF (a module static): nothing is acquired under it except the
+/// test-only trace; never held across a wait (the condvar releases it).
+#[derive(Default)]
+struct Life {
+    retiring: Option<u64>,
+    retired: u64,
+}
 
-/// The retirement of one exit; ends (and wakes waiting launches) on drop,
-/// on every path out of `on_exit`.
-struct Retiring(Uuid);
+static LIFE: parking_lot::Mutex<Option<HashMap<Uuid, Life>>> = parking_lot::Mutex::new(None);
+static LIFE_CHANGED: parking_lot::Condvar = parking_lot::Condvar::new();
+
+fn retiring_of(g: &Option<HashMap<Uuid, Life>>, id: Uuid) -> Option<u64> {
+    g.as_ref().and_then(|m| m.get(&id)).and_then(|l| l.retiring)
+}
+
+/// The retirement of one exit (generation `gen`); ends — only if it is
+/// still THIS generation's — and wakes waiting launches on drop, on every
+/// path out of `on_exit`.
+struct Retiring {
+    id: Uuid,
+    gen: u64,
+}
 
 impl Retiring {
+    /// Called in the `sessions` hold that claims the exit's session (a
+    /// leaf taken under it).
     fn begin(id: Uuid, gen: u64) -> Self {
-        RETIRING.lock().get_or_insert_with(HashMap::new).insert(id, gen);
-        Retiring(id)
+        LIFE.lock().get_or_insert_with(HashMap::new).entry(id).or_default().retiring = Some(gen);
+        Retiring { id, gen }
     }
 }
 
 impl Drop for Retiring {
     fn drop(&mut self) {
-        if let Some(m) = RETIRING.lock().as_mut() {
-            m.remove(&self.0);
+        {
+            let mut g = LIFE.lock();
+            if let Some(l) = g.as_mut().and_then(|m| m.get_mut(&self.id)) {
+                if l.retiring == Some(self.gen) {
+                    l.retiring = None;
+                    l.retired = l.retired.max(self.gen);
+                }
+            }
+            // Recorded under the lifecycle lock: no admission can be
+            // decided (and recorded) before it.
+            #[cfg(test)]
+            testpoint::note_gen("retire-end", self.id, self.gen);
         }
-        RETIRED.notify_all();
+        LIFE_CHANGED.notify_all();
     }
 }
 
-/// Wait (at most `max`) until no exit of terminal `id` is being retired.
-fn await_retired(id: Uuid, max: Duration) -> bool {
-    let deadline = Instant::now() + max;
-    let mut g = RETIRING.lock();
-    while g.as_ref().is_some_and(|m| m.contains_key(&id)) {
-        if RETIRED.wait_until(&mut g, deadline).timed_out() {
-            return !g.as_ref().is_some_and(|m| m.contains_key(&id));
+/// What `admit_launch` decided.
+enum Admit {
+    /// No exit of the terminal is being retired: admitted, past the
+    /// retirement of this generation (0 = none so far).
+    Clear(u64),
+    /// A retirement was running and has ended: read the state again.
+    Waited,
+    /// A retirement is running and the caller may not wait.
+    Busy,
+    /// A retirement is still running at the deadline.
+    TimedOut,
+}
+
+/// R10: launch admission, asked AFTER the launch read `Dead` (see `Life`).
+/// `deadline` None = never wait (a connection thread).
+fn admit_launch(id: Uuid, deadline: Option<Instant>) -> Admit {
+    {
+        let g = LIFE.lock();
+        match retiring_of(&g, id) {
+            None => {
+                let after = g.as_ref().and_then(|m| m.get(&id)).map_or(0, |l| l.retired);
+                return Admit::Clear(after);
+            }
+            Some(_) if deadline.is_none() => return Admit::Busy,
+            Some(_) => {}
         }
     }
-    true
+    #[cfg(test)]
+    testpoint::hit_for("launch-awaits-retirement", id);
+    let Some(deadline) = deadline else { return Admit::Busy };
+    let mut g = LIFE.lock();
+    while retiring_of(&g, id).is_some() {
+        if LIFE_CHANGED.wait_until(&mut g, deadline).timed_out() && retiring_of(&g, id).is_some() {
+            return Admit::TimedOut;
+        }
+    }
+    Admit::Waited
+}
+
+/// A deleted terminal's lifecycle record (kept while an exit retires).
+fn life_forget(id: Uuid) {
+    if let Some(m) = LIFE.lock().as_mut() {
+        if m.get(&id).is_some_and(|l| l.retiring.is_none()) {
+            m.remove(&id);
+        }
+    }
+}
+
+/// How long a launch waits out a retirement (a retirement is bounded by
+/// its drain, `session::drain_max`, plus its state and certify writes).
+const ADMIT_MAX: Duration = Duration::from_secs(15);
+
+/// TEST ONLY: a shorter admission bound for one terminal.
+#[cfg(test)]
+pub(super) static TEST_ADMIT_MAX: Mutex<Option<HashMap<Uuid, Duration>>> = Mutex::new(None);
+
+fn admit_max(_id: Uuid) -> Duration {
+    #[cfg(test)]
+    if let Some(d) = TEST_ADMIT_MAX.lock().as_ref().and_then(|m| m.get(&_id).copied()) {
+        return d;
+    }
+    ADMIT_MAX
 }
 
 impl Drop for LaunchGuard<'_> {
@@ -1620,19 +1767,22 @@ impl Core {
             log::info!("terminal {id}: exit of gen {gen} already finalized (or superseded) — ignored");
             return;
         };
-        let removed;
-        {
+        #[cfg(test)]
+        testpoint::hit_for("exit-claimed", id);
+        // N5 / R10: the session's removal and the retirement's start are
+        // ONE step (the same `sessions` hold): from here to the end of this
+        // function no successor spawn of the terminal is admitted (`Life`)
+        // — every by-id step below acts on THIS spawn only.
+        let (removed, _retiring) = {
             let mut sessions = self.sessions.lock();
             if sessions.get(&id).is_some_and(|s| s.gen != gen) {
                 log::info!("terminal {id}: stale exit (gen {gen}) ignored — a successor session is live");
                 return;
             }
-            removed = sessions.remove(&id);
-        }
-        // N5: from here to the end of this function, no successor spawn of
-        // the terminal begins (`launch` waits) — every by-id step below acts
-        // on THIS spawn only.
-        let _retiring = Retiring::begin(id, gen);
+            (sessions.remove(&id), Retiring::begin(id, gen))
+        };
+        #[cfg(test)]
+        testpoint::hit_gen("retire-begin", id, gen);
         // The dying session's screen, kept past its drop: the reconnect
         // ladder stops on an auth wall it can only see there — N4: read
         // AFTER the drain below (R8 read it before, so a "Permission denied"
@@ -1653,11 +1803,12 @@ impl Core {
         // and classified as "not proven ended", never as drained.
         let outcome = session::wait_drain(&drain, session::drain_max());
         let drain_ok = outcome == session::DrainState::Drained;
-        // N4: the tail of everything the pipeline delivered. (A CANCELLED
-        // ingest parses nothing, and needs no tail: a held child cannot
-        // write before its publication — the console's startup query is
-        // answered only then — and a spawn that failed part-way has its
-        // exit claimed by its guard, never diagnosed here.)
+        // N4: the tail of everything the pipeline delivered. (R10: every
+        // spawn that exits while its terminal still exists was PUBLISHED —
+        // an early exit included, `launch` — so its ingest parsed all of
+        // it: the pipe lane's child CAN write before publication. A
+        // CANCELLED ingest belongs only to a spawn given up: its terminal
+        // deleted, its spawn failed part-way, its launch unwound.)
         let tail = dying_term.map(|t| reestablish::term_tail(&t, 8)).unwrap_or_default();
         if !drain_ok {
             log::warn!(
@@ -1720,7 +1871,7 @@ impl Core {
         if let Some(tokens) = tokens {
             self.persist_capture_held(id, tokens, read_gen, false);
         }
-        self.maybe_schedule_reconnect(id, code, expected, hooks_were_live, &tail);
+        self.maybe_schedule_reconnect(id, gen, code, expected, hooks_were_live, &tail);
         // F2: a dying session ends any in-flight chain re-establish (the
         // relaunch re-arms from the persisted breadcrumb when one survives).
         self.cancel_reestablish(id, "session exited");
@@ -1839,25 +1990,32 @@ impl Core {
     /// maybe_schedule_reconnect when it exits). That accounting must run
     /// with the launch, wherever the launch runs.
     fn probe_aware_launch(self: &Arc<Self>, id: Uuid, reconnect_attempt: Option<reconnect::Rung>) {
-        let run = move |core: &Arc<Self>| {
-            let outcome = core.launch(id);
+        // What a launch's outcome means for its caller.
+        let settle = move |core: &Arc<Self>, outcome: LaunchOutcome| {
             // M2: only a SYNCHRONOUS spawn failure is this attempt's to
             // account (and only while the ladder is still at this attempt).
             // A spawned process — however fast it exits — is `on_exit`'s:
             // it may have stopped the ladder (an auth wall) before this
             // line runs; R7 inferred failure from "Dead" here and re-armed
             // it.
-            if let Some(rung) = reconnect_attempt {
-                match outcome {
-                    LaunchOutcome::SpawnFailed => {
-                        core.advance_reconnect_current(id, rung);
-                    }
-                    LaunchOutcome::Coalesced => core.requeue_reconnect(id, rung),
-                    LaunchOutcome::NotLaunched | LaunchOutcome::Spawned => {}
+            match (reconnect_attempt, outcome) {
+                (Some(rung), LaunchOutcome::SpawnFailed) => {
+                    core.advance_reconnect_current(id, rung);
                 }
+                (Some(rung), LaunchOutcome::Coalesced | LaunchOutcome::Retiring | LaunchOutcome::RetireTimedOut) => {
+                    core.requeue_reconnect(id, rung)
+                }
+                // R10 (R9-2): a user's (or a restore lane's) launch that
+                // could not be admitted is SAID — never a silent Coalesced.
+                (None, LaunchOutcome::RetireTimedOut | LaunchOutcome::Retiring) => core.report_launch_refused(id),
+                _ => {}
             }
             #[cfg(test)]
             testpoint::hit_for("probe-launch-done", id);
+        };
+        let run = move |core: &Arc<Self>| {
+            let outcome = core.launch_with(id, reconnect_attempt, true);
+            settle(core, outcome);
         };
         // Reconnect attempts ALWAYS route through the worker: the caller is
         // the 250ms flush tick, and a plain launch() (bootstrap write +
@@ -1872,8 +2030,16 @@ impl Core {
             && !self.delivery_due(id)
             && !self.pipe_lane_wanted(id)
         {
-            run(self);
-            return;
+            // R10 (R9-2): inline, the launch NEVER waits out a retirement —
+            // this may be a GUI connection's thread, and every frame of that
+            // GUI would wait behind it. A retirement in progress hands the
+            // launch to the worker below, which waits.
+            let outcome = self.launch_with(id, None, false);
+            if outcome != LaunchOutcome::Retiring {
+                settle(self, outcome);
+                return;
+            }
+            log::info!("launch({id}) handed to a worker: the previous spawn's exit is still being retired");
         }
         // NOT `insert(id).then_some(..)`: then_some constructs eagerly (the
         // LaunchGuard trap) — claim with an explicit if/else.
@@ -1901,8 +2067,18 @@ impl Core {
             });
         if spawned.is_err() {
             self.probing.lock().remove(&id);
-            run(self); // never strand a restore on thread exhaustion
+            // Never strand a restore on thread exhaustion — and never wait
+            // out a retirement on this (caller's) thread either: a refusal
+            // is said or re-queued.
+            settle(self, self.launch_with(id, reconnect_attempt, false));
         }
+    }
+
+    /// TEST ONLY: `launch_with`, not a ladder attempt, allowed to wait out
+    /// a retirement (production enters through `probe_aware_launch`).
+    #[cfg(test)]
+    fn launch(self: &Arc<Self>, id: Uuid) -> LaunchOutcome {
+        self.launch_with(id, None, true)
     }
 
     /// Spawn (or resume) a terminal's process. Appends a restore marker if the
@@ -1911,28 +2087,50 @@ impl Core {
     /// (a fast exit is finalized on its own thread and may already have set
     /// the terminal Dead — and stopped its ladder — by the time this
     /// returns).
-    fn launch(self: &Arc<Self>, id: Uuid) -> LaunchOutcome {
+    /// R10: as reconnect attempt `rung` when it is one (its spawn is
+    /// bound to that rung before its exit can be finalized: only THAT
+    /// spawn's exit may advance or stop the ladder). `wait`: whether
+    /// this thread may wait out a retirement of the terminal's previous
+    /// exit (false on a connection thread: `Retiring` comes back instead).
+    pub(super) fn launch_with(self: &Arc<Self>, id: Uuid, rung: Option<reconnect::Rung>, wait: bool) -> LaunchOutcome {
         // Coalesce concurrent launches (see `Core::launching`): the loser
         // returns immediately; the winner's Snapshot broadcast updates
         // everyone once the spawn lands.
-        // N5: an exit of this terminal still being retired finishes first.
-        #[cfg(test)]
-        testpoint::hit_for("launch-awaits-retirement", id);
-        if !await_retired(id, Duration::from_secs(15)) {
-            log::warn!("launch({id}) refused: the previous spawn's exit is still being retired after 15s");
-            return LaunchOutcome::Coalesced;
-        }
-        #[cfg(test)]
-        testpoint::hit_for("launch-past-retirement", id);
         let Some(_launch_guard) = LaunchGuard::try_begin(&self.launching, id) else {
             log::info!("launch({id}) coalesced: another launch is in flight");
             return LaunchOutcome::Coalesced;
         };
-        let mut meta = {
-            let state = self.state.lock();
-            match state.terminal(id) {
-                Some(t) if t.status == TermStatus::Dead => t.clone(),
-                _ => return LaunchOutcome::NotLaunched,
+        #[cfg(test)]
+        testpoint::hit_for("launch-claimed", id);
+        // N5 / R10: admission — the `Dead` read FIRST, then the lifecycle
+        // (see `Life`): an exit still being retired finishes first, and the
+        // state it leaves is read again.
+        let deadline = wait.then(|| Instant::now() + admit_max(id));
+        let mut meta = loop {
+            let meta = {
+                let state = self.state.lock();
+                match state.terminal(id) {
+                    Some(t) if t.status == TermStatus::Dead => t.clone(),
+                    _ => return LaunchOutcome::NotLaunched,
+                }
+            };
+            match admit_launch(id, deadline) {
+                Admit::Clear(_after) => {
+                    #[cfg(test)]
+                    testpoint::hit_gen("launch-admitted", id, _after);
+                    #[cfg(test)]
+                    testpoint::hit_for("launch-past-retirement", id);
+                    break meta;
+                }
+                Admit::Waited => continue,
+                Admit::Busy => return LaunchOutcome::Retiring,
+                Admit::TimedOut => {
+                    log::warn!(
+                        "launch({id}) refused: the previous spawn's exit is still being retired after {:?}",
+                        admit_max(id)
+                    );
+                    return LaunchOutcome::RetireTimedOut;
+                }
             }
         };
         // Claude session-id RE-PIN (wake/restore): a `--resume` FORKS in some
@@ -2536,18 +2734,34 @@ impl Core {
                     self.report_error(&format!("failed to save state: {e}"));
                     self.state_save.mark();
                 }
+                // R10: a reconnect attempt's spawn is bound to its rung
+                // BEFORE its exit can be finalized (the exit gate is still
+                // pending): only this spawn's exit may advance or stop that
+                // rung — never an older exit finalized meanwhile.
+                if let Some(rung) = rung {
+                    self.bind_reconnect_spawn(id, rung, spawned_gen);
+                }
                 // K7: an exit already reported (the child died at once) is
                 // checked BEFORE anything is applied to the session: nothing
-                // fresh is staged into a dead one. The held ingest is
-                // cancelled (it drains without acting), the exit is
-                // published and finalized off this thread.
+                // fresh is staged into a dead one. The exit is published and
+                // finalized off this thread.
+                // R10: a HELD spawn's ingest is nevertheless PUBLISHED (its
+                // runtime bound to this generation, nothing staged): what
+                // the child wrote before it died is ingested — holder
+                // verdicts (`hexit`/`hkick`/`hattach`), notes, diagnostics —
+                // before the exit's drain barrier lets `on_exit` classify it.
+                // The pipe lane's child can write before publication (no
+                // console waits on a startup reply there); R9 cancelled the
+                // ingest, which discarded a real `hexit`, and a watching
+                // ladder retried a session that had ended on purpose.
                 // M2: never an early return here — the suspended clients are
                 // re-synced and the snapshot broadcast below either way (R7
                 // returned, leaving every attached GUI detached for good).
                 let early_exit = session::gate_deferred(&exit_gate);
                 if early_exit {
                     if let Some(g) = &spawned_gate {
-                        session::resolve_gate(g, session::Publication::Cancelled);
+                        self.persist_after_spawn(id, spawned_gen, None, Vec::new());
+                        session::resolve_gate(g, session::Publication::Published);
                     }
                 }
                 if !early_exit {
@@ -4047,6 +4261,10 @@ impl Core {
         self.cli_blocks.lock().remove(&id);
         self.spawn_times.lock().remove(&id);
         self.nested_open.lock().remove(&id);
+        // R10: its lifecycle (unless an exit is still retiring — that
+        // retirement ends its own record) and its ladder-publication order.
+        life_forget(id);
+        reconnect::shown_forget(id);
         blocks::BlockStore::delete_sidecar(id);
         remote_probe::delete_sidecar(id);
         bootstrap::delete_script(id);
@@ -5204,6 +5422,18 @@ impl Core {
         self.broadcast(&D2C::Error {
             message: msg.to_string(),
         });
+    }
+
+    /// R10 (R9-2): a restore/restart that could not be admitted — the
+    /// previous spawn's exit was still being retired at the bound. Said to
+    /// every GUI, unthrottled (it answers one user action; `report_error`'s
+    /// throttle could swallow it).
+    fn report_launch_refused(&self, id: Uuid) {
+        let name = self.state.lock().terminal(id).map(|t| t.name.clone());
+        let Some(name) = name else { return };
+        let message = format!("\"{name}\" was not restarted: its previous process is still being cleaned up — try again in a moment");
+        log::warn!("terminal {id}: {message}");
+        self.broadcast(&D2C::Error { message });
     }
 
     /// Planned shutdown (Shutdown, WM_ENDSESSION): every journal durable,

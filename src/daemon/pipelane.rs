@@ -72,9 +72,11 @@ pub(crate) fn finished(code: u32, size: PtySize) -> PipeConn {
     }
 }
 
-/// How long a finished connection's "process" lives: long enough for the
-/// launch to publish the session first, so its exit takes the ordinary
-/// exit path (the exit watcher has no publish gate of its own).
+/// How long a finished connection's "process" lives. Not a correctness
+/// bound: an exit reported before the launch published the session is
+/// deferred to the publication (the exit gate), and the verdict
+/// (`hexit`/`hkick`) was recorded before this connection was returned
+/// (`pipe_lane_connect`). It only keeps the brief session ordinary.
 const DONE_AFTER: Duration = Duration::from_millis(1500);
 
 struct DoneMaster {

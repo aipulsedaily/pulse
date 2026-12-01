@@ -246,6 +246,14 @@ pub struct GateState {
 #[cfg(test)]
 pub static TEST_READER_PANIC: Mutex<Option<std::collections::HashSet<uuid::Uuid>>> = Mutex::new(None);
 
+/// TEST ONLY: terminals whose next HELD spawn connects the pipe lane to a
+/// local `(program, args)` — built from the runtime's holder token (the
+/// one its HELLO carries) — instead of ssh.
+#[cfg(test)]
+pub type TestPipe = Box<dyn FnOnce(&str) -> (String, Vec<String>) + Send>;
+#[cfg(test)]
+pub static TEST_PIPE: Mutex<Option<std::collections::HashMap<uuid::Uuid, TestPipe>>> = Mutex::new(None);
+
 /// A publication signal (see `Session::publish_gate` / `exit_gate`).
 pub type Gate = Arc<(Mutex<GateState>, parking_lot::Condvar)>;
 
@@ -760,6 +768,19 @@ pub fn spawn(
     // Phase 5: the pipe lane first (worker-routed launches only — the
     // handshake waits on the network); any failure is the tty lane, now.
     let piped = pipe_try.and_then(|args| core.pipe_lane_connect(id, &resolved, &args, held, size));
+    // TEST ONLY: a held spawn over a real pipe-lane connection to a local
+    // process (no ssh, no host) — the HELLO carries the runtime's holder
+    // token as production's does; everything after the handshake is the
+    // production lane.
+    #[cfg(test)]
+    let piped = piped.or_else(|| {
+        let make = TEST_PIPE.lock().as_mut()?.remove(&id)?;
+        held?;
+        let htok = super::persist::test_htok(&core, id);
+        let (program, args) = make(&htok);
+        let hello = pulse_hold::wire::pipe::PipeHello { htok, ..Default::default() };
+        super::pipelane::connect(&program, &args, &hello, size, super::pipelane::HANDSHAKE).ok()
+    });
     let (master, mut child): (Box<dyn portable_pty::MasterPty + Send>, Box<dyn portable_pty::Child + Send + Sync>) =
         match piped {
             Some(pc) => (pc.master, pc.child),
@@ -920,7 +941,12 @@ pub fn spawn(
             // J8: holder verbs act only on a PUBLISHED session. K7: a
             // CANCELLED spawn's output is drained to its end (its drain
             // barrier, its in-flight count) and nothing is decided on it —
-            // no journal, no parser, no hooks, no holder verbs.
+            // no journal, no parser, no hooks, no holder verbs. R10: only a
+            // spawn GIVEN UP is cancelled (its terminal deleted, its spawn
+            // failed part-way, its launch unwound); a child that merely
+            // exited before publication is published (`launch`), so what it
+            // wrote — a pipe-lane `hexit`, say — is ingested before its exit
+            // is classified.
             if let Some(g) = &ingest_gate {
                 if wait_gate(g) == Publication::Cancelled {
                     // The ONE thing still answered: ConPTY's startup cursor
