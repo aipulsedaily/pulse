@@ -1293,6 +1293,76 @@ fn held_input_is_never_flushed_into_the_shell_left_behind() {
     assert_eq!(&written.lock()[..], b"rm -rf build\r", "control: delivered to the shell it was typed for");
 }
 
+/// M1: a SUCCESSFUL payload's held input is judged again after the
+/// payload's (blocking) writes — the shell it was typed for retired, or was
+/// REPLACED at the same depth, meanwhile: the payload is written (it guards
+/// itself), the held bytes are not. Control: the shell still stands — they
+/// follow the payload.
+#[test]
+fn held_input_after_a_payload_goes_only_to_its_own_shell() {
+    for change in ["none", "retired", "replaced"] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        let written = nested_injection_holding(&core, id);
+        let (at, go) = testpoint::pause_for("payload-written", id);
+        let c2 = core.clone();
+        let sender = std::thread::spawn(move || c2.test_send_payload(id));
+        at.recv_timeout(Duration::from_secs(10)).expect("premise: the payload was written");
+        assert!(!written.lock().is_empty(), "premise ({change}): the payload lines reached the PTY");
+        match change {
+            "retired" => {
+                core.blocks.lock().get_mut(&id).map(|s| s.pop_nested_below(0));
+            }
+            "replaced" => {
+                if let Some(s) = core.blocks.lock().get_mut(&id) {
+                    s.restore_tokens("OUT".into(), vec!["T2".into()], true);
+                }
+            }
+            _ => {}
+        }
+        go.send(()).expect("go");
+        join_within(sender, 10, "send");
+        let out = String::from_utf8_lossy(&written.lock()).into_owned();
+        assert_eq!(out.contains("rm -rf build"), change == "none", "{change}: the held input follows the payload only into its own shell");
+    }
+}
+
+/// M1: input held while a session (re)attaches is released only to the
+/// spawn it was held for, and only when that shell is established. A
+/// timeout cannot establish it: discarded (R7 typed it into whatever was in
+/// front). A session REPLACED between the writer's selection and the
+/// release: discarded. Control: a confirmed release of the same spawn
+/// delivers.
+#[test]
+fn input_held_while_attaching_goes_only_to_its_own_spawn() {
+    for case in ["confirmed", "timeout", "replaced"] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        add_ssh_terminal(&core, id);
+        add_session(&core, id, 4);
+        add_journal(&core, id);
+        persist::test_install_held(&core, id, 4);
+        persist::test_hold_connecting(&core, id, b"make deploy\r");
+        let written = capture_writes(&core, id);
+        let (at, go) = testpoint::pause_for("release-selected", id);
+        let c2 = core.clone();
+        let confirmed = case != "timeout";
+        let release = std::thread::spawn(move || c2.persist_release_input(id, "test", confirmed));
+        at.recv_timeout(Duration::from_secs(10)).expect("premise: the release selected its writer");
+        if case == "replaced" {
+            add_session(&core, id, 5);
+        }
+        go.send(()).expect("go");
+        join_within(release, 10, "release");
+        let out = String::from_utf8_lossy(&written.lock()).into_owned();
+        assert_eq!(out.contains("make deploy"), case == "confirmed", "{case}: delivered only to its own established spawn");
+        if case != "confirmed" {
+            assert_eq!(persist::TEST_RELEASE_DISCARDED.lock().as_ref().and_then(|m| m.get(&id).copied()), Some(12), "{case}: discarded, said");
+        }
+        persist::PersistFile::delete(id);
+    }
+}
+
 /// K5: a GUARDED episode's held input needs POSITIVE transport evidence:
 /// with none (a WSL tab: no ssh.exe to watch) it is discarded even though
 /// everything else about the episode checks out; with a live watched

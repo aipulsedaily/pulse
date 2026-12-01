@@ -144,8 +144,14 @@ pub(super) struct NestHook {
     /// (`Phase::AwaitEcho`). It is written right AFTER the payload, under the
     /// same writer lock, so the reads can only ever consume Pulse's lines and
     /// the user's bytes reach the shell intact, in order, once the reads are
-    /// satisfied. Never dropped: every exit path delivers it.
+    /// satisfied. M1: released only to the shell it was typed for (see
+    /// `held_owner`) — otherwise discarded, never typed elsewhere.
     held: Vec<u8>,
+    /// M1: the hook token of the shell this injection is for (its own, for
+    /// a hook injection; the guard's, for a late payload) — the identity a
+    /// held-input release is bound to (not the depth alone: a replacement
+    /// shell at that depth is not the same owner).
+    token: String,
     /// remote-persistence: a payload armed LATE (a typed promotion after a
     /// slow delivery, an upload step, a consented re-arm) carries the whole
     /// episode it was made for. Re-checked under the writer lock right
@@ -153,6 +159,20 @@ pub(super) struct NestHook {
     /// consent, the depth, the token and the running program must all
     /// still be what they were — otherwise nothing is typed.
     guard: Option<PayloadGuard>,
+}
+
+/// M1: who held input belongs to (copied out of a `NestHook`).
+pub(super) struct HeldOwner {
+    depth: usize,
+    token: String,
+    guard: Option<PayloadGuard>,
+}
+
+impl HeldOwner {
+    fn of(e: &NestHook) -> Self {
+        let token = e.guard.as_ref().map_or_else(|| e.token.clone(), |g| g.token.clone());
+        HeldOwner { depth: e.depth, token, guard: e.guard.clone() }
+    }
 }
 
 /// The immutable episode a late payload was armed for (see `NestHook`).
@@ -464,6 +484,7 @@ impl NestHook {
             },
             opener: opener.to_string(),
             held: Vec::new(),
+            token: String::new(),
             guard: None,
         }
     }
@@ -780,11 +801,12 @@ impl Core {
         let inj = bootstrap::nested_injection(&token);
         debug_assert!(inj.within_line_limit(), "injected line exceeds the canonical-mode cap");
         // A previous entry is superseded; anything it was holding for the
-        // user is delivered first, never dropped.
+        // user goes to the shell it was typed for (M1: on the ownership
+        // verdict — otherwise discarded).
         self.remove_nesthook(id, None);
-        self.nesthooks
-            .lock()
-            .insert(id, NestHook::new(depth, inj, opener.trim(), len, now));
+        let mut e = NestHook::new(depth, inj, opener.trim(), len, now);
+        e.token = token.clone();
+        self.nesthooks.lock().insert(id, e);
         log::info!(
             "terminal {id}: nested hook injection armed (depth {depth}, opener {}) — waiting for the nested prompt to settle",
             opener.trim()
@@ -882,12 +904,28 @@ impl Core {
     /// K5: does the shell an injection's held input was typed for still own
     /// it? (Called under the terminal's writer, like every release.)
     fn held_input_owned(&self, id: Uuid, e: &NestHook) -> bool {
-        let registered = self.blocks.lock().get(&id).is_some_and(|s| s.nested_depth() >= e.depth);
-        if !registered {
+        self.held_owner(id, &HeldOwner::of(e))
+    }
+
+    /// M1: THE ownership policy for held input, for every release path: the
+    /// shell it was typed for is still registered at its depth WITH ITS OWN
+    /// TOKEN (a replacement shell at that depth is not the owner), and for a
+    /// guarded episode its transport is positively alive (no process
+    /// evidence — WSL, MSYS ssh — is not ownership) and the episode current.
+    /// Called under the terminal's writer, with no map lock held.
+    fn held_owner(&self, id: Uuid, o: &HeldOwner) -> bool {
+        if o.token.is_empty() || o.depth == 0 {
             return false;
         }
-        match &e.guard {
-            // No process evidence (WSL, MSYS ssh) is not ownership.
+        let same_shell = self
+            .blocks
+            .lock()
+            .get(&id)
+            .is_some_and(|s| s.tokens().1.get(o.depth - 1).is_some_and(|t| *t == o.token));
+        if !same_shell {
+            return false;
+        }
+        match &o.guard {
             Some(pg) => !pg.ssh.is_empty() && self.payload_guard_check(id, pg).is_ok(),
             None => true,
         }
@@ -899,6 +937,7 @@ impl Core {
     pub(super) fn test_injection_holding(&self, id: Uuid, depth: usize, held: &[u8]) {
         let now = Instant::now();
         let mut e = NestHook::new(depth, bootstrap::nested_injection("T1"), "ssh u@h", 0, now);
+        e.token = "T1".into();
         e.phase = Phase::AwaitEcho { sent: now, last_len: 0, last_change: now, rtt: None };
         e.held = held.to_vec();
         self.nesthooks.lock().insert(id, e);
@@ -915,6 +954,13 @@ impl Core {
         e.phase = Phase::AwaitEcho { sent: now, last_len: 0, last_change: now, rtt: None };
         e.held = held.to_vec();
         self.nesthooks.lock().insert(id, e);
+    }
+
+    /// TEST ONLY: the production payload send (takes the writer, writes the
+    /// payload, then the held input on the ownership verdict).
+    #[cfg(test)]
+    pub(super) fn test_send_payload(&self, id: Uuid) {
+        self.send_nesthook_payload(id, "test");
     }
 
     /// Stop an injection, logged (only when one was in flight).
@@ -1238,12 +1284,11 @@ impl Core {
             }
         }
         let erase_row = self.nesthook_erase_row(id, &reader);
-        let taken = self
-            .nesthooks
-            .lock()
-            .get_mut(&id)
-            .and_then(|e| e.take_payload(erase_row, Instant::now()));
-        let Some((lines, held)) = taken else {
+        let taken = self.nesthooks.lock().get_mut(&id).and_then(|e| {
+            let owner = HeldOwner::of(e);
+            e.take_payload(erase_row, Instant::now()).map(|t| (t, owner))
+        });
+        let Some(((lines, held), owner)) = taken else {
             return true;
         };
         log::info!(
@@ -1260,12 +1305,26 @@ impl Core {
             );
         }
         let mut ok = lines.iter().all(|l| write_line(w, l));
+        #[cfg(test)]
+        super::testpoint::hit_for("payload-written", id);
         if ok && !held.is_empty() {
-            ok = w.write_all(&held).is_ok() && w.flush().is_ok();
-            log::info!(
-                "terminal {id}: {} byte(s) of input held during the hook injection delivered after the payload",
-                held.len()
-            );
+            // M1: ownership is judged AGAIN here — the payload's writes block,
+            // and the shell may have retired meanwhile (the payload itself
+            // is token-guarded; these arbitrary bytes are not).
+            if self.held_owner(id, &owner) {
+                ok = w.write_all(&held).is_ok() && w.flush().is_ok();
+                log::info!(
+                    "terminal {id}: {} byte(s) of input held during the hook injection delivered after the payload",
+                    held.len()
+                );
+            } else {
+                #[cfg(test)]
+                TEST_HELD_DISCARDED.lock().insert(id, held.len());
+                log::info!(
+                    "terminal {id}: {} byte(s) of input held during the hook injection DISCARDED after the payload — the shell they were typed for is gone (or its ownership is unknown)",
+                    held.len()
+                );
+            }
         }
         if !ok {
             self.nesthooks.lock().remove(&id);

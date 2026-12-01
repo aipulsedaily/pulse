@@ -1655,7 +1655,7 @@ impl Core {
                 log::info!("terminal {id}: you typed while it connected — the nested chain is not re-typed");
             }
             self.persist_commit_staged(id, st);
-            self.persist_release_input(id, "the fresh shell spoke");
+            self.persist_release_input(id, "the fresh shell spoke", true);
             if self.persist.lock().get(&id).is_some_and(|r| r.attached.is_none()) {
                 self.persist_status(id, |s| {
                     s.held = false;
@@ -2023,7 +2023,7 @@ impl Core {
                 }
                 self.persist_commit_staged(id, st);
             }
-            self.persist_release_input(id, "new held session");
+            self.persist_release_input(id, "new held session", true);
             self.persist_status(id, |s| {
                 s.held = true;
                 s.elsewhere = false;
@@ -2296,7 +2296,9 @@ impl Core {
 
     /// Close the re-delivery window: deliver input held during it.
     pub(super) fn persist_end_replay(&self, id: Uuid, why: &str) {
-        self.persist_release_input(id, why);
+        // The replay's end (its completion, or its timeout): the reattached
+        // session's own shells are in front.
+        self.persist_release_input(id, why, true);
         // J15: completion and a timeout are told apart (a probe waits for
         // the completion line only).
         if why == "timeout" {
@@ -2310,9 +2312,19 @@ impl Core {
     /// fresh shell spoke, or a timeout) and deliver what was held — under
     /// the PTY writer lock, so it lands as one write ahead of anything typed
     /// after it.
-    pub(super) fn persist_release_input(&self, id: Uuid, why: &str) {
-        let writer = self.sessions.lock().get(&id).map(|s| s.writer.clone());
-        let Some(writer) = writer else {
+    ///
+    /// M1: the release is bound to the spawn the input was held for (the
+    /// runtime's generation, re-checked under the writer) and, for a typed
+    /// runtime, to its episode still standing (the promoted shell's token
+    /// at its depth). `confirmed`: the target shell itself just spoke (its
+    /// hook, the replay's end, the holder's attach). A release that cannot
+    /// establish the target — a timeout — DISCARDS the input (said in the
+    /// log), it never types a raw buffer into whatever shell is in front.
+    pub(super) fn persist_release_input(&self, id: Uuid, why: &str, confirmed: bool) {
+        let writer = self.sessions.lock().get(&id).map(|s| (s.writer.clone(), s.gen));
+        #[cfg(test)]
+        super::testpoint::hit_for("release-selected", id);
+        let Some((writer, _)) = writer else {
             let scratch = self.persist.lock().get_mut(&id).and_then(|rt| {
                 rt.replaying = None;
                 rt.history_hooks_off = false;
@@ -2324,7 +2336,10 @@ impl Core {
             return;
         };
         let mut w = writer.lock();
-        let (held, scratch) = {
+        // Under the writer: is the session the one selected — still the
+        // runtime's spawn?
+        let now_gen = self.sessions.lock().get(&id).map(|s| s.gen);
+        let (held, scratch, rt_gen, typed) = {
             let mut map = self.persist.lock();
             let Some(rt) = map.get_mut(&id) else { return };
             if rt.replaying.is_none() && rt.connecting.is_none() {
@@ -2333,10 +2348,34 @@ impl Core {
             rt.replaying = None;
             rt.history_hooks_off = false;
             rt.connecting = None;
-            (std::mem::take(&mut rt.held), rt.history.take())
+            (std::mem::take(&mut rt.held), rt.history.take(), rt.gen, rt.typed.clone())
         };
         log::debug!("terminal {id}: held-session input released ({why})");
-        if !held.is_empty() {
+        let same_spawn = now_gen.is_some() && (rt_gen == 0 || Some(rt_gen) == now_gen) && writer_is(&writer, &self.sessions.lock(), id);
+        let episode = match &typed {
+            None => true,
+            Some((depth, _)) => {
+                // The episode's shell: this connection's (before an attach)
+                // or the held session's creation token (after one).
+                let toks: Vec<String> = self
+                    .persist
+                    .lock()
+                    .get(&id)
+                    .map(|r| vec![r.typed_new_token.clone(), r.file.typed_token.clone()])
+                    .unwrap_or_default();
+                let at = self.blocks.lock().get(&id).and_then(|s| s.tokens().1.get(depth.saturating_sub(1)).cloned());
+                self.nested_open.lock().contains(&id) && at.is_some_and(|t| !t.is_empty() && toks.contains(&t))
+            }
+        };
+        let owned = confirmed && same_spawn && episode;
+        if !held.is_empty() && !owned {
+            #[cfg(test)]
+            TEST_RELEASE_DISCARDED.lock().get_or_insert_with(HashMap::new).insert(id, held.len());
+            log::info!(
+                "terminal {id}: {} byte(s) of input typed while (re)attaching DISCARDED ({why}) — the shell they were typed for is not established in front",
+                held.len()
+            );
+        } else if !held.is_empty() {
             // The user typed while the connection came up: that is the user
             // driving the shell — no chain re-establish may type after it
             // (today's rule for input typed after a spawn).
@@ -2817,7 +2856,8 @@ impl Core {
         // hold or the promotion flag — release both now, not in 30 s / 210 s.
         if self.persist.lock().get(&id).is_some_and(|r| r.typed.is_some() && r.attached.is_none()) {
             log::info!("terminal {id}: the typed session holder did not attach — this ssh is not persistent this time");
-            self.persist_release_input(id, "the promotion fell back to a plain shell");
+            // The remote fallback shell itself spoke (its init hook).
+            self.persist_release_input(id, "the promotion fell back to a plain shell", true);
             self.persist.lock().remove(&id);
             typed_promotion_done(id);
             self.persist_status(id, |s| {
@@ -3663,7 +3703,8 @@ impl Core {
             .map(|(id, _)| *id)
             .collect();
         for id in slow {
-            self.persist_release_input(id, "the connection took too long");
+            // M1: nothing established the target: discarded, not typed.
+            self.persist_release_input(id, "the connection took too long", false);
         }
         let late: Vec<Uuid> = uploads()
             .iter()
@@ -4459,6 +4500,25 @@ pub(super) fn test_checkpoint_path(id: Uuid) -> std::path::PathBuf {
 #[cfg(test)]
 pub(super) fn test_file(core: &super::Core, id: Uuid) -> PersistFile {
     core.persist.lock().get(&id).map(|r| r.file.clone()).unwrap_or_default()
+}
+
+/// M1: is `w` still the writer of terminal `id`'s session (the selected
+/// one, not a replacement)?
+fn writer_is(w: &std::sync::Arc<Mutex<Box<dyn std::io::Write + Send>>>, sessions: &HashMap<Uuid, super::session::Session>, id: Uuid) -> bool {
+    sessions.get(&id).is_some_and(|s| std::sync::Arc::ptr_eq(&s.writer, w))
+}
+
+/// TEST ONLY: held input a persist release discarded (terminal -> bytes).
+#[cfg(test)]
+pub(super) static TEST_RELEASE_DISCARDED: Mutex<Option<HashMap<Uuid, usize>>> = Mutex::new(None);
+
+/// TEST ONLY: terminal `id`'s held runtime is connecting, holding `held`.
+#[cfg(test)]
+pub(super) fn test_hold_connecting(core: &super::Core, id: Uuid, held: &[u8]) {
+    if let Some(rt) = core.persist.lock().get_mut(&id) {
+        rt.connecting = Some(Instant::now());
+        rt.held = held.to_vec();
+    }
 }
 
 /// TEST ONLY: terminal `id`'s held runtime has frozen its shells (a
