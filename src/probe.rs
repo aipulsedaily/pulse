@@ -14513,7 +14513,7 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     // plain-shell fallback — would: the rc the promotion WRITES is executed.
     let fixture = format!(
         "#!/bin/sh\ncase \"$1\" in version) echo pulse-hold-fixture;; ls) echo '{{\"id\":\"{sid}\",\"attached\":false}}';; \
-         kill) echo \"killed $3\";; self-check) echo ok fixture;; \
+         kill) echo \"killed $3\";; self-check) echo ok fixture;; publish) mv -f \"$0\" \"$2/pulse-hold\";; \
          attach) echo ATTACHED-OK ENVP=$(env | grep -c -e ^__p -e ^__P -e ^__h=); while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done; [ $# -gt 0 ] && shift; [ $# -gt 0 ] && exec \"$@\";; \
          *) exit 3;; esac\n"
     );
@@ -15000,7 +15000,8 @@ fn case_persist_trust_hostile() -> anyhow::Result<()> {
     // A separate test home (never the login home: sshd's StrictModes would
     // refuse the login, and the rig must stay reachable).
     const TH: &str = "/srv/th/tester";
-    let dummy = "#!/bin/sh\ncase \"$1\" in version) echo pulse-hold-dummy;; attach) echo ATTACHED-OK;; self-check) echo ok dummy;; *) exit 3;; esac\n";
+    // (R11, A1: an upload's binary publishes itself — `publish <dir>`.)
+    let dummy = "#!/bin/sh\ncase \"$1\" in version) echo pulse-hold-dummy;; attach) echo ATTACHED-OK;; self-check) echo ok dummy;; publish) mv -f \"$0\" \"$2/pulse-hold\";; *) exit 3;; esac\n";
     let sha = pulse_hold::sha256_hex(dummy.as_bytes());
     let reset = format!(
         "mkdir -p {TH}; chown root:root /srv /srv/th; chmod 755 /srv /srv/th; chown tester:tester {TH}; chmod 755 {TH}; \

@@ -134,6 +134,9 @@ def att_re(tok):
     return re.compile(rb"\x1b\]7717;" + tok.encode() + rb";hattach;([0-9a-f]+)\x07")
 
 
+# R11 (A3): what follows Pulse's inert secret line (`verbs::SECRET_INERT_TRAILER`):
+# its ^U, then the second, harmless kill (x, ^E, ^U).
+SECRET_TRAILER = b"\x15x\x05\x15"
 AUTH_RE = re.compile(rb"\x1b\]7717;([0-9a-z]+);hauth;[0-9a-f]*\x07")
 ALT_RE = re.compile(rb"\x1b\[\?(?:[0-9;]*;)?(?:47|1047|1049)(?:;[0-9;]*)?([hl])")
 
@@ -254,7 +257,7 @@ class Local:
                     answered = True
                     # R11 (A3): Pulse's form — the inert line plus the
                     # second, harmless kill (`^U x ^U`), in one write.
-                    proc.stdin.write(b"PULSE-SECRET:" + self.use_secret.hex().encode() + b":" + self.tok.encode() + b"\x15x\x15")
+                    proc.stdin.write(b"PULSE-SECRET:" + self.use_secret.hex().encode() + b":" + self.tok.encode() + SECRET_TRAILER)
                     proc.stdin.flush()
                 if not self.cut:
                     m = att_re(self.tok).search(self.stream)
@@ -857,7 +860,7 @@ def s9_skew():
     # R11 (A5, Astra): registered BEFORE the setup and run whatever happens
     # (R10 restored only when every check before it had run without
     # raising); the harness then checks the rig's default build itself.
-    on_cleanup(f"touch {rt}/{H12}/pulse-hold {rt}/{H12}; rm -rf {rt}/222222222222 {rt}/dddddddddddd {rt}/{nsha[:12]}")
+    on_cleanup(f"{BIN} kill --id {L.sid} >/dev/null 2>&1; touch {rt}/{H12}/pulse-hold {rt}/{H12}; rm -rf {rt}/222222222222 {rt}/dddddddddddd {rt}/{nsha[:12]}")
     on_cleanup_fn(L.kill)
     # R11 (A5, Astra): every iteration's failure ends the setup (R10's loop
     # reported only its LAST iteration's status).
@@ -1637,7 +1640,9 @@ def s34_auth_read_owns_the_tty():
     # A: the credential, late.
     A = start("a0000000-0000-0000-0000-000000000341")
     check(closed(A) and not fb_ran(A), f"S34A the reader said its wait was over and still holds the tty (closed {closed(A)}, plain shell {fb_ran(A)})")
-    A.send(b"PULSE-SECRET:" + A.use_secret.hex().encode() + b":" + A.tok.encode() + b"\x15x\x15")
+    # (Another read's refusal first, in the same write: it frees nothing —
+    # only this read's nonce ends it.)
+    A.send(b"PULSE-NOAUTH:ffffffff\x15PULSE-SECRET:" + A.use_secret.hex().encode() + b":" + A.tok.encode() + SECRET_TRAILER)
     try:
         A.wait(lambda: A.cut or fb_ran(A), 20, "S34A hattach")
     except (TimeoutError, RuntimeError):

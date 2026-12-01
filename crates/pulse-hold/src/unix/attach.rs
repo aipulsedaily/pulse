@@ -887,9 +887,11 @@ mod tests {
         whole.extend_from_slice(b"pe");
         assert_eq!(got(split_secret(&whole, "n", false)).map(|x| x.2), Some(b"type".to_vec()), "one write: line + trailer");
         // The trailer split across reads: wait for it (not yet the user's).
-        let cut = whole.len() - 2 - 2;
-        assert!(matches!(split_secret(&whole[..cut], "n", false), Split::Trailer));
-        assert!(matches!(split_secret(&whole[..cut + 1], "n", false), Split::Trailer));
+        // (`cut`: right after the line's own ^U.)
+        let cut = whole.len() - 2 - (SECRET_INERT_TRAILER.len() - 1);
+        for part in cut..whole.len() - 2 {
+            assert!(matches!(split_secret(&whole[..part], "n", false), Split::Trailer), "{} of the trailer", part - cut + 1);
+        }
         assert_eq!(got(split_secret(&whole[..cut + 1], "n", true)).map(|x| x.2), Some(b"tyx".to_vec()), "the wait is over: what came is the user's");
         // A different byte behind the ^U: the user's, at once.
         let mut other = line.as_bytes().to_vec();
