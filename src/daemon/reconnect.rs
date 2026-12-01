@@ -96,6 +96,9 @@ pub(super) fn shown_forget(id: Uuid) {
     if let Some(m) = SHOWN_LAST.lock().as_mut() {
         m.remove(&id);
     }
+    if let Some(m) = MANUAL_SUCCESS.lock().as_mut() {
+        m.remove(&id);
+    }
 }
 
 /// N4 (pure): advance a watched entry past a failed attempt `attempts_done`
@@ -162,6 +165,20 @@ const AUTO_BACKOFF_CEILING: Duration = Duration::from_secs(900);
 /// before supervision stops (the attempt itself is LEFT RUNNING — it may be
 /// sitting at an interactive auth prompt, which is a usable terminal).
 pub(super) const RECONNECT_HOOK_WINDOW: Duration = Duration::from_secs(30);
+/// R11: how long a fired rung's launch reservation (watching, no spawn yet)
+/// may stay unreported before the pump re-queues it. Every launch path
+/// reports back (bound, advanced, re-queued, adopted); this only covers a
+/// launch worker that died. Longer than the slowest honest launch: the
+/// admission bound (`ADMIT_MAX`, 15s), a CLI-resume probe (≤25s) and a
+/// holder delivery.
+const LAUNCH_RESERVATION_MAX: Duration = Duration::from_secs(120);
+
+/// R11 (Opus A low 4): terminal → the spawn whose link proof RESOLVED a
+/// MANUAL supervision. When that same spawn's death starts a new
+/// supervision, the new one is manual too (C3 × R-C1: an attached-then-died
+/// spawn used to turn the user's unlimited ladder into an automatic one).
+/// LEAF, written and taken only inside a `reconnects` hold.
+static MANUAL_SUCCESS: Mutex<Option<HashMap<Uuid, u64>>> = Mutex::new(None);
 
 /// Delay before the next attempt after `attempts_done` failures; None =
 /// exhausted (give up to Dead + the ordinary Restore affordances). A MANUAL
@@ -308,6 +325,28 @@ pub(super) fn test_wait_due(core: &Core, id: uuid::Uuid) -> Rung {
     let sup = new_sup();
     core.reconnects.lock().insert(id, Reconnect { attempt: 0, at: Instant::now(), watching: false, manual: true, sup, spawn: None });
     (sup, 0)
+}
+
+/// TEST ONLY (R11): whether terminal `id`'s ladder is a manual one.
+#[cfg(test)]
+pub(super) fn test_manual(core: &Core, id: uuid::Uuid) -> Option<bool> {
+    core.reconnects.lock().get(&id).map(|r| r.manual)
+}
+
+/// TEST ONLY (R11): a MANUAL supervision whose rung 1 is in flight, bound to
+/// spawn `gen`.
+#[cfg(test)]
+pub(super) fn test_manual_bound(core: &Core, id: uuid::Uuid, gen: u64) {
+    let sup = new_sup();
+    core.reconnects.lock().insert(id, Reconnect { attempt: 1, at: Instant::now(), watching: true, manual: true, sup, spawn: Some(gen) });
+}
+
+/// TEST ONLY (R11): terminal `id`'s ladder entry was last stamped `ago` ago.
+#[cfg(test)]
+pub(super) fn test_backdate(core: &Core, id: uuid::Uuid, ago: Duration) {
+    if let Some(rc) = core.reconnects.lock().get_mut(&id) {
+        rc.at = Instant::now().checked_sub(ago).expect("uptime");
+    }
 }
 
 pub(super) fn ladder_still_live(ladder_live: bool, episode_age: Duration) -> bool {
@@ -457,13 +496,24 @@ impl Core {
             if map.contains_key(&id) {
                 return;
             }
+            // R11: this spawn was the success of the user's own (manual)
+            // ladder — its death continues THAT kind of ladder.
+            let manual = {
+                let mut g = MANUAL_SUCCESS.lock();
+                let m = g.get_or_insert_with(HashMap::new);
+                let hit = m.get(&id) == Some(&gen);
+                if hit {
+                    m.remove(&id);
+                }
+                hit
+            };
             map.insert(
                 id,
                 Reconnect {
                     attempt: 0,
-                    at: Instant::now() + reconnect_backoff_after(0, false).unwrap_or(RECONNECT_BACKOFF[0]),
+                    at: Instant::now() + reconnect_backoff_after(0, manual).unwrap_or(RECONNECT_BACKOFF[0]),
                     watching: false,
-                    manual: false,
+                    manual,
                     sup: new_sup(),
                     spawn: None,
                 },
@@ -562,8 +612,15 @@ impl Core {
             }
             map.iter()
                 .filter(|(_, rc)| {
-                    if rc.watching {
+                    if rc.watching && rc.spawn.is_some() {
+                        // R11: the hook window runs from the BIND — the
+                        // moment the attempt's spawn exists.
                         now.duration_since(rc.at) >= RECONNECT_HOOK_WINDOW
+                    } else if rc.watching {
+                        // R11: a reservation whose launch is still queued
+                        // (waiting out a retirement, probing, delivering)
+                        // has no spawn to give a hook window to yet.
+                        now.duration_since(rc.at) >= LAUNCH_RESERVATION_MAX
                     } else {
                         now >= rc.at
                     }
@@ -590,6 +647,14 @@ impl Core {
                 }
                 hit.then(Shown::off)
             };
+            if rc.watching && rc.spawn.is_none() {
+                // R11: a launch reservation no launch ever reported back on
+                // (its worker died): back to waiting at the same rung — the
+                // ladder stays in charge (an auth wall is a SPAWN's verdict).
+                log::warn!("terminal {id}: reconnect attempt {}'s launch never reported — re-queued", rc.attempt);
+                self.requeue_reconnect(id, (rc.sup, rc.attempt));
+                continue;
+            }
             if rc.watching {
                 if let Some(shown) = remove_same() {
                     log::info!(
@@ -618,11 +683,23 @@ impl Core {
                 }
                 Some((TermStatus::Running, _)) => {
                     // Manually restored while waiting: adopt the running
-                    // process as the attempt and watch for its hooks — R10:
-                    // bound to THAT spawn (read before the hold; a spawn
-                    // that already died leaves nothing to adopt).
-                    let Some(gen) = self.sessions.lock().get(&id).map(|s| s.gen) else { continue };
+                    // process as the attempt and watch for its hooks — bound
+                    // to THAT spawn. R11 (Astra 7, Neon 2 N10-2): looked up
+                    // and bound in ONE `sessions` hold (the map under it):
+                    // a spawn's exit removes its session in a `sessions`
+                    // hold BEFORE it judges its ladder, so the spawn bound
+                    // here is either still in the map (its exit, later,
+                    // finds the rung bound to it and advances it) or gone
+                    // (nothing is adopted). R10 read the generation, dropped
+                    // the lock, then bound: an exit in between found the
+                    // rung unbound (Untouched) and the pump then bound the
+                    // dead spawn — no exit left to advance it, and the hook
+                    // window stopped the ladder on a Dead terminal.
                     let shown = {
+                        let sessions = self.sessions.lock();
+                        let Some(gen) = sessions.get(&id).map(|s| s.gen) else { continue };
+                        #[cfg(test)]
+                        testpoint::hit_for("reconnect-adopt", id);
                         let mut map = self.reconnects.lock();
                         map.get_mut(&id).filter(|x| same(x)).map(|x| {
                             x.at = now;
@@ -677,16 +754,67 @@ impl Core {
 
     /// R10: the launch of attempt `rung` spawned generation `gen`: bind the
     /// rung to it (only while the ladder is still at that rung, in flight,
-    /// unbound). Called before the spawn's exit can be finalized.
+    /// unbound — i.e. while the launch's RESERVATION stands). Called before
+    /// the spawn's exit can be finalized. R11: inside the launch's
+    /// publication (`state` hold, this leaf map under it) — a reservation
+    /// that was cancelled (Cancel, sleep, delete) is never published — and
+    /// the hook window starts HERE, when the attempt's spawn exists (R10
+    /// left it running from the pump's fire, so a launch that waited out a
+    /// retirement and a probe could be stopped as "interactive auth?" before
+    /// its shell had a chance to speak).
     pub(super) fn bind_reconnect_spawn(&self, id: Uuid, rung: Rung, gen: u64) -> bool {
         let (sup, attempt) = rung;
         let mut map = self.reconnects.lock();
         match map.get_mut(&id) {
             Some(rc) if rc.watching && rc.sup == sup && rc.attempt == attempt && rc.spawn.is_none() => {
                 rc.spawn = Some(gen);
+                rc.at = Instant::now();
                 true
             }
             _ => false,
+        }
+    }
+
+    /// R11: does the launch reservation of `rung` still stand (the ladder is
+    /// at that rung, in flight, no spawn bound)? A queued launch asks at
+    /// admission; its publication binds (`bind_reconnect_spawn`) instead.
+    pub(super) fn rung_reserved(&self, id: Uuid, rung: Rung) -> bool {
+        let (sup, attempt) = rung;
+        self.reconnects
+            .lock()
+            .get(&id)
+            .is_some_and(|rc| rc.watching && rc.sup == sup && rc.attempt == attempt && rc.spawn.is_none())
+    }
+
+    /// R11 (Opus A low 1): the launch of `rung` launched nothing — the
+    /// terminal was not Dead (restored meanwhile), or its reservation was
+    /// revoked. A spawn running now becomes the attempt (adopted, bound
+    /// to it, exactly as the pump's adopt arm does — compared and bound in
+    /// one `sessions → reconnects` hold); with none, the rung goes back to
+    /// waiting. R10 left it watching and unbound: judged by nobody's exit,
+    /// it ended at the hook window ("interactive auth?") instead of
+    /// advancing. A reservation no longer standing is left alone.
+    pub(super) fn adopt_or_requeue(&self, id: Uuid, rung: Rung) {
+        let (sup, attempt) = rung;
+        let adopted = {
+            let sessions = self.sessions.lock();
+            let live = sessions.get(&id).map(|s| s.gen);
+            let mut map = self.reconnects.lock();
+            match (map.get_mut(&id), live) {
+                (Some(rc), Some(gen)) if rc.watching && rc.sup == sup && rc.attempt == attempt && rc.spawn.is_none() => {
+                    rc.spawn = Some(gen);
+                    rc.at = Instant::now();
+                    Some((gen, Shown::of(true, attempt, 0)))
+                }
+                _ => None,
+            }
+        };
+        match adopted {
+            Some((gen, shown)) => {
+                log::info!("terminal {id}: reconnect attempt {attempt} adopted the running spawn {gen}");
+                self.publish_shown(id, shown);
+            }
+            None => self.requeue_reconnect(id, rung),
         }
     }
 
@@ -776,7 +904,18 @@ impl Core {
             let mut map = self.reconnects.lock();
             match map.get(&id) {
                 Some(rc) if rc.spawn == Some(gen) || (rc.spawn.is_none() && live == Some(gen)) => {
-                    map.remove(&id).map(|rc| (rc.attempt, Shown::off()))
+                    map.remove(&id).map(|rc| {
+                        // R11: the user's ladder succeeded through THIS
+                        // spawn — if it dies, the next ladder is manual too.
+                        let mut g = MANUAL_SUCCESS.lock();
+                        let m = g.get_or_insert_with(HashMap::new);
+                        if rc.manual {
+                            m.insert(id, gen);
+                        } else {
+                            m.remove(&id);
+                        }
+                        (rc.attempt, Shown::off())
+                    })
                 }
                 Some(_) => {
                     log::info!("terminal {id}: a link proof of spawn {gen} left another spawn's reconnect supervision alone");

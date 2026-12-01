@@ -878,6 +878,16 @@ impl BlockStore {
     /// 3. Everything else — removed by the splice, run while detached, older
     ///    than what the store kept, of an unknown shell or identity,
     ///    uncertain — is appended, in order, with its identity.
+    /// 4. (R11) One command runs in front: the newest open record stays open
+    ///    (`open`); any other open record ended where the next command began
+    ///    — the live dangling-exec rule — and is returned. No open record is
+    ///    ever left behind that nothing would close.
+    ///
+    /// R11: a shell incarnation's identity is its own token — the typed
+    /// lane retires a creation token once a fallback shell has used it
+    /// (B1-6), so two real rc invocations never share `shell_id`; a
+    /// counter collision between them can then never match one shell's
+    /// command with the other's.
     ///
     /// The shells' prompt counters the history saw become the store's
     /// (the greater of the two: counters only grow).
@@ -959,6 +969,16 @@ impl BlockStore {
                 (true, false) => {
                     if r.n != 0 {
                         keep[j] = false;
+                    } else {
+                        // R11 (Neon 1 R10-1, Neon 2 N10-3): the command
+                        // survived the link — its running copy (appended
+                        // below, with this identity) is now THE record of
+                        // that open. The dead local close gives its stamp
+                        // up: two records carrying one identity name no
+                        // single command, and every later reattach then
+                        // refused to match (or close) the running copy —
+                        // stuck open, and duplicated on each reattach.
+                        self.opened.remove(&(r.epoch, r.start_off));
                     }
                 }
             }
@@ -996,7 +1016,43 @@ impl BlockStore {
                 changed += 1;
             }
         }
-        self.open = self.recs.iter().rposition(|r| r.end_off.is_none());
+        // 4. R11 (Astra 11): ONE command runs in front — the newest open
+        //    record (by stream position). Every other open record ended
+        //    where the next command began, exactly as a live exec closes a
+        //    dangling open (exit unknown, no counter), and is returned. R10
+        //    left them open, claiming "the next exec closes them" — but an
+        //    exec closes only `open`, which adoption pointed at the LAST
+        //    one pushed: the others stayed open for good (a CLI block
+        //    stuck, the terminal busy forever).
+        let newest = self
+            .recs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.end_off.is_none())
+            .max_by_key(|&(i, r)| (r.start_off, i))
+            .map(|(i, _)| i);
+        if let Some(keep_open) = newest {
+            let front = self.recs[keep_open].start_off;
+            let dangling: Vec<usize> = (0..self.recs.len()).filter(|&i| i != keep_open && self.recs[i].end_off.is_none()).collect();
+            for i in dangling {
+                let start = self.recs[i].start_off;
+                let (end, at) = self
+                    .recs
+                    .iter()
+                    .filter(|r| r.start_off > start)
+                    .min_by_key(|r| r.start_off)
+                    .map(|r| (r.start_off, r.started_ms))
+                    .unwrap_or((front, self.recs[keep_open].started_ms));
+                let r = &mut self.recs[i];
+                r.end_off = Some(end);
+                r.ended_ms = Some(at);
+                r.exit = None;
+                r.n = 0;
+                changed += 1;
+                closed.push(r.clone());
+            }
+        }
+        self.open = newest;
         (changed, closed)
     }
 
@@ -1656,14 +1712,17 @@ mod tests {
         assert_eq!((b.recs[1].end_off, b.recs[1].exit), (Some(500), None), "the retained one ended before it");
         assert_eq!((b.recs[2].end_off, b.open), (None, Some(2)), "the running one is the open record");
         assert_eq!(closed.len(), 1);
-        // (c) nothing proves a later command (its identity unknown): the
-        // retained one is left as it was, nothing transferred.
+        // (c) nothing proves which command it was (its identity unknown):
+        // kept, never merged on a guess, nothing of the other transferred —
+        // R11: but one command runs in front, the newer one; the retained
+        // one ended where it began (the live dangling-exec rule), reported.
         let mut hist = live.history_scratch();
         shell_rec(&mut hist, "R", "claude", 500, None);
         let mut c = live.clone();
         let (_, closed) = c.adopt_history(&hist);
         assert_eq!(cmds(&c), vec!["ls", "claude", "claude"], "kept, never merged on a guess");
-        assert!(closed.is_empty() && c.recs[1].end_off.is_none(), "nothing transferred");
+        assert_eq!((c.recs[1].end_off, c.recs[1].exit, c.recs[1].n), (Some(500), None, 0), "nothing transferred: a dangling close");
+        assert_eq!((c.open, closed.len()), (Some(2), 1), "the newer one runs; the older one's end is reported");
     }
 
     /// R10-D (Opus A R9-3): the store kept only the in-front record of its
@@ -1704,8 +1763,11 @@ mod tests {
         let mut hist = live.history_scratch();
         shell_rec(&mut hist, "R", "claude", 300, None);
         let (_, closed) = live.adopt_history(&hist);
-        assert!(closed.is_empty());
         assert_eq!(cmds(&live), vec!["claude", "claude"], "kept: an unknown open is never the retained one");
+        // R11: one runs in front (the newer); nothing of it is transferred
+        // to the retained one, which ended where it began.
+        assert_eq!((live.recs[0].exit, live.recs[0].n, live.recs[0].end_off), (None, 0, Some(300)));
+        assert_eq!((live.open, closed.len()), (Some(1), 1));
     }
 
     /// R10-D (Astra, Opus A R8-3): a remote command closed by the LOCAL
@@ -1786,9 +1848,12 @@ mod tests {
         prompt(&mut hist, "R", 7, 99); // bare Enters while away
         shell_rec(&mut hist, "R", "claude", 100, None);
         // A live exec landing after the window, before the merge: its
-        // stamp (2) is older than the prompt it was typed at.
+        // stamp (2) is older than the prompt it was typed at. (It ended:
+        // R11 — an open record newer than the running claude would mean
+        // claude ended, by the one-command-in-front rule.)
         live.open_block_from(shell_id("R"), "vim".into(), 200, 1);
         assert_eq!(live.opened.get(&(live.epoch, 200)), Some(&2), "premise: stamped with the stale counter");
+        prompt(&mut live, "R", 3, 210);
         live.adopt_history(&hist);
         assert_eq!(cmds(&live), vec!["ls", "vim", "claude"]);
         assert!(!live.opened.contains_key(&(live.epoch, 200)), "a stamp taken before the merge is forgotten");

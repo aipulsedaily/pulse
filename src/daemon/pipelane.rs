@@ -362,6 +362,15 @@ impl Write for FrameWriter {
 }
 
 struct PipeMaster {
+    /// The pipe child's stdin, shared by the session's input writer
+    /// (`FrameWriter`) and its resizes. LOCK SCOPE (R11): a per-session LEAF
+    /// held across ONE blocking pipe write — an input frame series or one
+    /// resize frame, plus its flush — so frames never interleave. Taken
+    /// under that session's `Session.writer` (input) or `Session.master`
+    /// (resize), never under a global lock; nothing is acquired under it.
+    /// It blocks only while the child (ssh) is not draining its stdin, and
+    /// then only this session's typing and resizes wait — a resize behind a
+    /// large paste waits for that paste's frames.
     stdin: Arc<Mutex<ChildStdin>>,
     size: Mutex<PtySize>,
     reader: Mutex<Option<PipeReader>>,

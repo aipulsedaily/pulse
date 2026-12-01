@@ -662,9 +662,27 @@ struct NestedLife {
 /// step); reconnect's `SHOWN_LAST` under `state` (a ladder publication is
 /// judged and applied in one state hold); the `reconnects` map under
 /// `sessions` (R-C1: a link proof resolves a supervision judged against the
-/// spawn running now, in one hold). Nothing is acquired under any of them.
+/// spawn running now, in one hold; R11: the pump's adoption and a launch's
+/// `NotLaunched` adoption compare-and-bind the running spawn the same way).
+/// R11: the `reconnects` map under `state` (a ladder attempt's launch binds
+/// its spawn to its rung in the publication's state hold — a revoked
+/// reservation publishes nothing); reconnect's `MANUAL_SUCCESS` under
+/// `reconnects`; the hook witness `HOOKED` (a leaf, alone). Nothing is
+/// acquired under any of them.
 /// Waits with no lock held: a launch waiting out a retirement (`LIFE`'s
 /// condvar releases it) — on a worker, never a connection thread.
+///
+/// R11, the other blocking calls: a sleep's `kill()` (TerminateProcess) runs
+/// with no lock held (its killers are snapshotted under `sessions`); a
+/// pipe-lane session's child-stdin mutex (`pipelane::PipeMaster::stdin`, a
+/// per-session leaf) is held across the blocking pipe write of one input or
+/// resize frame — taken under that session's `Session.writer` (input) or
+/// `Session.master` (resize), nothing under it; the frame sidecar is read
+/// before an attach takes the journal lock, and a legacy resync reads the
+/// journal tail with the mirror (`Session.term`) released. The hook path
+/// writes a held session's checkpoint (`persist_sync_held`) on that
+/// terminal's own ingest thread with no lock held; every pump that may type
+/// into a terminal runs on the `pump-io` tick, never the shared flush tick.
 ///
 /// The deterministic tests in `lockorder_tests` hold one lock of each
 /// formerly inverted pair (or pause the production path inside its lock
@@ -984,6 +1002,35 @@ fn life_forget(id: Uuid) {
         if m.get(&id).is_some_and(|l| l.retiring.is_none()) {
             m.remove(&id);
         }
+    }
+}
+
+/// R11 (Astra 8): per terminal, the newest spawn generation whose OWN
+/// ingest carried a token-checked hook — the witness the reconnect
+/// qualification asks for ("the dying connection had hooked"), per INGEST
+/// GENERATION. R10 asked the block store, whose verification can belong to
+/// an earlier connection: a held launch keeps the old store (its rotation is
+/// only staged), so a new spawn that exited 255 before authenticating
+/// anything still "qualified" on its predecessor's hooks. LEAF (a module
+/// static): written by the hook path (`on_block_event_inner`), read by
+/// `on_exit` after its drain barrier (every hook the dying spawn's ingest
+/// parsed was processed by then).
+static HOOKED: parking_lot::Mutex<Option<HashMap<Uuid, u64>>> = parking_lot::Mutex::new(None);
+
+fn hook_witness(id: Uuid, gen: u64) {
+    let mut g = HOOKED.lock();
+    let w = g.get_or_insert_with(HashMap::new).entry(id).or_insert(0);
+    *w = (*w).max(gen);
+}
+
+/// Did spawn `gen`'s own ingest carry a token-checked hook?
+fn hooked_spawn(id: Uuid, gen: u64) -> bool {
+    HOOKED.lock().as_ref().and_then(|m| m.get(&id)) == Some(&gen)
+}
+
+fn hook_witness_forget(id: Uuid) {
+    if let Some(m) = HOOKED.lock().as_mut() {
+        m.remove(&id);
     }
 }
 
@@ -1540,6 +1587,8 @@ impl Core {
         // accept_token passed — spoofed hooks returned above.
         // R10 (R-C1): the supervision of THIS hook's spawn only.
         if let Some(g) = gen.or_else(|| self.sessions.lock().get(&id).map(|s| s.gen)) {
+            // R11 (Astra 8): THIS spawn hooked — its own witness.
+            hook_witness(id, g);
             self.resolve_reconnect_for(id, g);
         }
         self.probe_rt.clear_auth_dead(id);
@@ -1776,12 +1825,12 @@ impl Core {
     /// panic handler from a PREVIOUS process must not tear down a successor
     /// session that a fast relaunch already put in the map under the same id.
     pub fn on_exit(&self, id: Uuid, gen: u64, code: Option<u32>) {
-        // An in-band upload belongs to its spawn: this spawn's teardown ends
-        // it (stale exits included).
-        self.inband_on_teardown(id, Some(gen));
         // G4: ONE finalizer per generation. A later report of the same exit
         // (a panic path, the waiter), or one of a superseded generation,
-        // finalizes nothing.
+        // finalizes nothing — R11: not even the upload teardown below (R10
+        // ran it first, for every report: a repeated report, landing while
+        // a successor's launch was between admission and publication — no
+        // session in the map — tore down the typed lane's state by id).
         let Some(drain) = session::claim_exit(id, gen) else {
             log::info!("terminal {id}: exit of gen {gen} already finalized (or superseded) — ignored");
             return;
@@ -1795,13 +1844,22 @@ impl Core {
         let (removed, _retiring) = {
             let mut sessions = self.sessions.lock();
             if sessions.get(&id).is_some_and(|s| s.gen != gen) {
+                drop(sessions);
                 log::info!("terminal {id}: stale exit (gen {gen}) ignored — a successor session is live");
+                // Only this generation's own upload ends (the successor's
+                // typed-lane state is its own: `inband_on_teardown` leaves
+                // it while another generation runs).
+                self.inband_on_teardown(id, Some(gen));
                 return;
             }
             (sessions.remove(&id), Retiring::begin(id, gen))
         };
         #[cfg(test)]
         testpoint::hit_gen("retire-begin", id, gen);
+        // An in-band upload belongs to its spawn: this spawn's teardown ends
+        // it. R11: inside the retirement (no successor can be admitted until
+        // it ends), by the one finalizer of this generation.
+        self.inband_on_teardown(id, Some(gen));
         // The dying session's screen, kept past its drop: the reconnect
         // ladder stops on an auth wall it can only see there — N4: read
         // AFTER the drain below (R8 read it before, so a "Permission denied"
@@ -1855,16 +1913,14 @@ impl Core {
         // authenticated over this very link without interaction — hooks
         // are no longer marked live by a reattach alone, G2.)
         // R10 (integration): ANY shell's token-checked hook is the witness —
-        // a nested shell's hook crossed this same link. `hooks_live` now
-        // means only "the outer shell's own token is verified" (R10-D);
-        // reading it here would stop qualifying a link whose nested shell
-        // spoke while its outer one had not (R9 qualified it).
-        let hooks_were_live = self
-            .blocks
-            .lock()
-            .get(&id)
-            .is_some_and(|s| s.any_verified())
-            || self.persist_attached_spawn(id, gen);
+        // a nested shell's hook crossed this same link.
+        // R11 (Astra 8): and only a hook THIS spawn's ingest carried
+        // (`HOOKED`, per ingest generation), never the block store's
+        // verification — a held launch keeps its predecessor's store until
+        // a fresh shell speaks, so a held B that died before authenticating
+        // anything qualified on A's hooks. The attach evidence is exact-
+        // generation too (`persist_attached_spawn`).
+        let hooks_were_live = hooked_spawn(id, gen) || self.persist_attached_spawn(id, gen);
         self.spawn_times
             .lock()
             .entry(id)
@@ -2029,6 +2085,10 @@ impl Core {
                 (Some(rung), LaunchOutcome::Coalesced | LaunchOutcome::Retiring | LaunchOutcome::RetireTimedOut) => {
                     core.requeue_reconnect(id, rung)
                 }
+                // R11 (Opus A low 1): nothing launched FOR the rung — a
+                // spawn running now becomes the attempt, else it waits again
+                // (a revoked reservation is left alone).
+                (Some(rung), LaunchOutcome::NotLaunched) => core.adopt_or_requeue(id, rung),
                 // R10 (R9-2): a user's (or a restore lane's) launch that
                 // could not be admitted is SAID — never a silent Coalesced.
                 (None, LaunchOutcome::RetireTimedOut | LaunchOutcome::Retiring) => core.report_launch_refused(id),
@@ -2144,6 +2204,17 @@ impl Core {
                     testpoint::hit_gen("launch-admitted", id, _after);
                     #[cfg(test)]
                     testpoint::hit_for("launch-past-retirement", id);
+                    // R11 (Astra 7): a ladder attempt's launch carries its
+                    // rung's RESERVATION — revalidated now (a launch queued
+                    // behind a retirement may have outlived a Cancel, a
+                    // sleep, a deletion of its ladder) and bound at
+                    // publication. A ladder never wakes a sleeping terminal.
+                    if let Some(r) = rung {
+                        if meta.asleep || !self.rung_reserved(id, r) {
+                            log::info!("launch({id}) of reconnect attempt {} dropped: its reservation was revoked while it was queued", r.1);
+                            return LaunchOutcome::NotLaunched;
+                        }
+                    }
                     break meta;
                 }
                 Admit::Waited => continue,
@@ -2674,11 +2745,26 @@ impl Core {
                 // The terminal may have been deleted while the process spawned;
                 // if so, kill what we just started instead of resurrecting it.
                 #[cfg(test)]
-        testpoint::hit_for("launch-spawned", id);
-        let save = {
+                testpoint::hit_for("launch-spawned", id);
+                let save = {
                 let mut state = self.state.lock();
                 let save;
-                match state.terminal_mut(id) {
+                // R11 (Astra 7): a ladder attempt publishes only while its
+                // rung's reservation stands — the spawn is bound to the rung
+                // HERE, in the same `state` hold that publishes Running (the
+                // map a leaf under it), so a Cancel or a sleep is either seen
+                // (nothing published, nothing woken: the spawn is killed) or
+                // lands after (an in-flight attempt, cancelled as such). The
+                // hook window starts at this bind. R10 published first,
+                // cleared `asleep`, then ignored a failed bind.
+                let target = match state.terminal_mut(id) {
+                    Some(t) if rung.is_some_and(|r| t.asleep || !self.bind_reconnect_spawn(id, r, spawned_gen)) => {
+                        log::info!("launch({id}): reconnect attempt's reservation was revoked before publication — its spawn is ended");
+                        None
+                    }
+                    other => other,
+                };
+                match target {
                     Some(t) => {
                         t.status = TermStatus::Running;
                         t.launched_once = true;
@@ -2734,6 +2820,8 @@ impl Core {
                     None => {
                         drop(state);
                         let mut s = s;
+                        // A deliberate end (never a ladder's death to judge).
+                        self.mark_expected_exit(id);
                         let _ = s.killer.kill();
                         // K7: the held runtime this launch installed goes
                         // with it (no successor may match its gen 0).
@@ -2758,13 +2846,9 @@ impl Core {
                     self.report_error(&format!("failed to save state: {e}"));
                     self.state_save.mark();
                 }
-                // R10: a reconnect attempt's spawn is bound to its rung
+                // R10: a reconnect attempt's spawn was bound to its rung
                 // BEFORE its exit can be finalized (the exit gate is still
-                // pending): only this spawn's exit may advance or stop that
-                // rung — never an older exit finalized meanwhile.
-                if let Some(rung) = rung {
-                    self.bind_reconnect_spawn(id, rung, spawned_gen);
-                }
+                // pending) — R11: in the publication hold above.
                 // K7: an exit already reported (the child died at once) is
                 // checked BEFORE anything is applied to the session: nothing
                 // fresh is staged into a dead one. The exit is published and
@@ -2925,6 +3009,16 @@ impl Core {
                             let mut bytes = {
                                 let t = term.lock();
                                 if serialize::is_alt_screen(&t) {
+                                    // R11 (Astra lock table): the mirror is
+                                    // released before the journal tail is
+                                    // read (a file read under `Session.term`
+                                    // stalled this terminal's ingest and
+                                    // every serializer). The journal lock,
+                                    // still held, keeps the tail and the
+                                    // routing one instant.
+                                    drop(t);
+                                    #[cfg(test)]
+                                    testpoint::hit_for("resync-tail-read", id);
                                     // Live alt-screen: a raw journal tail is
                                     // width-honest only at its recorded
                                     // geometry (the restored-claude garble).
@@ -4288,6 +4382,7 @@ impl Core {
         // R10: its lifecycle (unless an exit is still retiring — that
         // retirement ends its own record) and its ladder-publication order.
         life_forget(id);
+        hook_witness_forget(id);
         reconnect::shown_forget(id);
         blocks::BlockStore::delete_sidecar(id);
         remote_probe::delete_sidecar(id);
@@ -4593,6 +4688,18 @@ impl Core {
                         }
                         _ => None,
                     };
+                    // R11 (Astra lock table): an asleep dead terminal's
+                    // freeze-frame sidecar is read BEFORE the journal lock —
+                    // it is not the journal's file (R10 read it under
+                    // `Journal`, so this terminal's ingest and certifiers
+                    // waited on an unrelated file). It is written only by
+                    // a sleep, before its kill, so for a dead terminal it is
+                    // settled by now.
+                    let sleep_frame = if arcs.is_none() && asleep {
+                        frame::read(id).filter(|f| f.alt)
+                    } else {
+                        None
+                    };
                     // The journal lock spans snapshot + subscribe + Replay
                     // enqueue; ingest holds it across parse+fanout, so the
                     // serialized state and the live stream can neither miss
@@ -4600,6 +4707,8 @@ impl Core {
                     // is hold 2 of the split above: delta read + subscribe +
                     // StreamPos share it while ingest is frozen.)
                     let j = journal.lock();
+                    #[cfg(test)]
+                    testpoint::hit_for("attach-journal-held", id);
                     let ser_t0 = perf::on().then(Instant::now);
                     // Raw-tail replays (the never-engaging dead-alt belt)
                     // get no hints: their bytes are not a grid
@@ -4685,12 +4794,10 @@ impl Core {
                                     // Missing/corrupt frame (frame::read
                                     // removes corrupt files) = exactly the
                                     // pre-freeze behavior.
-                                    if asleep {
-                                        if let Some(f) = frame::read(id).filter(|f| f.alt) {
-                                            b.extend_from_slice(b"\x1b[?1049h");
-                                            b.extend_from_slice(&f.bytes);
-                                            frame_overlay = true;
-                                        }
+                                    if let Some(f) = &sleep_frame {
+                                        b.extend_from_slice(b"\x1b[?1049h");
+                                        b.extend_from_slice(&f.bytes);
+                                        frame_overlay = true;
                                     }
                                     dead_tail = Some(tail);
                                     b
@@ -5412,6 +5519,69 @@ impl Core {
         }
     }
 
+    /// The shared 250ms flush tick's work: journal fsyncs and checkpoint
+    /// certification, wait timeouts, the reconnect ladder, exit finalizers
+    /// and the coalesced state save. R11 (Astra lock table): NOTHING here
+    /// types into a terminal — every pump that may wait on a terminal's
+    /// writer runs on `io_tick` (its own thread), so one stalled terminal
+    /// can never delay another's fsync, timer or ladder.
+    pub(super) fn flush_tick(self: &Arc<Self>) {
+        let journals: Vec<_> = self.journals.lock().iter().map(|(id, j)| (*id, j.clone())).collect();
+        for (jid, j) in journals {
+            // The fsync itself runs OUTSIDE the journal lock (dup'd handle):
+            // an echo chunk arriving during a slow fsync (saturated disk
+            // queue) must not wait it out. Appends racing the sync re-mark
+            // dirty; the journal only appends, so a handle taken now covers
+            // every byte appended up to this point — exposure unchanged.
+            // remote-persistence: the checkpoint may only name a mark the
+            // disk now holds (power-cut safety), and a watermark taken
+            // before a splice/compaction rewrote the file says nothing about
+            // the bytes after it — one transaction (`certify_journal`). The
+            // held shells' state is read BEFORE the journal is touched
+            // (global lock order: the journal never holds blocks/completion),
+            // and the checkpoint file is written after every lock is gone.
+            self.flush_journal(jid, &j);
+        }
+        // P5 wait timeouts ride this existing tick (inv. 5: no new polling
+        // loop); zero cost while no waiter exists. 250ms granularity on
+        // timeouts is documented.
+        if self.waiter_count.load(Ordering::Relaxed) > 0 {
+            self.expire_waiters(now_ms());
+        }
+        // SSH auto-reconnect backoff engine (no-op while the map is empty —
+        // one lock probe per tick). Its launches always run on a worker.
+        self.pump_reconnects();
+        self.pump_exit_finals();
+        // pw5-F3: coalesced state.json save for relabel-class changes
+        // (live_cwd folds, tracker verdicts), off the ingest/tracker
+        // threads. K8: serialized under the state mutex (ordered with every
+        // other save by its sequence), written after it is released. Idle
+        // cost: one lock probe.
+        self.pump_state_save(Instant::now());
+        perf::dump_if_active();
+    }
+
+    /// R11: the terminal-io tick — the pumps that may TYPE into a terminal
+    /// (and so wait on its `Session.writer`): the F2 chain re-establish, the
+    /// nested-hook injections, the completion query lane, and the held
+    /// sessions' timers (a window's release types held input). Its own
+    /// thread (`pump-io`), never the shared flush tick.
+    pub(super) fn io_tick(self: &Arc<Self>) {
+        #[cfg(test)]
+        {
+            let ids: Vec<Uuid> = self.sessions.lock().keys().copied().collect();
+            for id in ids {
+                testpoint::hit_for("io-tick", id);
+            }
+        }
+        // F2 nested-chain re-establish step gating (a no-op fast path: one
+        // lock probe while the map is empty).
+        self.pump_reestablish();
+        self.pump_nesthook();
+        self.pump_completion();
+        self.pump_persist();
+    }
+
     /// M2: finalize exits a launch could not hand a thread to (see
     /// `finalize_exit_async`) — retried on each flush tick, never inline.
     pub(super) fn pump_exit_finals(self: &Arc<Self>) {
@@ -5651,14 +5821,30 @@ impl Core {
         //    attached clients terminate (measured: whole tree gone <2.5s;
         //    no explicit tree sweep — DO-NOT 8). A session that died on its
         //    own in between simply isn't in the map.
-        {
-            let mut sessions = self.sessions.lock();
-            for id in &targets {
-                if let Some(s) = sessions.get_mut(id) {
-                    self.mark_expected_exit(*id);
-                    let _ = s.killer.kill();
-                }
-            }
+        // R11 (Astra lock table): the killers are SNAPSHOTTED under
+        // `sessions` — each bound to its own spawn's process (a handle,
+        // never a pid), its deliberate-end stamp set while that spawn is
+        // still in the map (so that spawn's exit, which removes it later,
+        // consumes it) — and signalled with no lock held. R10 called every
+        // target's `kill()` (TerminateProcess, cross-process) inside the
+        // global `sessions` hold, stalling every terminal's lookup behind a
+        // folder's worth of syscalls.
+        let killers: Vec<(Uuid, Box<dyn portable_pty::ChildKiller + Send + Sync>)> = {
+            let sessions = self.sessions.lock();
+            targets
+                .iter()
+                .filter_map(|id| {
+                    sessions.get(id).map(|s| {
+                        self.mark_expected_exit(*id);
+                        (*id, s.killer.clone_killer())
+                    })
+                })
+                .collect()
+        };
+        for (_id, mut k) in killers {
+            #[cfg(test)]
+            testpoint::hit_for("sleep-kill", _id);
+            let _ = k.kill();
         }
         // Sleep is the stronger intent: stop any reconnect supervision.
         for id in &targets {
@@ -6344,7 +6530,7 @@ pub fn run() -> anyhow::Result<()> {
     spawn_shutdown_window(core.clone());
 
     // Power-loss-grade journal flush: a fast tick fsyncs each dirty journal as
-    // soon as its output burst ends (idle ≥500ms), capped at 2s for sustained
+    // soon as its output burst ends (idle >=500ms), capped at 2s for sustained
     // output. Idle terminals therefore lose ~0 on a power cut.
     {
         let flush_core = core.clone();
@@ -6376,61 +6562,33 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
             // Catch per ITERATION and log: a whole-loop catch_unwind would
-            // let one panic silently end journal fsyncs (voiding the ≤600ms
+            // let one panic silently end journal fsyncs (voiding the <=600ms
             // power-loss window), wait-timeout expiry, and the reconnect
             // pump for the daemon's lifetime, with zero diagnostic.
-            let tick = catch_unwind(AssertUnwindSafe(|| {
-                let journals: Vec<_> = flush_core
-                    .journals
-                    .lock()
-                    .iter()
-                    .map(|(id, j)| (*id, j.clone()))
-                    .collect();
-                for (jid, j) in journals {
-                    // The fsync itself runs OUTSIDE the journal lock (dup'd
-                    // handle): an echo chunk arriving during a slow fsync
-                    // (saturated disk queue) must not wait it out. Appends
-                    // racing the sync re-mark dirty; the journal only
-                    // appends, so a handle taken now covers every byte
-                    // appended up to this point — exposure unchanged.
-                    // remote-persistence: the checkpoint may only name a mark
-                    // the disk now holds (power-cut safety), and a watermark
-                    // taken before a splice/compaction rewrote the file says
-                    // nothing about the bytes after it — one transaction
-                    // (`certify_journal`). The held shells' state is read
-                    // BEFORE the journal is touched (global lock order: the
-                    // journal never holds blocks/completion), and the
-                    // checkpoint file is written after every lock is gone.
-                    flush_core.flush_journal(jid, &j);
-                }
-                // P5 wait timeouts ride this existing tick (inv. 5: no new
-                // polling loop); zero cost while no waiter exists. 250ms
-                // granularity on timeouts is documented.
-                if flush_core.waiter_count.load(Ordering::Relaxed) > 0 {
-                    flush_core.expire_waiters(now_ms());
-                }
-                // SSH auto-reconnect backoff engine (no-op while the map is
-                // empty — one lock probe per tick).
-                flush_core.pump_reconnects();
-                // F2 nested-chain re-establish step gating (same no-op
-                // fast path: one lock probe while the map is empty).
-                flush_core.pump_reestablish();
-            flush_core.pump_nesthook();
-            flush_core.pump_completion();
-            flush_core.pump_persist();
-            flush_core.pump_exit_finals();
-                // pw5-F3: coalesced state.json save for relabel-class
-                // changes (live_cwd folds, tracker verdicts), off the
-                // ingest/tracker threads. K8: serialized under the state
-                // mutex (ordered with every other save by its sequence),
-                // written after it is released. Idle cost: one lock probe.
-                flush_core.pump_state_save(Instant::now());
-                perf::dump_if_active();
-            }));
+            let tick = catch_unwind(AssertUnwindSafe(|| flush_core.flush_tick()));
             if let Err(e) = tick {
                 log::error!("flush tick panicked: {}", session::panic_payload(&e));
             }
         });
+    }
+    // R11 (Astra lock table): the pumps that may TYPE into a terminal -- and
+    // so wait on that terminal's writer (a PTY whose input buffer is full, a
+    // pipe-lane child not reading its stdin) -- ride their own tick
+    // (`io_tick`). One stalled terminal then delays only those pumps, never
+    // the shared flush tick's journal fsyncs, wait timeouts, reconnect
+    // ladder or exit finalizers (R10 ran them inline on it).
+    {
+        let io_core = core.clone();
+        let spawned = std::thread::Builder::new().name("pump-io".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let tick = catch_unwind(AssertUnwindSafe(|| io_core.io_tick()));
+            if let Err(e) = tick {
+                log::error!("terminal-io tick panicked: {}", session::panic_payload(&e));
+            }
+        });
+        if let Err(e) = spawned {
+            log::error!("the terminal-io pump could not start: {e}");
+        }
     }
 
     // Session tracker: every 300ms, read each running Shell/Custom terminal's
