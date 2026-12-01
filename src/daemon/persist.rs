@@ -1868,6 +1868,9 @@ impl Core {
     /// Inside the re-delivery window of a reattach that asked for no mark:
     /// the hooks arriving are the session's whole past (see
     /// `PersistRt::history_hooks_off`) — not processed.
+    /// (R11: production reads the window inside `persist_history_apply`,
+    /// with its identity; this is the tests' view of it.)
+    #[cfg(test)]
     pub(super) fn persist_history_hook(&self, id: Uuid) -> bool {
         self.persist.lock().get(&id).is_some_and(|r| r.replaying.is_some() && r.history_hooks_off)
     }

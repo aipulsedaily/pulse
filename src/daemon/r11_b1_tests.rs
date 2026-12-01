@@ -353,8 +353,11 @@ fn a_failed_save_never_creates_under_a_token_no_disk_names() {
 }
 // ───────────────────── B1-3: the credential ─────────────────────
 
+/// Every PTY write call, separately.
+type WriteCalls = Arc<Mutex<Vec<Vec<u8>>>>;
+
 /// A writer that records every write call separately.
-struct Calls(Arc<Mutex<Vec<Vec<u8>>>>);
+struct Calls(WriteCalls);
 impl std::io::Write for Calls {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         self.0.lock().push(b.to_vec());
@@ -367,7 +370,7 @@ impl std::io::Write for Calls {
 
 /// A Pulse ssh terminal whose held runtime (spawn 4) asks for its
 /// credential; every PTY write call recorded.
-fn auth_terminal() -> (Arc<Core>, Uuid, Arc<Mutex<Vec<Vec<u8>>>>) {
+fn auth_terminal() -> (Arc<Core>, Uuid, WriteCalls) {
     let core = test_core();
     let id = Uuid::new_v4();
     add_ssh_terminal(&core, id);
