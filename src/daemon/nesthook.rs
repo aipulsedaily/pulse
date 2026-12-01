@@ -170,7 +170,10 @@ pub(super) struct NestHook {
     serial: u64,
     /// R10: the in-band upload (its token) this payload is a step of — the
     /// upload a stand-down or a failed guard ends (never another one).
-    upload: Option<String>,
+    /// R11 (Astra 6): with the step it is (the upload phase it answers):
+    /// re-checked when the entry is installed and again under the writer
+    /// before the reader and the payload are typed.
+    upload: Option<(String, super::persist::UpStep)>,
 }
 
 /// R10: the source of `NestHook::serial`.
@@ -207,9 +210,49 @@ impl Evidence {
         }
     }
 
+    /// R11 (Astra 4): does this evidence vouch for held input typed for the
+    /// depth-`depth` shell of an injection, released at `at`?
+    ///
+    /// Only a Win32 ssh spawned for THIS hop (`Watched` at depth 1: the
+    /// episode's own process, `persist::episode_ssh`) is evidence about the
+    /// shell itself at any moment — its exit hands the tty back. Everything
+    /// else says nothing about the nested shell: the tab's spawn (`Spawn`)
+    /// survives a `sudo su` exit, and a crossing hop's ssh survives the exit
+    /// of a shell opened inside it. Those vouch only for the bytes that
+    /// follow the injection's OWN payload under the same writer hold — the
+    /// shell then demonstrably parked in its reads.
+    pub(super) fn vouches(&self, gen_now: Option<u64>, depth: usize, at: Release) -> bool {
+        let own_hop = depth == 1 && matches!(self, Evidence::Watched(..));
+        self.proves(gen_now) && (own_hop || at == Release::AfterOwnPayload)
+    }
+
     /// A watched transport whose process was not found yet.
     fn pending(&self) -> bool {
         matches!(self, Evidence::Watched(_, w) if w.is_empty())
+    }
+}
+
+/// R11: where a release of held input happens (see `Evidence::vouches`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Release {
+    /// Right after the injection's own payload, under the same writer hold.
+    AfterOwnPayload,
+    /// Anywhere else: a stand-down, a supersede, an overflow whose
+    /// injection is gone.
+    Elsewhere,
+}
+
+/// R11 (Neon 2 N10-4), pure: the hops of an injection at `depth` for
+/// `opener`, given the recorded `chain` — one per registered depth. Depth
+/// 1: its own opener. Deeper: the chain, only when it accounts for every
+/// depth (exactly `depth` hops, the last one this opener). None: it does
+/// not (a repeated identical hop collapsed into one, the cap dropped one, a
+/// re-witnessed opener kept stale ones) — a crossing hop may be missing.
+pub(crate) fn injection_hops(chain: &[String], depth: usize, opener: &str) -> Option<Vec<String>> {
+    match depth {
+        0 => None,
+        1 => Some(vec![opener.trim().to_string()]),
+        d => (chain.len() == d && chain.last().is_some_and(|l| l.trim() == opener.trim())).then(|| chain.to_vec()),
     }
 }
 
@@ -903,11 +946,13 @@ impl Core {
         debug_assert!(inj.within_line_limit(), "injected line exceeds the canonical-mode cap");
         let mut e = NestHook::new(depth, inj, opener.trim(), len, now);
         e.token = token.clone();
-        e.evidence = self.injection_evidence(id, opener);
+        e.evidence = self.injection_evidence(id, depth, opener);
         // A previous entry is superseded; anything it was holding for the
         // user goes to the shell it was typed for (M1: on the ownership
         // verdict — otherwise discarded).
-        self.install_nesthook(id, e);
+        if !self.install_nesthook(id, e) {
+            return;
+        }
         log::info!(
             "terminal {id}: nested hook injection armed (depth {depth}, opener {}) — waiting for the nested prompt to settle",
             opener.trim()
@@ -940,7 +985,7 @@ impl Core {
         inj: bootstrap::NestedInjection,
         opener: &str,
         guard: Option<String>,
-        upload: Option<String>,
+        upload: Option<(String, super::persist::UpStep)>,
     ) -> bool {
         if !inj.within_line_limit() {
             log::warn!("terminal {id}: promotion payload exceeds the line limit — not armed");
@@ -961,7 +1006,10 @@ impl Core {
         let mut e = NestHook::new(depth, inj, opener.trim(), len, Instant::now());
         e.guard = guard;
         e.upload = upload;
-        self.install_nesthook(id, e);
+        // R10-4: the REAL outcome (R10 returned true after giving up).
+        if !self.install_nesthook(id, e) {
+            return false;
+        }
         log::info!("terminal {id}: nested payload armed (depth {depth}) — waiting for the nested prompt to settle");
         true
     }
@@ -971,39 +1019,135 @@ impl Core {
     /// the slot must be EMPTY when `e` goes in — an entry armed by another
     /// thread between the removal and the insert is superseded in turn,
     /// never overwritten with its held bytes inside it.
-    fn install_nesthook(&self, id: Uuid, e: NestHook) {
+    ///
+    /// R10-4: returns whether `e` went in. R11 (Astra 6): an upload step
+    /// goes in only while its upload is still waiting for exactly that step,
+    /// of the spawn its guard was taken for — compared in the SAME map hold
+    /// as the insert (lock order: nesthooks → the upload table, a leaf).
+    /// It is checked BEFORE the injection in flight is superseded too: a
+    /// stale step never removes (and releases the held input of) a
+    /// successor's injection.
+    fn install_nesthook(&self, id: Uuid, e: NestHook) -> bool {
+        let current = |e: &NestHook| {
+            e.upload
+                .as_ref()
+                .is_none_or(|(tok, step)| super::persist::inband_step_current(id, tok, *step, e.guard.as_ref().map(|g| g.gen)))
+        };
         for _ in 0..8 {
+            if !current(&e) {
+                log::info!("terminal {id}: an install step not armed — its upload ended or moved on");
+                return false;
+            }
             self.remove_nesthook(id, None);
+            #[cfg(test)]
+            super::testpoint::hit_for("install-vacated", id);
             let mut map = self.nesthooks.lock();
+            if !current(&e) {
+                drop(map);
+                log::info!("terminal {id}: an install step not armed — its upload ended or moved on");
+                return false;
+            }
             if let std::collections::hash_map::Entry::Vacant(v) = map.entry(id) {
                 v.insert(e);
-                return;
+                return true;
             }
         }
         // Eight concurrent re-arms in a row: let this one stand down.
         log::warn!("terminal {id}: nested injection not armed — the terminal kept re-arming another one");
+        false
     }
 
-    /// R10: the transport evidence an UNGUARDED injection for `opener` can
-    /// have (a process-table walk for a Win32 ssh — no lock held).
-    fn injection_evidence(&self, id: Uuid, opener: &str) -> Evidence {
-        let Some((gen, root)) = self.sessions.lock().get(&id).map(|s| (s.gen, s.root_pid)) else {
+    /// R10: the transport evidence an UNGUARDED injection for `opener`, at
+    /// `depth`, can have. R11: a `Watched` one starts with nothing watched —
+    /// the episode's own ssh is bound when the reader is due
+    /// (`resolve_evidence`): at the opener's exec hook it may not run yet,
+    /// and a background ssh would be taken for it.
+    ///
+    /// R11 (Neon 2 N10-4): the hops are THIS injection's (`injection_hops`):
+    /// when the chain does not account for every depth, Unknown (R10 added
+    /// the opener only if absent: `ssh dev` inside `ssh dev` read as ONE
+    /// crossing, and hop #1's ssh vouched for hop #2).
+    fn injection_evidence(&self, id: Uuid, depth: usize, opener: &str) -> Evidence {
+        let Some(gen) = self.sessions.lock().get(&id).map(|s| s.gen) else {
             return Evidence::Unknown;
         };
-        let (family, mut hops) = {
+        let (family, hops) = {
             let state = self.state.lock();
             let Some(t) = state.terminal(id) else { return Evidence::Unknown };
-            let hops: Vec<String> = t.nested_chain.as_ref().map(|c| c.cmds.clone()).unwrap_or_default();
-            (crate::state::shell_family(&t.kind, &t.program, &t.args), hops)
+            let chain: Vec<String> = t.nested_chain.as_ref().map(|c| c.cmds.clone()).unwrap_or_default();
+            (crate::state::shell_family(&t.kind, &t.program, &t.args), injection_hops(&chain, depth, opener))
         };
-        if !hops.iter().any(|h| h.trim() == opener.trim()) {
-            hops.push(opener.trim().to_string());
-        }
+        let Some(hops) = hops else { return Evidence::Unknown };
         let hops: Vec<&str> = hops.iter().map(String::as_str).collect();
         match evidence_kind(&family, &hops) {
             EvidenceKind::Spawn => Evidence::Spawn(gen),
-            EvidenceKind::Watched => Evidence::Watched(gen, super::persist::ssh_transport_watch(root)),
+            EvidenceKind::Watched => Evidence::Watched(gen, Vec::new()),
             EvidenceKind::Unknown => Evidence::Unknown,
+        }
+    }
+
+    /// R11 (Astra 4): bind a pending `Watched` injection's evidence to the
+    /// episode's OWN ssh.exe (no lock held: a process-table walk). Found:
+    /// watched. Not yet: still pending (no evidence). Ambiguous (another
+    /// ssh.exe with the same arguments since the episode opened, or one
+    /// that cannot be read): Unknown, for good.
+    fn resolve_evidence(&self, id: Uuid, serial: u64) {
+        let pending = self.nesthooks.lock().get(&id).is_some_and(|e| e.serial == serial && e.evidence.pending());
+        if !pending {
+            return;
+        }
+        let root = self.sessions.lock().get(&id).and_then(|s| s.root_pid);
+        let Some((opener, since)) = self.state.lock().terminal(id).and_then(super::persist::episode_opener) else { return };
+        let found = super::persist::episode_ssh_watch(root, &opener, since);
+        if let Some(e) = self.nesthooks.lock().get_mut(&id).filter(|e| e.serial == serial && e.evidence.pending()) {
+            match found {
+                Some(w) => {
+                    if let Evidence::Watched(_, cur) = &mut e.evidence {
+                        *cur = w;
+                    }
+                }
+                None => {
+                    log::info!("terminal {id}: the injection's ssh client is ambiguous — input held for it is never released");
+                    e.evidence = Evidence::Unknown;
+                }
+            }
+        }
+    }
+
+    /// TEST ONLY (R11): the production reader send of terminal `id`'s
+    /// injection in flight, on the screen as it is now.
+    #[cfg(test)]
+    pub(super) fn test_send_reader(&self, id: Uuid) {
+        let seen = self.journal_len(id).unwrap_or(0);
+        let serial = self.nesthooks.lock().get(&id).map(|e| e.serial);
+        if let Some(serial) = serial {
+            self.send_nesthook_reader(id, serial, seen);
+        }
+    }
+
+    /// TEST ONLY (R11): put a step-free injection (serial returned) in
+    /// terminal `id`'s slot — another injection in flight.
+    #[cfg(test)]
+    pub(super) fn test_squat(&self, id: Uuid) -> u64 {
+        let e = NestHook::new(1, bootstrap::nested_injection("SQ"), "sudo su", 0, Instant::now());
+        let serial = e.serial;
+        self.nesthooks.lock().insert(id, e);
+        serial
+    }
+
+    /// TEST ONLY (R11): terminal `id`'s injection carries an upload step.
+    #[cfg(test)]
+    pub(super) fn test_injection_is_step(&self, id: Uuid) -> bool {
+        self.nesthooks.lock().get(&id).is_some_and(|e| e.upload.is_some())
+    }
+
+    /// TEST ONLY (R11): the production evidence binding of terminal `id`'s
+    /// injection in flight.
+    #[cfg(test)]
+    pub(super) fn test_resolve_evidence(&self, id: Uuid) {
+        let serial = self.nesthooks.lock().get(&id).map(|e| e.serial);
+        if let Some(serial) = serial {
+            self.resolve_evidence(id, serial);
         }
     }
 
@@ -1026,7 +1170,7 @@ impl Core {
         e.phase = Phase::AwaitEcho { sent: now, last_len: 0, last_change: now, rtt: None };
         e.held = held.to_vec();
         // A step of the upload in flight, if there is one (as `inband_inject_for` arms it).
-        e.upload = super::persist::test_upload_tok(id);
+        e.upload = super::persist::test_upload_step(id);
         self.nesthooks.lock().insert(id, e);
         let Some(writer) = self.sessions.lock().get(&id).map(|s| s.writer.clone()) else { return (false, false) };
         let mut w = writer.lock();
@@ -1063,7 +1207,7 @@ impl Core {
     /// K5: does the shell an injection's held input was typed for still own
     /// it? (Called under the terminal's writer, like every release.)
     fn held_input_owned(&self, id: Uuid, e: &NestHook) -> bool {
-        self.held_owner(id, &HeldOwner::of(e))
+        self.held_owner(id, &HeldOwner::of(e), Release::Elsewhere)
     }
 
     /// M1: THE ownership policy for held input, for every release path: the
@@ -1083,7 +1227,12 @@ impl Core {
     /// R10: an unguarded injection's transport is judged by its `Evidence`
     /// — UNKNOWN never authorizes (R9 read an empty watch list as alive: an
     /// ssh.exe looked for before it started, a WSL ssh, a second hop).
-    fn held_owner(&self, id: Uuid, o: &HeldOwner) -> bool {
+    ///
+    /// R11 (Astra 4): the evidence must vouch for the shell at the release
+    /// point `at` (`Evidence::vouches`): a hop's own ssh anywhere; the spawn,
+    /// or an enclosing hop's ssh, only right after the injection's own
+    /// payload.
+    fn held_owner(&self, id: Uuid, o: &HeldOwner, at: Release) -> bool {
         if o.token.is_empty() || o.depth == 0 {
             return false;
         }
@@ -1095,10 +1244,12 @@ impl Core {
             return false;
         }
         match &o.guard {
-            Some(pg) => super::persist::transport_proven(&pg.ssh) && self.payload_guard_check(id, pg).is_ok(),
+            Some(pg) => {
+                Evidence::Watched(pg.gen, pg.ssh.clone()).vouches(Some(pg.gen), pg.depth, at) && self.payload_guard_check(id, pg).is_ok()
+            }
             None => {
                 let gen_now = self.sessions.lock().get(&id).map(|s| s.gen);
-                o.evidence.proves(gen_now)
+                o.evidence.vouches(gen_now, o.depth, at)
             }
         }
     }
@@ -1110,9 +1261,14 @@ impl Core {
         let now = Instant::now();
         let mut e = NestHook::new(depth, bootstrap::nested_injection("T1"), "sudo su", 0, now);
         e.token = "T1".into();
-        // A nested shell with no transport of its own: the spawn is the
-        // evidence (as `injection_evidence` gives a `sudo su`).
-        e.evidence = self.sessions.lock().get(&id).map_or(Evidence::Unknown, |s| Evidence::Spawn(s.gen));
+        // R11: the rigs are pwsh tabs with a typed `ssh u@h` in front — the
+        // evidence is that hop's OWN ssh, running (a watch on this process,
+        // which runs for the whole test). (R10 gave the spawn, which R11
+        // no longer takes as evidence about a nested shell away from its
+        // payload.)
+        e.evidence = self.sessions.lock().get(&id).map_or(Evidence::Unknown, |s| {
+            Evidence::Watched(s.gen, vec![std::sync::Arc::new(super::procinfo::ProcWatch::new(std::process::id()))])
+        });
         e.phase = Phase::AwaitEcho { sent: now, last_len: 0, last_change: now, rtt: None };
         e.held = held.to_vec();
         self.nesthooks.lock().insert(id, e);
@@ -1193,7 +1349,7 @@ impl Core {
     /// R10: the in-band upload `tok` ended — remove ITS step's injection,
     /// if one is in flight (silently), and never another one.
     pub(super) fn remove_upload_step(&self, id: Uuid, tok: &str) {
-        let serial = self.nesthooks.lock().get(&id).filter(|e| e.upload.as_deref() == Some(tok)).map(|e| e.serial);
+        let serial = self.nesthooks.lock().get(&id).filter(|e| e.upload.as_ref().is_some_and(|(t, _)| t == tok)).map(|e| e.serial);
         if let Some(serial) = serial {
             self.remove_nesthook_as(id, Some(serial), None);
         }
@@ -1224,7 +1380,7 @@ impl Core {
             .lock()
             .get(&id)
             .filter(|e| serial.is_none_or(|s| e.serial == s))
-            .map(|e| (e.serial, e.upload.clone()));
+            .map(|e| (e.serial, e.upload.as_ref().map(|(t, _)| t.clone())));
         let Some((serial, upload)) = target else { return };
         // An in-band upload step whose injection stood down will never
         // answer: end THAT upload now (its input hold must not last to the
@@ -1411,7 +1567,7 @@ impl Core {
             let route = e.route_input(bytes, submitted, len, now);
             match route {
                 InputRoute::DeliverAbandon => {
-                    late_abandoned = map.remove(&id).filter(|e| e.guard.is_some()).map(|e| e.upload);
+                    late_abandoned = map.remove(&id).filter(|e| e.guard.is_some()).map(|e| e.upload.map(|(t, _)| t));
                     log::info!(
                         "terminal {id}: nested hook injection stopped — the user is typing at the nested prompt"
                     );
@@ -1591,6 +1747,7 @@ impl Core {
         // G5: a late payload's episode must still be in front HERE, under
         // the writer, right before the payload is typed. Lost: nothing is
         // typed, and its held input is discarded (it was for that shell).
+        let guard_gen = guard.as_ref().map(|g| g.gen);
         if let Some(g) = guard {
             if let Err(why) = self.payload_guard_check(id, &g) {
                 let dropped = {
@@ -1604,15 +1761,31 @@ impl Core {
                 log::info!("terminal {id}: late payload not typed — its shell is not in front any more ({why}); {dropped} held byte(s) discarded");
                 // J7: an upload step's episode is gone — THAT upload ends
                 // NOW, held input or not (its input hold must not last 150 s).
-                self.inband_guard_failed(id, upload.as_deref(), &why);
+                self.inband_guard_failed(id, upload.as_ref().map(|(t, _)| t.as_str()), &why);
                 return (false, false);
             }
         }
+        // R11 (Astra 6): an upload step whose upload ended or moved on is
+        // NOT typed — its script would start a reader no streamer feeds, and
+        // the user's next input would reach it. The shell is parked in the
+        // reads already: they get an EMPTY body (nothing runs), and the
+        // entry ends after it (no shell will announce itself).
+        let stale_step = upload.as_ref().is_some_and(|(tok, step)| !super::persist::inband_step_current(id, tok, *step, guard_gen));
         let erase_row = self.nesthook_erase_row(id, &reader);
         let taken = self.nesthooks.lock().get_mut(&id).filter(|e| ours(e)).and_then(|e| {
             let owner = HeldOwner::of(e);
+            if stale_step {
+                e.inj = bootstrap::nested_injection_with("");
+            }
             e.take_payload(erase_row, Instant::now()).map(|t| (t, owner))
         });
+        if stale_step {
+            log::info!("terminal {id}: an install step's payload replaced by an empty one — its upload ended or moved on");
+            let mut map = self.nesthooks.lock();
+            if map.get(&id).is_some_and(ours) {
+                map.remove(&id);
+            }
+        }
         let Some(((lines, mut held), owner)) = taken else {
             return (true, overflow.is_some_and(|(o, chunk)| self.deliver_overflow_alone(id, w, o, chunk)));
         };
@@ -1641,7 +1814,7 @@ impl Core {
         // token-guarded; held bytes are not). N2/R10: ONE verdict, after
         // every blocking write, for the held bytes AND an overflowing chunk,
         // then one write of both.
-        let owned = ok && self.held_owner(id, &owner);
+        let owned = ok && self.held_owner(id, &owner, Release::AfterOwnPayload);
         let mut chunk_written = false;
         if ok && !held.is_empty() {
             if owned {
@@ -1674,7 +1847,7 @@ impl Core {
     /// write before it): judged now, under the writer, on the owner
     /// captured with its route. True = written.
     fn deliver_overflow_alone(&self, id: Uuid, w: &mut (dyn Write + Send), owner: &HeldOwner, chunk: &[u8]) -> bool {
-        self.held_owner(id, owner) && w.write_all(chunk).is_ok() && w.flush().is_ok()
+        self.held_owner(id, owner, Release::Elsewhere) && w.write_all(chunk).is_ok() && w.flush().is_ok()
     }
 
     /// The injection engine, riding the 250ms flush tick beside
@@ -1941,26 +2114,17 @@ impl Core {
     /// to decide where it goes, so it cannot slip in between this check and
     /// the reader's bytes.
     fn send_nesthook_reader(&self, id: Uuid, serial: u64, seen: u64) {
-        let Some((writer, root)) = self.sessions.lock().get(&id).map(|s| (s.writer.clone(), s.root_pid)) else {
+        let Some(writer) = self.sessions.lock().get(&id).map(|s| s.writer.clone()) else {
             self.cancel_nesthook_as(id, serial, "session gone before the hooks could be typed");
             return;
         };
         // R10: a Win32 ssh the injection crossed through was not running
         // yet when it was armed (the opener's exec hook comes first): it is
-        // looked for again NOW, at the settled remote prompt — with no lock
-        // held (a process-table walk) — so held input has evidence to be
-        // judged by. Still none: none (nothing held is ever released on it).
-        let pending = self.nesthooks.lock().get(&id).is_some_and(|e| e.serial == serial && e.evidence.pending());
-        if pending {
-            let found = super::persist::ssh_transport_watch(root);
-            if let Some(e) = self.nesthooks.lock().get_mut(&id).filter(|e| e.serial == serial) {
-                if let Evidence::Watched(_, w) = &mut e.evidence {
-                    if w.is_empty() {
-                        *w = found;
-                    }
-                }
-            }
-        }
+        // looked for NOW, at the settled remote prompt — with no lock held
+        // (a process-table walk) — so held input has evidence to be judged
+        // by. R11: the episode's OWN ssh only; still none: none (nothing
+        // held is ever released on it); ambiguous: Unknown.
+        self.resolve_evidence(id, serial);
         let typed = {
             let mut w = writer.lock();
             // Measured BEFORE the write: every byte after this is the echo.
@@ -1968,11 +2132,29 @@ impl Core {
             let now = Instant::now();
             // A late payload's episode must still be the one on screen —
             // checked HERE, under the writer lock, right before typing.
-            let guard = self.nesthooks.lock().get(&id).filter(|e| e.serial == serial).and_then(|e| e.guard.clone());
-            if let Some(g) = guard {
-                if let Err(why) = self.payload_guard_check(id, &g) {
+            let (guard, upload) = self
+                .nesthooks
+                .lock()
+                .get(&id)
+                .filter(|e| e.serial == serial)
+                .map_or((None, None), |e| (e.guard.clone(), e.upload.clone()));
+            if let Some(g) = &guard {
+                if let Err(why) = self.payload_guard_check(id, g) {
                     drop(w);
                     self.cancel_nesthook_as(id, serial, &format!("the shell it was for is not in front any more ({why}) — nothing typed"));
+                    return;
+                }
+            }
+            // R11 (Astra 6): an upload step is typed only while its upload
+            // still waits for exactly this step, of this spawn.
+            if let Some((tok, step)) = &upload {
+                if !super::persist::inband_step_current(id, tok, *step, guard.as_ref().map(|g| g.gen)) {
+                    drop(w);
+                    // Silently: what ended (or moved) the upload owns its
+                    // consequences — a stand-down here must not end a
+                    // successor's promotion.
+                    self.remove_nesthook_as(id, Some(serial), None);
+                    log::info!("terminal {id}: an install step not typed — its upload ended or moved on");
                     return;
                 }
             }
