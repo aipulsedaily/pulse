@@ -182,11 +182,20 @@ pub(crate) struct PersistFile {
     pub hooks_verified: bool,
     /// N6: the EXACT tokens whose shells authenticated a hook (a subset of
     /// the tokens recorded here). `hooks_verified` = any of them; a file
-    /// written before this field credits only its held session's top shell
-    /// (`verified_for`).
+    /// written before this field credits no token, and an unversioned list
+    /// may withhold the outer one (`verified_for`).
     #[serde(default)]
     pub verified_tokens: Vec<String>,
+    /// R11 (Astra D1 note): the version of the evidence in
+    /// `verified_tokens` — `VERIFIED_V` once a build whose outer-token
+    /// credit is the outer shell's own (R10-D) re-derived it. 0: written
+    /// before (an R9/R10 file), see `verified_for`.
+    #[serde(default)]
+    pub verified_v: u32,
 }
+
+/// R11: the current version of `PersistFile::verified_tokens`' evidence.
+pub(crate) const VERIFIED_V: u32 = 1;
 
 impl PersistFile {
     /// N6: the verified tokens a restore may credit — exactly the recorded
@@ -195,8 +204,22 @@ impl PersistFile {
     /// token: its producer set the one bool for ANY shell's hook (a nested
     /// one's included), so it credits none — those shells are verified by
     /// their next own hook. (R9 credited the top shell with it.)
+    ///
+    /// R11 (Astra D1 note): R9 itself wrote POPULATED lists that could name
+    /// the outer token falsely — a nested shell's hook set the outer flag,
+    /// and the list was built from it. An unversioned record (no
+    /// `verified_v`) that credits the outer token while it also records
+    /// nested shells is ambiguous: the outer token is withheld, so the outer
+    /// shell is verified by a fresh hook of its own. (Without nested shells
+    /// no other token could have been accepted: its outer credit stands.)
+    /// Nested tokens were always credited by their own hook (N6) and stand.
     pub fn verified_for(&self, _top: &str) -> Vec<String> {
-        self.verified_tokens.clone()
+        let ambiguous = self.verified_v < VERIFIED_V && !self.nested_tokens.is_empty();
+        self.verified_tokens
+            .iter()
+            .filter(|t| !(ambiguous && !self.outer_token.is_empty() && **t == self.outer_token))
+            .cloned()
+            .collect()
     }
 
     /// The remote session id to attach / end (`fid` = this file's id: the
@@ -1158,7 +1181,11 @@ fn commit_shells(rt: &mut PersistRt, shells: &HeldShells) {
     // it. R8 kept one sticky bool, and a restore credited it to every token.
     let carried: Vec<&String> = std::iter::once(&shells.outer).chain(shells.nested.iter()).filter(|t| !t.is_empty()).collect();
     let mut verified: Vec<String> = Vec::new();
-    for t in rt.file.verified_tokens.iter().chain(shells.verified.iter()) {
+    // R11 (D1 note): the recorded evidence only as far as it is creditable
+    // (`verified_for` — an ambiguous R9-era outer credit is never carried
+    // into a re-versioned file); the shells' own hooks re-add it.
+    let prior = rt.file.verified_for(&rt.file.outer_token);
+    for t in prior.iter().chain(shells.verified.iter()) {
         if carried.contains(&t) && !verified.contains(t) {
             verified.push(t.clone());
         }
@@ -1170,7 +1197,8 @@ fn commit_shells(rt: &mut PersistRt, shells: &HeldShells) {
         && rt.file.nested_open == shells.nested_open
         && rt.file.cli_block == shells.cli_block
         && rt.file.verified_tokens == verified
-        && rt.file.hooks_verified == any;
+        && rt.file.hooks_verified == any
+        && rt.file.verified_v == VERIFIED_V;
     if same {
         return;
     }
@@ -1181,6 +1209,7 @@ fn commit_shells(rt: &mut PersistRt, shells: &HeldShells) {
     rt.file.cli_block = shells.cli_block;
     rt.file.verified_tokens = verified;
     rt.file.hooks_verified = any;
+    rt.file.verified_v = VERIFIED_V;
     rt.shells_gen += 1;
 }
 
