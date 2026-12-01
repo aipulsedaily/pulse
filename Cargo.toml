@@ -92,6 +92,9 @@ windows = { version = "0.62", features = [
     # (yyyyMMdd-HHmmss, local clock — matches what the settings Backups list
     # displays) without pulling a chrono/time dependency.
     "Win32_System_SystemInformation",
+    # R10-E: GetExtendedTcpTable — an older service's record is believed
+    # only when its pid owns the record's listening port.
+    "Win32_NetworkManagement_IpHelper",
 ] }
 # Installer + seamless auto-update: Velopack delivers the package
 # (GUI + updater under %LOCALAPPDATA%\AIPulseDaily.Pulse); the app's own
