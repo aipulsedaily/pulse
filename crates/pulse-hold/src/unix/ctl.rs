@@ -127,6 +127,9 @@ fn reexec_build(sc: &Sidecar) -> Option<String> {
         return Some(format!("build {} is not installed", sys::build_label(&sc.build)));
     };
     std::env::set_var("PULSE_HOLD_REEXEC", "1");
+    // R10: the build that was INVOKED is marked used before it hands over
+    // (its hold ends with the exec — the descriptor is close-on-exec).
+    let _use = sys::hold_build();
     let exe = sys::cstr(&bin.to_string_lossy());
     let all: Vec<std::ffi::CString> = std::env::args().map(|a| sys::cstr(&a)).collect();
     let mut p: Vec<*const libc::c_char> = all.iter().map(|a| a.as_ptr()).collect();
@@ -420,67 +423,136 @@ fn young(md: &std::fs::Metadata) -> bool {
 /// never collected; a sidecar of another machine is trusted as live (its
 /// socket cannot be checked from here). Recorded by the holder itself: a
 /// non-dumpable holder's `/proc/<pid>/exe` is unreadable to its own user.
-/// K10: None when a sidecar could not be read — then no build is known
-/// unused, and none is collected.
-fn live_builds(run_root: &Path) -> Option<Vec<String>> {
+/// K10: an error when a sidecar could not be read — then no build is known
+/// unused, and none is collected. R10 (Opus B R9-4): the error SAYS why
+/// (`pulse-hold gc` prints it), so a home whose collection is held back by
+/// an unattributable session can be diagnosed.
+pub(super) fn live_builds(run_root: &Path) -> Result<Vec<String>, String> {
     // M6: ANY failure to enumerate (the root, a machine directory, an entry)
-    // means some live build may be unknown: None, and nothing is collected.
+    // means some live build may be unknown, and nothing is collected.
+    let shown = |d: &Path| d.file_name().map(|n| format!("run/{}", n.to_string_lossy())).unwrap_or_else(|| d.display().to_string());
     let mut v = Vec::new();
-    for e in std::fs::read_dir(run_root).ok()? {
-        let d = e.ok()?.path();
+    let rd = std::fs::read_dir(run_root).map_err(|e| format!("the run directory could not be read ({e})"))?;
+    for e in rd {
+        let d = e.map_err(|e| format!("an entry of the run directory could not be read ({e})"))?.path();
         match std::fs::metadata(&d) {
             Ok(md) if md.is_dir() => {}
             Ok(_) => continue,
             // A dangling link names no directory; any other failure
             // (permissions, a loop, resources) hides what it holds.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
+            Err(e) => return Err(format!("{} could not be checked ({e})", shown(&d))),
         }
         let mut names: Vec<String> = Vec::new();
-        for e in std::fs::read_dir(&d).ok()? {
-            names.push(e.ok()?.file_name().to_string_lossy().into_owned());
+        for e in std::fs::read_dir(&d).map_err(|e| format!("{} could not be read ({e})", shown(&d)))? {
+            names.push(e.map_err(|e| format!("an entry of {} could not be read ({e})", shown(&d)))?.file_name().to_string_lossy().into_owned());
         }
         for n in &names {
             if let Some(id) = n.strip_suffix(".json") {
                 // N10: a session whose build cannot be named (no build
                 // recorded — its holder could not hash itself — or an
                 // unusable one) may run ANY build: nothing is known unused.
-                let sc = sidecar_read(&d, id).ok()??;
-                v.push(sys::build_dir_name(&sc.build)?.to_string());
+                let sc = match sidecar_read(&d, id) {
+                    Ok(Some(sc)) => sc,
+                    Ok(None) => return Err(format!("{}/{id}: its sidecar vanished during the scan", shown(&d))),
+                    Err(why) => return Err(format!("an unattributable session in {}: {id} ({why})", shown(&d))),
+                };
+                match sys::build_dir_name(&sc.build) {
+                    Some(b) => v.push(b.to_string()),
+                    None => {
+                        return Err(format!(
+                            "an unattributable session in {}: {id} names no build identity ({:?})",
+                            shown(&d),
+                            sys::build_label(&sc.build)
+                        ))
+                    }
+                }
             } else if let Some(id) = n.strip_suffix(".sock") {
                 // N10: a socket without a sidecar (a holder that has not
                 // written it yet, or lost it) names no build: unknown.
                 if !names.iter().any(|m| m.strip_suffix(".json") == Some(id)) {
-                    return None;
+                    return Err(format!("an unattributable session in {}: {id} has a socket and no sidecar", shown(&d)));
                 }
             }
         }
     }
-    Some(v)
+    Ok(v)
 }
 
 /// N10: a build whose binary ran an attach within this window is kept —
 /// whichever Pulse install uses it, however many builds share the home
 /// (R8 kept only the newest "other" build: a third build's gc deleted one
 /// another install still attached with).
-const RECENT_USE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+pub(super) const RECENT_USE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
 
-fn recently_used(bin: &Path) -> bool {
-    std::fs::metadata(bin)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < RECENT_USE)
+/// Was `bin` used within `RECENT_USE`? R10 (Neon 2 N9-5): a FUTURE mtime is
+/// recent — another machine sharing this home (NFS), its clock ahead, has
+/// just marked it (R9 read "in the future" as "not recent"). A binary that
+/// is not there was not used; one that cannot be checked counts as used.
+pub(super) fn recently_used(bin: &Path) -> bool {
+    match std::fs::metadata(bin).and_then(|m| m.modified()) {
+        Ok(t) => match t.elapsed() {
+            Ok(age) => age < RECENT_USE,
+            Err(_) => true,
+        },
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Upload temps in build directory `p`: one younger than the upload window
+/// is an upload in flight (its directory is never collected out from under
+/// the uploader: true); an older one is an interrupted upload's leftover,
+/// removed here.
+fn upload_in_flight(p: &Path) -> bool {
+    let mut busy = false;
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for f in rd.flatten() {
+            let fname = f.file_name().to_string_lossy().into_owned();
+            let Ok(fmd) = std::fs::symlink_metadata(f.path()) else { continue };
+            if !is_upload_temp(&fname) || fmd.uid() != sys::euid() {
+                continue;
+            }
+            if young(&fmd) {
+                busy = true;
+            } else {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
+    busy
+}
+
+/// What one collection did, and why it kept what it kept (`pulse-hold gc`
+/// prints it; R10, Opus B R9-4: "removed 0" alone could not tell "nothing
+/// was old" from "collection was held back").
+#[derive(Debug, Default)]
+pub(super) struct GcReport {
+    /// The build directories removed.
+    pub removed: Vec<String>,
+    /// The build directories kept, each with its reason.
+    pub kept: Vec<(String, String)>,
+    /// Why no build was collected at all (sessions were still swept).
+    pub no_builds: Option<String>,
 }
 
 /// Remove stale sockets/sidecars, then content-addressed binaries that are
-/// neither this one, nor the executable of a live holder, nor the most
-/// recent other version (kept for the previous Pulse). Never follows a
-/// symlink and never touches anything outside `~/.pulse/rt`.
+/// neither this one, nor the executable of a live holder, nor in use, nor
+/// recently used, nor the most recent other version (kept for the previous
+/// Pulse). Never follows a symlink and never touches anything outside
+/// `~/.pulse/rt`.
 pub fn cmd_gc() -> i32 {
     match gc() {
-        Some(n) => {
-            println!("gc: removed {n} old version(s)");
+        Some(r) => {
+            println!("gc: removed {} old version(s)", r.removed.len());
+            for name in &r.removed {
+                println!("gc: collected {name}");
+            }
+            for (name, why) in &r.kept {
+                println!("gc: kept {name}: {why}");
+            }
+            if let Some(why) = &r.no_builds {
+                println!("gc: no build collected: {why}");
+            }
             0
         }
         None => 4,
@@ -488,17 +560,40 @@ pub fn cmd_gc() -> i32 {
 }
 
 /// The collection itself (silent: every attach runs it in the background).
-pub fn gc() -> Option<usize> {
+pub(super) fn gc() -> Option<GcReport> {
     let (Ok(root), Ok(run), Ok(rt)) = (sys::run_root(), sys::run_dir(), sys::rt_dir()) else { return None };
-    gc_at(&root, &run, &rt, std::env::current_exe().ok())
+    Some(gc_at(&root, &run, &rt, std::env::current_exe().ok()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: called at the named points of a build collection with the
+    /// build directory: "selected" (chosen for collection, nothing locked or
+    /// re-read yet) and "validated" (locked and re-read, nothing removed).
+    pub(super) static TEST_GC_POINT: std::cell::RefCell<Option<GcHook>> = std::cell::RefCell::new(None);
+}
+
+/// TEST ONLY: a hook at a named point of a build collection.
+#[cfg(test)]
+pub(super) type GcHook = Box<dyn FnMut(&str, &Path)>;
+
+#[cfg(test)]
+fn gc_point(what: &str, p: &Path) {
+    // Taken out while it runs: a hook may run a collection itself.
+    if let Some(mut f) = TEST_GC_POINT.with(|h| h.borrow_mut().take()) {
+        f(what, p);
+        TEST_GC_POINT.with(|h| {
+            h.borrow_mut().get_or_insert(f);
+        });
+    }
 }
 
 /// The collection, over explicit directories and this executable's path
 /// (`me`; None — it cannot be told which build is this one — collects no
 /// build).
-fn gc_at(root: &Path, run: &Path, rt: &Path, me: Option<PathBuf>) -> Option<usize> {
-    let (root, run, rt) = (root.to_path_buf(), run.to_path_buf(), rt.to_path_buf());
-    if let Ok(rd) = std::fs::read_dir(&run) {
+pub(super) fn gc_at(root: &Path, run: &Path, rt: &Path, me: Option<PathBuf>) -> GcReport {
+    let mut report = GcReport::default();
+    if let Ok(rd) = std::fs::read_dir(run) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
             let id = n
@@ -507,15 +602,25 @@ fn gc_at(root: &Path, run: &Path, rt: &Path, me: Option<PathBuf>) -> Option<usiz
                 .or_else(|| n.strip_suffix(".log"))
                 .or_else(|| n.strip_suffix(".log.1"));
             if let Some(id) = id.filter(|id| sys::valid_id(id)) {
-                gc_session_if_dead(&run, id);
+                gc_session_if_dead(run, id);
             }
         }
     }
-    let Some(me) = me else { return Some(0) };
-    let Some(live) = live_builds(&root) else { return Some(0) };
-    let mut others: Vec<(u64, PathBuf)> = Vec::new();
+    let Some(me) = me else {
+        report.no_builds = Some("this executable's own path could not be read (no build is known to be this one)".into());
+        return report;
+    };
+    let live = match live_builds(root) {
+        Ok(v) => v,
+        Err(why) => {
+            report.no_builds = Some(why);
+            return report;
+        }
+    };
+    // (dir mtime, dir, name, the directory's identity as judged)
+    let mut others: Vec<(u64, PathBuf, String, (u64, u64))> = Vec::new();
     let mut recent_other = false;
-    if let Ok(rd) = std::fs::read_dir(&rt) {
+    if let Ok(rd) = std::fs::read_dir(rt) {
         for e in rd.flatten() {
             let p = e.path();
             let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
@@ -524,34 +629,31 @@ fn gc_at(root: &Path, run: &Path, rt: &Path, me: Option<PathBuf>) -> Option<usiz
             }
             let bin = p.join("pulse-hold");
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            // Upload temps: one younger than the upload window is an upload
-            // in flight (its directory is never collected out from under the
-            // uploader); an older one is an interrupted upload's leftover.
-            let mut busy = false;
-            if let Ok(rd) = std::fs::read_dir(&p) {
-                for f in rd.flatten() {
-                    let fname = f.file_name().to_string_lossy().into_owned();
-                    let Ok(fmd) = std::fs::symlink_metadata(f.path()) else { continue };
-                    if !is_upload_temp(&fname) || fmd.uid() != sys::euid() {
-                        continue;
-                    }
-                    if young(&fmd) {
-                        busy = true;
-                    } else {
-                        let _ = std::fs::remove_file(f.path());
-                    }
-                }
-            }
-            let recent = !me.starts_with(&p) && recently_used(&bin);
+            let busy = upload_in_flight(&p);
+            let mine = me.starts_with(&p);
+            let recent = !mine && recently_used(&bin);
             recent_other |= recent;
-            let in_use = me.starts_with(&p) || live.contains(&name) || recent;
-            // A directory made in the last few minutes may be an upload in
-            // its mkdir → mktemp window: not yet.
-            if in_use || busy || young(&md) {
+            let why = if mine {
+                Some("this build")
+            } else if live.contains(&name) {
+                Some("a session runs it")
+            } else if recent {
+                Some("used within 30 days")
+            } else if busy {
+                Some("an upload is in flight")
+            } else if young(&md) {
+                // A directory made in the last few minutes may be an upload
+                // in its mkdir → mktemp window: not yet.
+                Some("made in the last minutes (an upload may be setting it up)")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                report.kept.push((name, why.into()));
                 continue;
             }
             let mtime = std::fs::metadata(&bin).map(|m| m.mtime() as u64).unwrap_or(0);
-            others.push((mtime, p));
+            others.push((mtime, p, name, (md.dev(), md.ino())));
         }
     }
     others.sort();
@@ -559,16 +661,106 @@ fn gc_at(root: &Path, run: &Path, rt: &Path, me: Option<PathBuf>) -> Option<usiz
     // (N10: unless a recently used other build is kept already — that is
     // the one an install still attaches with).
     if !recent_other {
-        others.pop();
-    }
-    let mut n = 0;
-    for (_, p) in others {
-        let _ = std::fs::remove_file(p.join("pulse-hold"));
-        if std::fs::remove_dir(&p).is_ok() {
-            n += 1;
+        if let Some((_, _, name, _)) = others.pop() {
+            report.kept.push((name, "the newest other build (kept for the previous Pulse)".into()));
         }
     }
-    Some(n)
+    for (_, p, name, judged) in others {
+        #[cfg(test)]
+        gc_point("selected", &p);
+        match collect_build(root, &p, &name, judged) {
+            Ok(()) => report.removed.push(name),
+            Err(why) => report.kept.push((name, why)),
+        }
+    }
+    report
+}
+
+/// R10 (Astra 9): remove ONE build chosen for collection — only under its
+/// exclusive `sys::BUILD_LOCK`, and only after everything the choice rested
+/// on was read again under it: the directory is still the one judged (ours,
+/// the same inode), no session names it (the sidecars enumerated afresh),
+/// no upload is in flight, and it was not used since. A process that runs
+/// the build holds the lock shared from before it marks the build used
+/// until it exits (`sys::hold_build`): the build is skipped while any does,
+/// and one starting meanwhile waits until this collection is over and then
+/// finds the build gone. The binary leaves its name before it is judged a
+/// last time: an upload that renamed a fresh binary into place after the
+/// checks is never the one deleted.
+fn collect_build(root: &Path, p: &Path, name: &str, judged: (u64, u64)) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let lockp = p.join(sys::BUILD_LOCK);
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lockp)
+        .map_err(|e| format!("its lock could not be opened ({e})"))?;
+    // SAFETY: a valid descriptor this function owns.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err("in use (a process running it holds it)".into());
+    }
+    // The lock is this directory's own (not one a concurrent collection
+    // removed with the build), and the directory is the one judged.
+    let same_lock = match (lock.metadata(), std::fs::symlink_metadata(&lockp)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    };
+    if !same_lock {
+        return Err("collected or replaced meanwhile".into());
+    }
+    match std::fs::symlink_metadata(p) {
+        Ok(md) if md.is_dir() && md.uid() == sys::euid() && (md.dev(), md.ino()) == judged => {}
+        _ => return Err("its directory changed since the scan".into()),
+    }
+    match live_builds(root) {
+        Ok(v) if v.iter().any(|b| b == name) => return Err("a session runs it (published since the scan)".into()),
+        Ok(_) => {}
+        Err(why) => return Err(why),
+    }
+    if upload_in_flight(p) {
+        return Err("an upload is in flight".into());
+    }
+    let bin = p.join("pulse-hold");
+    if recently_used(&bin) {
+        return Err("used since the scan".into());
+    }
+    #[cfg(test)]
+    gc_point("validated", p);
+    // Out of its name first, then judged once more as THAT inode.
+    let doomed = p.join(format!(".gc.{}", std::process::id()));
+    match std::fs::rename(&bin, &doomed) {
+        Ok(()) => {
+            if recently_used(&doomed) {
+                // A fresh binary took the name between the checks and the
+                // rename (an upload's `mv`): it goes back, unless a newer
+                // one has taken the name since — never clobbered.
+                let _ = std::fs::hard_link(&doomed, &bin);
+                let _ = std::fs::remove_file(&doomed);
+                return Err("replaced by an upload during the collection".into());
+            }
+            let _ = std::fs::remove_file(&doomed);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("its binary could not be removed ({e})")),
+    }
+    let _ = std::fs::remove_file(&lockp);
+    let gone = std::fs::remove_dir(p).map_err(|e| {
+        if bin.exists() {
+            "a new binary was installed during the collection".to_string()
+        } else {
+            format!("its binary was removed; the directory stays ({e})")
+        }
+    });
+    #[cfg(test)]
+    gc_point("removed", p);
+    // Released only now that the build is gone.
+    drop(lock);
+    gone
 }
 
 /// Verify this executable against an expected sha256 and that `~/.pulse` is
@@ -858,13 +1050,13 @@ mod listing_tests {
             if case == "unusable build" {
                 std::fs::write(run.join(format!("{id}.json")), format!(r#"{{"pid":1,"proto":{PROTO},"build":""}}"#)).unwrap();
             }
-            let n = gc_at(&root, &run, &rt, Some(me.clone()));
+            let n = gc_at(&root, &run, &rt, Some(me.clone())).removed.len();
             assert!(me.exists() && newer.exists(), "{case}: this build and the newest other are kept");
             if case == "control" {
-                assert_eq!(n, Some(1), "control: the older build is collected");
+                assert_eq!(n, 1, "control: the older build is collected");
                 assert!(!older.exists());
             } else {
-                assert_eq!(n, Some(0), "{case}: nothing is collected");
+                assert_eq!(n, 0, "{case}: nothing is collected");
                 assert!(older.exists(), "{case}: a build that could be live stays");
             }
             let _ = std::fs::remove_dir_all(&base);
@@ -886,9 +1078,9 @@ mod listing_tests {
         let used_yesterday = build_dir(&rt, "bbbbbbbbbbbb", 1);
         let used_last_week = build_dir(&rt, "cccccccccccc", 7);
         let unused = build_dir(&rt, "dddddddddddd", 200);
-        assert_eq!(gc_at(&root, &run, &rt, None), Some(0), "no known self: nothing collected");
+        assert_eq!(gc_at(&root, &run, &rt, None).removed.len(), 0, "no known self: nothing collected");
         assert!(unused.exists());
-        assert_eq!(gc_at(&root, &run, &rt, Some(me.clone())), Some(1));
+        assert_eq!(gc_at(&root, &run, &rt, Some(me.clone())).removed.len(), 1);
         assert!(me.exists() && used_yesterday.exists() && used_last_week.exists(), "every recently used build is kept");
         assert!(!unused.exists(), "an unused old build is collected");
         let _ = std::fs::remove_dir_all(&base);
@@ -931,12 +1123,12 @@ mod listing_tests {
         let r = tmp("builds");
         let m1 = r.join("m1");
         std::fs::create_dir_all(&m1).unwrap();
-        std::fs::write(m1.join("a0000000-0000-0000-0000-0000000000a1.json"), r#"{"build":"0123456789abcdef"}"#).unwrap();
+        std::fs::write(m1.join("a0000000-0000-0000-0000-0000000000a1.json"), r#"{"build":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#).unwrap();
         std::os::unix::fs::symlink("dangling-target", r.join("gone")).unwrap();
-        assert_eq!(live_builds(&r), Some(vec!["0123456789ab".to_string()]), "control: readable, a dangling link skipped");
+        assert_eq!(live_builds(&r), Ok(vec!["0123456789ab".to_string()]), "control: readable, a dangling link skipped");
         std::os::unix::fs::symlink("m2", r.join("m2")).unwrap();
-        assert_eq!(live_builds(&r), None, "an unreadable machine dir: nothing is known unused");
-        assert_eq!(live_builds(&r.join("m1").join("a0000000-0000-0000-0000-0000000000a1.json")), None, "an unreadable root");
+        assert!(live_builds(&r).is_err(), "an unreadable machine dir: nothing is known unused");
+        assert!(live_builds(&r.join("m1").join("a0000000-0000-0000-0000-0000000000a1.json")).is_err(), "an unreadable root");
         let _ = std::fs::remove_dir_all(&r);
     }
 

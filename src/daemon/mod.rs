@@ -33,6 +33,8 @@ pub(crate) mod tracker;
 mod waiters;
 #[cfg(test)]
 mod lockorder_tests;
+#[cfg(test)]
+mod r10_a_tests;
 
 /// TEST ONLY: named contested points on production paths. A test ARMS a
 /// point and gets told the moment the production path reaches it (right

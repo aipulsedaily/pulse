@@ -447,6 +447,12 @@ pub fn detach_stdio(keep: &[i32]) {
 }
 
 pub fn cmd_attach(args: &[String]) -> i32 {
+    // R10 (Astra 9): this build is in use from the first step on — marked
+    // used and held (`sys::BUILD_LOCK`) for as long as this process runs it,
+    // and BEFORE any re-exec: an install that keeps being re-executed into
+    // another build still refreshes its own (R9 marked only after the
+    // attach, so a re-exec never marked the build that was invoked).
+    let _use = sys::hold_build();
     let a = match parse(args) {
         Ok(a) => a,
         Err(e) => {
@@ -586,10 +592,9 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
             }
         }
     }
-    // Every attach tidies up: stale sockets and old binary versions — this
-    // build marked used first (N10).
+    // Every attach tidies up: stale sockets and old binary versions (this
+    // build was marked used, and is held, since `cmd_attach` began).
     std::thread::spawn(|| {
-        sys::mark_used();
         let _ = super::ctl::gc();
     });
     if !early.is_empty() && !send(&w, &C2H::Input(early)) {

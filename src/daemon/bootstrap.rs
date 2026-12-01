@@ -418,7 +418,9 @@ const COMP_PREFETCH: &str = r#"  if [ "$PWD" != "$__TC_CD" ]; then __TC_CD=$PWD;
 ///     first — a line the user submitted that slipped past the daemon's
 ///     flush — it is handed back to the user's history (Up recalls it) and
 ///     nothing is listed, erased or run. The tags are ` #`-led, so a payload
-///     line that ever lands at a live prompt instead is an inert comment.
+///     line that ever lands at a live prompt instead is an inert comment —
+///     in bash, the only shell this lane is ever armed for (zsh has no
+///     interactive comments by default; see `NESTED_READER`).
 ///     Before this, the second line went through `eval`: a desync ran the
 ///     request path as a command and left the real erase line to run at the
 ///     prompt.
@@ -445,7 +447,7 @@ const COMP_QUERY_FN: &str = r#"__tc_cq() {
 
 /// The tags that lead each `__tc_cq` payload line. See `COMP_QUERY_FN`: the
 /// reader acts only on lines that carry them, and the leading ` #` makes a
-/// stray one an inert comment at a prompt.
+/// stray one an inert comment at a bash prompt (the lane is bash-only).
 pub const COMP_Q_TAG: &str = " #tcq:";
 pub const COMP_E_TAG: &str = " #tce:";
 
@@ -1387,8 +1389,20 @@ pub const NESTED_LINE_MAX: usize = 3800;
 ///     first line that is not ours stops the reads cold: nothing is listed,
 ///     erased or evaluated, and no more of the user's lines are swallowed;
 ///   - the tags lead with ` #`, so if the payload ever lands at a live prompt
-///     instead (that desync), each line is an inert comment, not base64 run
-///     as a command.
+///     instead (that desync), no line runs Pulse's code. In bash, dash,
+///     busybox sh and pwsh each line is a comment. R10 (Opus B R9-3): zsh is
+///     different — `INTERACTIVE_COMMENTS` is off by default, so there a
+///     stray line is a COMMAND WORD, not a comment: `#pb:<base64>` (and
+///     `#pc:`/`#pz:`) is looked up as a command and is not found (no such
+///     command can exist: the word is the tag, then thousands of bytes of
+///     base64), and ` #pe:<row>|<CRC> <LEN>|<CRC> <LEN>` is a pipeline of
+///     commands named `#pe:<row>` and by the decimal checksums — not found
+///     either. Nothing is decoded or evaluated there; the lines do enter
+///     that zsh's history (`HIST_IGNORE_SPACE` is off by default too). The
+///     `generated_scripts` probe types the four lines at an interactive
+///     zsh prompt and checks that nothing ran. A stray line only arises from
+///     a desync (the first `read` took a line of the user's): the reader
+///     itself is accepted by an interactive zsh (below).
 ///
 /// Before this, the reader `eval`ed whatever four lines came next: a line the
 /// user submitted between the reader and the payload became `__pulse_b`, the
@@ -1415,6 +1429,20 @@ pub const NESTED_LINE_MAX: usize = 3800;
 /// a lost or merged line, or a host without `cksum` evaluates nothing — it
 /// fails closed (no hooks), it never runs a fragment of the body.
 ///
+/// R10 (Opus B R9-1): NO `!` ANYWHERE IN THE LINE. The reader is TYPED at an
+/// interactive prompt, where history expansion runs before the shell parses
+/// anything: zsh (`BANG_HIST`, on by default) took R9's `*[!0-9]*` for the
+/// history reference `!0`, printed "event not found" and DISCARDED the whole
+/// line — so `stty -echo` and the `read`s never ran, nested hooks never
+/// installed in an interactive zsh (since v0.1.22), and the four payload
+/// lines landed at the zsh prompt. (bash happened to spare it: it does not
+/// expand `!` right after `[`.) The negation is spelled `[^0-9]`, which
+/// bash, zsh, dash and busybox sh all accept. A `^` is history syntax only
+/// at the very start of a line (quick substitution); the line starts with a
+/// space. Pinned by `typed_lines_survive_an_interactive_shell` and executed
+/// at a real interactive bash and zsh prompt through a pty by the
+/// `generated_scripts` probe.
+///
 /// Pure POSIX: it has to parse in whatever shell the nested world turned out
 /// to be, before that shell has told us what it is.
 ///   - the BASH body arrives in TWO lines (`__pulse_b` + `__pulse_c`),
@@ -1426,14 +1454,16 @@ pub const NESTED_LINE_MAX: usize = 3800;
 ///     discipline silently truncates would eval to garbage. The arity is
 ///     FIXED at four lines in every branch — an empty continuation is still a
 ///     line `read` consumes — so an unknown shell can never fall out of step.
-const NESTED_READER: &str = " stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[!0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#' #pz:'}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
+const NESTED_READER: &str = " stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#' #pz:'}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
 
 /// N9: the reader lines earlier Pulse builds typed, still recognized as
 /// Pulse's own noise in a journal recorded before an upgrade (a typed
-/// splice must not be refused over one): v0.1.22 (= round 7), round 8.
-const PAST_NESTED_READERS: [&str; 2] = [R7_READER, R8_READER];
+/// splice must not be refused over one): v0.1.22 (= round 7), round 8,
+/// round 9 (the last with the `[!0-9]` an interactive zsh rejected).
+const PAST_NESTED_READERS: [&str; 3] = [R7_READER, R8_READER, R9_READER];
 const R7_READER: &str = " stty -echo 2>/dev/null;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};case $__pulse_e in ''|*[!0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_e\";;esac;[ -n \"$BASH_VERSION\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'};[ -n \"$ZSH_VERSION\" ]&&__pulse_h=${__pulse_z#' #pz:'};;esac;;esac;;esac;;esac;[ -n \"$__pulse_h\" ]&&eval \"$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)\";unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h";
 const R8_READER: &str = " stty -echo 2>/dev/null;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[!0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;[ -n \"$BASH_VERSION\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'}&&__pulse_k=${__pulse_e%%|*};[ -n \"$ZSH_VERSION\" ]&&__pulse_h=${__pulse_z#' #pz:'}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;[ -n \"$__pulse_h\" ]&&[ \"$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)\" = \"$__pulse_k\" ]&&eval \"$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)\";unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k";
+const R9_READER: &str = " stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[!0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#' #pz:'}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
 
 /// Is `cmd` the reader line Pulse itself typed to inject hooks (as a block
 /// records it — possibly shell-truncated)? Pulse's own noise, never a
@@ -1450,6 +1480,8 @@ pub(crate) fn is_nested_reader(cmd: &str) -> bool {
 /// The four payload tags, in the order `NESTED_READER` reads the lines: bash
 /// body (first half), bash body (second half), zsh body, erase row. Each is
 /// spelled out literally in the reader, and the goldens pin that they agree.
+/// A stray tagged line is a comment at a bash/sh/pwsh prompt and a command
+/// that is not found at a zsh one (see `NESTED_READER`): inert in both.
 pub const NESTED_TAGS: [&str; 4] = [" #pb:", " #pc:", " #pz:", " #pe:"];
 
 /// One nested-shell hook injection, as the lines the daemon types.
@@ -1872,7 +1904,7 @@ mod tests {
         // The erase is a ROW the shell formats itself — digits only — not a
         // blob it evaluates.
         assert!(
-            inj.reader.contains(r#"__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[!0-9]*);;*)printf '\033[%s;1H\033[J' "$__pulse_r";;esac"#),
+            inj.reader.contains(r#"__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\033[%s;1H\033[J' "$__pulse_r";;esac"#),
             "the erase must be a digits-only row the shell formats"
         );
 
@@ -1906,7 +1938,8 @@ mod tests {
             "lines 2-4 must only be read after line 1 proved to be ours"
         );
         // Every tag is ` #`-led: a payload line that lands at a live prompt
-        // is an inert comment, never base64 run as a command.
+        // is a comment (bash, sh, pwsh) or a command that is not found (zsh,
+        // no interactive comments) — never base64 run as a command.
         for t in NESTED_TAGS {
             assert!(t.starts_with(" #") && t.ends_with(':'), "{t:?}");
         }
@@ -2012,6 +2045,7 @@ mod tests {
         }
         assert!(R7_READER.contains("eval \"$(printf %s \"$__pulse_h\"|base64 -d"), "premise: the actual R7 line");
         assert!(R8_READER.contains("cksum 2>/dev/null)\" = \"$__pulse_k\" ]&&eval"), "premise: the actual R8 line");
+        assert!(R9_READER.contains("*[!0-9]*") && R9_READER.contains("case $- in *a*)set +a"), "premise: the actual R9 line");
         assert!(!is_nested_reader("stty -echo; read -r x; echo $x"));
     }
 

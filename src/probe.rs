@@ -14521,6 +14521,8 @@ fn case_generated_scripts() -> anyhow::Result<()> {
         bs::base64_encode(fixture.as_bytes())
     );
     rig_script(&rig, &reset, true)?;
+    // (R10: the interactive `zsh -i` leg's own, empty, rc.)
+    rig_exec(&rig, &format!("rm -f {TH}/.zshrc {TH}/.bash_history; : > {TH}/.zshrc"), b"")?;
     let mut bad: Vec<String> = Vec::new();
     let mut check = |ok: bool, what: String| {
         println!("[probe]   {} {what}", if ok { "ok  " } else { "FAIL" });
@@ -14631,12 +14633,151 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     let ainj = bs::nested_payload_for("1111222233334444", &bs::inband_arch_script(utok)).expect("payload");
     let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &ainj, "")?;
     check(out.contains(&format!("7717;{utok};hnote;")), "arch step reports".into());
+
+    // ── in-band, TYPED AT AN INTERACTIVE PROMPT (R10, Opus B R9-1) ──
+    // Everything above runs the reader as a script: no line editor, no
+    // history expansion — which is how an interactive zsh rejecting the
+    // reader went unseen. Here a real interactive shell runs on a pty and
+    // every line is typed into it exactly as Pulse types it.
+    for (label, rc) in interactive_legs(TH) {
+        let r = pty_session(&rig, &rc, &[], Some(&hooks.reader), &hooks.payload_lines())?;
+        check(
+            r.reader_ran && r.out.contains(&format!("7717;{tok};init;")) && r.out.contains(&format!("TOK=42{tok}")),
+            format!("{label} (interactive): the hooks install (reader ran {}, {})", r.reader_ran, r.tail()),
+        );
+    }
+    // A desync's stray payload lines at an interactive zsh prompt (no
+    // interactive comments there): they are not comments, and still nothing
+    // of Pulse's runs — no hooks, no token, the shell carries on.
+    let zsh_f = interactive_legs(TH).into_iter().find(|(l, _)| *l == "zsh -f").expect("leg").1;
+    let r = pty_session(&rig, &zsh_f, &[], None, &hooks.payload_lines())?;
+    check(
+        r.answered && r.out.contains("TOK=42none") && !r.out.contains("7717;"),
+        format!("zsh (interactive): stray payload lines at the prompt run nothing ({})", r.tail()),
+    );
+    // The promotion, typed into an interactive bash that carries its token.
+    let bash_i = interactive_legs(TH).into_iter().find(|(l, _)| *l == "bash").expect("leg").1;
+    let r = pty_session(&rig, &bash_i, &["__TC_TOK=1111222233334444".to_string()], Some(&promo_inj.reader), &promo_inj.payload_lines())?;
+    check(r.reader_ran && r.out.contains("ATTACHED-OK"), format!("bash (interactive): the promotion execs the holder ({})", r.tail()));
     rig_script(&rig, &format!("rm -rf {TH}/.pulse /tmp/gs-*"), true)?;
     if bad.is_empty() {
         Ok(())
     } else {
         anyhow::bail!("{} generated script check(s) failed: {}", bad.len(), bad.join("; "))
     }
+}
+
+/// R10: the interactive shells `generated_scripts` types into: (label, the
+/// command that starts one). `zsh -i` runs with the default options and an
+/// (empty) rc of its own — no `zsh-newuser-install` menu eating the input.
+fn interactive_legs(th: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("bash", "bash --norc --noprofile -i".to_string()),
+        ("zsh -f", "zsh -f -i".to_string()),
+        ("zsh", format!("env ZDOTDIR={th} zsh -i")),
+    ]
+}
+
+/// R10: what one interactive session on the rig's pty showed.
+struct PtyRun {
+    /// The reader's `stty -echo` took effect (the tty cooked and silent):
+    /// the shell ACCEPTED the typed reader line and is in its `read`s.
+    reader_ran: bool,
+    /// The shell answered the closing `echo` (it is alive and reading).
+    answered: bool,
+    /// Everything the terminal showed.
+    out: String,
+}
+
+impl PtyRun {
+    fn tail(&self) -> String {
+        let t: Vec<char> = self.out.chars().collect();
+        let s: String = t[t.len().saturating_sub(400)..].iter().collect();
+        format!("{s:?}")
+    }
+}
+
+/// The pty driver run on the rig: it starts an interactive shell on a pty
+/// and types into it exactly as Pulse does — each line followed by CR.
+/// Barriers only, never a fixed wait: the shell is reading commands (it
+/// answered `echo RDY…`); the reader line was accepted and its
+/// `stty -echo` ran (the tty is cooked AND silent — a line editor runs the
+/// tty raw, a rejected line leaves it there); the closing `echo` answered;
+/// the shell exited. A barrier that never comes is reported, and Pulse's own
+/// deadline behaviour follows (the payload is typed anyway).
+const PTY_DRIVER: &str = r#"import json, os, pty, re, select, sys, termios, time
+spec = json.load(sys.stdin)
+pid, fd = pty.fork()
+if pid == 0:
+    env = dict(os.environ)
+    env.update(spec["env"])
+    os.execvpe("sh", ["sh", "-c", "exec " + spec["shell"]], env)
+out = bytearray()
+eof = [False]
+def pump(t):
+    if eof[0]:
+        return
+    r, _, _ = select.select([fd], [], [], t)
+    if r:
+        try:
+            b = os.read(fd, 65536)
+        except OSError:
+            b = b""
+        if not b:
+            eof[0] = True
+        out.extend(b)
+def until(pred, secs):
+    end = time.time() + secs
+    while time.time() < end and not pred() and not eof[0]:
+        pump(0.05)
+    return pred()
+def typed(s):
+    os.write(fd, s.encode() + b"\r")
+def cooked_silent():
+    a = termios.tcgetattr(fd)
+    return bool(a[3] & termios.ICANON) and not (a[3] & termios.ECHO)
+res = {}
+typed("echo RDY$((40+2))")
+res["ready"] = until(lambda: b"RDY42" in out, 20)
+for l in spec["pre"]:
+    typed(l)
+res["reader_ran"] = False
+if spec["reader"] is not None:
+    typed(spec["reader"])
+    res["reader_ran"] = until(cooked_silent, 15)
+for l in spec["lines"]:
+    typed(l)
+typed("echo TOK=$((40+2))${__TC_TOK-none}")
+res["answered"] = until(lambda: re.search(rb"TOK=42[0-9a-z]", out) is not None, 20)
+if not eof[0]:
+    typed("exit")
+until(lambda: False, 15)
+res["eof"] = eof[0]
+res["out"] = out.decode("utf-8", "replace")
+print(json.dumps(res))
+"#;
+
+/// R10: run `shell` interactively on the rig's pty (HOME = the test home),
+/// type `pre`, then the reader (when given) and `lines` the way Pulse types
+/// a nested injection, then `echo TOK=42${__TC_TOK-none}`.
+fn pty_session(rig: &[String], shell: &str, pre: &[String], reader: Option<&str>, lines: &[String]) -> anyhow::Result<PtyRun> {
+    let b64 = crate::daemon::bootstrap::base64_encode(PTY_DRIVER.as_bytes());
+    let spec = serde_json::json!({
+        "shell": shell,
+        "env": { "HOME": "/srv/th/tester", "TERM": "xterm-256color", "PS1": "$ " },
+        "pre": pre,
+        "reader": reader,
+        "lines": lines,
+    });
+    let (rc, out, err) = rig_exec(rig, &format!("printf %s {b64} | base64 -d > /tmp/gs-pty.py && python3 /tmp/gs-pty.py"), spec.to_string().as_bytes())?;
+    let v: serde_json::Value = serde_json::from_str(out.trim())
+        .map_err(|e| anyhow::anyhow!("the pty driver gave no result (rc {rc:?}): {e}: {:?} {:?}", out.trim(), err.trim()))?;
+    anyhow::ensure!(v["ready"].as_bool() == Some(true), "the interactive {shell} never answered (premise): {:?}", v["out"]);
+    Ok(PtyRun {
+        reader_ran: v["reader_ran"].as_bool().unwrap_or(false),
+        answered: v["answered"].as_bool().unwrap_or(false),
+        out: v["out"].as_str().unwrap_or_default().to_string(),
+    })
 }
 
 /// REVIEW ROUND 2 — A11 (+ Opus-B L7): the holder trust predicate is the
