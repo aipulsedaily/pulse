@@ -1074,7 +1074,14 @@ pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtra
         .map(|s| format!(" --since {s}"))
         .unwrap_or_default();
     let htok = if safe(&held.htok) { held.htok.as_str() } else { "" };
-    if hashes.is_empty() || htok.is_empty() {
+    // K5: the promotion is self-authenticating — everything it does runs
+    // under one condition that starts with "this shell carries `token`"
+    // (`__TC_TOK`, set by Pulse's hooks): in any other shell in front when
+    // it lands, nothing runs (not even its temp file). Inside the script's
+    // own `if` (not an outer wrapper): the reattach promotion is the
+    // longest payload and has no line budget to spare.
+    let tok_ok = !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric());
+    if hashes.is_empty() || htok.is_empty() || !tok_ok {
         return String::new();
     }
     let rc = format!(
@@ -1088,8 +1095,7 @@ pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtra
     let root_ok = if extras.login_root { "1" } else { "" };
     let runs = runs_check("$__h");
     format!(
-        "{SH_TRUST}__pr=$(mktemp 2>/dev/null)\n\
-         if [ -n \"$__pr\" ] && [ -z \"$PULSE_HOLD_ID\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }}; then\n\
+        "{SH_TRUST}if [ \"$__TC_TOK\" = {token} ] && __pr=$(mktemp 2>/dev/null) && [ -z \"$PULSE_HOLD_ID\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }}; then\n\
          cat > \"$__pr\" <<'__PULSE_RC_EOF__'\n{rc}__PULSE_RC_EOF__\n\
          for __h in {}; do if [ -x \"$__h\" ] && hok \"$__h\" && {runs}; then export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
          exec \"$__h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
@@ -1312,8 +1318,11 @@ __tc_hscrub; unset -f __tc_hscrub
 /// remote tty is back in CANONICAL mode (readline hands the terminal back
 /// between commands) and Linux's line discipline SILENTLY DROPS a canonical
 /// line longer than `N_TTY_BUF_SIZE` (4096) — a truncated payload would eval
-/// to garbage. Every line stays well under it; pinned by a unit test.
-pub const NESTED_LINE_MAX: usize = 3500;
+/// to garbage. Every line stays well under it (≥ 290 bytes, tag and newline
+/// included); pinned by unit tests, including the longest payload there is
+/// — the REATTACH promotion with two builds listed and the longest
+/// `--since`, which exceeded the earlier 3500 (found in round 7).
+pub const NESTED_LINE_MAX: usize = 3800;
 
 /// The reader line — the only line of the injection a terminal ever echoes,
 /// and the one the erase row below wipes back off the screen.

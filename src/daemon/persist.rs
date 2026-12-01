@@ -3337,11 +3337,9 @@ impl Core {
             typed_promotion_done(id);
             return;
         }
-        // K5: it runs only in the shell carrying the episode's token.
-        let Some(inj) = bootstrap::nested_payload_for(&token, &script) else {
-            typed_promotion_done(id);
-            return;
-        };
+        // K5: it runs only in the shell carrying the episode's token (the
+        // script checks that itself — see `typed_promotion_script`).
+        let inj = bootstrap::nested_injection_with(&script);
         let launch_off = self.journal(id).map(|j| j.lock().absolute_len()).unwrap_or(0);
         let expect_reattach = file.session_live;
         let plan = PersistPlan {
@@ -5826,7 +5824,26 @@ mod tests {
             script.contains(r#"[ -z "$PULSE_HOLD_ID" ]"#),
             "a shell already inside a holder is never promoted again"
         );
-        let inj = bootstrap::nested_payload_for("0123456789abcdef", &script).expect("payload");
+        // K5 (found by the probes): the REATTACH promotion is the longest —
+        // it carries `--since` and both builds. Its token-guarded payload
+        // must fit too, at the longest values it can have.
+        let worst = bootstrap::HeldSpawn {
+            id: a,
+            htok: "0123456789abcdef".into(),
+            since: Some(format!("{}:{}", "f".repeat(12), u64::MAX)),
+            hashes: vec!["eba6ee0c157d".into(), "0123456789ab".into()],
+            reap_days: 14,
+        };
+        let long = bootstrap::typed_promotion_script("feedfacecafebeef", &worst, &bootstrap::TypedExtras { login_root: true });
+        assert!(long.contains(r#"if [ "$__TC_TOK" = feedfacecafebeef ] && __pr=$(mktemp"#), "K5: the promotion checks its own shell first");
+        let linj = bootstrap::nested_injection_with(&long);
+        assert!(
+            linj.within_line_limit(),
+            "the reattach promotion must fit the reader's line limit: {:?} (max {})",
+            linj.payload_lines().iter().map(|l| l.len()).collect::<Vec<_>>(),
+            bootstrap::NESTED_LINE_MAX
+        );
+        let inj = bootstrap::nested_injection_with(&script);
         assert!(
             inj.within_line_limit(),
             "promotion must fit the reader's line limit: {:?}",
