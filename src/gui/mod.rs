@@ -1510,6 +1510,8 @@ pub struct App {
     notice: Option<(String, Instant)>,
     /// M4: a connect in flight on its own thread (`ipc::connect_async`).
     connecting: Option<std::sync::mpsc::Receiver<anyhow::Result<ipc::IpcClient>>>,
+    /// N8: the startup connect has answered (until then no "unreachable").
+    first_connect_done: bool,
     /// K1: the last connect found an OLDER running service. Its notice is
     /// the explanation; the generic "unreachable — reconnecting" banner
     /// would contradict it, so it stays down while this holds.
@@ -1880,12 +1882,10 @@ impl App {
         // held the GUI ~107 s per attempt). A fast answer is waited for
         // briefly so a normal start shows its terminals in the first frame;
         // anything slower lands on a later frame (`reconnect_if_needed`).
-        let connecting = ipc::connect_async(cc.egui_ctx.clone());
-        let (ipc, startup_notice, connecting) = match connecting.recv_timeout(Duration::from_millis(1500)) {
-            Ok(Ok(c)) => (Some(c), None, None),
-            Ok(Err(e)) => (None, ipc::skew_notice(&e).map(|m| (m, Instant::now())), None),
-            Err(_) => (None, None, Some(connecting)),
-        };
+        // N8: not even a brief wait here — the first frame polls it (the
+        // GUI thread never waits on a connect).
+        let connecting = Some(ipc::connect_async(cc.egui_ctx.clone()));
+        let (ipc, startup_notice): (Option<ipc::IpcClient>, Option<(String, Instant)>) = (None, None);
         let last_daemon_pid = ipc.as_ref().map(|c| c.pid);
         if perf3.is_some() {
             log::info!(
@@ -1904,6 +1904,7 @@ impl App {
             last_daemon_pid,
             skew_refused: startup_notice.is_some(),
             connecting,
+            first_connect_done: false,
             notice: startup_notice,
             last_error: None,
             state: SharedState::default(),
@@ -2743,6 +2744,7 @@ impl App {
     /// The result of a connect (see `reconnect_if_needed`).
     fn apply_connect(&mut self, ctx: &egui::Context, res: anyhow::Result<ipc::IpcClient>) {
         self.last_connect = Instant::now();
+        self.first_connect_done = true;
         match res {
             Ok(client) => {
                 // A refusal's notice is not left up once a service answers.
@@ -5860,7 +5862,8 @@ impl App {
 
     fn disconnected_banner(&mut self, root: &mut egui::Ui) {
         let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
-        if connected || self.skew_refused {
+        // N8: the very first connect, still under way, is not "unreachable".
+        if connected || self.skew_refused || (self.ipc.is_none() && self.connecting.is_some() && self.last_daemon_pid.is_none() && !self.first_connect_done) {
             return;
         }
         egui::Panel::top("disconnected")

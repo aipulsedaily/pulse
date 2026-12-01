@@ -415,6 +415,10 @@ fn apply(um: &UpdateManager, shared: &Arc<Mutex<EngineShared>>, ctx: &egui::Cont
     }
 
     set_state(shared, ctx, UpdateUiState::Applying { stage: "Restarting\u{2026}".into() });
+    // L: from here no connect starts a service (one under way is waited
+    // out) — the quiesced OLD daemon is never resurrected behind the apply.
+    // Released on every return below (an aborted apply reconnects).
+    let _no_spawns = crate::gui::ipc::block_spawns();
     // Branded transition window (#34 lifecycle UI): covers the gap between
     // this GUI exiting and the new one appearing. v0.1.2: it watches the
     // PACK version in `<root>\current\sq.version` flip (the real swap — the

@@ -253,14 +253,31 @@ pub enum RecordedPid {
     NotPulse,
     /// A live Pulse process.
     Pulse,
+    /// N8: a process may run as that pid, but it cannot be identified
+    /// (not inspectable, or its image unreadable): never taken for gone.
+    Unknown,
 }
 
 /// The production judgement: the process with that pid, by its image name.
 pub fn judge_recorded_pid(pid: u32) -> RecordedPid {
-    match crate::daemon::procinfo::running_image(pid) {
-        None => RecordedPid::Gone,
-        Some(name) if name == "pulse.exe" => RecordedPid::Pulse,
-        Some(_) => RecordedPid::NotPulse,
+    judge_from(pid, std::process::id(), crate::daemon::procinfo::process_image(pid))
+}
+
+/// N8 (pure): the judgement of `pid` seen as `image`, by the process `own`.
+/// This very process is never "an older Pulse service" (right after an
+/// upgrade the new GUI can be given the old daemon's freed pid — R8 then
+/// told the user to end the GUI itself).
+pub fn judge_from(pid: u32, own: u32, image: crate::daemon::procinfo::ProcImage) -> RecordedPid {
+    use crate::daemon::procinfo::ProcImage;
+    if pid == own {
+        return RecordedPid::NotPulse;
+    }
+    match image {
+        ProcImage::Gone => RecordedPid::Gone,
+        ProcImage::Unknown => RecordedPid::Unknown,
+        ProcImage::Running(name) if name.is_empty() => RecordedPid::Unknown,
+        ProcImage::Running(name) if name == "pulse.exe" => RecordedPid::Pulse,
+        ProcImage::Running(_) => RecordedPid::NotPulse,
     }
 }
 
@@ -268,26 +285,69 @@ pub fn judge_recorded_pid(pid: u32) -> RecordedPid {
 /// whole connect runs off the GUI thread anyway).
 const OLDER_ANSWER_WAIT: Duration = Duration::from_millis(1500);
 
-/// M4: does the stream answer the legacy `Hello` (variant 0, decoded by
-/// every generation) with a VALID Pulse frame? A plausible frame length
-/// (4..=MAX_FRAME, little-endian) followed by a small enum variant tag (an
-/// older daemon answers its Snapshot, variant 0; a newer one Error). Any
-/// other bytes — an HTTP error, a banner, a truncated frame — or silence
-/// within the bound is not an answer. The answer's body is never decoded:
-/// an older layout cannot be.
+/// M4/N8: does the stream answer the legacy `Hello` (variant 0, decoded by
+/// every generation) the way an older Pulse does — its Snapshot, COMPLETE,
+/// within ONE deadline? The frame's whole body must arrive; it must be
+/// variant 0 (`D2C::Snapshot`, variant 0 in every generation) carrying a
+/// `SharedState` whose shape every generation shares: a folder count and,
+/// in the end, an `i64` next order (28 bytes at the least — the empty
+/// state, byte-identical in every generation). R8 accepted any 8 plausible
+/// header bytes: a declared body that never came passed.
 fn answers_as_pulse(mut stream: TcpStream, token: &str, wait: Duration) -> bool {
     use std::io::Read;
+    let deadline = Instant::now() + wait;
     if write_frame(&mut stream, &C2D::Hello { token: token.to_string() }).is_err() {
         return false;
     }
-    let _ = stream.set_read_timeout(Some(wait));
-    let mut hdr = [0u8; 8];
-    if stream.read_exact(&mut hdr).is_err() {
+    let mut read_all = |buf: &mut [u8]| -> bool {
+        let mut got = 0;
+        while got < buf.len() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+                return false;
+            }
+            match stream.read(&mut buf[got..]) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => got += n,
+            }
+        }
+        true
+    };
+    let mut hdr = [0u8; 4];
+    if !read_all(&mut hdr) {
         return false;
     }
-    let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-    let tag = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-    (4..=MAX_FRAME).contains(&len) && tag <= 64
+    let len = u32::from_le_bytes(hdr) as usize;
+    if !(28..=MAX_FRAME as usize).contains(&len) {
+        return false;
+    }
+    let mut body = vec![0u8; len];
+    if !read_all(&mut body) {
+        return false;
+    }
+    legacy_snapshot_shape(&body)
+}
+
+/// N8 (pure): `body` (a frame's payload) is a `D2C::Snapshot` of a
+/// `SharedState` in the shape every generation shares — variant 0, then the
+/// folders (a count no larger than the bytes that could hold them), and
+/// room for the terminals' count and the trailing `i64`.
+fn legacy_snapshot_shape(body: &[u8]) -> bool {
+    if body.len() < 28 {
+        return false;
+    }
+    let tag = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+    let folders = u64::from_le_bytes(body[4..12].try_into().unwrap_or([0xff; 8]));
+    if tag != 0 || folders > (body.len() as u64) / 16 {
+        return false;
+    }
+    // A current decode is the strongest proof (and the empty state's
+    // layout is the same in every generation); an older non-empty state's
+    // terminals cannot be decoded here — its shape then has to do.
+    if let Ok(D2C::Snapshot { .. }) = bincode::deserialize::<D2C>(body) {
+        return true;
+    }
+    folders > 0 || body.len() > 28
 }
 
 fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Fn(u32) -> RecordedPid) -> anyhow::Result<IpcClient> {
@@ -303,23 +363,41 @@ fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Fn(u
         //   older-service notice), or it is wedged (accepting, never
         //   answering — the frozen-daemon case): it is said by pid, and
         //   nothing is ever spawned over a live Pulse.
-        match judge(info.pid) {
+        let judged = judge(info.pid);
+        match judged {
             RecordedPid::Gone | RecordedPid::NotPulse => anyhow::bail!(
                 "daemon.json names protocol {} and pid {}, which is not a running Pulse: a stale record",
                 info.proto,
                 info.pid
             ),
-            RecordedPid::Pulse => {
-                let answered = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
-                    .is_ok_and(|stream| answers_as_pulse(stream, &info.token, OLDER_ANSWER_WAIT));
+            RecordedPid::Pulse | RecordedPid::Unknown => {
+                // (Windows answers a refused LOCAL connect only after its
+                // SYN retries — about two seconds — so the bound is longer
+                // than a live service ever needs to accept.)
+                let conn = TcpStream::connect_timeout(&addr, Duration::from_millis(3000));
+                // N8: a service always listens — nobody listening on its port
+                // is no service at all (the pid is some other Pulse window,
+                // or a process that is not one): stale. A wedged service
+                // still accepts.
+                if conn.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
+                    anyhow::bail!("daemon.json names protocol {} and port {}, where nothing listens: a stale record", info.proto, info.port);
+                }
+                let answered = conn.is_ok_and(|stream| answers_as_pulse(stream, &info.token, OLDER_ANSWER_WAIT));
                 if answered {
                     log::warn!("{msg}");
                     return Err(ProtoSkew(msg).into());
                 }
-                let stuck = format!(
-                    "an older Pulse service (pid {}) is not responding: end it in Task Manager (pulse.exe, pid {}), then reopen Pulse",
-                    info.pid, info.pid
-                );
+                let stuck = if judged == RecordedPid::Pulse {
+                    format!(
+                        "an older Pulse service (pid {}) is not responding: end it in Task Manager (pulse.exe, pid {}), then reopen Pulse",
+                        info.pid, info.pid
+                    )
+                } else {
+                    format!(
+                        "an older Pulse service may still be running (pid {}, which Pulse cannot inspect) and is not responding: check pid {} in Task Manager, then reopen Pulse",
+                        info.pid, info.pid
+                    )
+                };
                 log::warn!("{stuck}");
                 return Err(StuckService(stuck).into());
             }
@@ -521,6 +599,17 @@ fn connect_or_spawn_with(
     spawn: impl FnOnce() -> anyhow::Result<()>,
     judge: &dyn Fn(u32) -> RecordedPid,
 ) -> anyhow::Result<IpcClient> {
+    connect_or_spawn_gated(ctx, info_path, spawn, judge, &SPAWN_GATE)
+}
+
+/// `connect_or_spawn_with` under an explicit spawn gate (tests use their own).
+fn connect_or_spawn_gated(
+    ctx: egui::Context,
+    info_path: &std::path::Path,
+    spawn: impl FnOnce() -> anyhow::Result<()>,
+    judge: &dyn Fn(u32) -> RecordedPid,
+    gate: &SpawnGate,
+) -> anyhow::Result<IpcClient> {
     match try_connect(ctx.clone(), info_path, judge) {
         Ok(client) => return Ok(client),
         // An older service answered, or a live older Pulse is wedged:
@@ -528,14 +617,59 @@ fn connect_or_spawn_with(
         Err(e) if e.is::<ProtoSkew>() || e.is::<StuckService>() => return Err(e),
         Err(_) => {}
     }
-    spawn()?;
+    // L (update race): no service is started while an update is being
+    // applied — the apply waits out a spawn already under way.
+    {
+        let blocked = gate.0.lock();
+        if *blocked > 0 {
+            anyhow::bail!("an update is being applied — the service starts once it is done");
+        }
+        spawn()?;
+    }
     for _ in 0..50 {
         std::thread::sleep(Duration::from_millis(100));
-        if let Ok(client) = try_connect(ctx.clone(), info_path, judge) {
-            return Ok(client);
+        match try_connect(ctx.clone(), info_path, judge) {
+            Ok(client) => return Ok(client),
+            // N8: a typed refusal (an older service answered, or one is
+            // wedged) is said at once, not polled away into a generic error.
+            Err(e) if e.is::<ProtoSkew>() || e.is::<StuckService>() => return Err(e),
+            Err(_) => {}
         }
     }
     anyhow::bail!("could not reach the daemon after launching it")
+}
+
+/// L (update race): while its count is > 0, no connect starts a service.
+/// The count is raised under the same lock a spawn holds, so blocking waits
+/// out a spawn already under way.
+pub struct SpawnGate(parking_lot::Mutex<u32>);
+
+impl SpawnGate {
+    pub const fn new() -> Self {
+        SpawnGate(parking_lot::Mutex::new(0))
+    }
+
+    pub fn block(&self) -> SpawnBlock<'_> {
+        *self.0.lock() += 1;
+        SpawnBlock(self)
+    }
+}
+
+static SPAWN_GATE: SpawnGate = SpawnGate::new();
+
+/// L: no connect starts a service until the returned guard drops (an
+/// update apply holds it across its quiesce).
+pub fn block_spawns() -> SpawnBlock<'static> {
+    SPAWN_GATE.block()
+}
+
+pub struct SpawnBlock<'a>(&'a SpawnGate);
+
+impl Drop for SpawnBlock<'_> {
+    fn drop(&mut self) {
+        let mut b = self.0 .0.lock();
+        *b = b.saturating_sub(1);
+    }
 }
 
 #[cfg(test)]
@@ -802,9 +936,8 @@ mod tests {
             let ok = matches!(&first, C2D::Hello { token } if token == "old-token");
             let _ = tx.send(first);
             if ok {
-                // An old service answers a valid Hello with its Snapshot;
-                // its layout is unreadable here, any frame will do.
-                let _ = write_frame(&mut s, &D2C::Pong);
+                // An old service answers a valid Hello with its Snapshot.
+                let _ = std::io::Write::write_all(&mut s, &legacy_empty_snapshot());
             }
             let mut buf = [0u8; 64];
             while std::io::Read::read(&mut s, &mut buf).is_ok_and(|n| n > 0) {}
@@ -830,6 +963,17 @@ mod tests {
     }
 
     // ---- M4: an older record is judged by its pid, then by a VALID answer ----
+
+    /// N8: a GENUINE older answer: the framed `D2C::Snapshot` of an empty
+    /// state — byte-identical in protocol 14 (v0.1.22: `Snapshot { state }`
+    /// is variant 0, `SharedState` is folders, terminals, next_order) and
+    /// in this one.
+    fn legacy_empty_snapshot() -> Vec<u8> {
+        let body = bincode::serialize(&D2C::Snapshot { state: crate::state::SharedState::default() }).expect("encode");
+        let mut v = (body.len() as u32).to_le_bytes().to_vec();
+        v.extend_from_slice(&body);
+        v
+    }
 
     /// An older record on a port that answers like this listener (`reply`
     /// written after reading the client's first frame; None = accept and
@@ -883,13 +1027,25 @@ mod tests {
     /// then said as not responding, and nothing is spawned over it).
     #[test]
     fn only_a_valid_frame_is_an_older_pulses_answer() {
-        let mut valid = 4u32.to_le_bytes().to_vec();
-        valid.extend_from_slice(&0u32.to_le_bytes());
+        let genuine = legacy_empty_snapshot();
+        assert_eq!(genuine.len(), 4 + 28, "premise: the empty state's frame");
+        // N8: R8's "valid" frame — a header declaring a body that never came.
+        let mut header_only = 4u32.to_le_bytes().to_vec();
+        header_only.extend_from_slice(&0u32.to_le_bytes());
+        // N8: a complete header, its body cut short (the stream stays open).
+        let body_truncated = genuine[..genuine.len() - 6].to_vec();
+        // N8: a complete frame of another variant.
+        let mut wrong_variant = genuine.clone();
+        wrong_variant[4] = 5;
         let cases: Vec<(&str, Vec<u8>, bool)> = vec![
             ("http", b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec(), false),
             ("truncated", vec![8, 0], false),
             ("huge length", u32::MAX.to_le_bytes().to_vec().into_iter().chain([0, 0, 0, 0]).collect(), false),
-            ("valid legacy frame", valid, true),
+            ("header only (R8's valid)", header_only, false),
+            ("body truncated", body_truncated, false),
+            ("another variant", wrong_variant, false),
+            ("another variant, a longer body", { let mut v = 44u32.to_le_bytes().to_vec(); v.extend_from_slice(&5u32.to_le_bytes()); v.extend_from_slice(&[0u8; 40]); v }, false),
+            ("genuine older Snapshot", genuine, true),
         ];
         for (what, reply, is_pulse) in cases {
             let (dir, info_path) = older_record_on(Some(reply));
@@ -946,6 +1102,129 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(1500), "no probe of a stale record: {:?}", t0.elapsed());
         assert_eq!(client.proto, crate::protocol::PROTO);
         drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N8: the judgement — this very process is never the older service;
+    /// a process that cannot be inspected, or whose image is unreadable,
+    /// is UNKNOWN (never gone); only "no such process" is gone.
+    #[test]
+    fn a_pid_is_judged_by_what_can_be_proven() {
+        use crate::daemon::procinfo::ProcImage;
+        let pulse = || ProcImage::Running("pulse.exe".into());
+        assert_eq!(judge_from(7, 7, pulse()), RecordedPid::NotPulse, "this very process (pid reuse after an upgrade)");
+        assert_eq!(judge_from(7, 8, pulse()), RecordedPid::Pulse);
+        assert_eq!(judge_from(7, 8, ProcImage::Unknown), RecordedPid::Unknown, "not inspectable is not gone");
+        assert_eq!(judge_from(7, 8, ProcImage::Running(String::new())), RecordedPid::Unknown, "an unreadable image is not another program");
+        assert_eq!(judge_from(7, 8, ProcImage::Running("notepad.exe".into())), RecordedPid::NotPulse);
+        assert_eq!(judge_from(7, 8, ProcImage::Gone), RecordedPid::Gone);
+        assert_eq!(judge_recorded_pid(std::process::id()), RecordedPid::NotPulse, "production: never this process");
+    }
+
+    /// N8: an UNKNOWN pid (a process Pulse cannot inspect) is never a stale
+    /// record by itself: a wedged listener there is said, nothing spawned.
+    /// Nobody listening on the record's port is no service at all, whoever
+    /// the pid is (a live Pulse GUI that got the old pid): stale, a new
+    /// service starts.
+    #[test]
+    fn an_unknown_pid_stays_unknown_and_an_unanswered_port_is_stale() {
+        for judged in [RecordedPid::Unknown, RecordedPid::Pulse] {
+            let (dir, info_path) = older_record_on(None);
+            let spawned = AtomicUsize::new(0);
+            let err = connect_or_spawn_with(egui::Context::default(), &info_path, || {
+                spawned.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }, &|_| judged)
+            .err()
+            .unwrap_or_else(|| panic!("{judged:?}: a wedged listener is never connected to"));
+            assert!(err.is::<StuckService>(), "{judged:?}: {err}");
+            assert_eq!(spawned.load(Ordering::SeqCst), 0, "{judged:?}: nothing spawned");
+            let _ = std::fs::remove_dir_all(&dir);
+            // The same record, nobody listening: stale.
+            let dir = k1_dir();
+            let info_path = dir.join("daemon.json");
+            let port = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+            let rec = DaemonInfo { port, token: "old-token".into(), pid: 4_000_000_000, proto: 14 };
+            std::fs::write(&info_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+            let spawned = AtomicUsize::new(0);
+            let mut seen = None;
+            let client = connect_or_spawn_with(egui::Context::default(), &info_path, || {
+                spawned.fetch_add(1, Ordering::SeqCst);
+                seen = Some(fake_current_service(info_path.clone(), "new-token"));
+                Ok(())
+            }, &|_| judged)
+            .unwrap_or_else(|e| panic!("{judged:?}: nobody listening is a stale record: {e}"));
+            assert_eq!(spawned.load(Ordering::SeqCst), 1);
+            assert_eq!(client.proto, crate::protocol::PROTO);
+            drop(seen);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// N8: a typed refusal met AFTER our spawn (an older service took the
+    /// record meanwhile) is said at once — never polled away into "could
+    /// not reach the daemon".
+    #[test]
+    fn a_refusal_after_the_spawn_is_said_at_once() {
+        let dir = k1_dir();
+        let info_path = dir.join("daemon.json");
+        std::fs::write(&info_path, b"{}").unwrap();
+        let (_d2, older) = older_record_on(Some(legacy_empty_snapshot()));
+        let t0 = Instant::now();
+        let err = connect_or_spawn_with(egui::Context::default(), &info_path, || {
+            std::fs::copy(&older, &info_path).map(|_| ()).map_err(Into::into)
+        }, &|_| RecordedPid::Pulse)
+        .err()
+        .expect("refused");
+        assert!(err.is::<ProtoSkew>(), "the typed refusal itself: {err}");
+        assert!(t0.elapsed() < Duration::from_secs(4), "at once: {:?}", t0.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// L (update race): while an update apply blocks spawns, a connect
+    /// starts no service — and blocking waits out a spawn already under way.
+    #[test]
+    fn no_service_is_started_while_an_update_applies() {
+        let dir = k1_dir();
+        let info_path = dir.join("daemon.json");
+        let spawned = AtomicUsize::new(0);
+        static GATE: SpawnGate = SpawnGate::new();
+        {
+            let _b = GATE.block();
+            let err = connect_or_spawn_gated(egui::Context::default(), &info_path, || {
+                spawned.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }, &judge_recorded_pid, &GATE)
+            .err()
+            .expect("no service while blocked");
+            assert!(err.to_string().contains("update"), "{err}");
+            assert_eq!(spawned.load(Ordering::SeqCst), 0);
+        }
+        // A spawn under way: blocking waits for it to finish.
+        let (in_spawn_tx, in_spawn_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel::<()>();
+        let p = info_path.clone();
+        let connector = std::thread::spawn(move || {
+            let _ = connect_or_spawn_gated(egui::Context::default(), &p, || {
+                in_spawn_tx.send(()).unwrap();
+                finish_rx.recv().unwrap();
+                Err(anyhow::anyhow!("test spawn"))
+            }, &judge_recorded_pid, &GATE);
+        });
+        in_spawn_rx.recv_timeout(Duration::from_secs(10)).expect("premise: a spawn is under way");
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
+        let blocker = std::thread::spawn(move || {
+            let b = GATE.block();
+            blocked_tx.send(()).unwrap();
+            drop(b);
+        });
+        // (A bounded negative: the blocker must still be waiting while the
+        // spawn holds the gate — there is no event for "still waiting".)
+        assert!(blocked_rx.recv_timeout(Duration::from_millis(300)).is_err(), "the blocker waits while a spawn is under way");
+        finish_tx.send(()).unwrap();
+        blocked_rx.recv_timeout(Duration::from_secs(10)).expect("blocking returned once the spawn finished");
+        connector.join().unwrap();
+        blocker.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

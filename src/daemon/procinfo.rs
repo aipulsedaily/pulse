@@ -258,33 +258,54 @@ impl ProcWatch {
     }
 }
 
-/// M4: what runs as `pid` now: None when no process has that pid (or it has
-/// exited); otherwise its image file name, lowercased ("" when the name
-/// cannot be read — a process exists, but it is not identified).
-pub fn running_image(pid: u32) -> Option<String> {
-    use windows::Win32::Foundation::WAIT_TIMEOUT;
-    use windows::Win32::System::Threading::{
-        QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_SYNCHRONIZE,
-    };
+/// N8: what runs as a pid now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcImage {
+    /// No process has that pid (or it has exited).
+    Gone,
+    /// A running process; its image file name, lowercased ("" when the
+    /// name cannot be read — it runs, but it is not identified).
+    Running(String),
+    /// A process may exist, but it cannot be inspected (access denied —
+    /// an elevated process — or any other failure): NOT gone.
+    Unknown,
+}
+
+/// N8: what runs as `pid` now. Opened with the query right only
+/// (PROCESS_QUERY_LIMITED_INFORMATION, granted across integrity levels; R8
+/// also asked SYNCHRONIZE, which an elevated process refuses — it then read
+/// as gone); liveness by its exit code. Only "no such process" is `Gone`.
+pub fn process_image(pid: u32) -> ProcImage {
+    use windows::Win32::Foundation::{GetLastError, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
     if pid == 0 {
-        return None;
+        return ProcImage::Gone;
     }
-    // SAFETY: OpenProcess / wait / query / close on a handle owned here.
+    // SAFETY: OpenProcess / query / close on a handle owned here.
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid).ok()?;
-        let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(_) => {
+                return if GetLastError() == ERROR_INVALID_PARAMETER { ProcImage::Gone } else { ProcImage::Unknown };
+            }
+        };
+        let mut code = 0u32;
+        let lived = GetExitCodeProcess(h, &mut code).is_ok();
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         let named = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
         let _ = CloseHandle(h);
-        if !running {
-            return None;
+        if !lived {
+            return ProcImage::Unknown;
+        }
+        if code != STILL_ACTIVE.0 as u32 {
+            return ProcImage::Gone;
         }
         if !named {
-            return Some(String::new());
+            return ProcImage::Running(String::new());
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]);
-        Some(path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase())
+        ProcImage::Running(path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase())
     }
 }
 
