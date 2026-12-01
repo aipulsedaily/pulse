@@ -1127,6 +1127,8 @@ impl Core {
             _ => None,
         };
         let is_init = matches!(ev.verb, blocks::HookVerb::Init { .. });
+        // M8: the shell a record opened here belongs to (its hook's token).
+        let exec_shell = blocks::shell_id(&ev.token);
         // P6a §7.2: the exec hook's command line, captured for the hook-based
         // inner-CLI fold below (WSL/remote process trees are invisible to the
         // Win32 tracker — the hooks are the only truthful witness).
@@ -1244,7 +1246,7 @@ impl Core {
                     // Freshest hook-reported cwd (POSIX-verbatim for WSL),
                     // read before open_block stamps it into the record.
                     hook_cwd = store.last_cwd.clone();
-                    let changed = store.open_block(cmd, abs_off, now);
+                    let changed = store.open_block_from(exec_shell, cmd, abs_off, now);
                     let recs: Vec<_> = changed
                         .into_iter()
                         .filter_map(|i| store.recs.get(i).cloned())
@@ -1825,6 +1827,8 @@ impl Core {
             .spawn(move || {
                 let _ = catch_unwind(AssertUnwindSafe(|| persist::with_pipe_lane(|| run(&core))));
                 core.probing.lock().remove(&id);
+                #[cfg(test)]
+                testpoint::hit_for("probe-launch-released", id);
             });
         if spawned.is_err() {
             self.probing.lock().remove(&id);

@@ -1612,7 +1612,8 @@ impl Core {
         let Some(scratch) = rt.history.as_mut() else { return true };
         match &ev.verb {
             blocks::HookVerb::Exec { cmd } => {
-                scratch.open_block(cmd.clone(), abs_off, now);
+                // M8: the record's shell, by the token its hook spoke with.
+                scratch.open_block_from(blocks::shell_id(&ev.token), cmd.clone(), abs_off, now);
             }
             blocks::HookVerb::Pre { exit, n, cwd, .. } => {
                 scratch.on_pre(*exit, *n, cwd.clone(), abs_off, now);
@@ -1633,16 +1634,22 @@ impl Core {
     fn persist_history_adopt(&self, id: Uuid, scratch: Option<blocks::BlockStore>) {
         let Some(mut scratch) = scratch else { return };
         scratch.flush_pending_close();
-        let (snap, n) = {
+        let (snap, n, closed) = {
             let mut map = self.blocks.lock();
             match map.get_mut(&id) {
                 Some(s) => {
-                    let n = s.adopt_history(&scratch);
-                    ((n > 0).then(|| s.clone()), n)
+                    let (n, closed) = s.adopt_history(&scratch);
+                    ((n > 0).then(|| s.clone()), n, closed)
                 }
-                None => (None, 0),
+                None => (None, 0, Vec::new()),
             }
         };
+        // M8: a retained record the history closed ended while Pulse was
+        // away — its close side effects run as for a live close (an inner
+        // CLI that was running in it is over: no resume is offered).
+        for r in &closed {
+            self.clear_cli_block_on_close(id, std::slice::from_ref(r));
+        }
         if let Some(s) = snap {
             s.save(id);
             log::info!("terminal {id}: {n} command record(s) rebuilt or closed from the session's past");

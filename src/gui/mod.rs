@@ -7912,6 +7912,7 @@ mod tests {
             start_off,
             end_off,
             truncated: false,
+            shell: 0,
         }
     }
 

@@ -7136,6 +7136,7 @@ mod tests {
             start_off: 0,
             end_off: None,
             truncated: false,
+            shell: 0,
         }];
         (b, st, recs, now)
     }
@@ -7206,6 +7207,7 @@ mod tests {
             start_off: 0,
             end_off: None,
             truncated: false,
+            shell: 0,
         }];
         let t1b = t0b + HEUR_QUIET + Duration::from_millis(100);
         st2.tick(&b2, &busy, true, true, false, t1b);
@@ -8269,6 +8271,7 @@ mod tests {
             start_off: 0,
             end_off: Some(1),
             truncated: false,
+            shell: 0,
         }
     }
 
@@ -9808,6 +9811,7 @@ mod tests {
             start_off: 0,
             end_off: None,
             truncated: false,
+            shell: 0,
         }];
 
         // (a) NOT yet attributed — an ordinary busy span. The permanent
@@ -9883,6 +9887,7 @@ mod tests {
             start_off: 0,
             end_off: None,
             truncated: false,
+            shell: 0,
         }
     }
 
@@ -10614,6 +10619,7 @@ mod tests {
             start_off: 0,
             end_off: None,
             truncated: false,
+            shell: 0,
         }];
         st.tick(&b, &open, true, true, false, t0 + DEMOTE + Duration::from_secs(10));
         assert_eq!(

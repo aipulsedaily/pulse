@@ -958,6 +958,12 @@ pub struct BlockRec {
     /// Compaction cut into this block's output (start_off < base < end_off).
     #[serde(default)]
     pub truncated: bool,
+    /// M8: the shell that ran it — `blocks::shell_id` of the hook token it
+    /// spoke with (every shell gets its own token); 0 = unknown (a synthetic
+    /// open, a record from before identities were kept). History adoption
+    /// matches records only within one known shell. (Appended: wire order.)
+    #[serde(default)]
+    pub shell: u32,
 }
 
 /// Spec for creating a terminal, sent by the client.

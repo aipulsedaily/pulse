@@ -1935,7 +1935,9 @@ fn a_failed_attempt_advances_only_its_own_ladder() {
         t.program = "C:\\no\\such\\program-pulse-test.exe".into();
     }
     reconnect::test_watch(&core, id);
-    let done = testpoint::arm_for("probe-launch-done", id);
+    // (Released: the worker also gave up its `probing` claim — the next
+    // attempt below must not coalesce into this one.)
+    let done = testpoint::arm_for("probe-launch-released", id);
     core.probe_aware_launch(id, Some(1));
     done.recv_timeout(Duration::from_secs(20)).expect("finished");
     assert!(reconnect::test_waiting(&core, id), "a synchronous failure advances the ladder to its next rung");
@@ -2654,7 +2656,8 @@ fn markless_held(core: &Core, id: Uuid, seed: &[(&str, u64, Option<u64>)]) {
     persist::test_expect_reattach(core, id);
     let mut store = blocks::BlockStore::load(id);
     for (cmd, start, end) in seed {
-        store.open_block((*cmd).to_string(), *start, 1);
+        // (Opened by the shell itself: its hook carried TOKOLD.)
+        store.open_block_from(blocks::shell_id("TOKOLD"), (*cmd).to_string(), *start, 1);
         if let Some(e) = end {
             store.on_pre(Some(0), 1, "/".into(), *e, 1);
             store.on_prompt_start(*e, 1);
@@ -2809,6 +2812,69 @@ fn a_markless_replay_closes_a_command_that_ended_while_detached() {
     let (recs, open) = core.blocks.lock().get(&id).map(|s| (s.recs.clone(), s.open)).expect("store");
     assert_eq!(recs.iter().map(|r| r.cmd.as_str()).collect::<Vec<_>>(), vec!["ls", "claude"], "nothing duplicated");
     assert_eq!((recs[1].exit, recs[1].end_off.is_some(), open), (Some(3), true, None), "claude is closed with its real exit");
+    persist::PersistFile::delete(id);
+}
+
+/// M8: every record carries the shell that ran it — a live exec hook's
+/// record (through the production hook path) and a history record rebuilt
+/// from the re-delivered past both name their hook's token's shell.
+#[test]
+fn records_carry_the_shell_that_ran_them() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 7);
+    add_journal(&core, id);
+    {
+        let mut map = core.blocks.lock();
+        let s = map.entry(id).or_insert_with(|| blocks::BlockStore::load(id));
+        s.rotate("OUT".into());
+        s.restore_tokens("OUT".into(), vec!["IN1".into()], true);
+    }
+    core.nested_open.lock().insert(id);
+    // (The nested shell first: the outer one speaking retires it.)
+    for (tok, at) in [("IN1", 10u64), ("OUT", 20)] {
+        core.on_block_event(id, at, blocks::BlockEvent { token: tok.into(), verb: exec("make"), offset_in_chunk: 0 });
+        let shell = core.blocks.lock().get(&id).and_then(|s| s.recs.last().map(|r| r.shell));
+        assert_eq!(shell, Some(blocks::shell_id(tok)), "a live record names its shell ({tok})");
+    }
+    // The history path: adopted records carry their shell too.
+    let core = test_core();
+    let id = Uuid::new_v4();
+    markless_held(&core, id, &[("ls", 2, Some(5))]);
+    markless_attach(&core, id);
+    replay(&core, id, 60, exec("deploy"));
+    replay(&core, id, 65, pre("/"));
+    replay(&core, id, 66, blocks::HookVerb::PromptStart);
+    core.persist_end_replay(id, "complete");
+    let last = core.blocks.lock().get(&id).and_then(|s| s.recs.last().cloned()).expect("adopted");
+    assert_eq!((last.cmd.as_str(), last.shell), ("deploy", blocks::shell_id("TOKOLD")), "an adopted record names its shell");
+    persist::PersistFile::delete(id);
+}
+
+/// M8 (Neon 1): a retained OPEN CLI block (claude, the inner CLI Pulse
+/// would offer to resume) whose command ended while detached is closed by
+/// the history WITH its close side effects: the CLI block and the inner
+/// CLI are cleared (R7 closed the record and left the CLI "running").
+/// Premise: the CLI block was set before the replay.
+#[test]
+fn a_cli_that_ended_while_detached_is_no_longer_running() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    markless_held(&core, id, &[("ls", 2, Some(5)), ("claude", 6, None)]);
+    let epoch = core.blocks.lock().get(&id).map(|s| s.epoch).expect("store");
+    core.cli_blocks.lock().insert(id, (epoch, 6));
+    markless_attach(&core, id);
+    assert_eq!(core.cli_blocks.lock().get(&id).copied(), Some((epoch, 6)), "premise: the CLI block is set");
+    replay(&core, id, 50, exec("ls"));
+    replay(&core, id, 55, pre("/"));
+    replay(&core, id, 56, blocks::HookVerb::PromptStart);
+    replay(&core, id, 60, exec("claude"));
+    replay(&core, id, 65, pre_x(0));
+    replay(&core, id, 66, blocks::HookVerb::PromptStart);
+    core.persist_end_replay(id, "complete");
+    assert!(core.blocks.lock().get(&id).is_some_and(|s| s.recs[1].end_off.is_some()), "premise: the history closed claude");
+    assert_eq!(core.cli_blocks.lock().get(&id), None, "the CLI that ended while detached is not running");
     persist::PersistFile::delete(id);
 }
 

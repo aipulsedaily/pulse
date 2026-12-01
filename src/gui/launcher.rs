@@ -1881,6 +1881,7 @@ mod tests {
             start_off: started_ms,
             end_off: Some(started_ms + 10),
             truncated: false,
+            shell: 0,
         }
     }
 

@@ -2228,6 +2228,7 @@ mod tests {
             start_off: 48211,
             end_off: Some(50000),
             truncated: false,
+            shell: 0,
         };
         let ev = event_json(&CtlEvent::BlockClosed {
             id: Uuid::nil(),

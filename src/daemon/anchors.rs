@@ -758,6 +758,7 @@ mod tests {
             start_off: start,
             end_off: Some(end),
             truncated: false,
+            shell: 0,
         }
     }
 
