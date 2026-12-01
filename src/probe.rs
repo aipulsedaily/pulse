@@ -14576,6 +14576,14 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     let hooks = bs::nested_injection(tok);
     let inited = |out: &str| out.contains(&format!("7717;{tok};init;"));
     rig_exec(&rig, "mkdir -p /tmp/gs-bin; for b in base64 stty cat env; do ln -sf $(command -v $b) /tmp/gs-bin/$b; done", b"")?;
+    // (R10: a `base64` that prints a command and then fails, beside the real
+    // `cksum` and `stty`.)
+    rig_exec(
+        &rig,
+        "mkdir -p /tmp/gs-b64bad; for b in cksum stty cat env; do ln -sf $(command -v $b) /tmp/gs-b64bad/$b; done; \
+         printf '#!/bin/sh\\nprintf \"echo PARTIAL-RAN\\\\n\"\\nexit 1\\n' > /tmp/gs-b64bad/base64; chmod 755 /tmp/gs-b64bad/base64",
+        b"",
+    )?;
     for shell in ["bash", "zsh"] {
         let (_, out, err) = reader_run(shell, "", &hooks, "echo TOK=${__TC_TOK-none}")?;
         check(inited(&out) && out.contains(&format!("TOK={tok}")), format!("{shell}: the hooks install ({:?})", err.trim()));
@@ -14607,6 +14615,13 @@ fn case_generated_scripts() -> anyhow::Result<()> {
         // A host without cksum: nothing is evaluated (fails closed).
         let (_, out, _) = run_lines(shell, "", &hooks.reader, &hooks.payload_lines(), "echo END", Some("/tmp/gs-bin"))?;
         check(!inited(&out) && out.contains("END"), format!("{shell}: without cksum nothing is evaluated"));
+        // R10 (Astra): a decoder that prints something and then FAILS — its
+        // partial output is never evaluated (the sums matched: real cksum).
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &hooks.payload_lines(), "echo END", Some("/tmp/gs-b64bad"))?;
+        check(
+            !inited(&out) && !out.contains("PARTIAL-RAN") && out.contains("END"),
+            format!("{shell}: a decoder that fails after partial output: nothing is evaluated ({:?})", out.trim()),
+        );
     }
     // set -a: nothing of the reader (its encoded body carries the token),
     // and not the token, reaches a child's environment.
