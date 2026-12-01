@@ -594,6 +594,12 @@ pub struct Core {
     blocks: Mutex<HashMap<Uuid, blocks::BlockStore>>,
     /// Consecutive fast (< 3s) exits per terminal, to warn in the restore marker.
     fast_exits: Mutex<HashMap<Uuid, u32>>,
+    /// K13: each terminal's DESIRED grid — the size state holds, mirrored
+    /// here in the same `state` critical section that writes it (a leaf
+    /// map). Every PTY resize applies THIS, read under the session's
+    /// `master` lock (the per-session resize boundary): whichever resize
+    /// runs last applies the newest desired size, never its own stale one.
+    size_want: Mutex<HashMap<Uuid, (u16, u16)>>,
     /// Wall-clock ms of the last error broadcast (throttle guard).
     last_error_ms: AtomicU64,
     /// P5 wait engine (LEAF lock, blocks doctrine). `waiter_count` mirrors
@@ -2363,6 +2369,8 @@ impl Core {
                             t.last_cols = cols;
                             t.last_rows = rows;
                         }
+                        // K13: the desired grid's mirror, written with it.
+                        self.size_want.lock().insert(id, (t.last_cols, t.last_rows));
                         // A Resize can land while the process is spawning: its
                         // session lookup misses (nothing in the map yet), so
                         // only state was updated. state is authoritative — it
@@ -3893,6 +3901,7 @@ impl Core {
         }
         self.journals.lock().remove(&id);
         self.fast_exits.lock().remove(&id);
+        self.size_want.lock().remove(&id);
         self.blocks.lock().remove(&id);
         self.hook_homes.lock().remove(&id);
         self.wsl_reg_next.lock().remove(&id);
@@ -4864,32 +4873,32 @@ impl Core {
     /// after applying and repeats until they agree, so the newest size
     /// always wins.
     fn apply_state_size(&self, id: Uuid, spawned: (u16, u16)) {
-        let mut applied = spawned;
-        for _ in 0..4 {
-            let want = self.state.lock().terminal(id).map(|t| (t.last_cols, t.last_rows));
-            let Some((c, r)) = want.filter(|(c, r)| *c >= 2 && *r >= 2) else { return };
-            if (c, r) == applied {
-                return;
-            }
-            let handles = self.sessions.lock().get(&id).map(|s| (s.master.clone(), s.term.clone()));
-            let Some((master, term)) = handles else { return };
-            {
-                let master = master.lock();
-                let unchanged = {
-                    use alacritty_terminal::grid::Dimensions;
-                    let t = term.lock();
-                    t.columns() == c as usize && t.screen_lines() == r as usize
-                };
-                if !unchanged {
-                    #[cfg(test)]
-                    testpoint::hit_for("catch-up-resize", id);
-                    let _ = master.resize(portable_pty::PtySize { rows: r, cols: c, pixel_width: 0, pixel_height: 0 });
-                    // Conhost-parity grow — see do_resize.
-                    serialize::resize_conhost(&mut term.lock(), c as usize, r as usize);
-                    log::info!("[resize] {id} {c}x{r} (post-spawn catch-up)");
-                }
-            }
-            applied = (c, r);
+        // K13: one pass, no retry cap. The size to apply is read UNDER the
+        // session's master lock from the desired-size mirror (written with
+        // state): a Resize that lands meanwhile either finished before this
+        // takes the lock (its size is what is read here) or runs after it
+        // (and applies the newest size itself). A stale size never wins.
+        let handles = self.sessions.lock().get(&id).map(|s| (s.master.clone(), s.term.clone()));
+        let Some((master, term)) = handles else { return };
+        #[cfg(test)]
+        testpoint::hit_for("catch-up-read", id);
+        let master = master.lock();
+        let Some((c, r)) = self.size_want.lock().get(&id).copied().filter(|(c, r)| *c >= 2 && *r >= 2) else { return };
+        if (c, r) == spawned {
+            return;
+        }
+        let unchanged = {
+            use alacritty_terminal::grid::Dimensions;
+            let t = term.lock();
+            t.columns() == c as usize && t.screen_lines() == r as usize
+        };
+        if !unchanged {
+            #[cfg(test)]
+            testpoint::hit_for("catch-up-resize", id);
+            let _ = master.resize(portable_pty::PtySize { rows: r, cols: c, pixel_width: 0, pixel_height: 0 });
+            // Conhost-parity grow — see do_resize.
+            serialize::resize_conhost(&mut term.lock(), c as usize, r as usize);
+            log::info!("[resize] {id} {c}x{r} (post-spawn catch-up)");
         }
     }
 
@@ -4904,6 +4913,8 @@ impl Core {
                 Some(t) if (t.last_cols, t.last_rows) != (cols, rows) => {
                     t.last_cols = cols;
                     t.last_rows = rows;
+                    // K13: the desired grid's mirror, written with it.
+                    self.size_want.lock().insert(id, (cols, rows));
                     Some(self.state_snapshot(&state))
                 }
                 _ => None,
@@ -4926,8 +4937,13 @@ impl Core {
             .lock()
             .get(&id)
             .map(|s| (s.master.clone(), s.term.clone()));
+        #[cfg(test)]
+        testpoint::hit_for("resize-apply", id);
         if let Some((master, term)) = handles {
             let master = master.lock();
+            // K13: the NEWEST desired size, read at the per-session
+            // boundary — a resize overtaken by a newer one applies that.
+            let (cols, rows) = self.size_want.lock().get(&id).copied().unwrap_or((cols, rows));
             let unchanged = {
                 use alacritty_terminal::grid::Dimensions;
                 let t = term.lock();
@@ -5824,6 +5840,7 @@ pub fn run() -> anyhow::Result<()> {
         clients: Mutex::new(Vec::new()),
         blocks: Mutex::new(HashMap::new()),
         fast_exits: Mutex::new(HashMap::new()),
+        size_want: Mutex::new(HashMap::new()),
         launching: Mutex::new(HashSet::new()),
         cli_blocks: Mutex::new(HashMap::new()),
         nested_open: Mutex::new(HashSet::new()),

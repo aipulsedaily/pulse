@@ -39,6 +39,7 @@ fn test_core() -> Arc<Core> {
         clients: Mutex::new(Vec::new()),
         blocks: Mutex::new(HashMap::new()),
         fast_exits: Mutex::new(HashMap::new()),
+        size_want: Mutex::new(HashMap::new()),
         launching: Mutex::new(HashSet::new()),
         cli_blocks: Mutex::new(HashMap::new()),
         nested_open: Mutex::new(HashSet::new()),
@@ -1604,6 +1605,46 @@ fn an_exit_reported_before_publication_is_finalized_at_publication() {
     }
 }
 
+/// K13: two resizes of one terminal race — the OLDER one is held between
+/// recording its size and applying it while the NEWER one records and
+/// applies; the older one, applied last, must apply the NEWEST size (R6:
+/// its own stale one won). Then the same against launch's catch-up: held
+/// after it looked up the session, a resize lands; the catch-up applies the
+/// newest size, never the one state held when it began.
+#[test]
+fn the_newest_size_wins_whichever_resize_applies_last() {
+    use alacritty_terminal::grid::Dimensions;
+    let size = |core: &Core, id: Uuid| core.sessions.lock().get(&id).map(|s| { let t = s.term.lock(); (t.columns(), t.screen_lines()) });
+    // Two resizes.
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 2);
+    let (at, go) = testpoint::pause_for("resize-apply", id);
+    let c2 = core.clone();
+    let older = std::thread::spawn(move || c2.do_resize(id, 100, 30));
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: the older resize recorded 100x30 and is held before applying");
+    core.do_resize(id, 120, 40);
+    assert_eq!(size(&core, id), Some((120, 40)), "premise: the newer resize applied 120x40");
+    go.send(()).expect("go");
+    join_within(older, 10, "the older resize");
+    assert_eq!(size(&core, id), Some((120, 40)), "the newest size wins although the older resize applied last");
+    // Launch's catch-up against a resize.
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 2);
+    core.do_resize(id, 100, 30);
+    let (at, go) = testpoint::pause_for("catch-up-read", id);
+    let c2 = core.clone();
+    let catch_up = std::thread::spawn(move || c2.apply_state_size(id, (80, 24)));
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: the catch-up began (state then held 100x30)");
+    core.do_resize(id, 130, 45);
+    go.send(()).expect("go");
+    join_within(catch_up, 10, "the catch-up");
+    assert_eq!(size(&core, id), Some((130, 45)), "the catch-up never applies a size older than the newest");
+}
+
 /// K7: a spawn is published LAST — after its size, its staging and (held)
 /// its ingest's release. At the very point of publication the exit gate is
 /// still pending (an exit reported until then is recorded, not finalized
@@ -2578,10 +2619,7 @@ fn the_catch_up_resize_never_runs_under_the_state_lock() {
     let launcher = std::thread::spawn(move || c2.launch(id));
     spawned.recv_timeout(Duration::from_secs(20)).expect("premise: the process spawned (at 80x24)");
     // A Resize lands while the session is not published yet: state only.
-    if let Some(t) = core.state.lock().terminal_mut(id) {
-        t.last_cols = 100;
-        t.last_rows = 30;
-    }
+    core.do_resize(id, 100, 30);
     go1.send(()).expect("go");
     resizing.recv_timeout(Duration::from_secs(20)).expect("premise: launch reached its catch-up resize");
     assert!(core.state.try_lock().is_some(), "the catch-up resize runs under the state lock");
