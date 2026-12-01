@@ -1124,6 +1124,23 @@ pub(super) struct PersistRt {
     /// Typed lane: the login shell's token on THIS connection (the one the
     /// promotion ran in; the plain shell on a fallback).
     typed_login_token: String,
+    /// R10: the typed episode's transport evidence, captured when the
+    /// promotion was armed (the Win32 ssh.exe below the tab's shell; none
+    /// can be observed in a WSL tab). The auth secret and held input need
+    /// it positively (`Evidence::proves`).
+    typed_transport: nesthook::Evidence,
+    /// R10: the token the held session's shell at the typed depth is KNOWN
+    /// to carry — set when the attach settles (the created shell's; the
+    /// recorded one on a reattach; the fallback shell's), changed only by a
+    /// hook of the alternative candidate below. Held input is released only
+    /// to the shell carrying exactly this token (R9 accepted any of three).
+    typed_slot: String,
+    /// R10: a reattach of a LIVE record that a creation could also have
+    /// replaced unseen (an earlier promotion's attach created a new session
+    /// and the link or Pulse died before its `hattach` settled): the token
+    /// that creation used — the found shell may carry it instead of the
+    /// recorded one. Its first hook adopts it (`persist_before_hook`).
+    typed_alt: String,
     /// The held shells' state (hook tokens, completion lane, nested marker,
     /// CLI block) captured at the moment the LOCAL side retires it — the
     /// outer prompt returning, or the ssh process exiting. The shells
@@ -1279,6 +1296,9 @@ impl PersistRt {
         PersistRt {
             typed_new_token: String::new(),
             typed_login_token: String::new(),
+            typed_transport: nesthook::Evidence::Unknown,
+            typed_slot: String::new(),
+            typed_alt: String::new(),
             held_shells: None,
             // Typing while the link was down counts as typing ahead of this
             // connection (the chain must not type after it).
@@ -1353,6 +1373,57 @@ pub(super) enum HeldExit {
     Ended,
     /// Another device took it over — no auto-reconnect, keep the state.
     Elsewhere,
+}
+
+/// R10: how long after Pulse took in a holder's `hauth` its secret may
+/// still be typed. The attach client reads for the secret for 20 s, then
+/// execs a plain shell, which would read a late secret line as a command
+/// (and record it). Answering only within this bound — a quarter of the
+/// client's window when it announces one — leaves the rest of that window
+/// for the two transits; an answer that misses it is never typed.
+pub(crate) const AUTH_ANSWER_MAX: Duration = Duration::from_secs(5);
+
+/// R10: the line-kill byte (^U). An attach client that announces `inert`
+/// takes it as the secret line's terminator (and drops it); to any shell's
+/// line editor (readline, zle, a canonical tty) it erases the line typed
+/// so far — a secret line that reaches a shell instead is never run and
+/// never recorded in its history.
+pub(crate) const SECRET_INERT_END: &[u8] = b"\x15";
+
+/// R10: what a holder's `hauth` announces about the read it is waiting in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AuthAsk {
+    /// The client takes the inert (^U-terminated) secret line.
+    pub inert: bool,
+    /// How long the client reads for the secret (its own window).
+    pub wait: Option<Duration>,
+}
+
+impl AuthAsk {
+    /// Parse the `hauth` JSON (pure; `{}` from a client that announces
+    /// nothing: the legacy CR-terminated line, the default bound).
+    pub(crate) fn of(json: &[u8]) -> Self {
+        let v: serde_json::Value = serde_json::from_slice(json).unwrap_or_default();
+        let inert = v.get("inert").is_some_and(|x| x.as_bool() == Some(true) || x.as_u64() == Some(1));
+        let wait = v.get("wait_ms").and_then(serde_json::Value::as_u64).map(Duration::from_millis);
+        AuthAsk { inert, wait }
+    }
+
+    /// How long after it was taken in the request may still be answered.
+    pub(crate) fn window(&self) -> Duration {
+        self.wait.map_or(AUTH_ANSWER_MAX, |w| (w / 4).min(AUTH_ANSWER_MAX))
+    }
+}
+
+/// R10: which input-hold window a release is for. A timer or a mark that
+/// closes ONE window carries the instant it opened at: the release does
+/// nothing when that window is no longer the open one (R9's connect
+/// timeout, landing after the attach moved the same runtime into its
+/// replay window, closed the replay hold too).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HoldWindow {
+    Connecting(Instant),
+    Replaying(Instant),
 }
 
 /// How long the post-splice window may hold input without the closing mark.
@@ -1553,6 +1624,11 @@ impl Core {
     /// generation, so a stale exit can never consume a successor's state).
     pub(super) fn persist_install(&self, id: Uuid, gen: u64, plan: PersistPlan, launch_off: u64) {
         self.persist.lock().insert(id, PersistRt::from_plan(id, gen, plan, launch_off));
+        self.persist_installed_status(id);
+    }
+
+    /// The GUI status of a newly installed held runtime.
+    fn persist_installed_status(&self, id: Uuid) {
         self.persist_status(id, |s| {
             s.held = false;
             s.elsewhere = false;
@@ -1687,12 +1763,20 @@ impl Core {
     /// removed AND the ones never seen (run while Pulse was away), a
     /// retained open record closed if it ended meanwhile — never anything
     /// the store already has.
+    ///
+    /// R10: only into the store of the spawn the history was recorded for
+    /// (the scratch's block epoch): a store rotated since (a relaunch) is
+    /// another spawn's, and the old history is dropped, not merged into it.
     fn persist_history_adopt(&self, id: Uuid, scratch: Option<blocks::BlockStore>) {
         let Some(mut scratch) = scratch else { return };
         scratch.flush_pending_close();
         let (snap, n, closed) = {
             let mut map = self.blocks.lock();
             match map.get_mut(&id) {
+                Some(s) if s.epoch != scratch.epoch => {
+                    log::info!("terminal {id}: a reattach's history belongs to a replaced spawn — not adopted");
+                    (None, 0, Vec::new())
+                }
                 Some(s) => {
                     let (n, closed) = s.adopt_history(&scratch);
                     ((n > 0).then(|| s.clone()), n, closed)
@@ -1719,6 +1803,7 @@ impl Core {
     /// launch rotation, F2 arming and notices first, exactly as launch()
     /// would have done eagerly.
     pub(super) fn persist_before_hook(&self, id: Uuid, token: &str) {
+        self.typed_candidate_spoke(id, token);
         // Checkpoint writes happen after the persist lock is released.
         let mut deferred: Option<SaveJob> = None;
         // (The host cache is written after the persist lock is gone — G11.)
@@ -1766,6 +1851,79 @@ impl Core {
         }
     }
 
+    /// R10 (B1/B2): a typed runtime's CANDIDATE shell spoke — with a token
+    /// Pulse minted for this runtime's creation (recorded before it was
+    /// typed) that the store does not carry yet. Settled HERE, before the
+    /// hook is classified, so the hook is accepted at the typed depth:
+    ///  - no `hattach` came (`attached` None): the attach client fell back
+    ///    to a plain shell running the promotion's rc (refused, could not
+    ///    start, or its secret read timed out) — that shell carries the
+    ///    creation token. It is installed at its depth, the input held for
+    ///    the promotion is released to it (its own hook spoke), and THIS
+    ///    runtime (by epoch) ends: the ssh is not persistent this time, and
+    ///    the fallback shell is never promoted again (R9 rejected its hooks:
+    ///    the init that should have ended the hold was dropped);
+    ///  - a reattach found a holder an unsettled earlier creation made
+    ///    (`typed_alt`): its shell carries that creation's token — adopted
+    ///    at the typed depth and recorded as the session's own.
+    fn typed_candidate_spoke(&self, id: Uuid, token: &str) {
+        if token.is_empty() {
+            return;
+        }
+        let mut deferred: Option<SaveJob> = None;
+        let fallback = {
+            let mut map = self.persist.lock();
+            let Some(rt) = map.get_mut(&id) else { return };
+            let Some((depth, _)) = rt.typed.clone() else { return };
+            let fell_back = match rt.attached {
+                None if rt.typed_new_token == token => true,
+                Some(false) if rt.typed_alt == token => false,
+                _ => return,
+            };
+            if let Some(s) = self.blocks.lock().get_mut(&id) {
+                if s.scope_of(token).is_none() {
+                    s.unverify_from(depth);
+                    s.install_at(depth, token.to_string());
+                }
+            }
+            rt.typed_slot = token.to_string();
+            if fell_back {
+                Some(rt.epoch)
+            } else {
+                rt.typed_alt.clear();
+                rt.file.typed_token = token.to_string();
+                rt.file.pending_token.clear();
+                rt.shells_gen += 1;
+                deferred = Some(SaveJob::of(id, rt));
+                None
+            }
+        };
+        if let Some(j) = deferred {
+            log::info!("terminal {id}: the reattached typed shell carries the token of an earlier creation that never settled — adopted");
+            let _ = self.persist_run(j);
+        }
+        let Some(epoch) = fallback else { return };
+        log::info!("terminal {id}: the typed session holder did not attach — this ssh is not persistent this time");
+        typed_fellback_set(id, token);
+        // The remote fallback shell itself spoke (its first hook).
+        self.persist_release_input(id, epoch, "the promotion fell back to a plain shell", true);
+        let ended = {
+            let mut map = self.persist.lock();
+            if map.get(&id).is_some_and(|r| r.epoch == epoch) {
+                map.remove(&id).is_some()
+            } else {
+                false
+            }
+        };
+        if ended {
+            typed_promotion_done(id);
+            self.persist_status(id, |s| {
+                s.held = false;
+                s.note = "not persistent this time: the session holder did not attach".into();
+            });
+        }
+    }
+
     /// Apply launch()'s fresh-shell side effects that a held launch staged.
     fn persist_commit_staged(&self, id: Uuid, st: Staged) {
         if let Some((token, abs)) = st.rotation {
@@ -1807,6 +1965,8 @@ impl Core {
     /// offset shift a splice applied to everything after the verb (callers
     /// add it to the offsets of later events in the same chunk).
     pub fn on_holder_event(&self, id: Uuid, gen: u64, at: HolderAt, ev: &blocks::BlockEvent) -> i64 {
+        // R10: when Pulse took in the verb — an auth answer is bounded by it.
+        let asked = Instant::now();
         let blocks::HookVerb::Holder { verb, json } = &ev.verb else { return 0 };
         let (verb, json, token, abs, alt) = (verb.as_str(), json.as_slice(), ev.token.as_str(), at.abs, at.alt);
         if verb == verbs::HNOTE && self.inband_note(id, token, json) {
@@ -1827,16 +1987,22 @@ impl Core {
             log::debug!("terminal {id}: holder verb {verb} with an unknown token ignored");
             return 0;
         };
+        #[cfg(test)]
+        super::testpoint::hit_for("holder-trusted", id);
+        // R10 (the cross-cutting rule): every verb below mutates ONLY the
+        // runtime it was trusted for — `epoch`, compared again in the same
+        // hold as each mutation. A successor that replaced it meanwhile is
+        // left exactly as it is: its state, its checkpoint, its status.
         match verbs::decode(verb, json) {
             Some(Verb::Auth) => {
-                self.persist_answer_auth(id, epoch);
+                self.persist_answer_auth(id, epoch, asked, AuthAsk::of(json));
                 0
             }
             Some(Verb::Attach(info)) => self.persist_on_attach(id, epoch, abs, info),
             Some(Verb::Mark(m)) => {
                 let end_replay = {
                     let mut map = self.persist.lock();
-                    let Some(rt) = map.get_mut(&id) else { return 0 };
+                    let Some(rt) = map.get_mut(&id).filter(|r| r.epoch == epoch) else { return 0 };
                     // Only QUIET marks become checkpoint candidates: through
                     // ConPTY, output that followed a mark in the same input
                     // chunk can be painted BEFORE the mark is passed through
@@ -1849,37 +2015,38 @@ impl Core {
                     if accept_as_checkpoint(&m) {
                         rt.last_mark = Some(MarkRec { inst: rt.inst.clone(), m: m.m, off: abs, alt });
                     }
-                    rt.replaying.is_some()
+                    rt.replaying
                 };
-                if end_replay {
-                    self.persist_end_replay(id, epoch, "the holder's post-image mark");
+                // The window this mark closes is the one open NOW, in this
+                // runtime — not one a later attach may open in its place.
+                if let Some(opened) = end_replay {
+                    self.persist_end_replay_window(id, epoch, "the holder's post-image mark", Some(HoldWindow::Replaying(opened)));
                 }
                 0
             }
             Some(Verb::Exit(e)) => {
-                log::info!("terminal {id}: the remote session ended (exit {}) — no reconnect", e.code);
                 // Deliberate: on_exit consumes the stamp, so the dying ssh
                 // can never qualify for auto-reconnect. (A typed session's
                 // tab is a pwsh/cmd that keeps running: nothing to stamp.)
-                if self.persist.lock().get(&id).is_none_or(|r| r.typed.is_none()) {
+                let (typed, job) = {
+                    let mut map = self.persist.lock();
+                    let Some(rt) = map.get_mut(&id).filter(|r| r.epoch == epoch) else {
+                        log::info!("terminal {id}: a holder exit for a replaced session runtime ignored");
+                        return 0;
+                    };
+                    rt.hexit = Some(e.code);
+                    rt.file.session_live = false;
+                    rt.file.pending = false;
+                    rt.file.mark = None;
+                    rt.file.mark_off = None;
+                    rt.file.inst.clear();
+                    (rt.typed.is_some(), SaveJob::of(id, rt))
+                };
+                log::info!("terminal {id}: the remote session ended (exit {}) — no reconnect", e.code);
+                if !typed {
                     self.mark_expected_exit(id);
                 }
-                let mut deferred: Option<SaveJob> = None;
-                {
-                    let mut map = self.persist.lock();
-                    if let Some(rt) = map.get_mut(&id) {
-                        rt.hexit = Some(e.code);
-                        rt.file.session_live = false;
-                        rt.file.pending = false;
-                        rt.file.mark = None;
-                        rt.file.mark_off = None;
-                        rt.file.inst.clear();
-                        deferred = Some(SaveJob::of(id, rt));
-                    }
-                }
-                if let Some(j) = deferred {
-                    let _ = self.persist_run(j);
-                }
+                let _ = self.persist_run(job);
                 self.persist_status(id, |s| {
                     s.held = false;
                     s.note.clear();
@@ -1889,13 +2056,18 @@ impl Core {
             Some(Verb::Kick(k)) => {
                 let by: String = k.by.chars().filter(|c| !c.is_control()).take(64).collect();
                 let by = if by.is_empty() { "another device".to_string() } else { by };
+                let typed = {
+                    let mut map = self.persist.lock();
+                    let Some(rt) = map.get_mut(&id).filter(|r| r.epoch == epoch) else {
+                        log::info!("terminal {id}: a holder kick for a replaced session runtime ignored");
+                        return 0;
+                    };
+                    rt.kicked = Some(by.clone());
+                    rt.typed.is_some()
+                };
                 log::info!("terminal {id}: the remote session was taken over by {by} — not reconnecting");
-                let typed = self.persist.lock().get(&id).is_some_and(|r| r.typed.is_some());
                 if !typed {
                     self.mark_expected_exit(id);
-                }
-                if let Some(rt) = self.persist.lock().get_mut(&id) {
-                    rt.kicked = Some(by.clone());
                 }
                 // Retry restarts a Pulse ssh terminal; a typed ssh lives in
                 // the user's own shell — Pulse never types it again.
@@ -1915,7 +2087,7 @@ impl Core {
                 // Server-supplied text: bounded, control characters out,
                 // and said to come from the server.
                 let text: String = n.text.chars().filter(|c| !c.is_control()).take(200).collect();
-                if !text.is_empty() {
+                if !text.is_empty() && self.persist.lock().get(&id).is_some_and(|r| r.epoch == epoch) {
                     self.persist_status(id, |s| s.note = format!("server: {text}"));
                 }
                 0
@@ -1936,10 +2108,20 @@ impl Core {
         if note.kind != "kill" {
             return true;
         }
+        #[cfg(test)]
+        super::testpoint::hit_for("kill-ack-checked", id);
         if note.text == "done" {
             // The kills ran (each acknowledged or still queued): now the
-            // promotion this connection was going to do.
-            let ep = KILL_PHASE.lock().as_mut().and_then(|m| m.remove(&id)).map(|(_, _, ep)| ep);
+            // promotion this connection was going to do. R10: the phase
+            // this acknowledgement's token belongs to, checked and removed
+            // in ONE hold (R9 removed whatever phase the id had by then).
+            let ep = {
+                let mut g = KILL_PHASE.lock();
+                match g.as_mut() {
+                    Some(m) if m.get(&id).is_some_and(|(tok, _, _)| tok == token) => m.remove(&id).map(|(_, _, ep)| ep),
+                    _ => None,
+                }
+            };
             if let Some(ep) = ep {
                 self.typed_arm(ep);
             }
@@ -1961,28 +2143,63 @@ impl Core {
     /// writer. Anything else and NO secret is typed (R8 typed whichever
     /// runtime's secret was current into whatever was in front — a
     /// successor's secret, or into the local shell after the link died).
-    fn persist_answer_auth(&self, id: Uuid, epoch: u64) {
+    ///
+    /// R10: and to the READ it answers — the secret goes out only while the
+    /// attach client is still waiting in it (`asked` + the request's
+    /// window, judged under the writer right before the write: a late
+    /// answer would land in the plain shell the client execs when its read
+    /// times out). The spawn must be exactly the runtime's (generation 0 —
+    /// not yet bound — is no spawn). A typed runtime's login shell must be
+    /// EXACTLY in front (a deeper shell registered since is not it), and
+    /// its transport positively alive (the episode's watched ssh.exe — an
+    /// ssh that died after `hauth` hands the tty back to the local shell
+    /// before that shell's prompt says so). A typed episode with no
+    /// observable transport (a WSL tab) is answered only with the inert
+    /// line (`AuthAsk::inert`), which no shell runs or records. Unknown
+    /// never authorizes the secret.
+    fn persist_answer_auth(&self, id: Uuid, epoch: u64, asked: Instant, ask: AuthAsk) {
         let Some(writer) = self.sessions.lock().get(&id).map(|s| s.writer.clone()) else { return };
         let mut w = writer.lock();
         #[cfg(test)]
         super::testpoint::hit_for("auth-writer", id);
         let now_gen = self.sessions.lock().get(&id).map(|s| s.gen);
         let selected = writer_is(&writer, &self.sessions.lock(), id);
-        let typed = self.persist.lock().get(&id).filter(|r| r.epoch == epoch).map(|r| (r.typed.clone(), r.typed_login_token.clone(), r.gen));
-        let Some((typed, login, rt_gen)) = typed else {
+        let typed = self
+            .persist
+            .lock()
+            .get(&id)
+            .filter(|r| r.epoch == epoch)
+            .map(|r| (r.typed.clone(), r.typed_login_token.clone(), r.gen, r.typed_transport.clone()));
+        let Some((typed, login, rt_gen, transport)) = typed else {
             log::info!("terminal {id}: a holder's auth request for a replaced session runtime is not answered");
             return;
         };
-        let spawn_ok = selected && now_gen.is_some() && (rt_gen == 0 || Some(rt_gen) == now_gen);
+        let spawn_ok = selected && rt_gen != 0 && Some(rt_gen) == now_gen;
         let episode_ok = match &typed {
             None => true,
             Some((depth, _)) => {
-                let at = self.blocks.lock().get(&id).and_then(|s| s.tokens().1.get(depth.saturating_sub(1)).cloned());
-                self.nested_open.lock().contains(&id) && at.is_some_and(|t| !t.is_empty() && t == login)
+                let nested = self.blocks.lock().get(&id).map(|s| s.tokens().1).unwrap_or_default();
+                let front = nested.len() == *depth && nested.get(depth.wrapping_sub(1)).is_some_and(|t| !t.is_empty() && *t == login);
+                front && self.nested_open.lock().contains(&id)
             }
         };
-        if !spawn_ok || !episode_ok {
+        // A Pulse ssh terminal's PTY child IS the ssh: no other shell can
+        // be reading its tty (the spawn check above is its transport).
+        let transport_ok = match (&typed, &transport) {
+            (None, _) => true,
+            (Some(_), nesthook::Evidence::Unknown) => ask.inert,
+            (Some(_), t) => t.proves(now_gen),
+        };
+        if !spawn_ok || !episode_ok || !transport_ok {
             log::info!("terminal {id}: the holder's auth request is not answered — its shell is not established in front");
+            return;
+        }
+        // The read it answers: still waiting? (Last, right before the write.)
+        if asked.elapsed() > ask.window() {
+            log::info!(
+                "terminal {id}: the holder's auth request is not answered — {} ms after it came in, its read may be over",
+                asked.elapsed().as_millis()
+            );
             return;
         }
         let (secret, htok) = {
@@ -1996,7 +2213,13 @@ impl Core {
             rt.connecting = Some(Instant::now());
             (rt.secret, rt.htok.clone())
         };
-        let ok = nesthook::write_line(&mut **w, verbs::secret_line(&secret, &htok).trim_end_matches('\r'));
+        let line = verbs::secret_line(&secret, &htok);
+        let line = line.trim_end_matches('\r');
+        let ok = if ask.inert {
+            w.write_all(line.as_bytes()).is_ok() && w.write_all(SECRET_INERT_END).is_ok() && w.flush().is_ok()
+        } else {
+            nesthook::write_line(&mut **w, line)
+        };
         if let Some(rt) = self.persist.lock().get_mut(&id).filter(|rt| rt.epoch == epoch) {
             if ok {
                 rt.auth_answered = true;
@@ -2010,32 +2233,38 @@ impl Core {
     }
 
     fn persist_on_attach(&self, id: Uuid, epoch: u64, abs: u64, info: verbs::AttachInfo) -> i64 {
-        self.resolve_reconnect(id);
-        self.probe_rt.clear_auth_dead(id);
-        // M7: a NEW typed session's shell replaced the login shell at its
-        // depth — the live store's verification of that subtree (the login
-        // shell's) is reset BEFORE the checkpoint's is (below, with the
-        // shells' generation bump): a sync reads the generation first and
-        // the shells after, so none can carry the old verification past the
-        // bump. Only the new shell's own hook verifies it again.
-        if info.created {
-            let created = self.persist.lock().get(&id).and_then(|r| r.typed.as_ref().map(|t| (t.0, r.typed_new_token.clone())));
-            if let Some((depth, token)) = created {
-                if let Some(s) = self.blocks.lock().get_mut(&id) {
-                    s.unverify_from(depth);
-                    // N7: the new shell's own token takes the login shell's
-                    // place at its depth (the login shell is now the attach
-                    // client; nothing was inside it).
-                    s.install_at(depth, token);
-                }
-            }
-        }
         let mut killed_on_logout = false;
         let rev = self.journal(id).map(|j| j.lock().revision()).unwrap_or(0);
         let deferred: Option<SaveJob>;
         let (created, staged, cut, file, launch_off, typed, same_inst) = {
             let mut map = self.persist.lock();
-            let Some(rt) = map.get_mut(&id) else { return 0 };
+            // R10: the attach settles the runtime that asked for it, and
+            // nothing else — a successor installed meanwhile (a relaunch, a
+            // new typed episode) is not settled, re-tokened or splice-cut
+            // by its predecessor's attach.
+            let Some(rt) = map.get_mut(&id).filter(|r| r.epoch == epoch) else {
+                log::info!("terminal {id}: a holder attach for a replaced session runtime ignored");
+                return 0;
+            };
+            // M7: a NEW typed session's shell replaced the login shell at
+            // its depth — the live store's verification of that subtree
+            // (the login shell's) is reset BEFORE the checkpoint's is
+            // (below, with the shells' generation bump): a sync reads the
+            // generation first and the shells after, so none can carry the
+            // old verification past the bump. Only the new shell's own hook
+            // verifies it again. (R10: inside the same persist hold that
+            // validated the runtime — persist ranks before blocks.)
+            if info.created {
+                if let Some((depth, _)) = rt.typed.as_ref() {
+                    if let Some(s) = self.blocks.lock().get_mut(&id) {
+                        s.unverify_from(*depth);
+                        // N7: the new shell's own token takes the login
+                        // shell's place at its depth (the login shell is now
+                        // the attach client; nothing was inside it).
+                        s.install_at(*depth, rt.typed_new_token.clone());
+                    }
+                }
+            }
             rt.attached = Some(info.created);
             let typed = rt.typed.clone();
             let same_inst = rt.file.inst == info.inst;
@@ -2073,10 +2302,32 @@ impl Core {
                 rt.file.mark = None;
                 rt.file.mark_off = None;
             }
+            // R10: the token the typed shell at its depth is KNOWN to carry
+            // (what held input is released to): the created shell's own;
+            // on a reattach the recorded one — and, when the found holder
+            // is not the recorded instance and an earlier promotion's
+            // attach may have created it unseen, that creation's token as
+            // the alternative its first hook adopts. The creation token
+            // stays on disk until then.
+            let mut alt_kept = false;
+            if let Some((depth, _)) = typed.as_ref() {
+                if info.created {
+                    rt.typed_slot = rt.typed_new_token.clone();
+                    rt.typed_alt.clear();
+                } else {
+                    let slot = typed_subtree(&file_then, *depth).first().cloned().unwrap_or_default();
+                    let alt = !same_inst && !rt.typed_new_token.is_empty() && rt.typed_new_token != slot;
+                    rt.typed_alt = if alt { rt.typed_new_token.clone() } else { String::new() };
+                    rt.typed_slot = slot;
+                    alt_kept = alt;
+                }
+            }
             rt.file.inst = info.inst.clone();
             rt.file.session_live = true;
             rt.file.pending = false;
-            rt.file.pending_token.clear();
+            if !alt_kept {
+                rt.file.pending_token.clear();
+            }
             // Server-supplied: only a hex build name is kept (and never
             // sliced inside a multi-byte character).
             if let Some(b) = info.build.get(..12).filter(|b| b.bytes().all(|c| c.is_ascii_hexdigit())) {
@@ -2136,6 +2387,10 @@ impl Core {
         if let Some(j) = deferred {
             let _ = self.persist_run(j);
         }
+        // Only an attach that settled its own runtime proves the link (R10:
+        // a superseded one returned above, before touching the ladder).
+        self.resolve_reconnect(id);
+        self.probe_rt.clear_auth_dead(id);
         // E3: look for this PC's orphans once the attach recorded the build
         // the host runs (the listing goes through it).
         self.persist_orphan_scan(id);
@@ -2447,11 +2702,20 @@ impl Core {
     }
 
     /// Close the re-delivery window: deliver input held during it.
+    #[cfg(test)]
     pub(super) fn persist_end_replay(&self, id: Uuid, epoch: u64, why: &str) {
+        self.persist_end_replay_window(id, epoch, why, None);
+    }
+
+    /// `persist_end_replay` of the replay window `only` (None: whichever is
+    /// open) — see `HoldWindow`.
+    pub(super) fn persist_end_replay_window(&self, id: Uuid, epoch: u64, why: &str, only: Option<HoldWindow>) {
         // The replay's end: its COMPLETION is the reattached session's own
         // shells speaking (confirmed); its TIMEOUT proves nothing about what
         // is in front — N2: the input is discarded (R8 typed it).
-        self.persist_release_input(id, epoch, why, why != "timeout");
+        if !self.persist_release_window(id, epoch, why, why != "timeout", only) {
+            return;
+        }
         // J15: completion and a timeout are told apart (a probe waits for
         // the completion line only).
         if why == "timeout" {
@@ -2478,49 +2742,75 @@ impl Core {
     /// a runtime that was replaced meanwhile touches nothing of its
     /// successor — not its hold, its buffer, its history or its flags.
     pub(super) fn persist_release_input(&self, id: Uuid, epoch: u64, why: &str, confirmed: bool) {
+        self.persist_release_window(id, epoch, why, confirmed, None);
+    }
+
+    /// `persist_release_input` of the hold window `only` (None: whichever
+    /// is open). R10: a timer or a mark that closes ONE window passes the
+    /// instant it opened at; when another window is open by then (the
+    /// connect window became the replay window), nothing is touched.
+    /// Returns whether a window of this runtime was closed.
+    ///
+    /// R10: a typed runtime's input goes only to the shell carrying EXACTLY
+    /// the token its attach settled (`typed_slot` — R9 accepted any of
+    /// three at the slot), inside the held session (at its depth or
+    /// deeper), with the episode's transport positively alive (unknown —
+    /// a WSL tab — never is). Its spawn must be exactly the runtime's.
+    pub(super) fn persist_release_window(&self, id: Uuid, epoch: u64, why: &str, confirmed: bool, only: Option<HoldWindow>) -> bool {
+        let is_open = |rt: &PersistRt| match only {
+            None => rt.replaying.is_some() || rt.connecting.is_some(),
+            Some(HoldWindow::Connecting(t)) => rt.connecting == Some(t),
+            Some(HoldWindow::Replaying(t)) => rt.replaying == Some(t),
+        };
         let writer = self.sessions.lock().get(&id).map(|s| (s.writer.clone(), s.gen));
         #[cfg(test)]
         super::testpoint::hit_for("release-selected", id);
         let Some((writer, _)) = writer else {
-            let scratch = self.persist.lock().get_mut(&id).filter(|rt| rt.epoch == epoch).and_then(|rt| {
+            let scratch = self.persist.lock().get_mut(&id).filter(|rt| rt.epoch == epoch && is_open(rt)).map(|rt| {
                 rt.replaying = None;
                 rt.history_hooks_off = false;
                 rt.connecting = None;
                 rt.held.clear();
                 rt.history.take()
             });
-            self.persist_history_adopt(id, scratch);
-            return;
+            let closed = scratch.is_some();
+            self.persist_history_adopt(id, scratch.flatten());
+            return closed;
         };
         let mut w = writer.lock();
         // Under the writer: is the session the one selected — still the
         // runtime's spawn?
         let now_gen = self.sessions.lock().get(&id).map(|s| s.gen);
-        let (held, scratch, rt_gen, typed, toks) = {
+        let (held, scratch, rt_gen, typed, slot, transport) = {
             let mut map = self.persist.lock();
-            let Some(rt) = map.get_mut(&id) else { return };
+            let Some(rt) = map.get_mut(&id) else { return false };
             if rt.epoch != epoch {
                 log::info!("terminal {id}: a release for a replaced session runtime ignored ({why})");
-                return;
+                return false;
             }
-            if rt.replaying.is_none() && rt.connecting.is_none() {
-                return;
+            if !is_open(rt) {
+                return false;
             }
             rt.replaying = None;
             rt.history_hooks_off = false;
             rt.connecting = None;
-            // The episode's shells (one hold): this connection's login and
-            // created shells, and the held session's creation token.
-            let toks = vec![rt.typed_new_token.clone(), rt.typed_login_token.clone(), rt.file.typed_token.clone()];
-            (std::mem::take(&mut rt.held), rt.history.take(), rt.gen, rt.typed.clone(), toks)
+            (
+                std::mem::take(&mut rt.held),
+                rt.history.take(),
+                rt.gen,
+                rt.typed.clone(),
+                rt.typed_slot.clone(),
+                rt.typed_transport.clone(),
+            )
         };
         log::debug!("terminal {id}: held-session input released ({why})");
-        let same_spawn = now_gen.is_some() && (rt_gen == 0 || Some(rt_gen) == now_gen) && writer_is(&writer, &self.sessions.lock(), id);
+        let same_spawn = rt_gen != 0 && Some(rt_gen) == now_gen && writer_is(&writer, &self.sessions.lock(), id);
         let episode = match &typed {
             None => true,
             Some((depth, _)) => {
-                let at = self.blocks.lock().get(&id).and_then(|s| s.tokens().1.get(depth.saturating_sub(1)).cloned());
-                self.nested_open.lock().contains(&id) && at.is_some_and(|t| !t.is_empty() && toks.contains(&t))
+                let nested = self.blocks.lock().get(&id).map(|s| s.tokens().1).unwrap_or_default();
+                let ours = nested.len() >= *depth && nested.get(depth.wrapping_sub(1)).is_some_and(|t| !t.is_empty() && *t == slot);
+                ours && self.nested_open.lock().contains(&id) && transport.proves(now_gen)
             }
         };
         let owned = confirmed && same_spawn && episode;
@@ -2542,6 +2832,7 @@ impl Core {
         }
         drop(w);
         self.persist_history_adopt(id, scratch);
+        true
     }
 
     /// Input arriving while the connection comes up or inside the
@@ -2799,7 +3090,20 @@ impl Core {
     /// runtime first. `typed_only`: the outer local shell spoke — that
     /// detaches a typed episode, but on a Pulse ssh terminal it is the
     /// remote shell itself retiring a nested one (not ours to capture).
-    pub(super) fn persist_capture_held(&self, id: Uuid, tokens: (String, Vec<String>), read_gen: Option<ShellsVer>, typed_only: bool) {
+    ///
+    /// R10 (Neon 2 N9-3): `verified` = the store's verified tokens, read
+    /// TOGETHER with `tokens` (one blocks hold, before the store retires
+    /// them). R9 re-read the verification here, after the caller's
+    /// `pop_nested_below(0)` had already cleared it with the tokens: a typed
+    /// episode's retirement always captured "nothing verified".
+    pub(super) fn persist_capture_held(
+        &self,
+        id: Uuid,
+        tokens: (String, Vec<String>),
+        verified: Vec<String>,
+        read_gen: Option<ShellsVer>,
+        typed_only: bool,
+    ) {
         #[cfg(test)]
         super::testpoint::hit_for("capture", id);
         let eligible = |r: &PersistRt| {
@@ -2809,20 +3113,13 @@ impl Core {
             return;
         }
         let depth = self.persist_held_depth(id);
-        // N6: the exact verified tokens (of a typed runtime: its subtree's).
-        let verified: Vec<String> = self
-            .blocks
-            .lock()
-            .get(&id)
-            .map(|s| {
-                let sub: Vec<String> = s.tokens().1.into_iter().skip(depth.saturating_sub(1)).collect();
-                let mut v = s.verified_tokens();
-                if depth > 0 {
-                    v.retain(|t| sub.contains(t));
-                }
-                v
-            })
-            .unwrap_or_default();
+        // N6: the exact verified tokens (of a typed runtime: its subtree's
+        // — the depth-and-in part of the tokens read with them).
+        let mut verified = verified;
+        if depth > 0 {
+            let sub: Vec<&String> = tokens.1.iter().skip(depth - 1).collect();
+            verified.retain(|t| sub.contains(&t));
+        }
         // K14: one leaf at a time (see `persist_live_shells_read`).
         let comp = self.comp_snapshot(id);
         let nested_open = self.nested_open.lock().contains(&id);
@@ -3023,24 +3320,12 @@ impl Core {
         ) {
             return; // a Pulse ssh terminal's `sudo su` is never "promoted"
         }
-        if self.persist.lock().get(&id).is_some_and(|r| r.typed.is_some() && r.attached.is_some()) {
-            return; // the promoted shell's own init
+        if self.persist.lock().get(&id).is_some_and(|r| r.typed.is_some()) {
+            return; // the promoted shell's own init (or one still in flight)
         }
-        // A promotion's shell reporting in with NO `hattach` before it: the
-        // attach client fell back to a plain shell (holder refused, could
-        // not start, socket error). Nothing is coming to release the input
-        // hold or the promotion flag — release both now, not in 30 s / 210 s.
-        let fallback = self.persist.lock().get(&id).filter(|r| r.typed.is_some() && r.attached.is_none()).map(|r| r.epoch);
-        if let Some(epoch) = fallback {
-            log::info!("terminal {id}: the typed session holder did not attach — this ssh is not persistent this time");
-            // The remote fallback shell itself spoke (its init hook).
-            self.persist_release_input(id, epoch, "the promotion fell back to a plain shell", true);
-            self.persist.lock().remove(&id);
-            typed_promotion_done(id);
-            self.persist_status(id, |s| {
-                s.held = false;
-                s.note = "not persistent this time: the session holder did not attach".into();
-            });
+        // R10: a promotion's FALLBACK shell (settled before this hook was
+        // classified — `typed_candidate_spoke`) is never promoted again.
+        if self.typed_fellback_at(id, depth) {
             return;
         }
         let Some(opener) = meta.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()) else { return };
@@ -3084,11 +3369,21 @@ impl Core {
         if self.persist.lock().get(&id).is_some_and(|r| r.typed.is_some()) {
             return;
         }
+        if self.typed_fellback_at(id, depth) {
+            return;
+        }
         let Some(opener) = meta.nested_chain.as_ref().and_then(|c| c.cmds.first().cloned()) else { return };
         let Some((program, args)) = tracker::typed_ssh_argv(&opener) else { return };
         if consent_get(&host_key(&program, &args)) == Some(true) {
             typed_promotion_begin(id);
         }
+    }
+
+    /// R10: is the shell at `depth` of terminal `id` a promotion's fallback
+    /// shell (it carries the creation token the fallback ran under)?
+    fn typed_fellback_at(&self, id: Uuid, depth: usize) -> bool {
+        let at = self.blocks.lock().get(&id).and_then(|s| s.tokens().1.get(depth.wrapping_sub(1)).cloned());
+        at.is_some_and(|t| typed_fellback_is(id, &t))
     }
 
     /// A promotion is due or in flight for terminal `id`.
@@ -3511,15 +3806,41 @@ impl Core {
         file.typed_depth = depth;
         // K2: what `next_incarnation` reuses (exactly its condition).
         let had_pending = file.pending && file.hold_id.is_some() && file.secret_bytes().is_some();
+        let (disk_typed, disk_pending) = (file.typed_token.clone(), file.pending_token.clone());
         let (hold_id, live) = file.next_incarnation(sid);
         let recorded = live || had_pending;
-        if !recorded {
-            // A brand-new session runs this episode's shell — whatever the
-            // file said before (L: a corrupt `pending` without an identity
-            // is a new incarnation too). An unsettled one that is reused
-            // keeps the token its creation used: if it exists, its shell
-            // carries that one.
-            file.typed_token = token.clone();
+        // R10 (B1): the token a CREATION by this promotion's attach gives its
+        // new shell is chosen HERE, BEFORE the save, and the save records it
+        // (`pending_token`): a crash, a power cut or a dropped link between
+        // the holder's creation and Pulse settling its `hattach` leaves it on
+        // disk, so the next attach accepts that shell's hooks (R9 minted it
+        // after the save — only the login token was recorded, and the live
+        // shell's hooks were rejected for good).
+        //  - a new incarnation: a fresh token, which IS its shell's token;
+        //  - a reused unsettled one: the token recorded for its creation
+        //    (it may exist and carry it) — a file from before R10 recorded
+        //    only `typed_token`; that one, unless it is this episode's login
+        //    token (never a creation's);
+        //  - a live one: the found shell keeps its recorded `typed_token`; a
+        //    creation (the session was gone) uses the token an earlier,
+        //    unsettled creation recorded, or a fresh one — recorded beside
+        //    the live token (either incarnation may be the one found).
+        let reusable = |t: &str| !t.is_empty() && t != token;
+        let (created, created_on_disk) = if had_pending && !live && reusable(&disk_pending) {
+            (disk_pending.clone(), true)
+        } else if had_pending && !live && reusable(&disk_typed) {
+            (disk_typed.clone(), true)
+        } else if live && reusable(&disk_pending) {
+            (disk_pending.clone(), true)
+        } else {
+            (bootstrap::mint_token(), false)
+        };
+        file.pending_token = created.clone();
+        if !live {
+            // A brand-new session runs this episode's new shell — whatever
+            // the file said before (L: a corrupt `pending` without an
+            // identity is a new incarnation too).
+            file.typed_token = created.clone();
         }
         let secret = match file.secret_bytes() {
             Some(s) => s,
@@ -3534,9 +3855,20 @@ impl Core {
         // its claude on the host): a failed rewrite never abandons it — the
         // promotion goes ahead (reattaching it), and the chain re-establish
         // stays parked behind it, never typed into the login shell.
+        let mut created = created;
         if let Err(e) = file.save_checked(sid) {
             if recorded {
                 log::warn!("terminal {id}: the typed checkpoint could not be rewritten ({e}) — attaching the recorded session anyway");
+                if !created_on_disk && reusable(&disk_typed) {
+                    // J5: a creation must never run a token the disk does not
+                    // name. The one it names: its live (or unsettled) shell's
+                    // own — a creation happens only when that shell is gone.
+                    created = disk_typed.clone();
+                    file.pending_token = created.clone();
+                    if !live {
+                        file.typed_token = created.clone();
+                    }
+                }
             } else {
                 log::warn!("terminal {id}: typed ssh not made persistent — its checkpoint could not be written ({e})");
                 typed_promotion_done(id);
@@ -3556,10 +3888,9 @@ impl Core {
         };
         let extras = bootstrap::TypedExtras { login_root };
         // N7: a NEW held shell is its own incarnation — hooked with its own
-        // token (installed at its depth on `hattach created`); a REATTACH
-        // finds a shell that still carries its creation token (restored on
-        // hattach).
-        let created = bootstrap::mint_token();
+        // token (`created`, recorded above; installed at its depth on
+        // `hattach created`); a REATTACH finds a shell that still carries
+        // its creation token (restored on hattach).
         let script = bootstrap::typed_promotion_script(&token, &created, &spawn, &extras);
         if script.is_empty() {
             typed_promotion_done(id);
@@ -3570,6 +3901,9 @@ impl Core {
         let inj = bootstrap::nested_injection_with(&script);
         let launch_off = self.journal(id).map(|j| j.lock().absolute_len()).unwrap_or(0);
         let expect_reattach = file.session_live;
+        // R10: the episode's transport, captured now (its ssh is running:
+        // its remote shell is hooked) with no lock held.
+        let transport = self.typed_transport_evidence(id, gen);
         let plan = PersistPlan {
             spawn,
             secret,
@@ -3581,23 +3915,54 @@ impl Core {
             rc_token: String::new(),
             reused_pending: false,
         };
-        self.persist_install(id, gen, plan, launch_off);
-        if let Some(rt) = self.persist.lock().get_mut(&id) {
-            rt.typed = Some((depth, key));
-            rt.typed_new_token = created.clone();
-            rt.typed_login_token = token.clone();
-            rt.staged = None;
-            rt.file_id = sid;
+        // R10: the runtime is built whole and installed in ONE hold — only
+        // when no typed runtime is there (a concurrent arm of the same
+        // episode — a consent answer and a delivery racing — promotes once),
+        // and every later step names it by its epoch.
+        let mut rt = PersistRt::from_plan(id, gen, plan, launch_off);
+        rt.typed = Some((depth, key));
+        rt.typed_new_token = created.clone();
+        rt.typed_login_token = token.clone();
+        rt.typed_transport = transport;
+        rt.staged = None;
+        rt.file_id = sid;
+        let epoch = rt.epoch;
+        {
+            let mut map = self.persist.lock();
+            if map.get(&id).is_some_and(|r| r.typed.is_some()) {
+                return;
+            }
+            map.insert(id, rt);
         }
+        self.persist_installed_status(id);
         if !self.arm_nesthook_with(id, depth, inj, &opener, Some(token)) {
-            // Never armed: nothing will attach — no runtime, no pending
-            // promotion, an honest note.
-            self.persist.lock().remove(&id);
+            // Never armed: nothing will attach — no runtime (THIS one), no
+            // pending promotion, an honest note.
+            let mut map = self.persist.lock();
+            if map.get(&id).is_some_and(|r| r.epoch == epoch) {
+                map.remove(&id);
+            }
+            drop(map);
             typed_promotion_done(id);
             self.persist_status(id, |s| {
                 s.held = false;
                 s.note = "not persistent this time: the session holder could not be started".into();
             });
+        }
+    }
+
+    /// R10: the typed episode's transport evidence for terminal `id`'s
+    /// spawn `gen` (a process-table walk — call with no lock held): a
+    /// pwsh/cmd tab reaches the host through a Win32 ssh.exe below its
+    /// shell; a WSL tab's ssh cannot be observed.
+    fn typed_transport_evidence(&self, id: Uuid, gen: u64) -> nesthook::Evidence {
+        let family = self.state.lock().terminal(id).map(|t| crate::state::shell_family(&t.kind, &t.program, &t.args));
+        match family {
+            Some(crate::state::ShellFamily::Pwsh | crate::state::ShellFamily::Cmd) => {
+                let root = self.sessions.lock().get(&id).and_then(|s| s.root_pid);
+                nesthook::Evidence::Watched(gen, ssh_transport_watch(root))
+            }
+            _ => nesthook::Evidence::Unknown,
         }
     }
 
@@ -3616,10 +3981,11 @@ impl Core {
         cred_standdown_clear(id);
         hooked_bash_clear(id);
         typed_promotion_done(id);
-        if uploads().contains_key(&id) {
+        let upload = uploads().get(&id).map(|u| u.tok.clone());
+        if let Some(tok) = upload {
             // The remote shell is gone: nothing may be written for it any
             // more, and what the user typed for it never goes to this one.
-            self.inband_finish(id, "the ssh session ended during the upload", false, false);
+            self.inband_finish(id, &tok, "the ssh session ended during the upload", false, false);
         }
         // The local tab's own shell is in front again: whatever it showed
         // for the typed episode — a host question, a set-up/failure note, a
@@ -3859,35 +4225,41 @@ impl Core {
     /// The 250ms tick: close re-delivery windows whose mark never came, and
     /// retry queued remote kills now and then.
     pub(super) fn pump_persist(&self) {
-        // N2: each timeout is bound to the runtime it was found on.
-        let stale: Vec<(Uuid, u64)> = self
+        // N2: each timeout is bound to the runtime it was found on — and
+        // (R10) to the very WINDOW that timed out: by the time its release
+        // runs, the same runtime may have moved on to another window (the
+        // attach that ends the connect window opens the replay window),
+        // which this timeout does not close.
+        let stale: Vec<(Uuid, u64, Instant)> = self
             .persist
             .lock()
             .iter()
-            .filter(|(_, r)| r.replaying.is_some_and(|t| t.elapsed() >= REPLAY_MAX))
-            .map(|(id, r)| (*id, r.epoch))
+            .filter_map(|(id, r)| r.replaying.filter(|t| t.elapsed() >= REPLAY_MAX).map(|t| (*id, r.epoch, t)))
             .collect();
-        for (id, epoch) in stale {
-            self.persist_end_replay(id, epoch, "timeout");
+        for (id, epoch, opened) in stale {
+            self.persist_end_replay_window(id, epoch, "timeout", Some(HoldWindow::Replaying(opened)));
         }
-        let slow: Vec<(Uuid, u64)> = self
+        let slow: Vec<(Uuid, u64, Instant)> = self
             .persist
             .lock()
             .iter()
-            .filter(|(_, r)| r.connecting.is_some_and(|t| t.elapsed() >= CONNECT_HOLD_MAX))
-            .map(|(id, r)| (*id, r.epoch))
+            .filter_map(|(id, r)| r.connecting.filter(|t| t.elapsed() >= CONNECT_HOLD_MAX).map(|t| (*id, r.epoch, t)))
             .collect();
-        for (id, epoch) in slow {
+        for (id, epoch, opened) in slow {
+            #[cfg(test)]
+            super::testpoint::hit_for("connect-timeout-selected", id);
             // M1: nothing established the target: discarded, not typed.
-            self.persist_release_input(id, epoch, "the connection took too long", false);
+            self.persist_release_window(id, epoch, "the connection took too long", false, Some(HoldWindow::Connecting(opened)));
         }
-        let late: Vec<Uuid> = uploads()
+        // R10: each overdue upload is ended by its own token — never one
+        // that replaced it meanwhile.
+        let late: Vec<(Uuid, String)> = uploads()
             .iter()
             .filter(|(_, u)| u.started.elapsed() >= INBAND_MAX)
-            .map(|(id, _)| *id)
+            .map(|(id, u)| (*id, u.tok.clone()))
             .collect();
-        for id in late {
-            self.inband_finish(id, "the upload took too long", true, true);
+        for (id, tok) in late {
+            self.inband_finish(id, &tok, "the upload took too long", true, true);
         }
         typed_promotion_expire();
         pending_kill_pump();
@@ -4331,6 +4703,23 @@ fn hooked_bash_clear(id: Uuid) {
     if let Some(m) = HOOKED_BASH.lock().as_mut() {
         m.remove(&id);
     }
+    // The episode is over: so is its fallback shell.
+    if let Some(m) = TYPED_FELLBACK.lock().as_mut() {
+        m.remove(&id);
+    }
+}
+
+/// R10: per terminal, the token of the shell a typed promotion FELL BACK to
+/// (the plain shell the attach client exec'd with the promotion's rc): it
+/// is never promoted again in its episode.
+static TYPED_FELLBACK: Mutex<Option<HashMap<Uuid, String>>> = Mutex::new(None);
+
+fn typed_fellback_set(id: Uuid, token: &str) {
+    TYPED_FELLBACK.lock().get_or_insert_with(HashMap::new).insert(id, token.to_string());
+}
+
+fn typed_fellback_is(id: Uuid, token: &str) -> bool {
+    TYPED_FELLBACK.lock().as_ref().is_some_and(|m| m.get(&id).is_some_and(|t| t == token))
 }
 
 /// The hook tokens of the promoted shell and everything nested in it, as
@@ -4641,6 +5030,12 @@ pub(super) fn test_start_upload(id: Uuid, gen: u64, token: &str) -> String {
 #[cfg(test)]
 pub(super) fn test_end_upload(id: Uuid) {
     uploads().remove(&id);
+}
+
+/// TEST ONLY: the token of terminal `id`'s upload in flight.
+#[cfg(test)]
+pub(super) fn test_upload_tok(id: Uuid) -> Option<String> {
+    uploads().get(&id).map(|u| u.tok.clone())
 }
 
 /// TEST ONLY: the held runtime of terminal `id` is a typed episode's.
@@ -4993,6 +5388,15 @@ pub(crate) fn transport_alive(started: &[Arc<super::procinfo::ProcWatch>]) -> bo
     started.is_empty() || started.iter().any(|w| w.alive())
 }
 
+/// R10: POSITIVE transport evidence — what authorizes a write of something
+/// that is not Pulse's own inert line (the user's held input, the session
+/// secret): one of the watched processes still runs. No process evidence is
+/// never evidence (`transport_alive` reads it as "not judged by process",
+/// which only Pulse's own comment lines may rely on).
+pub(crate) fn transport_proven(started: &[Arc<super::procinfo::ProcWatch>]) -> bool {
+    started.iter().any(|w| w.alive())
+}
+
 /// Watches on the ssh.exe processes below `root` now (taken with no lock
 /// held: a process-table snapshot).
 pub(super) fn ssh_transport_watch(root: Option<u32>) -> Vec<Arc<super::procinfo::ProcWatch>> {
@@ -5165,13 +5569,23 @@ impl Core {
         log::info!("terminal {id}: this host has no key auth — installing the session holder through the ssh session (one-time)");
         self.persist_status(id, |s| s.note = "setting up: keep running when this PC is off (one-time)".into());
         let script = bootstrap::inband_arch_script(&tok);
-        self.inband_inject(id, depth, &script, token);
+        self.inband_inject_for(id, &tok, depth, &script, token);
     }
 
+    /// `inband_inject_for` the upload in flight now (its token read once,
+    /// here).
+    #[cfg(test)]
     pub(super) fn inband_inject(&self, id: Uuid, depth: usize, script: &str, token: String) {
+        let Some(tok) = uploads().get(&id).map(|u| u.tok.clone()) else { return };
+        self.inband_inject_for(id, &tok, depth, script, token);
+    }
+
+    /// Arm the next step of upload `tok` (R10: the step carries the upload's
+    /// token — its stand-down, or its failure to arm, ends THAT upload).
+    fn inband_inject_for(&self, id: Uuid, tok: &str, depth: usize, script: &str, token: String) {
         // Its spawn only (the full episode is re-checked under the writer
         // lock right before the step is typed — see `PayloadGuard`).
-        let ep_gen = uploads().get(&id).map(|u| u.ep.gen);
+        let ep_gen = uploads().get(&id).filter(|u| u.tok == tok).map(|u| u.ep.gen);
         if ep_gen.is_some() && ep_gen != self.sessions.lock().get(&id).map(|s| s.gen) {
             self.inband_on_teardown(id, ep_gen);
             return;
@@ -5184,11 +5598,11 @@ impl Core {
             .unwrap_or_default();
         // K5: the step runs only in the shell carrying the episode's token.
         let armed = bootstrap::nested_payload_for(&token, script)
-            .is_some_and(|inj| self.arm_nesthook_with(id, depth, inj, &opener, Some(token)));
+            .is_some_and(|inj| self.arm_nesthook_tagged(id, depth, inj, &opener, Some(token), Some(tok.to_string())));
         if !armed {
             // A step that is never typed never answers: the upload (and the
             // input it holds) ends now, not at the 150 s timeout.
-            self.inband_finish(id, "an install step could not be typed", false, true);
+            self.inband_finish(id, tok, "an install step could not be typed", false, true);
         }
     }
 
@@ -5207,10 +5621,20 @@ impl Core {
     /// The injection carrying an upload step stood down (it will never
     /// answer): end the upload now — its held input goes back to the
     /// remote shell, which is still the one in front.
+    #[cfg(test)]
     pub(super) fn inband_injection_stopped(&self, id: Uuid) {
-        let pending = uploads().get(&id).is_some_and(|u| matches!(u.phase, UpPhase::Arch | UpPhase::Ready(_)));
+        let tok = uploads().get(&id).map(|u| u.tok.clone());
+        if let Some(tok) = tok {
+            self.inband_injection_stopped_for(id, &tok);
+        }
+    }
+
+    /// The injection carrying a step of upload `tok` stood down: that
+    /// upload — and no other — ends now, when it still waits for a step.
+    pub(super) fn inband_injection_stopped_for(&self, id: Uuid, tok: &str) {
+        let pending = uploads().get(&id).is_some_and(|u| u.tok == tok && matches!(u.phase, UpPhase::Arch | UpPhase::Ready(_)));
         if pending {
-            self.inband_finish(id, "its injection stood down", false, true);
+            self.inband_finish(id, tok, "its injection stood down", false, true);
         }
     }
 
@@ -5250,11 +5674,17 @@ impl Core {
                 _ => return true, // ours, out of order: ignore
             }
         };
+        // R10: every consequence acts on the upload this note was validated
+        // for (its token), never on whichever upload the id has by then.
+        #[cfg(test)]
+        super::testpoint::hit_for("note-checked", id);
         match step {
-            Ok(Some((depth, script, token))) => self.inband_inject(id, depth, &script, token),
-            Ok(None) => self.inband_stream(id),
-            Err(why) if why.is_empty() => self.inband_done(id),
-            Err(why) => self.inband_finish_as(id, &why, false, true, true),
+            Ok(Some((depth, script, shell_token))) => self.inband_inject_for(id, token, depth, &script, shell_token),
+            Ok(None) => self.inband_stream(id, token),
+            Err(why) if why.is_empty() => self.inband_done(id, token),
+            Err(why) => {
+                self.inband_finish_as(id, token, &why, false, true, true);
+            }
         }
         true
     }
@@ -5263,8 +5693,8 @@ impl Core {
     /// writer, THEN check this upload still owns the tty, write, release —
     /// so a cancellation (which takes the writer too) can never be
     /// overtaken by a batch already past its check.
-    fn inband_stream(&self, id: Uuid) {
-        let (arch, tok, gen) = match uploads().get(&id).map(|u| (u.phase, u.tok.clone(), u.ep.gen)) {
+    fn inband_stream(&self, id: Uuid, tok: &str) {
+        let (arch, tok, gen) = match uploads().get(&id).filter(|u| u.tok == tok).map(|u| (u.phase, u.tok.clone(), u.ep.gen)) {
             Some((UpPhase::Sending(a), t, g)) => (a, t, g),
             _ => return,
         };
@@ -5295,7 +5725,7 @@ impl Core {
         if self.inband_write_owned(id, gen, tok, b"\r") {
             log::info!("terminal {id}: the holder stream is written ({lines} lines) — waiting for the host to verify it");
         } else {
-            self.inband_finish(id, "the upload lost its shell before its final line", false, true);
+            self.inband_finish(id, tok, "the upload lost its shell before its final line", false, true);
         }
     }
 
@@ -5323,7 +5753,7 @@ impl Core {
                         // shell or transport ends it now, not at the 150 s
                         // timeout (a cmd tab has no prompt hook to say so).
                         if waits % 16 == 15 && self.inband_owner_now(id, tok) != UpOwner::Owns {
-                            self.inband_finish(id, "the upload lost its shell", false, true);
+                            self.inband_finish(id, tok, "the upload lost its shell", false, true);
                             return false;
                         }
                         waits += 1;
@@ -5351,7 +5781,7 @@ impl Core {
                 // written, and the upload ends NOW (its input hold must not
                 // last to the timeout). Held input goes only to the shell
                 // it was typed for — the verdict decides.
-                self.inband_finish(id, "the upload lost its shell", false, true);
+                self.inband_finish(id, tok, "the upload lost its shell", false, true);
                 return false;
             }
             if let Some(u) = uploads().get_mut(&id).filter(|u| u.tok == tok) {
@@ -5363,15 +5793,20 @@ impl Core {
 
     /// Verified on the host: record it and promote as with a side-lane
     /// delivery.
-    fn inband_done(&self, id: Uuid) {
-        let Some((ep, phase)) = uploads().get(&id).map(|u| (u.ep.clone(), u.phase)) else { return };
+    ///
+    /// R10: of upload `tok` only — its verification never ends (or grants
+    /// its `proven` verdict to) an upload that replaced it.
+    fn inband_done(&self, id: Uuid, tok: &str) {
+        let Some((ep, phase)) = uploads().get(&id).filter(|u| u.tok == tok).map(|u| (u.ep.clone(), u.phase)) else { return };
+        if !self.inband_finish_as(id, tok, "", false, true, true) {
+            return;
+        }
         if let UpPhase::Sending(arch) = phase {
             if let Some(bin) = bins().into_iter().find(|b| b.arch == arch) {
                 record_delivery(&ep.key, Ok(bin));
             }
         }
         log::info!("terminal {id}: the session holder was installed through the ssh session");
-        self.inband_finish_as(id, "", false, true, true);
         self.persist_status(id, |s| s.note.clear());
         self.typed_arm(ep);
     }
@@ -5452,8 +5887,12 @@ impl Core {
     /// terminator and no held input once its remote shell is not the one
     /// in front. `unblock` / `deliver` only ever narrow that further (an
     /// upload that verified or failed has no `sed` left to release).
-    fn inband_finish(&self, id: Uuid, why: &str, unblock: bool, deliver: bool) {
-        self.inband_finish_as(id, why, unblock, deliver, false);
+    ///
+    /// R10: of upload `tok` ONLY — the token the caller's decision was made
+    /// for (an overdue upload, a refused line, a note): an upload that
+    /// replaced it meanwhile is never ended, written for, or credited.
+    fn inband_finish(&self, id: Uuid, tok: &str, why: &str, unblock: bool, deliver: bool) {
+        self.inband_finish_as(id, tok, why, unblock, deliver, false);
     }
 
     /// `inband_finish`; `proven`: the remote shell itself just answered this
@@ -5463,8 +5902,12 @@ impl Core {
     /// no process evidence (a WSL tab) after an ambiguous failure never
     /// releases what the user typed for the remote shell — it may be the
     /// local shell in front by now.
-    fn inband_finish_as(&self, id: Uuid, why: &str, unblock: bool, deliver: bool, proven: bool) {
-        let Some((gen, tok)) = uploads().get(&id).map(|u| (u.ep.gen, u.tok.clone())) else { return };
+    ///
+    /// R10: the end line's write is checked — when it fails, nothing held is
+    /// released (the remote `sed` may still be reading: the held bytes would
+    /// go into the upload). Returns whether THIS upload was ended here.
+    fn inband_finish_as(&self, id: Uuid, tok: &str, why: &str, unblock: bool, deliver: bool, proven: bool) -> bool {
+        let Some(gen) = uploads().get(&id).filter(|u| u.tok == tok).map(|u| u.ep.gen) else { return false };
         let writer = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| s.writer.clone());
         let spawn_live = writer.is_some();
         // The writer is taken only when something may be written (J1): an
@@ -5483,25 +5926,37 @@ impl Core {
                 None
             }
         };
-        let Some(u) = u else { return };
+        let Some(u) = u else { return false };
         let owner = if spawn_live { self.inband_owner_locked(id, &u) } else { UpOwner::SpawnGone };
 
-        let evidenced = proven || (!u.ssh_pids.is_empty() && transport_alive(&u.ssh_pids));
+        let evidenced = proven || transport_proven(&u.ssh_pids);
         let deliver = deliver && evidenced;
         let mut delivered = false;
         if let (Some(w), UpOwner::Owns) = (guard.as_mut(), owner) {
+            // The remote `sed` is released by the end line; a failed write
+            // of it means the stream may still be reading the tty.
+            let mut terminated = true;
             if unblock && matches!(u.phase, UpPhase::Sending(_)) {
-                let _ = w.write_all(format!("\r{}{}\r", bootstrap::INBAND_END, bootstrap::INBAND_TAIL).as_bytes());
+                terminated = w
+                    .write_all(format!("\r{}{}\r", bootstrap::INBAND_END, bootstrap::INBAND_TAIL).as_bytes())
+                    .and_then(|_| w.flush())
+                    .is_ok();
+                #[cfg(test)]
+                super::testpoint::hit_for("upload-terminator-sent", id);
             }
+            // (The stage after the end line, written or not.)
             #[cfg(test)]
             super::testpoint::hit_for("upload-terminator-written", id);
             // N2: judged AGAIN after the terminator's (blocking) write: the
             // held bytes go only to a shell still established in front.
-            let still = self.inband_owner_locked(id, &u) == UpOwner::Owns && (proven || transport_alive(&u.ssh_pids));
-            if !u.held.is_empty() && deliver && still {
-                let _ = w.write_all(&u.held);
-                delivered = true;
-                log::info!("terminal {id}: {} byte(s) typed during the holder install delivered", u.held.len());
+            let still = self.inband_owner_locked(id, &u) == UpOwner::Owns && (proven || transport_proven(&u.ssh_pids));
+            if !u.held.is_empty() && deliver && still && terminated {
+                delivered = w.write_all(&u.held).and_then(|_| w.flush()).is_ok();
+                if delivered {
+                    log::info!("terminal {id}: {} byte(s) typed during the holder install delivered", u.held.len());
+                }
+            } else if !terminated {
+                log::info!("terminal {id}: the holder stream's end line could not be written — nothing held is released after it");
             }
             let _ = w.flush();
         }
@@ -5520,15 +5975,17 @@ impl Core {
             // Its spawn is gone: the id's flags, status and injection (if
             // any) are a successor's now — none of them is touched.
             log::info!("terminal {id}: in-band holder install of an ended spawn dropped{}", if why.is_empty() { String::new() } else { format!(": {why}") });
-            return;
+            return true;
         }
         if !why.is_empty() {
             log::info!("terminal {id}: in-band holder install stopped: {why}");
             typed_promotion_done(id);
             let why = why.to_string();
             self.persist_status(id, |s| s.note = format!("not persistent: {why}"));
-            self.remove_nesthook(id, None);
+            // Its own step's injection only (R10: never another one in flight).
+            self.remove_upload_step(id, tok);
         }
+        true
     }
 
     /// The spawn `gen` of terminal `id` is being torn down (exit, kill,
@@ -5575,10 +6032,13 @@ impl Core {
     /// failed under the writer): the upload ends now whatever it holds — the
     /// held input was for that remote shell and is discarded. Never writes
     /// (the caller holds the writer).
-    pub(super) fn inband_guard_failed(&self, id: Uuid, why: &str) {
+    ///
+    /// R10: `upload` = the token of the upload the failed payload was a step
+    /// of (None: not an upload step) — that upload only.
+    pub(super) fn inband_guard_failed(&self, id: Uuid, upload: Option<&str>, why: &str) {
         let u = {
             let mut map = uploads();
-            if map.get(&id).is_some_and(|u| matches!(u.phase, UpPhase::Arch | UpPhase::Ready(_))) {
+            if map.get(&id).is_some_and(|u| upload == Some(u.tok.as_str()) && matches!(u.phase, UpPhase::Arch | UpPhase::Ready(_))) {
                 map.remove(&id)
             } else {
                 None
@@ -5600,10 +6060,13 @@ impl Core {
     /// typed (the injection stood down for good, under the writer lock):
     /// end the upload now instead of leaving its hold and its pending
     /// promotion to the timeout. Never writes (the caller holds the writer).
-    pub(super) fn inband_abandoned_by_input(&self, id: Uuid) {
+    ///
+    /// R10: `upload` = the token of the upload the abandoned payload was a
+    /// step of (None: not an upload step) — that upload only.
+    pub(super) fn inband_abandoned_by_input(&self, id: Uuid, upload: Option<&str>) {
         let u = {
             let mut map = uploads();
-            if map.get(&id).is_some_and(|u| matches!(u.phase, UpPhase::Arch | UpPhase::Ready(_)) && u.held.is_empty()) {
+            if map.get(&id).is_some_and(|u| upload == Some(u.tok.as_str()) && matches!(u.phase, UpPhase::Arch | UpPhase::Ready(_)) && u.held.is_empty()) {
                 map.remove(&id)
             } else {
                 None
@@ -5930,6 +6393,10 @@ fn pending_after(mut p: PendingKill, res: Result<(), KillErr>, now: u64) -> Opti
         }
     }
 }
+
+#[cfg(test)]
+#[path = "r10_b_tests.rs"]
+mod r10_b_tests;
 
 #[cfg(test)]
 mod tests {

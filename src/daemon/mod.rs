@@ -1247,6 +1247,8 @@ impl Core {
         // remote-persistence: the hook tokens the OUTER shell's speaking is
         // about to retire (captured under the lock, before the pop).
         let mut retiring: Option<(String, Vec<String>)> = None;
+        // (and their verification, read with them — R10 B6)
+        let mut retiring_verified: Vec<String> = Vec::new();
         // J4: the held identity's generation, read before the tokens the
         // retirement captures.
         let retire_gen = self.persist_shells_gen(id);
@@ -1272,6 +1274,7 @@ impl Core {
             // accept a hook again (`exit` out of `su - deploy`).
             if scope.is_outer() && !store.tokens().1.is_empty() {
                 retiring = Some(store.tokens());
+                retiring_verified = store.verified_tokens();
             }
             let dropped = store.pop_nested_below(scope.depth());
             if dropped > 0 {
@@ -1340,7 +1343,7 @@ impl Core {
         // shells. Capture what they carry BEFORE the completion lane and the
         // token store retire it here.
         if let Some(tokens) = retiring {
-            self.persist_capture_held(id, tokens, retire_gen, true);
+            self.persist_capture_held(id, tokens, retiring_verified, retire_gen, true);
         }
         // remote-completion: everything the lane learns from a hook, applied
         // with the blocks lock released (its own lock is a leaf too, and two
@@ -1714,9 +1717,9 @@ impl Core {
         // (Read into a local: an `if let` scrutinee's guard would stay held
         // through the body — persist, completion and a checkpoint write.)
         let read_gen = self.persist_shells_gen(id);
-        let tokens = self.blocks.lock().get(&id).map(|s| s.tokens());
-        if let Some(tokens) = tokens {
-            self.persist_capture_held(id, tokens, read_gen, false);
+        let tokens = self.blocks.lock().get(&id).map(|s| (s.tokens(), s.verified_tokens()));
+        if let Some((tokens, verified)) = tokens {
+            self.persist_capture_held(id, tokens, verified, read_gen, false);
         }
         self.maybe_schedule_reconnect(id, code, expected, hooks_were_live, &tail);
         // F2: a dying session ends any in-flight chain re-establish (the

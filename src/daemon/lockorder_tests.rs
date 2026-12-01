@@ -28,7 +28,7 @@ pub(crate) fn test_data_dir() -> std::path::PathBuf {
     .clone()
 }
 
-fn test_core() -> Arc<Core> {
+pub(super) fn test_core() -> Arc<Core> {
     let dir = test_data_dir();
     Arc::new(Core {
         state: Mutex::new(SharedState::default()),
@@ -72,7 +72,7 @@ fn test_core() -> Arc<Core> {
 
 /// A journal for `id` in the test data dir, with unsynced bytes (so a
 /// certify really fsyncs).
-fn add_journal(core: &Core, id: Uuid) -> Arc<Mutex<Journal>> {
+pub(super) fn add_journal(core: &Core, id: Uuid) -> Arc<Mutex<Journal>> {
     let path = crate::state::data_dir().join(format!("lo-{id}.log"));
     let mut j = Journal::open_path(path, 0).expect("journal");
     let _ = j.append(b"hello\r\n");
@@ -94,7 +94,7 @@ impl portable_pty::ChildKiller for NoKill {
 
 /// A session for `id` over a real (childless) pseudoconsole — its writer
 /// and mirror are the real kinds.
-fn add_session(core: &Core, id: Uuid, gen: u64) -> Arc<Mutex<Box<dyn Write + Send>>> {
+pub(super) fn add_session(core: &Core, id: Uuid, gen: u64) -> Arc<Mutex<Box<dyn Write + Send>>> {
     let size = portable_pty::PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 };
     let pair = portable_pty::native_pty_system().openpty(size).expect("pty");
     let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(pair.master.take_writer().expect("writer")));
@@ -132,7 +132,7 @@ fn add_session(core: &Core, id: Uuid, gen: u64) -> Arc<Mutex<Box<dyn Write + Sen
 
 /// Join `job`, failing (with `what`) if it does not finish within `secs` —
 /// a bounded wait for an EVENT (its completion), never a sleep.
-fn join_within<T: Send + 'static>(job: JoinHandle<T>, secs: u64, what: &str) -> T {
+pub(super) fn join_within<T: Send + 'static>(job: JoinHandle<T>, secs: u64, what: &str) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(job.join());
@@ -244,7 +244,7 @@ fn upload_writes_never_wait_on_the_writer_while_holding_sessions() {
 
 
 /// A plain Pulse ssh terminal (auto-reconnect on) in the test state.
-fn add_ssh_terminal(core: &Core, id: Uuid) {
+pub(super) fn add_ssh_terminal(core: &Core, id: Uuid) {
     core.state.lock().terminals.push(TerminalMeta {
         id,
         name: "t".into(),
@@ -454,7 +454,7 @@ fn gui_client(proto: u32) -> Arc<ClientConn> {
 }
 
 /// A pwsh tab whose typed ssh in front is `opener`.
-fn add_typed_tab(core: &Core, id: Uuid, opener: &str) {
+pub(super) fn add_typed_tab(core: &Core, id: Uuid, opener: &str) {
     add_ssh_terminal(core, id);
     if let Some(t) = core.state.lock().terminal_mut(id) {
         t.program = "pwsh.exe".into();
@@ -894,7 +894,7 @@ fn a_reused_unsettled_incarnation_keeps_its_creation_token() {
 /// embedded in the test build (CI builds them first; locally:
 /// scripts/build-holder.ps1). A build without them FAILS here — never a
 /// silent pass.
-fn require_embedded_holders(args: &[String]) {
+pub(super) fn require_embedded_holders(args: &[String]) {
     assert!(
         persist::test_host_ok("ssh", args),
         "no embedded holder in this test build: run scripts/build-holder.ps1 (CI builds them before cargo test)"
@@ -1425,7 +1425,7 @@ impl Write for Capture {
 }
 
 /// Terminal `id`'s PTY writer, replaced by a recorder.
-fn capture_writes(core: &Core, id: Uuid) -> Arc<Mutex<Vec<u8>>> {
+pub(super) fn capture_writes(core: &Core, id: Uuid) -> Arc<Mutex<Vec<u8>>> {
     let buf = Arc::new(Mutex::new(Vec::new()));
     if let Some(s) = core.sessions.lock().get_mut(&id) {
         s.writer = Arc::new(Mutex::new(Box::new(Capture(buf.clone()))));
@@ -1870,7 +1870,7 @@ fn a_stale_capture_never_freezes_the_replacement_runtime() {
         let read_gen = core.persist_shells_gen(id);
         let (at, go) = testpoint::pause_for("capture", id);
         let c2 = core.clone();
-        let capture = std::thread::spawn(move || c2.persist_capture_held(id, ("OUT".into(), vec![]), read_gen, false));
+        let capture = std::thread::spawn(move || c2.persist_capture_held(id, ("OUT".into(), vec![]), vec![], read_gen, false));
         at.recv_timeout(Duration::from_secs(10)).expect("premise: A's capture is at its contested point");
         if replaced {
             persist::test_install_held(&core, id, 5);
@@ -3495,7 +3495,7 @@ fn the_held_shells_snapshot_never_nests_its_leaf_locks() {
         let c2 = core.clone();
         let job = std::thread::spawn(move || {
             if path == "capture" {
-                c2.persist_capture_held(id, ("OUT".into(), vec!["N1".into()]), None, false);
+                c2.persist_capture_held(id, ("OUT".into(), vec!["N1".into()]), vec![], None, false);
             } else {
                 c2.persist_sync_held(id);
             }
