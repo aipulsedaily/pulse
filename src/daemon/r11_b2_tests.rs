@@ -18,15 +18,19 @@ use crate::daemon::{blocks, nesthook, procinfo, testpoint, Core};
 
 // ───────────────────────────── rig ─────────────────────────────
 
-/// The stand-in ssh.exe (copied once per test process, under the temp dir).
+/// The stand-in ssh.exe (one copy under the temp dir, reused by later runs).
 fn fake_ssh() -> std::path::PathBuf {
     static PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("r11b2-ssh-{}", std::process::id()));
+        let dir = std::env::temp_dir().join("pulse-r11b2-ssh");
         std::fs::create_dir_all(&dir).expect("temp dir");
         let exe = dir.join("ssh.exe");
-        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-        std::fs::copy(std::path::Path::new(&sys).join("System32").join("PING.EXE"), &exe).expect("copy ping as ssh.exe");
+        if !exe.exists() {
+            let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+            // (A concurrent run may have copied it meanwhile — then it is there.)
+            let copied = std::fs::copy(std::path::Path::new(&sys).join("System32").join("PING.EXE"), &exe);
+            assert!(copied.is_ok() || exe.exists(), "copy ping as ssh.exe: {copied:?}");
+        }
         exe
     })
     .clone()
