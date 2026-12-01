@@ -423,6 +423,10 @@ fn a_stale_platform_reply_arms_nothing_and_leaves_the_successor() {
     assert_eq!(core.test_injection(id), Some((serial, b"succ\r".to_vec())), "the successor and what it holds stay");
     assert!(!core.test_injection_is_step(id), "no install step armed");
     assert!(written.lock().is_empty(), "nothing typed");
+    assert!(
+        !testpoint::trace_for(id).contains(&"step-arming"),
+        "the callback ENDED at its own check — it never went on to arm (the installation's re-check is a second line, not the first)"
+    );
 }
 
 /// B2-2 (Astra 6): an install step whose upload ends AFTER the callback's
