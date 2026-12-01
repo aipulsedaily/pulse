@@ -666,14 +666,16 @@ pub(crate) fn have_check_body(h12: &str, sha: &str) -> String {
 /// The side lane's upload: into a directory verified ours and private all
 /// the way up (home included), to a temp file created exclusively there;
 /// hash-checked with the host's own tool BEFORE it is ever executed; only
-/// then self-checked and renamed into place. Stdin = the binary.
+/// then self-checked and renamed into place (R11, A1: by itself —
+/// `pulse-hold publish`, under the publish lock gc honours). Stdin = the
+/// binary.
 pub(crate) fn upload_body(h12: &str, sha: &str) -> String {
     format!(
         "{trust}{sha_fn}umask 077; __phome || {{ echo FAIL unsafe-home; exit 9; }}; d=\"$__PH/.pulse/rt/{h12}\"; mkdir -p \"$d\" || exit 9; \
          __ppt \"$__PH/.pulse\" && __ppt \"$__PH/.pulse/rt\" && __ppt \"$d\" || {{ echo FAIL unsafe-dir; exit 9; }}; \
          t=$(mktemp \"$d/.up.XXXXXX\") || exit 9; \
          cat > \"$t\" && [ \"$(__psha \"$t\")\" = {sha} ] || {{ rm -f \"$t\"; echo FAIL sha-mismatch; exit 8; }}; \
-         chmod 700 \"$t\" && \"$t\" self-check {sha} && mv -f \"$t\" \"$d/pulse-hold\"; r=$?; rm -f \"$t\"; exit $r",
+         chmod 700 \"$t\" && \"$t\" self-check {sha} && \"$t\" publish \"$d\"; r=$?; rm -f \"$t\"; exit $r",
         trust = bootstrap::SH_TRUST,
         sha_fn = bootstrap::SH_SHA256,
     )
@@ -3890,7 +3892,7 @@ impl Core {
             hashes,
             reap_days: REAP_DAYS,
         };
-        let extras = bootstrap::TypedExtras { login_root };
+        let extras = bootstrap::TypedExtras { login_root, ..Default::default() };
         // N7: a NEW held shell is its own incarnation — hooked with its own
         // token (`created`, recorded above; installed at its depth on
         // `hattach created`); a REATTACH finds a shell that still carries
@@ -6573,7 +6575,7 @@ mod tests {
             reused_pending: false,
         };
         let rt = PersistRt::from_plan(a, 1, plan, 0);
-        let extras = bootstrap::TypedExtras { login_root: false };
+        let extras = bootstrap::TypedExtras { login_root: false, ..Default::default() };
         let script = bootstrap::typed_promotion_script("feedfacecafebeef", "c0ffee00c0ffee00", &held, &extras);
         // N7: a NEW held shell is hooked with its OWN token, never the
         // login shell's (whose counter its records would share).
@@ -6600,7 +6602,7 @@ mod tests {
             hashes: vec!["eba6ee0c157d".into(), "0123456789ab".into()],
             reap_days: 14,
         };
-        let long = bootstrap::typed_promotion_script("feedfacecafebeef", "c0ffee00c0ffee00", &worst, &bootstrap::TypedExtras { login_root: true });
+        let long = bootstrap::typed_promotion_script("feedfacecafebeef", "c0ffee00c0ffee00", &worst, &bootstrap::TypedExtras { login_root: true, ..Default::default() });
         // M5: NOTHING runs before the token check — not the trust helpers'
         // definitions, not the final `unset` — and it is silent under `set -u`.
         for s in [&script, &long] {
@@ -7298,7 +7300,7 @@ mod tests {
         let sha = "ab".repeat(32);
         let s = bootstrap::inband_upload_script("0123456789abcdef", "abababababab", &sha);
         let check = s.find(&format!("self-check {sha}")).expect("verified before install");
-        let mv = s.find("mv -f").expect("installs");
+        let mv = s.find("\"$__pt\" publish \"$__pd\"").expect("installs (R11: publishes itself under the publish lock)");
         assert!(check < mv, "installed only after the self-check");
         assert!(s.contains("stty -echo"), "the stream is never echoed");
         assert!(s.find("stty -echo").unwrap() < s.find("hnote").unwrap(), "ready only once echo is off");

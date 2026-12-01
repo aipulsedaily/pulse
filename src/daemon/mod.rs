@@ -36,6 +36,8 @@ mod lockorder_tests;
 #[cfg(test)]
 mod r10_a_tests;
 #[cfg(test)]
+mod r11_a_tests;
+#[cfg(test)]
 mod r10_c_tests;
 
 /// TEST ONLY: named contested points on production paths. A test ARMS a

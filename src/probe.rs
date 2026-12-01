@@ -14513,8 +14513,8 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     // plain-shell fallback — would: the rc the promotion WRITES is executed.
     let fixture = format!(
         "#!/bin/sh\ncase \"$1\" in version) echo pulse-hold-fixture;; ls) echo '{{\"id\":\"{sid}\",\"attached\":false}}';; \
-         kill) echo \"killed $3\";; self-check) echo ok fixture;; \
-         attach) echo ATTACHED-OK ENVP=$(env | grep -c -e ^__p -e ^__h=); while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done; [ $# -gt 0 ] && shift; [ $# -gt 0 ] && exec \"$@\";; \
+         kill) echo \"killed $3\";; self-check) echo ok fixture;; publish) mv -f \"$0\" \"$2/pulse-hold\";; \
+         attach) echo ATTACHED-OK ENVP=$(env | grep -c -e ^__p -e ^__P -e ^__h=); while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done; [ $# -gt 0 ] && shift; [ $# -gt 0 ] && exec \"$@\";; \
          *) exit 3;; esac\n"
     );
     let sha = pulse_hold::sha256_hex(fixture.as_bytes());
@@ -14688,6 +14688,11 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     // holder's (so the held shell's) environment.
     let (_, out, _) = reader_run("bash", "set -a; __TC_TOK=1111222233334444", &promo_inj, "")?;
     check(out.contains("ATTACHED-OK ENVP=0") && out.contains(created_init), format!("promotion under set -a: none of its variables in the holder's environment ({:?})", out.trim()));
+    // R11 (A2, Astra 10): nor when the promotion's OWN names arrive already
+    // exported (by the user): `set +a` keeps an existing export attribute —
+    // the promotion clears the names before it assigns them.
+    let (_, out, _) = reader_run("bash", "export __pr=U1 __h=U2 __PH=U3 __pra=U4 __ph_=U5 __pa_=U6; __TC_TOK=1111222233334444", &promo_inj, "")?;
+    check(out.contains("ATTACHED-OK ENVP=0") && out.contains(created_init), format!("promotion with its own names pre-exported: none reaches the holder's environment ({:?})", out.trim()));
     // The kill phase and the arch step (token-guarded payloads).
     let ack = "a1a2a3a4a5a6a7a8";
     let ks = bs::typed_kill_script(&hashes, &[kid], ack, false);
@@ -14726,15 +14731,52 @@ fn case_generated_scripts() -> anyhow::Result<()> {
             format!("{label} (interactive, set -u): the hooks install and every later command runs clean ({})", r.tail()),
         );
     }
-    // A desync's stray payload lines at an interactive zsh prompt (no
-    // interactive comments there): they are not comments, and still nothing
-    // of Pulse's runs — no hooks, no token, the shell carries on.
-    let zsh_f = interactive_legs(TH).into_iter().find(|(l, _)| *l == "zsh -f").expect("leg").1;
-    let r = pty_session(&rig, &zsh_f, &[], None, &hooks.payload_lines(), &[])?;
-    check(
-        r.answered && r.out.contains("TOK=42none") && !r.out.contains("7717;"),
-        format!("zsh (interactive): stray payload lines at the prompt run nothing ({})", r.tail()),
-    );
+    // A desync's stray payload lines at an interactive prompt — R11 (A2,
+    // Astra 10): each is the `:` no-op with one quoted argument. Typed at
+    // interactive bash, zsh (no interactive comments) and zsh with
+    // EXTENDED_GLOB (where an unquoted `#` is a bad pattern), each with an
+    // OBSERVING command-not-found handler and history on: the handler is
+    // never called (R10's ` #pb:<b64>` went to zsh's handler whole), no
+    // error, nothing of Pulse's runs, and history still works. (The lines
+    // themselves are recorded, as any line typed at a prompt is.)
+    let cnf = "/tmp/gs-cnf.log";
+    for (label, sh, setup) in [
+        ("bash", "bash --norc --noprofile -i", format!("command_not_found_handle() {{ echo \"CNF:$*\" >> {cnf}; return 127; }}; HISTFILE={TH}/.bash_history; set -o history")),
+        ("zsh -f", "zsh -f -i", format!("command_not_found_handler() {{ echo \"CNF:$*\" >> {cnf}; return 127; }}; HISTFILE={TH}/.zsh_history; HISTSIZE=100; SAVEHIST=100")),
+        ("zsh -f extendedglob", "zsh -f -i", format!("command_not_found_handler() {{ echo \"CNF:$*\" >> {cnf}; return 127; }}; HISTFILE={TH}/.zsh_history; HISTSIZE=100; SAVEHIST=100; setopt extendedglob")),
+    ] {
+        rig_exec(&rig, &format!("rm -f {cnf} {TH}/.bash_history {TH}/.zsh_history"), b"")?;
+        // Control first: the handler DOES observe an unknown command.
+        let ctl = pty_session(&rig, sh, &[setup.clone(), "pulse-no-such-cmd-$((1+1))".to_string()], None, &[], &["echo CNFCTL=$(grep -c pulse-no-such-cmd-2 {cnf})".replace("{cnf}", cnf)])?;
+        let saw = ctl.out.split("CNFCTL=").filter(|t| t.starts_with(|c: char| c.is_ascii_digit())).last().unwrap_or_default().starts_with('1');
+        rig_exec(&rig, &format!("rm -f {cnf}"), b"")?;
+        let mut lines = hooks.payload_lines().to_vec();
+        lines[3] = {
+            let mut h = hooks.clone();
+            h.erase_row = Some(17);
+            h.payload_lines()[3].clone()
+        };
+        let r = pty_session(
+            &rig,
+            sh,
+            &[setup],
+            None,
+            &lines,
+            &[format!("echo CNF=$(cat {cnf} 2>/dev/null | wc -l | tr -d ' ') HISTOK=$(fc -ln 1 | grep -c 'R[D]Y')")],
+        )?;
+        let cnf_n = r.out.split("CNF=").filter(|t| t.starts_with(|c: char| c.is_ascii_digit())).last().unwrap_or_default().to_string();
+        check(
+            saw && r.answered
+                && r.out.contains("TOK=42none")
+                && !r.out.contains("7717;")
+                && cnf_n.starts_with("0 HISTOK=")
+                && !cnf_n.starts_with("0 HISTOK=0")
+                && !r.out.contains("bad pattern")
+                && !r.out.contains("not found")
+                && !r.out.contains("no matches"),
+            format!("{label} (interactive): stray payload lines are a no-op — no handler call, no error, history on (handler control {saw}, {cnf_n:?}) ({})", r.tail()),
+        );
+    }
     // The promotion, typed into an interactive bash that carries its token.
     let bash_i = interactive_legs(TH).into_iter().find(|(l, _)| *l == "bash").expect("leg").1;
     // ...and the shell it leaves runs the rc the promotion wrote: hooked
@@ -14759,17 +14801,29 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     let secret_line = pulse_hold::verbs::secret_line(&[0x5a; 32], "0123456789abcdef");
     let bare = secret_line.trim_end_matches(['\r', '\n']).to_string();
     let hist = "echo HIST=$(fc -ln 1 | grep -c 'PULSE[-]SECRET'),$(fc -ln 1 | grep -c 'R[D]Y')".to_string();
+    // R11 (A3, Opus B R10-1): the inert form Pulse types now ends with the
+    // second, harmless kill (`^U x ^U`): a `^Y` (yank) right after it brings
+    // back the `x`, never the secret — R10's single `^U` left the secret on
+    // top of bash's and zsh's kill ring. The CR control must actually RUN
+    // the line (the `ran` predicate below), not only be recorded.
+    let inert = format!("{bare}{}", String::from_utf8_lossy(pulse_hold::verbs::SECRET_INERT_TRAILER));
     for (label, sh) in interactive_legs(TH) {
-        for (form, raw, recorded) in [("inert", format!("{bare}\u{15}"), false), ("CR (control)", format!("{bare}\r"), true)] {
+        for (form, raw, recorded) in [
+            ("inert", inert.clone(), false),
+            ("inert, then a yank", format!("{inert}\u{19}\r"), false),
+            ("CR (control)", format!("{bare}\r"), true),
+        ] {
             // (No history from an earlier leg: bash loads its history file at start.)
             rig_exec(&rig, &format!("rm -f {TH}/.bash_history {TH}/.zsh_history"), b"")?;
             let r = pty_session_raw(&rig, &sh, &[], &[raw], None, &[], std::slice::from_ref(&hist))?;
             // (The last `HIST=` followed by a digit: the answer, not the echo of the typed command.)
             let h = r.out.split("HIST=").filter(|t| t.starts_with(|c: char| c.is_ascii_digit())).last().and_then(|t| t.split(['\r', '\n']).next()).unwrap_or_default().to_string();
             let (n, rdy) = h.split_once(',').unwrap_or(("?", "0"));
-            let ran = r.out.contains("not found: PULSE-SECRET") || (r.out.contains("PULSE-SECRET:") && r.out.contains("command not found"));
+            // (zsh: "command not found: PULSE-SECRET:…"; bash: "…:<token>:
+            // command not found". A yanked `x` running is neither.)
+            let ran = r.out.contains("not found: PULSE-SECRET") || r.out.contains("0123456789abcdef: command not found");
             let ok = rdy.parse::<u32>().unwrap_or(0) > 0
-                && if recorded { n != "0" } else { n == "0" && !ran && r.answered && r.out.contains("TOK=42none") };
+                && if recorded { n != "0" && ran } else { n == "0" && !ran && r.answered && r.out.contains("TOK=42none") };
             check(ok, format!("{label} (interactive): the {form} secret line at a prompt is {} (history {h:?}) ({})", if recorded { "run and recorded" } else { "neither run nor recorded" }, r.tail()));
         }
     }
@@ -14946,7 +15000,8 @@ fn case_persist_trust_hostile() -> anyhow::Result<()> {
     // A separate test home (never the login home: sshd's StrictModes would
     // refuse the login, and the rig must stay reachable).
     const TH: &str = "/srv/th/tester";
-    let dummy = "#!/bin/sh\ncase \"$1\" in version) echo pulse-hold-dummy;; attach) echo ATTACHED-OK;; self-check) echo ok dummy;; *) exit 3;; esac\n";
+    // (R11, A1: an upload's binary publishes itself — `publish <dir>`.)
+    let dummy = "#!/bin/sh\ncase \"$1\" in version) echo pulse-hold-dummy;; attach) echo ATTACHED-OK;; self-check) echo ok dummy;; publish) mv -f \"$0\" \"$2/pulse-hold\";; *) exit 3;; esac\n";
     let sha = pulse_hold::sha256_hex(dummy.as_bytes());
     let reset = format!(
         "mkdir -p {TH}; chown root:root /srv /srv/th; chmod 755 /srv /srv/th; chown tester:tester {TH}; chmod 755 {TH}; \

@@ -8,7 +8,10 @@
 //!
 //! The verbs:
 //!   - `hauth`   — the attach client has put its tty in raw/no-echo mode and
-//!     waits for the per-session secret line (`SECRET_PREFIX` + hex + CR);
+//!     waits for the per-session secret line (`SECRET_PREFIX` + hex, ended by
+//!     CR or `SECRET_INERT_TRAILER`); `{"closed":1}` under the same nonce:
+//!     its own wait is over, and it waits on only for the credential or
+//!     Pulse's refusal line (`noauth_line`);
 //!   - `hattach` — first bytes of every attach: what follows is either the
 //!     fresh session's raw output (`created:true`) or the reattach image;
 //!   - `hmark`   — a journal mark the local side quotes back as `--since`;
@@ -38,6 +41,40 @@ pub fn is_holder_verb(verb: &str) -> bool {
 /// secret only ever travels inside the encrypted ssh stream and lives in the
 /// holder's RAM — never on remote disk, never in argv or the environment.
 pub const SECRET_PREFIX: &str = "PULSE-SECRET:";
+
+/// R11 (A3): the credential's inert terminator plus a second, harmless kill:
+/// `^U x ^E ^U`. Pulse types the secret line (no CR) followed by these four
+/// bytes in ONE write; the attach client consumes them. A shell's line
+/// editor that receives the line instead erases it (never run, never in
+/// history), then erases a lone `x` — its kill ring's top entry is that `x`,
+/// so a plain `^Y` does not bring the secret back. The `^E` (end-of-line, a
+/// motion) is load-bearing: readline APPENDS consecutive kills, and a
+/// typed-ahead `x` alone did not end the chain (`^U x ^U` yanked back
+/// `x<secret>` in an emacs-mode bash — measured on the rig); `^E` ends it in
+/// bash's emacs and vi modes and in zsh.
+pub const SECRET_INERT_TRAILER: &[u8] = b"\x15x\x05\x15";
+
+/// R11 (A3): the refusal line — Pulse's promise that no credential follows
+/// for the read that announced `nonce`: `NOAUTH_PREFIX` + the nonce the
+/// `hauth` was stamped with (the argv `PULSE_HTOK`, already public), then
+/// `^U`. The attach client ends its read and execs its plain-shell fallback
+/// ONLY on this line (see `HAUTH_ACK`).
+pub const NOAUTH_PREFIX: &str = "PULSE-NOAUTH:";
+
+/// The refusal line for the read stamped `nonce` (without its `^U`).
+pub fn noauth_line(nonce: &str) -> String {
+    format!("{NOAUTH_PREFIX}{nonce}")
+}
+
+/// R11 (A3): `hauth` JSON fields. `"ack":1` — this reader never hands its
+/// tty to a fallback shell until Pulse typed the refusal line
+/// (`noauth_line`); a reader without it (`{}` from R9, R10's
+/// `{"inert":1,..}`) is never answered: it fails closed. `"closed":1` — the
+/// reader's close notice: its own wait is over; Pulse answers it with the
+/// refusal line unless the credential is already on its way.
+pub const HAUTH_ACK: &str = "ack";
+/// See `HAUTH_ACK`.
+pub const HAUTH_CLOSED: &str = "closed";
 
 /// The 7717 OSC for one holder verb.
 pub fn osc(htok: &str, verb: &str, json: &str) -> Vec<u8> {
@@ -200,6 +237,15 @@ mod tests {
         let o = osc("tok", HMARK, r#"{"m":1}"#);
         assert!(o.starts_with(b"\x1b]7717;tok;hmark;"));
         assert!(o.ends_with(b"\x07"));
+    }
+
+    /// R11 (A3): the bytes both sides share.
+    #[test]
+    fn the_refusal_and_trailer_bytes_are_fixed() {
+        assert_eq!(noauth_line("0a1b"), "PULSE-NOAUTH:0a1b");
+        assert_eq!(SECRET_INERT_TRAILER, b"\x15x\x05\x15");
+        assert!(!noauth_line("ab").contains(SECRET_PREFIX), "a refusal is never a secret line");
+        assert_eq!((HAUTH_ACK, HAUTH_CLOSED), ("ack", "closed"));
     }
 
     #[test]

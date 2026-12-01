@@ -9,6 +9,7 @@
 //!   kill --id <id>    end a session (closes its PTY: hangs up everything)
 //!   gc                stale sessions + old content-addressed versions
 //!   self-check <sha>  verify this binary + `~/.pulse` (delivery uses it)
+//!   publish <dir>     an upload renames itself into place (under the publish lock)
 //!   version | logind | screen --id <id> | render <file> <cols> <rows>
 
 mod attach;
@@ -19,6 +20,8 @@ mod pipe;
 mod sys;
 #[cfg(test)]
 mod r10_a_tests;
+#[cfg(test)]
+mod r11_a_tests;
 
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
@@ -32,12 +35,13 @@ pub fn main() -> i32 {
         "gc" => ctl::cmd_gc(),
         "screen" => ctl::cmd_screen(&flag("--id").unwrap_or_default()),
         "self-check" => ctl::cmd_self_check(rest.first().map(String::as_str).unwrap_or("")),
+        "publish" => ctl::cmd_publish(rest),
         "version" | "--version" => ctl::cmd_version(),
         "logind" => ctl::cmd_logind(),
         "render" => ctl::cmd_render(rest),
         "__hold" => ctl::cmd_hold(rest),
         _ => {
-            eprintln!("usage: pulse-hold attach|ls|kill|gc|self-check|version|logind|screen|render");
+            eprintln!("usage: pulse-hold attach|ls|kill|gc|self-check|publish|version|logind|screen|render");
             2
         }
     }

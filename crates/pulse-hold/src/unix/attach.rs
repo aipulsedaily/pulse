@@ -182,26 +182,65 @@ pub(super) struct Auth {
     pub rest: Vec<u8>,
 }
 
-/// Most type-ahead kept while waiting for the secret line.
+/// Most type-ahead kept while waiting for the secret line. R11: past it the
+/// read does not end (that would hand the tty on while a credential may
+/// still come): the oldest bytes are dropped, the last `TAIL_KEEP` kept —
+/// enough for any line the read is waiting for.
 const TYPEAHEAD_CAP: usize = 256 << 10;
+const TAIL_KEEP: usize = 4096;
 
-/// Split what the terminal delivered at the first complete secret line:
-/// (secret, token, the bytes before the line's `SECRET_PREFIX` followed by
-/// the bytes after the line). `None` while no complete secret line is in.
+/// R11 (A3): after its close notice, how long the read waits on for the
+/// credential or Pulse's refusal before it ENDS the connection (no plain
+/// shell: one could receive the credential late).
+const ACK_WAIT: Duration = Duration::from_secs(20);
+
+/// R11 (A3): after a credential line's `^U`, how long the rest of
+/// `SECRET_INERT_TRAILER` (one write with the line on Pulse's side) may take
+/// to arrive before what came is taken as the user's.
+const TRAILER_WAIT: Duration = Duration::from_secs(2);
+
+/// R11 (A3): the attach's exit status when its read for the secret ended
+/// with neither the credential nor Pulse's refusal (`AuthRead::Closed`).
+pub(super) const AUTH_CLOSED_RC: i32 = 6;
+
+/// What the bytes delivered so far settle (see `split_secret`).
+pub(super) enum Split {
+    /// The secret line: (secret, token, the bytes before the line's
+    /// `SECRET_PREFIX` followed by the bytes after the line).
+    Secret([u8; 32], String, Vec<u8>),
+    /// A complete inert secret line whose trailer may still be on its way.
+    Trailer,
+    /// Pulse's refusal for THIS read (`verbs::noauth_line(nonce)` + `^U`):
+    /// no credential follows.
+    Refused,
+    /// Nothing complete yet.
+    Open,
+}
+
+/// Split what the terminal delivered at the first complete secret line or
+/// refusal of the read stamped `nonce`.
 ///
 /// R10 (Section B's R-A1): the INERT form ends the secret line with `^U`
 /// (0x15) and no CR — the line-kill of readline, zle and a canonical tty —
-/// so a secret that lands at a shell prompt instead (the read here ended,
-/// the link died) is erased: never run, never in history. A `^U` ends a
-/// line only when that line holds the secret; anywhere else it is the
-/// user's own byte, kept as type-ahead. The terminator is consumed.
-pub(super) fn split_secret(seen: &[u8]) -> Option<([u8; 32], String, Vec<u8>)> {
+/// so a secret that lands at a shell prompt instead is erased: never run,
+/// never in history. A `^U` ends a line only when that line holds the
+/// secret or the refusal; anywhere else it is the user's own byte, kept as
+/// type-ahead. The terminator is consumed. R11 (A3): so is the second,
+/// harmless kill behind it (`x^U`, see `verbs::SECRET_INERT_TRAILER`) —
+/// when exactly that follows; while only part of it has come, `Trailer`
+/// (unless `last`: then what came is the user's).
+pub(super) fn split_secret(seen: &[u8], nonce: &str, last: bool) -> Split {
+    let tail = &verbs::SECRET_INERT_TRAILER[1..];
+    let refusal = verbs::noauth_line(nonce);
     let mut line_start = 0;
     for (i, &c) in seen.iter().enumerate() {
         if c != b'\r' && c != b'\n' && c != INERT_END {
             continue;
         }
         let line = &seen[line_start..i];
+        if c == INERT_END && !nonce.is_empty() && line.ends_with(refusal.as_bytes()) {
+            return Split::Refused;
+        }
         if c == INERT_END && memchr::memmem::rfind(line, verbs::SECRET_PREFIX.as_bytes()).is_none() {
             continue;
         }
@@ -213,49 +252,137 @@ pub(super) fn split_secret(seen: &[u8]) -> Option<([u8; 32], String, Vec<u8>)> {
                 if c == b'\r' && after.first() == Some(&b'\n') {
                     after = &after[1..];
                 }
+                if c == INERT_END {
+                    if after.starts_with(tail) {
+                        after = &after[tail.len()..];
+                    } else if tail.starts_with(after) && !last {
+                        return Split::Trailer;
+                    }
+                }
                 user.extend_from_slice(after);
-                return Some((secret, htok, user));
+                return Split::Secret(secret, htok, user);
             }
         }
         line_start = i + 1;
     }
-    None
+    Split::Open
 }
 
 /// The inert secret line's terminator: `^U`, the line-kill character.
 const INERT_END: u8 = 0x15;
 
-/// The `hauth` payload: the inert secret line is understood, and this
-/// read waits `AUTH_WAIT` (Pulse answers only well inside it).
+/// The `hauth` payload: the inert secret line is understood, this read
+/// waits `AUTH_WAIT`, and (R11, A3: `verbs::HAUTH_ACK`) it never hands its
+/// tty to a plain shell before Pulse refused it.
 fn hauth_json() -> String {
-    serde_json::json!({ "inert": 1, "wait_ms": AUTH_WAIT.as_millis() as u64 }).to_string()
+    serde_json::json!({ "inert": 1, "wait_ms": AUTH_WAIT.as_millis() as u64, verbs::HAUTH_ACK: 1 }).to_string()
 }
+
+/// R11 (A3): the close notice — this read's own wait is over; it waits on
+/// only for the credential or Pulse's refusal.
+pub(super) fn hauth_closed_json() -> String {
+    serde_json::json!({ verbs::HAUTH_CLOSED: 1, verbs::HAUTH_ACK: 1 }).to_string()
+}
+
+/// How a read for the secret ended.
+pub(super) enum AuthRead {
+    /// The credential.
+    Got(Auth),
+    /// Pulse refused this read: no credential can follow — the plain shell
+    /// may have the tty.
+    Refused,
+    /// Neither came (or the tty is gone): the connection must END — no
+    /// plain shell may read a tty a credential can still be typed into.
+    Closed(&'static str),
+}
+
+/// The read's two waits (`AUTH_WAIT`, `ACK_WAIT` in production).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AuthWaits {
+    pub ask: Duration,
+    pub ack: Duration,
+    pub trailer: Duration,
+}
+
+pub(super) const AUTH_WAITS: AuthWaits = AuthWaits { ask: AUTH_WAIT, ack: ACK_WAIT, trailer: TRAILER_WAIT };
 
 /// Read the secret line Pulse types after `hauth`, keeping everything else
 /// the terminal delivers meanwhile (see `Auth`).
-fn read_secret(deadline: Instant) -> Option<Auth> {
+///
+/// R11 (A3, Astra 3): the read OWNS the tty until Pulse said which: the
+/// credential, or the refusal line for this read's `nonce`. When its own
+/// wait (`waits.ask`) is over, or the type-ahead outgrew its cap, it says
+/// so (the close notice, `hauth {"closed":1}` under the same nonce) and
+/// reads on — discarding — for `waits.ack`: a credential that comes
+/// meanwhile is still taken (this read still owns the tty); the refusal
+/// ends it (`Refused`: Pulse writes the credential and the refusal under
+/// one lock, at most one of them per read, so nothing can follow a
+/// refusal). Neither, an EOF or a read error: `Closed` — the caller ends
+/// the connection rather than exec a plain shell a late credential would
+/// reach (R10 exec'd that shell when its 20 s were up).
+pub(super) fn read_secret(fd: i32, out: &mut dyn Write, nonce: &str, waits: AuthWaits) -> AuthRead {
     let mut seen: Vec<u8> = Vec::new();
     let mut b = [0u8; 4096];
-    while Instant::now() < deadline && seen.len() <= TYPEAHEAD_CAP {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-        let r = unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(1000) as i32) };
+    let mut deadline = Instant::now() + waits.ask;
+    let mut closed = false;
+    let mut trailer_by: Option<Instant> = None;
+    loop {
+        let now = Instant::now();
+        if let Some(t) = trailer_by {
+            if now >= t {
+                // The rest of the trailer never came: what did is the user's.
+                if let Split::Secret(secret, htok, rest) = split_secret(&seen, nonce, true) {
+                    return AuthRead::Got(Auth { secret, htok, rest });
+                }
+                trailer_by = None;
+                continue;
+            }
+        } else if now >= deadline || seen.len() > TYPEAHEAD_CAP {
+            if seen.len() > TYPEAHEAD_CAP {
+                seen.drain(..seen.len() - TAIL_KEEP);
+            }
+            if closed && now >= deadline {
+                return AuthRead::Closed("Pulse neither sent the session secret nor refused it");
+            }
+            if !closed {
+                // The close notice; from here on the read only waits for
+                // Pulse's word (what is typed meanwhile is discarded).
+                let _ = out.write_all(&verbs::osc(nonce, verbs::HAUTH, &hauth_closed_json()));
+                let _ = out.flush();
+                closed = true;
+                deadline = now + waits.ack;
+            }
+            continue;
+        }
+        let left = trailer_by.unwrap_or(deadline).saturating_duration_since(now);
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        let r = unsafe { libc::poll(&mut pfd, 1, left.as_millis().clamp(1, 1000) as i32) };
         if r <= 0 {
             continue;
         }
-        let n = unsafe { libc::read(0, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+        // SAFETY: reads into a buffer of its length.
+        let n = unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
         if n < 0 && sys::errno().kind() == io::ErrorKind::Interrupted {
             continue;
         }
         if n <= 0 {
-            return None;
+            // A trailer half in when the tty went away: the credential is.
+            if let Split::Secret(secret, htok, rest) = split_secret(&seen, nonce, true) {
+                return AuthRead::Got(Auth { secret, htok, rest });
+            }
+            return AuthRead::Closed("the terminal closed while waiting for the session secret");
         }
         seen.extend_from_slice(&b[..n as usize]);
-        if let Some((secret, htok, rest)) = split_secret(&seen) {
-            return Some(Auth { secret, htok, rest });
+        match split_secret(&seen, nonce, false) {
+            Split::Secret(secret, htok, rest) => return AuthRead::Got(Auth { secret, htok, rest }),
+            Split::Refused => return AuthRead::Refused,
+            Split::Trailer => {
+                trailer_by.get_or_insert_with(|| Instant::now() + waits.trailer);
+            }
+            Split::Open => {}
         }
     }
-    None
 }
 
 pub(super) fn peer_label() -> String {
@@ -507,8 +634,16 @@ pub fn cmd_attach(args: &[String]) -> i32 {
     // answers a read that has ended.
     let _ = out.write_all(&verbs::osc(&nonce, verbs::HAUTH, &hauth_json()));
     let _ = out.flush();
-    let Some(auth) = read_secret(Instant::now() + AUTH_WAIT) else {
-        return exec_fallback(&tty, &a.cmd, "no session secret from Pulse");
+    // R11 (A3): a plain shell gets this tty only once Pulse said no
+    // credential follows; otherwise the connection ends (see `read_secret`).
+    let auth = match read_secret(0, &mut out, &nonce, AUTH_WAITS) {
+        AuthRead::Got(auth) => auth,
+        AuthRead::Refused => return exec_fallback(&tty, &a.cmd, "Pulse sent no session secret"),
+        AuthRead::Closed(why) => {
+            tty.restore();
+            eprintln!("pulse-hold: {why}; ending this connection (a plain shell here could still receive it)");
+            return AUTH_CLOSED_RC;
+        }
     };
     let Auth { secret, htok, rest } = auth;
     let htok = if htok.is_empty() { nonce } else { htok };
@@ -679,8 +814,16 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::split_secret;
-    use pulse_hold::verbs::secret_line;
+    use super::{split_secret, Split};
+    use pulse_hold::verbs::{noauth_line, secret_line, SECRET_INERT_TRAILER};
+
+    /// (secret, token, user bytes) of a split that found the secret line.
+    fn got(s: Split) -> Option<([u8; 32], String, Vec<u8>)> {
+        match s {
+            Split::Secret(a, b, c) => Some((a, b, c)),
+            _ => None,
+        }
+    }
 
     #[test]
     fn type_ahead_around_the_secret_is_kept_in_order() {
@@ -690,22 +833,21 @@ mod tests {
         let mut seen = b"ls\rcd /tmp\r\xffpar".to_vec();
         seen.extend_from_slice(line.as_bytes());
         seen.extend_from_slice(b"\nnext");
-        let (secret, tok, user) = split_secret(&seen).expect("secret line found");
+        let (secret, tok, user) = got(split_secret(&seen, "n1", false)).expect("secret line found");
         assert_eq!((secret, tok.as_str()), (s, "abcd"));
         assert_eq!(user, b"ls\rcd /tmp\r\xffparnext".to_vec());
         // Not complete yet: nothing is split off.
-        assert!(split_secret(&seen[..seen.len() - 10 - line.len()]).is_none());
+        assert!(matches!(split_secret(&seen[..seen.len() - 10 - line.len()], "n1", false), Split::Open));
         // A line longer than any fixed buffer still yields the secret.
         let mut long = vec![b'x'; 4096];
         long.extend_from_slice(line.as_bytes());
-        assert_eq!(split_secret(&long).map(|x| x.2.len()), Some(4096));
+        assert_eq!(got(split_secret(&long, "n1", false)).map(|x| x.2.len()), Some(4096));
     }
 
     /// R10 (R-A1): the INERT secret line ends with `^U` and no CR. It is
     /// split off, its `^U` consumed; what follows is type-ahead, and a `^U`
     /// the user typed on a line without the secret stays the user's byte.
-    /// The CR form still works. And `hauth` tells Pulse the inert line is
-    /// understood, and how long the read waits (≥ 20 s).
+    /// The CR form still works. R11 (A3): `hauth` also announces `ack`.
     #[test]
     fn an_inert_secret_line_ends_at_its_line_kill() {
         let s = [9u8; 32];
@@ -714,15 +856,58 @@ mod tests {
         let mut seen = b"ls\x15pwd\r".to_vec();
         seen.extend_from_slice(inert.as_bytes());
         seen.extend_from_slice(b"after\r");
-        let (secret, tok, user) = split_secret(&seen).expect("the inert line is split off");
+        let (secret, tok, user) = got(split_secret(&seen, "n1", false)).expect("the inert line is split off");
         assert_eq!((secret, tok.as_str()), (s, "abcd"));
         assert_eq!(user, b"ls\x15pwd\rafter\r".to_vec(), "the user's own ^U kept, the line's consumed");
-        assert!(split_secret(inert.trim_end_matches('\x15').as_bytes()).is_none(), "not complete before its ^U");
-        assert!(split_secret(b"ls\x15").is_none(), "a ^U without the secret ends nothing");
-        let (_, _, user) = split_secret(cr.as_bytes()).expect("the CR form still");
+        assert!(matches!(split_secret(inert.trim_end_matches('\x15').as_bytes(), "n1", false), Split::Open), "not complete before its ^U");
+        assert!(matches!(split_secret(b"ls\x15", "n1", false), Split::Open), "a ^U without the secret ends nothing");
+        let (_, _, user) = got(split_secret(cr.as_bytes(), "n1", false)).expect("the CR form still");
         assert!(user.is_empty());
-        assert!(super::AUTH_WAIT >= std::time::Duration::from_secs(20), "Pulse's answer window is a quarter of it");
         let h: serde_json::Value = serde_json::from_str(&super::hauth_json()).unwrap();
-        assert_eq!((h["inert"].as_u64(), h["wait_ms"].as_u64()), (Some(1), Some(super::AUTH_WAIT.as_millis() as u64)), "hauth announces the inert line and the wait");
+        assert_eq!(
+            (h["inert"].as_u64(), h["wait_ms"].as_u64(), h["ack"].as_u64()),
+            (Some(1), Some(super::AUTH_WAIT.as_millis() as u64), Some(1)),
+            "hauth announces the inert line, the wait and the refusal handshake"
+        );
+        let c: serde_json::Value = serde_json::from_str(&super::hauth_closed_json()).unwrap();
+        assert_eq!((c["closed"].as_u64(), c["ack"].as_u64()), (Some(1), Some(1)));
+    }
+
+    /// R11 (A3, Opus B R10-1): Pulse's second, harmless kill behind the
+    /// line's `^U` (`x^U`) is consumed, also when it comes in a later read;
+    /// bytes that are not it are the user's.
+    #[test]
+    fn the_second_kill_behind_the_secret_is_consumed() {
+        let s = [3u8; 32];
+        let line = secret_line(&s, "ab12");
+        let line = line.trim_end_matches('\r');
+        let mut whole = b"ty".to_vec();
+        whole.extend_from_slice(line.as_bytes());
+        whole.extend_from_slice(SECRET_INERT_TRAILER);
+        whole.extend_from_slice(b"pe");
+        assert_eq!(got(split_secret(&whole, "n", false)).map(|x| x.2), Some(b"type".to_vec()), "one write: line + trailer");
+        // The trailer split across reads: wait for it (not yet the user's).
+        // (`cut`: right after the line's own ^U.)
+        let cut = whole.len() - 2 - (SECRET_INERT_TRAILER.len() - 1);
+        for part in cut..whole.len() - 2 {
+            assert!(matches!(split_secret(&whole[..part], "n", false), Split::Trailer), "{} of the trailer", part - cut + 1);
+        }
+        assert_eq!(got(split_secret(&whole[..cut + 1], "n", true)).map(|x| x.2), Some(b"tyx".to_vec()), "the wait is over: what came is the user's");
+        // A different byte behind the ^U: the user's, at once.
+        let mut other = line.as_bytes().to_vec();
+        other.extend_from_slice(b"\x15ls");
+        assert_eq!(got(split_secret(&other, "n", false)).map(|x| x.2), Some(b"ls".to_vec()));
+    }
+
+    /// R11 (A3): the refusal of THIS read ends it; another read's refusal,
+    /// a refusal ended by CR, or the bare prefix do not.
+    #[test]
+    fn only_this_reads_refusal_ends_it() {
+        let mine = format!("{}\x15", noauth_line("0a0b"));
+        assert!(matches!(split_secret(format!("typed{mine}").as_bytes(), "0a0b", false), Split::Refused));
+        assert!(matches!(split_secret(format!("{}\x15", noauth_line("ffff")).as_bytes(), "0a0b", false), Split::Open));
+        assert!(matches!(split_secret(format!("{}\r", noauth_line("0a0b")).as_bytes(), "0a0b", false), Split::Open));
+        assert!(matches!(split_secret(format!("{}\x15", noauth_line("0a0b")).as_bytes(), "", false), Split::Open), "no nonce, no refusal");
+        assert!(matches!(split_secret(format!("{}\x15", noauth_line("0a0b0")).as_bytes(), "0a0b", false), Split::Open), "a longer nonce is another read's");
     }
 }

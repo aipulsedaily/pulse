@@ -5,7 +5,7 @@ use std::io::{BufRead, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pulse_hold::wire::{self, C2H, H2C};
 use pulse_hold::PROTO;
@@ -610,6 +610,17 @@ pub(super) fn gc_at(root: &Path, run: &Path, rt: &Path, me: Option<PathBuf>) -> 
         report.no_builds = Some("this executable's own path could not be read (no build is known to be this one)".into());
         return report;
     };
+    // R11 (A4, Neon 1 R10-3): "this build" is judged on PHYSICAL paths —
+    // `current_exe()` is canonical (`/proc/self/exe`), the build root comes
+    // from `$HOME` when no `PULSE_HOME` is set, and a symlinked home made
+    // R10 judge its own build "not mine".
+    let (me, rt) = match (std::fs::canonicalize(&me), std::fs::canonicalize(rt)) {
+        (Ok(me), Ok(rt)) => (me, rt),
+        (Err(e), _) | (_, Err(e)) => {
+            report.no_builds = Some(format!("this executable's or the build root's physical path could not be resolved ({e})"));
+            return report;
+        }
+    };
     let live = match live_builds(root) {
         Ok(v) => v,
         Err(why) => {
@@ -620,7 +631,7 @@ pub(super) fn gc_at(root: &Path, run: &Path, rt: &Path, me: Option<PathBuf>) -> 
     // (dir mtime, dir, name, the directory's identity as judged)
     let mut others: Vec<(u64, PathBuf, String, (u64, u64))> = Vec::new();
     let mut recent_other = false;
-    if let Ok(rd) = std::fs::read_dir(rt) {
+    if let Ok(rd) = std::fs::read_dir(&rt) {
         for e in rd.flatten() {
             let p = e.path();
             let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
@@ -629,6 +640,12 @@ pub(super) fn gc_at(root: &Path, run: &Path, rt: &Path, me: Option<PathBuf>) -> 
             }
             let bin = p.join("pulse-hold");
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            // R11 (A1): a binary an earlier collection had to leave set
+            // aside goes back first — whether or not this build is judged.
+            if let Some(why) = recover_build(&p, &bin) {
+                report.kept.push((name, why));
+                continue;
+            }
             let busy = upload_in_flight(&p);
             let mine = me.starts_with(&p);
             let recent = !mine && recently_used(&bin);
@@ -664,6 +681,30 @@ pub(super) fn gc_at(root: &Path, run: &Path, rt: &Path, me: Option<PathBuf>) -> 
         if let Some((_, _, name, _)) = others.pop() {
             report.kept.push((name, "the newest other build (kept for the previous Pulse)".into()));
         }
+    }
+    // R11 (A1, Astra 9): no binary is published while builds are collected
+    // — the uploaders' `pulse-hold publish` holds this lock shared across
+    // its rename into place (`cmd_publish`); the collection holds it
+    // exclusive across every removal, or collects nothing.
+    let _publishing = if others.is_empty() {
+        None
+    } else {
+        match sys::publish_lock(&rt, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                let why = if e.kind() == std::io::ErrorKind::WouldBlock {
+                    "an upload is publishing a build".to_string()
+                } else {
+                    format!("the publish lock could not be taken ({e})")
+                };
+                report.kept.extend(others.into_iter().map(|(_, _, name, _)| (name, why.clone())));
+                return report;
+            }
+        }
+    };
+    #[cfg(test)]
+    if !others.is_empty() {
+        gc_point("publish-locked", &rt);
     }
     for (_, p, name, judged) in others {
         #[cfg(test)]
@@ -726,22 +767,32 @@ fn collect_build(root: &Path, p: &Path, name: &str, judged: (u64, u64)) -> Resul
         return Err("an upload is in flight".into());
     }
     let bin = p.join("pulse-hold");
+    if let Some(why) = recover_set_aside(p, &bin) {
+        return Err(why);
+    }
     if recently_used(&bin) {
         return Err("used since the scan".into());
     }
     #[cfg(test)]
     gc_point("validated", p);
     // Out of its name first, then judged once more as THAT inode.
-    let doomed = p.join(format!(".gc.{}", std::process::id()));
+    let doomed = p.join(format!("{GC_ASIDE}{}", std::process::id()));
     match std::fs::rename(&bin, &doomed) {
         Ok(()) => {
+            #[cfg(test)]
+            gc_point("aside", p);
             if recently_used(&doomed) {
                 // A fresh binary took the name between the checks and the
-                // rename (an upload's `mv`): it goes back, unless a newer
-                // one has taken the name since — never clobbered.
-                let _ = std::fs::hard_link(&doomed, &bin);
-                let _ = std::fs::remove_file(&doomed);
-                return Err("replaced by an upload during the collection".into());
+                // rename (an upload's `mv` that took no publish lock — an
+                // older Pulse's): it goes back, unless a newer one has taken
+                // the name since — never clobbered. R11 (A1, Astra 9): and
+                // when it cannot go back, it STAYS (set aside, recovered by
+                // the next collection) — R10 unlinked it whatever the link
+                // did, the only copy of a binary judged fresh.
+                return Err(match put_back(&doomed, &bin) {
+                    Ok(()) => "replaced by an upload during the collection".into(),
+                    Err(e) => format!("replaced by an upload during the collection; it could not be put back ({e}) and stays as {}", doomed.display()),
+                });
             }
             let _ = std::fs::remove_file(&doomed);
         }
@@ -761,6 +812,173 @@ fn collect_build(root: &Path, p: &Path, name: &str, judged: (u64, u64)) -> Resul
     // Released only now that the build is gone.
     drop(lock);
     gone
+}
+
+/// How long `publish` waits for a running collection (bounded local
+/// filesystem work under the lock) before it gives up.
+const PUBLISH_WAIT: Duration = Duration::from_secs(30);
+
+/// `pulse-hold publish <build dir>` — R11 (A1, Astra 9): what an upload
+/// runs, as the freshly uploaded and self-checked binary itself, instead of
+/// `mv`: it renames ITSELF (an upload temp in that build directory) into
+/// place under the shared `sys::PUBLISH_LOCK`, so a collection (which holds
+/// it exclusive) never interleaves with a publication. Exit 0, or 9 and a
+/// `FAIL publish: <why>` line.
+pub fn cmd_publish(args: &[String]) -> i32 {
+    let Some(dir) = args.first() else {
+        eprintln!("usage: pulse-hold publish <build dir>");
+        return 2;
+    };
+    let r = match (std::env::current_exe(), sys::rt_dir()) {
+        (Ok(exe), Ok(rt)) => publish_at(&exe, Path::new(dir), &rt, PUBLISH_WAIT),
+        (Err(e), _) | (_, Err(e)) => Err(e.to_string()),
+    };
+    match r {
+        Ok(()) => 0,
+        Err(why) => {
+            println!("FAIL publish: {why}");
+            9
+        }
+    }
+}
+
+/// `publish` for the executable `exe` into build directory `dir` under the
+/// build root `rt`, waiting at most `wait` for a collection.
+pub(super) fn publish_at(exe: &Path, dir: &Path, rt: &Path, wait: Duration) -> Result<(), String> {
+    let canon = |p: &Path| std::fs::canonicalize(p).map_err(|e| format!("{} could not be resolved ({e})", p.display()));
+    let (exe, dir, rt) = (canon(exe)?, canon(dir)?, canon(rt)?);
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dname = name(&dir);
+    if !name(&exe).starts_with(".up.") || exe.parent() != Some(dir.as_path()) {
+        return Err(format!("{} is not an upload in {}", exe.display(), dir.display()));
+    }
+    if dir.parent() != Some(rt.as_path()) || dname.len() != 12 || !dname.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{} is not a build directory of {}", dir.display(), rt.display()));
+    }
+    let t0 = Instant::now();
+    let _lock = loop {
+        match sys::publish_lock(&rt, libc::LOCK_SH | libc::LOCK_NB) {
+            Ok(l) => break l,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && t0.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Err("a collection held the build root too long".into()),
+            Err(e) => return Err(format!("the publish lock could not be taken ({e})")),
+        }
+    };
+    let bin = dir.join("pulse-hold");
+    std::fs::rename(&exe, &bin).map_err(|e| format!("the rename into place failed ({e})"))?;
+    sys::mark_used_at(&bin);
+    Ok(())
+}
+
+/// The name a collection gives a build's binary while it judges it a last
+/// time (`<GC_ASIDE><pid>` in the build directory).
+const GC_ASIDE: &str = ".gc.";
+
+/// R11 (A1): put a binary set aside (`aside`) back under its name `bin` —
+/// never over a binary that took the name meanwhile (then the set-aside
+/// copy, the same content-addressed build, is dropped). On any other
+/// failure NOTHING is unlinked: the error is returned and `aside` stays.
+fn put_back(aside: &Path, bin: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::AlreadyExists;
+    let linked = {
+        #[cfg(test)]
+        let fault = TEST_PUT_BACK_FAULT.with(|f| f.borrow().map(|(l, _)| l));
+        #[cfg(not(test))]
+        let fault: Option<i32> = None;
+        match fault {
+            Some(e) => Err(std::io::Error::from_raw_os_error(e)),
+            None => std::fs::hard_link(aside, bin),
+        }
+    };
+    match linked {
+        Ok(()) => {}
+        Err(e) if e.kind() == AlreadyExists => {}
+        // A filesystem without hard links (or out of quota for one): move
+        // the inode itself back — atomically, and never over a newer one.
+        Err(_) => {
+            #[cfg(test)]
+            let fault = TEST_PUT_BACK_FAULT.with(|f| f.borrow().and_then(|(_, r)| r));
+            #[cfg(not(test))]
+            let fault: Option<i32> = None;
+            return match fault.map_or_else(|| rename_noreplace(aside, bin), |e| Err(std::io::Error::from_raw_os_error(e))) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == AlreadyExists => std::fs::remove_file(aside),
+                Err(e) => Err(e),
+            };
+        }
+    }
+    std::fs::remove_file(aside)
+}
+
+/// `rename(from, to)` that fails with `AlreadyExists` instead of replacing
+/// `to` (Linux `renameat2(RENAME_NOREPLACE)`).
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (a, b) = (sys::cstr(&from.to_string_lossy()), sys::cstr(&to.to_string_lossy()));
+    // SAFETY: two NUL-terminated paths, both relative to nothing (absolute
+    // or cwd); renameat2 reads them only.
+    let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(sys::errno())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: `put_back`'s link fails with this errno, and its
+    /// no-replace rename too when the second is Some.
+    pub(super) static TEST_PUT_BACK_FAULT: std::cell::RefCell<Option<(i32, Option<i32>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `recover_set_aside` for build directory `p`, under its build lock
+/// EXCLUSIVE (non-blocking: a build in use, or being collected, is left for
+/// a later collection) — only when something is set aside at all.
+fn recover_build(p: &Path, bin: &Path) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let any = std::fs::read_dir(p).ok()?.flatten().any(|e| e.file_name().to_string_lossy().starts_with(GC_ASIDE));
+    if !any {
+        return None;
+    }
+    let lockp = p.join(sys::BUILD_LOCK);
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lockp)
+        .ok()?;
+    // SAFETY: a valid descriptor this function owns.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return None;
+    }
+    let same_lock = matches!((lock.metadata(), std::fs::symlink_metadata(&lockp)), (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino());
+    same_lock.then(|| recover_set_aside(p, bin)).flatten()
+}
+
+/// R11 (A1): a binary an earlier collection had to leave set aside (its
+/// `put_back` failed) goes back under its name — or, a binary of the same
+/// build there again, away. Called under the build's exclusive lock (no
+/// collection of this build is running). Some(why) when one was found.
+fn recover_set_aside(p: &Path, bin: &Path) -> Option<String> {
+    let aside = std::fs::read_dir(p).ok()?.flatten().find_map(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let md = std::fs::symlink_metadata(e.path()).ok()?;
+        (n.starts_with(GC_ASIDE) && md.is_file() && md.uid() == sys::euid()).then(|| e.path())
+    })?;
+    if std::fs::symlink_metadata(bin).is_ok() {
+        let _ = std::fs::remove_file(&aside);
+        return None;
+    }
+    Some(match put_back(&aside, bin) {
+        Ok(()) => "its binary, set aside by an earlier collection, was put back".into(),
+        Err(e) => format!("its binary is set aside as {} and could not be put back ({e})", aside.display()),
+    })
 }
 
 /// Verify this executable against an expected sha256 and that `~/.pulse` is
