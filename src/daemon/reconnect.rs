@@ -188,6 +188,12 @@ pub(super) fn nested_replay_call(
 /// Without this a live ladder read ANY later non-zero exit as a death and
 /// resurrected a session the user had deliberately closed (`exit` after a
 /// failing command returns that command's status through ssh).
+/// TEST ONLY: terminal `id` has a ladder waiting for its next rung.
+#[cfg(test)]
+pub(super) fn test_waiting(core: &Core, id: uuid::Uuid) -> bool {
+    core.reconnects.lock().get(&id).is_some_and(|r| !r.watching)
+}
+
 /// TEST ONLY: terminal `id`'s current spawn is a watched reconnect attempt.
 #[cfg(test)]
 pub(super) fn test_watch(core: &Core, id: uuid::Uuid) {
@@ -516,6 +522,25 @@ impl Core {
     /// launch does revive the terminal, the pre hook resolves supervision
     /// before this retry fires; if it was manually restored but hookless,
     /// the pump's Running arm re-adopts it.
+    /// M2: `advance_reconnect` for attempt `attempt` — only while the
+    /// ladder is still AT that attempt (in flight). An entry another path
+    /// removed (an auth wall stopped it, Cancel, delete) or moved on is
+    /// never resurrected. Returns whether it advanced.
+    pub(super) fn advance_reconnect_current(&self, id: Uuid, attempt: u32) -> bool {
+        let manual = {
+            let map = self.reconnects.lock();
+            match map.get(&id) {
+                Some(rc) if rc.watching && rc.attempt == attempt => rc.manual,
+                _ => {
+                    log::info!("terminal {id}: reconnect attempt {attempt} is no longer current — not advanced");
+                    return false;
+                }
+            }
+        };
+        self.advance_reconnect(id, attempt, manual);
+        true
+    }
+
     pub(super) fn requeue_reconnect(&self, id: Uuid, attempt: u32) {
         let mut map = self.reconnects.lock();
         if let Some(rc) = map.get_mut(&id) {
@@ -569,13 +594,6 @@ impl Core {
             log::info!("{n} ssh reconnect attempt(s) moved up: {why}");
         }
         n
-    }
-
-    /// Is the current supervision (if any) the manual, unlimited ladder?
-    /// (probe_aware_launch's synchronous-failure accounting needs it — the
-    /// Reconnect fields are private to this module.)
-    pub(super) fn reconnect_is_manual(&self, id: Uuid) -> bool {
-        self.reconnects.lock().get(&id).map(|r| r.manual).unwrap_or(false)
     }
 
     /// C2D::CancelReconnect / internal teardown: stop supervising. An

@@ -1686,6 +1686,108 @@ fn the_newest_size_wins_whichever_resize_applies_last() {
     assert_eq!(size(&core, id), Some((130, 45)), "the catch-up never applies a size older than the newest");
 }
 
+/// M2: a reconnect attempt whose process was SPAWNED is `on_exit`'s to
+/// judge — the caller never re-arms the ladder from "the terminal is Dead".
+/// Forced order: the attempt's exit is finalized (and its ladder stopped —
+/// what an auth wall does) BEFORE the launch returns; the ladder stays
+/// stopped (R7 inferred a synchronous failure from Dead and re-armed it).
+#[test]
+fn a_spawned_attempt_never_re_arms_a_stopped_ladder() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    quick_exit_terminal(&core, id);
+    reconnect::test_watch(&core, id);
+    let exited = testpoint::arm_for("on-exit-done", id);
+    let (returning, go) = testpoint::pause_for("launch-return", id);
+    let done = testpoint::arm_for("probe-launch-done", id);
+    core.probe_aware_launch(id, Some(1));
+    returning.recv_timeout(Duration::from_secs(20)).expect("premise: the launch is about to return");
+    exited.recv_timeout(Duration::from_secs(20)).expect("premise: the exit was finalized before the launch returned");
+    // What an auth wall does in on_exit: the ladder is stopped.
+    core.reconnects.lock().remove(&id);
+    go.send(()).expect("go");
+    done.recv_timeout(Duration::from_secs(20)).expect("the probe-aware launch finished");
+    assert!(!core.reconnects.lock().contains_key(&id), "a stopped ladder stays stopped");
+}
+
+/// M2: an attempt whose spawn FAILED synchronously is advanced — only while
+/// the ladder is still at that attempt.
+#[test]
+fn a_failed_attempt_advances_only_its_own_ladder() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    quick_exit_terminal(&core, id);
+    if let Some(t) = core.state.lock().terminal_mut(id) {
+        t.program = "C:\\no\\such\\program-pulse-test.exe".into();
+    }
+    reconnect::test_watch(&core, id);
+    let done = testpoint::arm_for("probe-launch-done", id);
+    core.probe_aware_launch(id, Some(1));
+    done.recv_timeout(Duration::from_secs(20)).expect("finished");
+    assert!(reconnect::test_waiting(&core, id), "a synchronous failure advances the ladder to its next rung");
+    // Not current any more (another path moved it): never resurrected.
+    core.reconnects.lock().remove(&id);
+    let done = testpoint::arm_for("probe-launch-done", id);
+    core.probe_aware_launch(id, Some(1));
+    done.recv_timeout(Duration::from_secs(20)).expect("finished");
+    assert!(!core.reconnects.lock().contains_key(&id), "a failure of an attempt that is no longer current advances nothing");
+}
+
+/// M2: an attached GUI stays attached across a launch whose child exited
+/// before publication (the deferred-exit path): it is re-synced (Reset) and
+/// the snapshot is broadcast (R7 returned early and left it detached).
+#[test]
+fn an_early_exit_never_detaches_an_attached_gui() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    quick_exit_terminal(&core, id);
+    let (tx, rx) = sync_channel::<Arc<[u8]>>(256);
+    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::from([id])), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto: crate::protocol::PROTO });
+    core.clients.lock().push(client.clone());
+    let (at, go) = testpoint::pause_for("publish", id);
+    let deferred = testpoint::arm_for("exit-deferred", id);
+    let c2 = core.clone();
+    let launcher = std::thread::spawn(move || c2.launch(id));
+    at.recv_timeout(Duration::from_secs(20)).expect("premise: launch reached its publication");
+    deferred.recv_timeout(Duration::from_secs(20)).expect("premise: the exit was reported before publication");
+    go.send(()).expect("go");
+    assert_eq!(join_within(launcher, 20, "launch"), LaunchOutcome::Spawned);
+    let mut got_reset = false;
+    while let Ok(f) = rx.try_recv() {
+        if let Ok(D2C::Reset { id: rid }) = crate::protocol::read_frame::<_, D2C>(&mut std::io::Cursor::new(&f[..])) {
+            got_reset |= rid == id;
+        }
+    }
+    assert!(got_reset, "the attached GUI was re-synced (Reset) although the child exited early");
+}
+
+/// M2: a spawn that fails part-way CLAIMS its exit before its gates
+/// resolve: a started worker reporting in between (simulated at that exact
+/// point) finalizes nothing for a spawn that never existed.
+#[test]
+fn a_failed_spawn_claims_its_exit_before_releasing_its_workers() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    quick_exit_terminal(&core, id);
+    if let Some(t) = core.state.lock().terminal_mut(id) {
+        t.args = vec!["/d".into(), "/k".into()];
+    }
+    let meta = core.state.lock().terminal(id).cloned().expect("meta");
+    session::TEST_FAIL_WORKER.lock().get_or_insert_with(Default::default).insert(id, "pty-wait");
+    let (between, go) = testpoint::pause_for("spawn-guard-between", id);
+    let finalized = testpoint::arm_for("on-exit-done", id);
+    let c2 = core.clone();
+    let held = bootstrap::HeldSpawn { id, htok: "0123456789abcdef".into(), since: None, hashes: vec![], reap_days: 0 };
+    let spawner = std::thread::spawn(move || session::spawn(c2, &meta, 80, 24, serialize::Preface::default(), None, Some(&held)).is_err());
+    between.recv_timeout(Duration::from_secs(20)).expect("premise: the failed spawn is giving up");
+    let gen = session::TEST_GUARD_GEN.lock().as_ref().and_then(|m| m.get(&id).copied()).expect("its generation");
+    // A started worker reports its exit right now.
+    core.on_exit(id, gen, None);
+    assert!(finalized.recv_timeout(Duration::from_millis(0)).is_err(), "a never-published spawn's exit is never finalized");
+    go.send(()).expect("go");
+    assert!(join_within(spawner, 20, "spawn"), "premise: the spawn failed");
+}
+
 /// K7: a spawn is published LAST — after its size, its staging and (held)
 /// its ingest's release. At the very point of publication the exit gate is
 /// still pending (an exit reported until then is recorded, not finalized

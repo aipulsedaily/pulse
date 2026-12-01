@@ -515,6 +515,20 @@ impl StateSaveDebounce {
     }
 }
 
+/// M2: what `launch` did — returned, never inferred from state afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LaunchOutcome {
+    /// Nothing was launched: the terminal is gone, or not Dead.
+    NotLaunched,
+    /// Another launch of it is in flight.
+    Coalesced,
+    /// The spawn failed SYNCHRONOUSLY (no process ever ran).
+    SpawnFailed,
+    /// A process was spawned and published. Its exit — however fast — is
+    /// `on_exit`'s to judge (the reconnect ladder included).
+    Spawned,
+}
+
 /// One live nested episode (`Core::nested_life`).
 #[derive(Debug, Clone, Copy)]
 struct NestedLife {
@@ -1703,6 +1717,8 @@ impl Core {
         self.emit_event(Some(id), EV_EXIT, &CtlEvent::Exited { id, code });
         self.broadcast(&D2C::Exited { id, code });
         self.broadcast_snapshot();
+        #[cfg(test)]
+        testpoint::hit_for("on-exit-done", id);
     }
 
     /// Stamp a terminal's NEXT exit as deliberate (kill/delete/sleep — every
@@ -1753,19 +1769,24 @@ impl Core {
     /// with the launch, wherever the launch runs.
     fn probe_aware_launch(self: &Arc<Self>, id: Uuid, reconnect_attempt: Option<u32>) {
         let run = move |core: &Arc<Self>| {
-            core.launch(id);
+            let outcome = core.launch(id);
+            // M2: only a SYNCHRONOUS spawn failure is this attempt's to
+            // account (and only while the ladder is still at this attempt).
+            // A spawned process — however fast it exits — is `on_exit`'s:
+            // it may have stopped the ladder (an auth wall) before this
+            // line runs; R7 inferred failure from "Dead" here and re-armed
+            // it.
             if let Some(attempt) = reconnect_attempt {
-                let still_dead = {
-                    let state = core.state.lock();
-                    state
-                        .terminal(id)
-                        .is_none_or(|t| t.status == TermStatus::Dead)
-                };
-                if still_dead {
-                    let manual = core.reconnect_is_manual(id);
-                    core.advance_reconnect(id, attempt, manual);
+                match outcome {
+                    LaunchOutcome::SpawnFailed => {
+                        core.advance_reconnect_current(id, attempt);
+                    }
+                    LaunchOutcome::Coalesced => core.requeue_reconnect(id, attempt),
+                    LaunchOutcome::NotLaunched | LaunchOutcome::Spawned => {}
                 }
             }
+            #[cfg(test)]
+            testpoint::hit_for("probe-launch-done", id);
         };
         // Reconnect attempts ALWAYS route through the worker: the caller is
         // the 250ms flush tick, and a plain launch() (bootstrap write +
@@ -1813,19 +1834,23 @@ impl Core {
 
     /// Spawn (or resume) a terminal's process. Appends a restore marker if the
     /// journal already has history.
-    fn launch(self: &Arc<Self>, id: Uuid) {
+    /// M2: what happened is RETURNED, never inferred afterwards from state
+    /// (a fast exit is finalized on its own thread and may already have set
+    /// the terminal Dead — and stopped its ladder — by the time this
+    /// returns).
+    fn launch(self: &Arc<Self>, id: Uuid) -> LaunchOutcome {
         // Coalesce concurrent launches (see `Core::launching`): the loser
         // returns immediately; the winner's Snapshot broadcast updates
         // everyone once the spawn lands.
         let Some(_launch_guard) = LaunchGuard::try_begin(&self.launching, id) else {
             log::info!("launch({id}) coalesced: another launch is in flight");
-            return;
+            return LaunchOutcome::Coalesced;
         };
         let mut meta = {
             let state = self.state.lock();
             match state.terminal(id) {
                 Some(t) if t.status == TermStatus::Dead => t.clone(),
-                _ => return,
+                _ => return LaunchOutcome::NotLaunched,
             }
         };
         // Claude session-id RE-PIN (wake/restore): a `--resume` FORKS in some
@@ -2323,7 +2348,7 @@ impl Core {
         if spawned.is_err() && held_spawn.is_some() {
             self.persist.lock().remove(&id);
         }
-        match spawned {
+        let outcome = match spawned {
             Ok(s) => {
                 // This spawn's generation and publish gate, read before the
                 // session is published: a child that exits at once is
@@ -2413,7 +2438,7 @@ impl Core {
                         }
                         // (The guard cancels the gates as this returns —
                         // every one, before any finalization.)
-                        return;
+                        return LaunchOutcome::NotLaunched;
                     }
                 }
                 save
@@ -2433,82 +2458,83 @@ impl Core {
                 // fresh is staged into a dead one. The held ingest is
                 // cancelled (it drains without acting), the exit is
                 // published and finalized off this thread.
-                if session::gate_deferred(&exit_gate) {
+                // M2: never an early return here — the suspended clients are
+                // re-synced and the snapshot broadcast below either way (R7
+                // returned, leaving every attached GUI detached for good).
+                let early_exit = session::gate_deferred(&exit_gate);
+                if early_exit {
                     if let Some(g) = &spawned_gate {
                         session::resolve_gate(g, session::Publication::Cancelled);
                     }
-                    if let Some(code) = session::resolve_gate(&exit_gate, session::Publication::Published) {
-                        self.finalize_exit_async(id, spawned_gen, code);
+                }
+                if !early_exit {
+                    // J15: the size state holds (a Resize may have landed while
+                    // the process spawned) — applied with no global lock held.
+                    self.apply_state_size(id, (cols, rows));
+                    // remote-persistence: a held spawn STAGES every fresh-shell
+                    // side effect below — the re-establish notice, F2's chain
+                    // auto-typing, the ambiguous/probe lines. They apply,
+                    // verbatim, only if the holder reports a NEW session (or the
+                    // plain shell speaks because the holder was missing); a
+                    // REATTACH drops them: typing `sudo su` into a running claude
+                    // would be the bug.
+                    let mut notices: Vec<String> = Vec::new();
+                    if let Some(text) = &nested_notice {
+                        // F1 (I4): the honest re-establish line — preface-space
+                        // like the ambiguous line below (mutually exclusive with
+                        // it by composition: a nested identity never reaches the
+                        // ambiguous arm), never the mirror/PTY stream, never
+                        // keystrokes (the F2 auto-typing lane is gated + armed
+                        // separately below and types only the recorded chain).
+                        notices.push(text.clone());
                     }
-                    gate_guard.gates.clear();
-                    return;
-                }
-                // J15: the size state holds (a Resize may have landed while
-                // the process spawned) — applied with no global lock held.
-                self.apply_state_size(id, (cols, rows));
-                // remote-persistence: a held spawn STAGES every fresh-shell
-                // side effect below — the re-establish notice, F2's chain
-                // auto-typing, the ambiguous/probe lines. They apply,
-                // verbatim, only if the holder reports a NEW session (or the
-                // plain shell speaks because the holder was missing); a
-                // REATTACH drops them: typing `sudo su` into a running claude
-                // would be the bug.
-                let mut notices: Vec<String> = Vec::new();
-                if let Some(text) = &nested_notice {
-                    // F1 (I4): the honest re-establish line — preface-space
-                    // like the ambiguous line below (mutually exclusive with
-                    // it by composition: a nested identity never reaches the
-                    // ambiguous arm), never the mirror/PTY stream, never
-                    // keystrokes (the F2 auto-typing lane is gated + armed
-                    // separately below and types only the recorded chain).
-                    notices.push(text.clone());
-                }
-                if let Some(adapter) = &ambiguous_adapter {
-                    // A CLI session was running here but its identity was
-                    // ambiguous; never guess — tell the user how to resume.
-                    // Preface-space (not the mirror/PTY stream): informational
-                    // lines must never shift the mirror's coordinates away
-                    // from conhost's. The resync below carries it to clients.
-                    notices.push(format!(
-                        "── a {adapter} session was running here but its identity was ambiguous; resume it manually (e.g. {adapter} --resume <session-id>) ──"
-                    ));
-                }
-                if let Some(text) = &probe_notice {
-                    // Remote correlate leg ended definitively ambiguous: the
-                    // §6.4 candidates block (up to 5 paste-able resume
-                    // commands, newest-first). Preface-space like the line
-                    // above; inner_cli was already cleared (DO-NOT 9), so
-                    // the generic ambiguous arm can never double-report.
-                    notices.push(text.clone());
-                }
-                match held_spawn.is_some() {
-                    true => {
-                        let f2 = auto_reestablish
-                            .then(|| (reestablish_steps.clone(), nested_resume.clone()));
-                        self.persist_after_spawn(id, spawned_gen, f2, notices);
-                        // Only now may the ingest thread act on holder verbs:
-                        // the session is published and its staged fresh-shell
-                        // effects are in place (a fast `hattach` must never
-                        // find no session to splice or release input into).
-                        if let Some(g) = &spawned_gate {
-                            session::resolve_gate(g, session::Publication::Published);
-                        }
+                    if let Some(adapter) = &ambiguous_adapter {
+                        // A CLI session was running here but its identity was
+                        // ambiguous; never guess — tell the user how to resume.
+                        // Preface-space (not the mirror/PTY stream): informational
+                        // lines must never shift the mirror's coordinates away
+                        // from conhost's. The resync below carries it to clients.
+                        notices.push(format!(
+                            "── a {adapter} session was running here but its identity was ambiguous; resume it manually (e.g. {adapter} --resume <session-id>) ──"
+                        ));
                     }
-                    false => {
-                        if let Some(s) = self.sessions.lock().get(&id) {
-                            let mut preface = s.preface.lock();
-                            for text in &notices {
-                                for line in text.lines() {
-                                    preface.push_info_line(line);
-                                }
+                    if let Some(text) = &probe_notice {
+                        // Remote correlate leg ended definitively ambiguous: the
+                        // §6.4 candidates block (up to 5 paste-able resume
+                        // commands, newest-first). Preface-space like the line
+                        // above; inner_cli was already cleared (DO-NOT 9), so
+                        // the generic ambiguous arm can never double-report.
+                        notices.push(text.clone());
+                    }
+                    match held_spawn.is_some() {
+                        true => {
+                            let f2 = auto_reestablish
+                                .then(|| (reestablish_steps.clone(), nested_resume.clone()));
+                            self.persist_after_spawn(id, spawned_gen, f2, notices);
+                            // Only now may the ingest thread act on holder verbs:
+                            // the session is published and its staged fresh-shell
+                            // effects are in place (a fast `hattach` must never
+                            // find no session to splice or release input into).
+                            if let Some(g) = &spawned_gate {
+                                session::resolve_gate(g, session::Publication::Published);
                             }
                         }
-                        if auto_reestablish {
-                            // F2: arm the chain re-establish — the first token-
-                            // checked `pre` (hooked prompt settled) types step 0;
-                            // a complete breadcrumb also carries the final
-                            // inner-CLI resume step (nested-cli-resume).
-                            self.arm_reestablish(id, reestablish_steps.clone(), nested_resume.clone());
+                        false => {
+                            if let Some(s) = self.sessions.lock().get(&id) {
+                                let mut preface = s.preface.lock();
+                                for text in &notices {
+                                    for line in text.lines() {
+                                        preface.push_info_line(line);
+                                    }
+                                }
+                            }
+                            if auto_reestablish {
+                                // F2: arm the chain re-establish — the first token-
+                                // checked `pre` (hooked prompt settled) types step 0;
+                                // a complete breadcrumb also carries the final
+                                // inner-CLI resume step (nested-cli-resume).
+                                self.arm_reestablish(id, reestablish_steps.clone(), nested_resume.clone());
+                            }
                         }
                     }
                 }
@@ -2669,6 +2695,7 @@ impl Core {
                         });
                     }
                 }
+                LaunchOutcome::Spawned
             }
             Err(e) => {
                 log::error!("spawn failed for {id}: {e}");
@@ -2677,9 +2704,13 @@ impl Core {
                     c.attached.lock().insert(id);
                 }
                 self.emit_output(id, format!("\r\n\x1b[31mspawn failed: {e}\x1b[0m\r\n").as_bytes());
+                LaunchOutcome::SpawnFailed
             }
-        }
+        };
         self.broadcast_snapshot();
+        #[cfg(test)]
+        testpoint::hit_for("launch-return", id);
+        outcome
     }
 
     /// Fold a tracker pass into a Shell/Custom terminal. Identity changes
@@ -5022,8 +5053,23 @@ impl Core {
             testpoint::hit_for("exit-finalized", id);
         });
         if spawned.is_err() {
-            // No thread to be had: finalized here rather than never.
-            self.on_exit(id, gen, code);
+            // M2: no thread to be had — never finalized on this (launching)
+            // thread either: queued for the flush tick, which retries the
+            // thread (`pump_exit_finals`).
+            log::warn!("terminal {id}: no thread to finalize its exit now — queued");
+            EXIT_FINALS.lock().push((id, gen, code));
+        }
+    }
+
+    /// M2: finalize exits a launch could not hand a thread to (see
+    /// `finalize_exit_async`) — retried on each flush tick, never inline.
+    pub(super) fn pump_exit_finals(self: &Arc<Self>) {
+        let queued = std::mem::take(&mut *EXIT_FINALS.lock());
+        for (id, gen, code) in queued {
+            let core = self.clone();
+            if std::thread::Builder::new().name(format!("exit-final-{id}")).spawn(move || core.on_exit(id, gen, code)).is_err() {
+                EXIT_FINALS.lock().push((id, gen, code));
+            }
         }
     }
 
@@ -5400,6 +5446,9 @@ use std::sync::atomic::AtomicU64;
 /// TEST ONLY: terminals launched as if held (see `launch`).
 #[cfg(test)]
 pub(super) static TEST_FAKE_HELD: Mutex<std::collections::BTreeSet<Uuid>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// M2: exits waiting for a finalizer thread (see `Core::pump_exit_finals`).
+static EXIT_FINALS: Mutex<Vec<(Uuid, u64, Option<u32>)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 static TEST_FINALIZED_ON: Mutex<std::collections::BTreeMap<Uuid, String>> = Mutex::new(std::collections::BTreeMap::new());
@@ -6006,6 +6055,7 @@ pub fn run() -> anyhow::Result<()> {
             flush_core.pump_nesthook();
             flush_core.pump_completion();
             flush_core.pump_persist();
+            flush_core.pump_exit_finals();
                 // pw5-F3: coalesced state.json save for relabel-class
                 // changes (live_cwd folds, tracker verdicts), off the
                 // ingest/tracker threads. K8: serialized under the state

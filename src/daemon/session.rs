@@ -362,14 +362,26 @@ impl Drop for SpawnGuard {
             // (portable-pty's Windows `kill` reports success as an error.)
             let _ = k.kill();
         }
+        // Never published: nothing of it is ever finalized. M2: its exit is
+        // CLAIMED first — a started worker that reports (a reader or ingest
+        // panic) right after the gates resolve finds it claimed, and
+        // `on_exit` finalizes nothing (R7 resolved first: a racing report
+        // ran full exit teardown for a spawn that never existed).
+        #[cfg(test)]
+        TEST_GUARD_GEN.lock().get_or_insert_with(Default::default).insert(self.id, self.gen);
+        let _ = claim_exit(self.id, self.gen);
+        #[cfg(test)]
+        super::testpoint::hit_for("spawn-guard-between", self.id);
         for g in &self.gates {
             resolve_gate(g, Publication::Cancelled);
         }
-        // Never published: nothing of it is ever finalized.
-        let _ = claim_exit(self.id, self.gen);
         log::info!("terminal {}: spawn of gen {} failed part-way — its child stopped, its workers released", self.id, self.gen);
     }
 }
+
+/// TEST ONLY: the generation a `SpawnGuard` gave up (terminal -> gen).
+#[cfg(test)]
+pub static TEST_GUARD_GEN: Mutex<Option<std::collections::HashMap<uuid::Uuid, u64>>> = Mutex::new(None);
 
 /// TEST ONLY: terminal -> the worker whose start fails ("pty-read",
 /// "pty-ingest", "pty-wait"), once.
