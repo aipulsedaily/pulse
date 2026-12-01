@@ -1058,10 +1058,12 @@ impl Core {
                 .terminal(id)
                 .is_some_and(|t| t.status == TermStatus::Running && !t.asleep)
         };
+        // M7: the shell IN FRONT must be verified by its own hooks (a
+        // nested/typed shell is never vouched for by the tab's own).
         let (open_block, hooks_live) = {
             let map = self.blocks.lock();
             match map.get(&id) {
-                Some(s) => (s.open.is_some(), s.hooks_live),
+                Some(s) => (s.open.is_some(), s.front_verified()),
                 None => (false, false),
             }
         };

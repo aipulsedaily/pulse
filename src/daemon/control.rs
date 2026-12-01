@@ -724,9 +724,10 @@ impl Core {
             let (hooked, live, open) = {
                 let map = self.blocks.lock();
                 match map.get(&id) {
+                    // M7: the shell in front, verified by its own hooks.
                     Some(s) => (
                         s.epoch > 0,
-                        s.hooks_live,
+                        s.front_verified(),
                         s.open.and_then(|i| s.recs.get(i)).map(|r| (r.cmd.clone(), r.started_ms)),
                     ),
                     None => (false, false, None),
@@ -877,7 +878,8 @@ impl Core {
                 let (hooked, live, open_none) = {
                     let map = self.blocks.lock();
                     match map.get(&id) {
-                        Some(s) => (s.epoch > 0, s.hooks_live, s.open.is_none()),
+                        // M7: the shell in front, verified by its own hooks.
+                        Some(s) => (s.epoch > 0, s.front_verified(), s.open.is_none()),
                         None => (false, false, true),
                     }
                 };

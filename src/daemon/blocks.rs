@@ -883,6 +883,21 @@ impl BlockStore {
         self.nested_verified = if verified { self.nested_tokens.len() } else { self.nested_verified.min(keep) };
     }
 
+    /// M7: a NEW shell took the place of the one at `depth` (a created typed
+    /// session): nothing at or inside that depth is verified until the new
+    /// shell's own hook speaks (`classify_token`). The tab's own shell, and
+    /// any shell between it and `depth`, keep their verification.
+    pub fn unverify_from(&mut self, depth: usize) {
+        self.nested_verified = self.nested_verified.min(depth.saturating_sub(1));
+    }
+
+    /// M7: is the shell IN FRONT verified by its own hooks? (The automation
+    /// gates' question — the tab's own shell's hooks say nothing about a
+    /// nested shell in front of it.)
+    pub fn front_verified(&self) -> bool {
+        self.subtree_verified(self.nested_depth())
+    }
+
     /// K12: has a shell at depth `depth` or deeper authenticated a hook (a
     /// held subtree's own verification)? Depth 0 is the tab's own shell.
     pub fn subtree_verified(&self, depth: usize) -> bool {

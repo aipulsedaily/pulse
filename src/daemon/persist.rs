@@ -1919,6 +1919,20 @@ impl Core {
     fn persist_on_attach(&self, id: Uuid, abs: u64, info: verbs::AttachInfo) -> i64 {
         self.resolve_reconnect(id);
         self.probe_rt.clear_auth_dead(id);
+        // M7: a NEW typed session's shell replaced the login shell at its
+        // depth — the live store's verification of that subtree (the login
+        // shell's) is reset BEFORE the checkpoint's is (below, with the
+        // shells' generation bump): a sync reads the generation first and
+        // the shells after, so none can carry the old verification past the
+        // bump. Only the new shell's own hook verifies it again.
+        if info.created {
+            let depth = self.persist.lock().get(&id).and_then(|r| r.typed.as_ref().map(|t| t.0));
+            if let Some(depth) = depth {
+                if let Some(s) = self.blocks.lock().get_mut(&id) {
+                    s.unverify_from(depth);
+                }
+            }
+        }
         let mut killed_on_logout = false;
         let rev = self.journal(id).map(|j| j.lock().revision()).unwrap_or(0);
         let deferred: Option<SaveJob>;

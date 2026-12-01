@@ -1258,6 +1258,55 @@ fn a_typed_reattach_scopes_verification_to_its_subtree() {
     persist::PersistFile::delete(sid);
 }
 
+fn ctl_wait_prompt(core: &Arc<Core>, id: Uuid) -> CtlBody {
+    ctl_call(core, CtlRequest::Wait { id, cond: crate::protocol::WaitCond::Prompt, timeout_ms: 1 })
+}
+
+/// M7: every automation gate asks whether the shell IN FRONT is verified by
+/// its own hooks — completion arming, `run` and `wait --prompt`. A verified
+/// local tab with an UNVERIFIED nested shell in front (a typed subtree whose
+/// hooks never spoke) is not automated: R7 asked the tab's own `hooks_live`
+/// and typed into the nested shell. Control: that shell's own hook — all
+/// three pass the verification gate.
+#[test]
+fn automation_asks_the_shell_in_front() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let (tx, _rx) = sync_channel(16);
+    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: 0, self_session: None, proto: 15 });
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 7);
+    add_journal(&core, id);
+    let epoch = {
+        let mut map = core.blocks.lock();
+        let s = map.entry(id).or_insert_with(|| blocks::BlockStore::load(id));
+        s.rotate("OUT".into());
+        s.restore_tokens("OUT".into(), vec!["T1".into()], true);
+        s.unverify_from(1);
+        assert!(s.hooks_live && s.nested_depth() == 1, "premise: a verified tab, one nested shell in front");
+        s.epoch
+    };
+    if let Some(term) = core.sessions.lock().get(&id).map(|s| s.term.clone()) {
+        ImmediateProcessor::new().advance(&mut *term.lock(), b"u@h:~$ ");
+    }
+    core.comp_restore(id, epoch, 1, &[(1, "bash".into(), true)]);
+    let len = core.journal(id).map(|j| j.lock().absolute_len()).unwrap_or(0);
+    core.test_comp_quiet(id, len);
+    let unverified = |b: &CtlBody| matches!(b, CtlBody::Err { code, .. } if code == "hooks_unverified");
+    assert_ne!(core.comp_arm(&client, id, "/etc", Instant::now()), completion::CompGate::Arm, "completion never arms into an unverified shell in front");
+    let run = ctl_run(&core, id);
+    assert!(unverified(&run), "run is refused: {run:?}");
+    let wait = ctl_wait_prompt(&core, id);
+    assert!(unverified(&wait), "wait --prompt is refused: {wait:?}");
+    // Control: the nested shell's own hook.
+    assert!(core.blocks.lock().get_mut(&id).and_then(|s| s.classify_token("T1")).is_some(), "premise: its hook is accepted");
+    assert_eq!(core.comp_arm(&client, id, "/etc", Instant::now()), completion::CompGate::Arm, "control: completion arms");
+    let wait = ctl_wait_prompt(&core, id);
+    assert!(!unverified(&wait), "control: wait passes the verification gate: {wait:?}");
+    let run = ctl_run(&core, id);
+    assert!(!unverified(&run), "control: run passes the verification gate: {run:?}");
+}
+
 /// K12: a NEW typed session (the old one was gone) is not verified by its
 /// predecessor's record.
 #[test]
@@ -1266,6 +1315,25 @@ fn a_new_typed_session_is_not_verified_by_its_predecessor() {
     let id = Uuid::new_v4();
     let sid = typed_held_attach(&core, id, true, true);
     assert!(!persist::test_file(&core, id).hooks_verified, "a created typed session starts unverified");
+    // M7: a sync and a certification AFTER the creation, before the new
+    // shell's first hook, never carry the login shell's verification over.
+    core.persist_sync_held(id);
+    core.persist_certify(id);
+    assert!(!persist::test_file(&core, id).hooks_verified, "M7: still unverified after a sync and a certification");
+    let (front, local) = core.blocks.lock().get(&id).map(|s| (s.front_verified(), s.hooks_live)).unwrap();
+    assert!(!front, "M7: the automation gates see the new shell unverified");
+    assert!(local, "the tab's own shell stays verified");
+    // Control: the new shell's OWN hook (its creation token) verifies it.
+    let tok = persist::test_file(&core, id).typed_token;
+    assert!(!tok.is_empty(), "premise: the creation token is recorded");
+    core.on_block_event(id, 5, blocks::BlockEvent {
+        token: tok,
+        verb: blocks::HookVerb::Init { pid: 1, shell: "bash".into(), home: "/home/u".into(), user: "u".into() },
+        offset_in_chunk: 0,
+    });
+    assert!(core.blocks.lock().get(&id).is_some_and(|s| s.front_verified()), "control: its own hook verifies it");
+    core.persist_sync_held(id);
+    assert!(persist::test_file(&core, id).hooks_verified, "control: and the checkpoint follows");
     persist::PersistFile::delete(sid);
 }
 
