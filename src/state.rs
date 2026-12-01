@@ -958,12 +958,14 @@ pub struct BlockRec {
     /// Compaction cut into this block's output (start_off < base < end_off).
     #[serde(default)]
     pub truncated: bool,
-    /// M8: the shell that ran it — `blocks::shell_id` of the hook token it
-    /// spoke with (every shell gets its own token); 0 = unknown (a synthetic
-    /// open, a record from before identities were kept). History adoption
-    /// matches records only within one known shell. (Appended: wire order.)
+    /// M8/N7: the shell INCARNATION that ran it — `blocks::shell_id` of the
+    /// hook token it spoke with (every shell incarnation gets its own
+    /// token, the typed promotion's new shell included); 0 = unknown (a
+    /// synthetic open, a record from before identities were kept). History
+    /// adoption matches records only within one known incarnation.
+    /// (Appended: wire order.)
     #[serde(default)]
-    pub shell: u32,
+    pub shell: u64,
 }
 
 /// Spec for creating a terminal, sent by the client.

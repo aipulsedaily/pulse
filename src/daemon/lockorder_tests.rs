@@ -1362,6 +1362,26 @@ fn automation_asks_the_shell_in_front() {
     assert!(!unverified(&run), "control: run passes the verification gate: {run:?}");
 }
 
+/// N7: a NEW typed session's shell is its own incarnation — hooked with a
+/// token of its own, installed at its depth when the holder reports it
+/// created (R8 reused the login shell's token while the new shell's counter
+/// restarted at 0: their records were indistinguishable). Its own hook then
+/// verifies it; the login shell's token is no longer accepted there.
+#[test]
+fn a_new_typed_shell_is_its_own_incarnation() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let sid = typed_held_attach(&core, id, true, true);
+    let at = core.blocks.lock().get(&id).map(|s| s.tokens().1).unwrap_or_default();
+    let file = persist::test_file(&core, id);
+    assert_eq!(at.len(), 1, "premise: one shell at the typed depth");
+    assert_ne!(at[0], "T1", "the login shell's token is gone from its depth");
+    assert_eq!(at[0], file.typed_token, "the created shell's own token is there (and recorded)");
+    assert_ne!(blocks::shell_id(&at[0]), blocks::shell_id("T1"), "its records are another incarnation's");
+    assert!(core.blocks.lock().get_mut(&id).and_then(|s| s.classify_token("T1")).is_none(), "the login token is not accepted at that depth any more");
+    persist::PersistFile::delete(sid);
+}
+
 /// K12: a NEW typed session (the old one was gone) is not verified by its
 /// predecessor's record.
 #[test]
@@ -2992,8 +3012,10 @@ fn a_markless_replay_rebuilds_only_what_the_splice_removed() {
 }
 
 
-fn pre_x(exit: i64) -> blocks::HookVerb {
-    blocks::HookVerb::Pre { exit: Some(exit), n: 1, cwd: "/".into(), native: None }
+/// A prompt hook with the shell's own counter `n` (one shell's counter
+/// grows by one per command).
+fn pre_xn(exit: i64, n: u32) -> blocks::HookVerb {
+    blocks::HookVerb::Pre { exit: Some(exit), n, cwd: "/".into(), native: None }
 }
 
 fn cmds_of(core: &Core, id: Uuid) -> Vec<String> {
@@ -3034,7 +3056,7 @@ fn a_markless_replay_closes_a_command_that_ended_while_detached() {
     replay(&core, id, 55, pre("/"));
     replay(&core, id, 56, blocks::HookVerb::PromptStart);
     replay(&core, id, 60, exec("claude"));
-    replay(&core, id, 65, pre_x(3));
+    replay(&core, id, 65, pre_xn(3, 2));
     replay(&core, id, 66, blocks::HookVerb::PromptStart);
     core.persist_end_replay(id, "complete");
     let (recs, open) = core.blocks.lock().get(&id).map(|s| (s.recs.clone(), s.open)).expect("store");
@@ -3098,7 +3120,7 @@ fn a_cli_that_ended_while_detached_is_no_longer_running() {
     replay(&core, id, 55, pre("/"));
     replay(&core, id, 56, blocks::HookVerb::PromptStart);
     replay(&core, id, 60, exec("claude"));
-    replay(&core, id, 65, pre_x(0));
+    replay(&core, id, 65, pre_xn(0, 2));
     replay(&core, id, 66, blocks::HookVerb::PromptStart);
     core.persist_end_replay(id, "complete");
     assert!(core.blocks.lock().get(&id).is_some_and(|s| s.recs[1].end_off.is_some()), "premise: the history closed claude");

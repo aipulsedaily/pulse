@@ -1316,7 +1316,7 @@ impl Core {
                     // loop's quiescence fallback flushes it at abs_off). A
                     // record comes back only when a PREVIOUS armed close had
                     // to flush first (lost marker).
-                    match store.on_pre(exit, n, cwd, abs_off, now) {
+                    match store.on_pre_from(exec_shell, exit, n, cwd, abs_off, now) {
                         Some(i) => {
                             let rec = store.recs.get(i).cloned();
                             Some((store.epoch, rec.into_iter().collect(), Some(store.clone())))

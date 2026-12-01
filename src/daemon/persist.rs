@@ -1113,9 +1113,12 @@ pub(super) struct PersistRt {
     /// Phase 2: this runtime is a typed-ssh promotion inside a pwsh/cmd
     /// tab (the tab's own session is NOT held): (nested depth, host key).
     typed: Option<(usize, String)>,
-    /// Typed lane: the token the promoted shell was hooked with on THIS
-    /// connection — the creation token if the holder starts a new session.
+    /// Typed lane: the token a NEWLY created held shell is hooked with
+    /// (N7: its own incarnation, minted per promotion).
     typed_new_token: String,
+    /// Typed lane: the login shell's token on THIS connection (the one the
+    /// promotion ran in; the plain shell on a fallback).
+    typed_login_token: String,
     /// The held shells' state (hook tokens, completion lane, nested marker,
     /// CLI block) captured at the moment the LOCAL side retires it — the
     /// outer prompt returning, or the ssh process exiting. The shells
@@ -1270,6 +1273,7 @@ impl PersistRt {
         let PersistPlan { spawn, secret, file, program, args, expect_reattach, staged, reused_pending, .. } = plan;
         PersistRt {
             typed_new_token: String::new(),
+            typed_login_token: String::new(),
             held_shells: None,
             // Typing while the link was down counts as typing ahead of this
             // connection (the chain must not type after it).
@@ -1663,7 +1667,7 @@ impl Core {
                 scratch.open_block_from(blocks::shell_id(&ev.token), cmd.clone(), abs_off, now);
             }
             blocks::HookVerb::Pre { exit, n, cwd, .. } => {
-                scratch.on_pre(*exit, *n, cwd.clone(), abs_off, now);
+                scratch.on_pre_from(blocks::shell_id(&ev.token), *exit, *n, cwd.clone(), abs_off, now);
             }
             blocks::HookVerb::PromptStart => {
                 scratch.on_prompt_start(abs_off, now);
@@ -1980,10 +1984,14 @@ impl Core {
         // the shells after, so none can carry the old verification past the
         // bump. Only the new shell's own hook verifies it again.
         if info.created {
-            let depth = self.persist.lock().get(&id).and_then(|r| r.typed.as_ref().map(|t| t.0));
-            if let Some(depth) = depth {
+            let created = self.persist.lock().get(&id).and_then(|r| r.typed.as_ref().map(|t| (t.0, r.typed_new_token.clone())));
+            if let Some((depth, token)) = created {
                 if let Some(s) = self.blocks.lock().get_mut(&id) {
                     s.unverify_from(depth);
+                    // N7: the new shell's own token takes the login shell's
+                    // place at its depth (the login shell is now the attach
+                    // client; nothing was inside it).
+                    s.install_at(depth, token);
                 }
             }
         }
@@ -2470,7 +2478,7 @@ impl Core {
                     .persist
                     .lock()
                     .get(&id)
-                    .map(|r| vec![r.typed_new_token.clone(), r.file.typed_token.clone()])
+                    .map(|r| vec![r.typed_new_token.clone(), r.typed_login_token.clone(), r.file.typed_token.clone()])
                     .unwrap_or_default();
                 let at = self.blocks.lock().get(&id).and_then(|s| s.tokens().1.get(depth.saturating_sub(1)).cloned());
                 self.nested_open.lock().contains(&id) && at.is_some_and(|t| !t.is_empty() && toks.contains(&t))
@@ -3507,10 +3515,12 @@ impl Core {
             reap_days: REAP_DAYS,
         };
         let extras = bootstrap::TypedExtras { login_root };
-        // The promoted shell runs the hooks under the token it was hooked
-        // with; a REATTACH finds a shell that still carries the creation
-        // token (restored on hattach).
-        let script = bootstrap::typed_promotion_script(&token, &spawn, &extras);
+        // N7: a NEW held shell is its own incarnation — hooked with its own
+        // token (installed at its depth on `hattach created`); a REATTACH
+        // finds a shell that still carries its creation token (restored on
+        // hattach).
+        let created = bootstrap::mint_token();
+        let script = bootstrap::typed_promotion_script(&token, &created, &spawn, &extras);
         if script.is_empty() {
             typed_promotion_done(id);
             return;
@@ -3534,7 +3544,8 @@ impl Core {
         self.persist_install(id, gen, plan, launch_off);
         if let Some(rt) = self.persist.lock().get_mut(&id) {
             rt.typed = Some((depth, key));
-            rt.typed_new_token = token.clone();
+            rt.typed_new_token = created.clone();
+            rt.typed_login_token = token.clone();
             rt.staged = None;
             rt.file_id = sid;
         }
@@ -6010,8 +6021,12 @@ mod tests {
         };
         let rt = PersistRt::from_plan(a, 1, plan, 0);
         let extras = bootstrap::TypedExtras { login_root: false };
-        let script = bootstrap::typed_promotion_script("feedfacecafebeef", &held, &extras);
-        assert!(script.contains("__TC_TOK='feedfacecafebeef'"), "the injected token survives promotion");
+        let script = bootstrap::typed_promotion_script("feedfacecafebeef", "c0ffee00c0ffee00", &held, &extras);
+        // N7: a NEW held shell is hooked with its OWN token, never the
+        // login shell's (whose counter its records would share).
+        assert!(script.contains("__TC_TOK='c0ffee00c0ffee00'"), "the created shell carries its own token");
+        assert!(!script.contains("__TC_TOK='feedfacecafebeef'"), "never the login shell's");
+        assert!(bootstrap::typed_promotion_script("feedfacecafebeef", "feedfacecafebeef", &held, &extras).is_empty(), "no promotion reuses the login token");
         assert!(script.contains(&format!("attach --id {a} --create")));
         assert!(script.contains("--since ab12:3"));
         assert!(!script.contains(&pulse_hold::hex(&rt.secret)), "the real secret is nowhere in the payload");
@@ -6032,7 +6047,7 @@ mod tests {
             hashes: vec!["eba6ee0c157d".into(), "0123456789ab".into()],
             reap_days: 14,
         };
-        let long = bootstrap::typed_promotion_script("feedfacecafebeef", &worst, &bootstrap::TypedExtras { login_root: true });
+        let long = bootstrap::typed_promotion_script("feedfacecafebeef", "c0ffee00c0ffee00", &worst, &bootstrap::TypedExtras { login_root: true });
         // M5: NOTHING runs before the token check — not the trust helpers'
         // definitions, not the final `unset` — and it is silent under `set -u`.
         for s in [&script, &long] {
@@ -6084,7 +6099,7 @@ mod tests {
         let body = String::from_utf8(base64_decode_for_test(&inj.bash_b64)).unwrap();
         assert!(body.starts_with("__tc_hscrub()"), "the history scrub runs first");
         let none = bootstrap::HeldSpawn { hashes: vec![], ..held };
-        assert!(bootstrap::typed_promotion_script("t", &none, &bootstrap::TypedExtras::default()).is_empty());
+        assert!(bootstrap::typed_promotion_script("t", "c", &none, &bootstrap::TypedExtras::default()).is_empty());
         // M7 (refuted, pinned): a typed ssh with a remote command after the
         // destination is not a login and is never promoted.
         assert!(tracker::typed_ssh_argv("ssh -t host sudo -i").is_none());

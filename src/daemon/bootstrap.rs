@@ -1063,7 +1063,11 @@ pub struct TypedExtras {
     pub login_root: bool,
 }
 
-pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtras) -> String {
+/// `token`: the login shell's (the guard — only that shell runs this);
+/// `created`: the token a NEWLY created held shell is hooked with (N7: its
+/// own incarnation — never the login shell's token, whose counter its
+/// records would then share).
+pub fn typed_promotion_script(token: &str, created: &str, held: &HeldSpawn, extras: &TypedExtras) -> String {
     let safe = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-');
     let hashes: Vec<String> = held
         .hashes
@@ -1087,13 +1091,13 @@ pub fn typed_promotion_script(token: &str, held: &HeldSpawn, extras: &TypedExtra
     // it lands, nothing runs and nothing is defined; `${__TC_TOK-}` keeps
     // it silent under `set -u`. The temp file is the LAST condition, so a
     // refused promotion never leaves one behind.
-    let tok_ok = !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric());
-    if hashes.is_empty() || htok.is_empty() || !tok_ok {
+    let tok_ok = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric());
+    if hashes.is_empty() || htok.is_empty() || !tok_ok(token) || !tok_ok(created) || created == token {
         return String::new();
     }
     let rc = format!(
         "[ -f ~/.bashrc ] && . ~/.bashrc\n{}[ -n \"$TC_RC\" ] && rm -f -- \"$TC_RC\"\n",
-        bash_hooks_body().replace("{TOKEN}", token)
+        bash_hooks_body().replace("{TOKEN}", created)
     );
     // Never inside a held session already: a holder's shell attaching to
     // its own id would kick its own link (the session would be lost). Never
