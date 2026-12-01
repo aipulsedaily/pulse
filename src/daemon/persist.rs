@@ -1738,7 +1738,7 @@ impl Core {
                 rt.file.inst.clear();
                 deferred = Some(SaveJob::of(id, rt));
             }
-            rt.staged.take()
+            rt.staged.take().map(|st| (st, rt.epoch))
         };
         if let Some(key) = forget_host {
             host_put(&key, |e| e.ok_ms = 0);
@@ -1746,12 +1746,12 @@ impl Core {
         if let Some(j) = deferred {
             let _ = self.persist_run(j);
         }
-        if let Some(mut st) = staged {
+        if let Some((mut st, epoch)) = staged {
             if self.persist.lock().get(&id).is_some_and(|r| r.typed_ahead) && st.f2.take().is_some() {
                 log::info!("terminal {id}: you typed while it connected — the nested chain is not re-typed");
             }
             self.persist_commit_staged(id, st);
-            self.persist_release_input(id, "the fresh shell spoke", true);
+            self.persist_release_input(id, epoch, "the fresh shell spoke", true);
             if self.persist.lock().get(&id).is_some_and(|r| r.attached.is_none()) {
                 self.persist_status(id, |s| {
                     s.held = false;
@@ -1816,17 +1816,18 @@ impl Core {
             .persist
             .lock()
             .get(&id)
-            .is_some_and(|r| (r.gen == gen || r.gen == 0) && holder_token_ok(verb, token, &r.htok, &r.nonce));
-        if !trusted {
+            .filter(|r| (r.gen == gen || r.gen == 0) && holder_token_ok(verb, token, &r.htok, &r.nonce))
+            .map(|r| r.epoch);
+        let Some(epoch) = trusted else {
             log::debug!("terminal {id}: holder verb {verb} with an unknown token ignored");
             return 0;
-        }
+        };
         match verbs::decode(verb, json) {
             Some(Verb::Auth) => {
-                self.persist_answer_auth(id);
+                self.persist_answer_auth(id, epoch);
                 0
             }
-            Some(Verb::Attach(info)) => self.persist_on_attach(id, abs, info),
+            Some(Verb::Attach(info)) => self.persist_on_attach(id, epoch, abs, info),
             Some(Verb::Mark(m)) => {
                 let end_replay = {
                     let mut map = self.persist.lock();
@@ -1846,7 +1847,7 @@ impl Core {
                     rt.replaying.is_some()
                 };
                 if end_replay {
-                    self.persist_end_replay(id, "the holder's post-image mark");
+                    self.persist_end_replay(id, epoch, "the holder's post-image mark");
                 }
                 0
             }
@@ -1947,12 +1948,41 @@ impl Core {
 
     /// `hauth`: type the session secret line. Through the PTY writer lock —
     /// the single serialized input path — so no keystroke can split it.
-    fn persist_answer_auth(&self, id: Uuid) {
+    ///
+    /// N2: bound to the runtime whose holder asked (`epoch`), its spawn
+    /// (the writer still the session's, its generation the runtime's) and,
+    /// for a typed runtime, its episode still in front (the nested world
+    /// open, the login shell's token at its depth) — all judged under the
+    /// writer. Anything else and NO secret is typed (R8 typed whichever
+    /// runtime's secret was current into whatever was in front — a
+    /// successor's secret, or into the local shell after the link died).
+    fn persist_answer_auth(&self, id: Uuid, epoch: u64) {
         let Some(writer) = self.sessions.lock().get(&id).map(|s| s.writer.clone()) else { return };
         let mut w = writer.lock();
+        #[cfg(test)]
+        super::testpoint::hit_for("auth-writer", id);
+        let now_gen = self.sessions.lock().get(&id).map(|s| s.gen);
+        let selected = writer_is(&writer, &self.sessions.lock(), id);
+        let typed = self.persist.lock().get(&id).filter(|r| r.epoch == epoch).map(|r| (r.typed.clone(), r.typed_login_token.clone(), r.gen));
+        let Some((typed, login, rt_gen)) = typed else {
+            log::info!("terminal {id}: a holder's auth request for a replaced session runtime is not answered");
+            return;
+        };
+        let spawn_ok = selected && now_gen.is_some() && (rt_gen == 0 || Some(rt_gen) == now_gen);
+        let episode_ok = match &typed {
+            None => true,
+            Some((depth, _)) => {
+                let at = self.blocks.lock().get(&id).and_then(|s| s.tokens().1.get(depth.saturating_sub(1)).cloned());
+                self.nested_open.lock().contains(&id) && at.is_some_and(|t| !t.is_empty() && t == login)
+            }
+        };
+        if !spawn_ok || !episode_ok {
+            log::info!("terminal {id}: the holder's auth request is not answered — its shell is not established in front");
+            return;
+        }
         let (secret, htok) = {
             let mut map = self.persist.lock();
-            let Some(rt) = map.get_mut(&id) else { return };
+            let Some(rt) = map.get_mut(&id).filter(|rt| rt.epoch == epoch) else { return };
             if rt.auth_answered {
                 return;
             }
@@ -1962,19 +1992,19 @@ impl Core {
             (rt.secret, rt.htok.clone())
         };
         let ok = nesthook::write_line(&mut **w, verbs::secret_line(&secret, &htok).trim_end_matches('\r'));
-        if ok {
-            if let Some(rt) = self.persist.lock().get_mut(&id) {
+        if let Some(rt) = self.persist.lock().get_mut(&id).filter(|rt| rt.epoch == epoch) {
+            if ok {
                 rt.auth_answered = true;
-            }
-        } else {
-            log::warn!("terminal {id}: could not answer the session holder's auth request");
-            if let Some(rt) = self.persist.lock().get_mut(&id) {
+            } else {
                 rt.connecting = None;
             }
         }
+        if !ok {
+            log::warn!("terminal {id}: could not answer the session holder's auth request");
+        }
     }
 
-    fn persist_on_attach(&self, id: Uuid, abs: u64, info: verbs::AttachInfo) -> i64 {
+    fn persist_on_attach(&self, id: Uuid, epoch: u64, abs: u64, info: verbs::AttachInfo) -> i64 {
         self.resolve_reconnect(id);
         self.probe_rt.clear_auth_dead(id);
         // M7: a NEW typed session's shell replaced the login shell at its
@@ -2139,7 +2169,7 @@ impl Core {
                 }
                 self.persist_commit_staged(id, st);
             }
-            self.persist_release_input(id, "new held session", true);
+            self.persist_release_input(id, epoch, "new held session", true);
             self.persist_status(id, |s| {
                 s.held = true;
                 s.elsewhere = false;
@@ -2412,10 +2442,11 @@ impl Core {
     }
 
     /// Close the re-delivery window: deliver input held during it.
-    pub(super) fn persist_end_replay(&self, id: Uuid, why: &str) {
-        // The replay's end (its completion, or its timeout): the reattached
-        // session's own shells are in front.
-        self.persist_release_input(id, why, true);
+    pub(super) fn persist_end_replay(&self, id: Uuid, epoch: u64, why: &str) {
+        // The replay's end: its COMPLETION is the reattached session's own
+        // shells speaking (confirmed); its TIMEOUT proves nothing about what
+        // is in front — N2: the input is discarded (R8 typed it).
+        self.persist_release_input(id, epoch, why, why != "timeout");
         // J15: completion and a timeout are told apart (a probe waits for
         // the completion line only).
         if why == "timeout" {
@@ -2437,12 +2468,16 @@ impl Core {
     /// hook, the replay's end, the holder's attach). A release that cannot
     /// establish the target — a timeout — DISCARDS the input (said in the
     /// log), it never types a raw buffer into whatever shell is in front.
-    pub(super) fn persist_release_input(&self, id: Uuid, why: &str, confirmed: bool) {
+    ///
+    /// N2: bound to the RUNTIME it was decided for (`epoch`): a release of
+    /// a runtime that was replaced meanwhile touches nothing of its
+    /// successor — not its hold, its buffer, its history or its flags.
+    pub(super) fn persist_release_input(&self, id: Uuid, epoch: u64, why: &str, confirmed: bool) {
         let writer = self.sessions.lock().get(&id).map(|s| (s.writer.clone(), s.gen));
         #[cfg(test)]
         super::testpoint::hit_for("release-selected", id);
         let Some((writer, _)) = writer else {
-            let scratch = self.persist.lock().get_mut(&id).and_then(|rt| {
+            let scratch = self.persist.lock().get_mut(&id).filter(|rt| rt.epoch == epoch).and_then(|rt| {
                 rt.replaying = None;
                 rt.history_hooks_off = false;
                 rt.connecting = None;
@@ -2456,30 +2491,29 @@ impl Core {
         // Under the writer: is the session the one selected — still the
         // runtime's spawn?
         let now_gen = self.sessions.lock().get(&id).map(|s| s.gen);
-        let (held, scratch, rt_gen, typed) = {
+        let (held, scratch, rt_gen, typed, toks) = {
             let mut map = self.persist.lock();
             let Some(rt) = map.get_mut(&id) else { return };
+            if rt.epoch != epoch {
+                log::info!("terminal {id}: a release for a replaced session runtime ignored ({why})");
+                return;
+            }
             if rt.replaying.is_none() && rt.connecting.is_none() {
                 return;
             }
             rt.replaying = None;
             rt.history_hooks_off = false;
             rt.connecting = None;
-            (std::mem::take(&mut rt.held), rt.history.take(), rt.gen, rt.typed.clone())
+            // The episode's shells (one hold): this connection's login and
+            // created shells, and the held session's creation token.
+            let toks = vec![rt.typed_new_token.clone(), rt.typed_login_token.clone(), rt.file.typed_token.clone()];
+            (std::mem::take(&mut rt.held), rt.history.take(), rt.gen, rt.typed.clone(), toks)
         };
         log::debug!("terminal {id}: held-session input released ({why})");
         let same_spawn = now_gen.is_some() && (rt_gen == 0 || Some(rt_gen) == now_gen) && writer_is(&writer, &self.sessions.lock(), id);
         let episode = match &typed {
             None => true,
             Some((depth, _)) => {
-                // The episode's shell: this connection's (before an attach)
-                // or the held session's creation token (after one).
-                let toks: Vec<String> = self
-                    .persist
-                    .lock()
-                    .get(&id)
-                    .map(|r| vec![r.typed_new_token.clone(), r.typed_login_token.clone(), r.file.typed_token.clone()])
-                    .unwrap_or_default();
                 let at = self.blocks.lock().get(&id).and_then(|s| s.tokens().1.get(depth.saturating_sub(1)).cloned());
                 self.nested_open.lock().contains(&id) && at.is_some_and(|t| !t.is_empty() && toks.contains(&t))
             }
@@ -2991,10 +3025,11 @@ impl Core {
         // attach client fell back to a plain shell (holder refused, could
         // not start, socket error). Nothing is coming to release the input
         // hold or the promotion flag — release both now, not in 30 s / 210 s.
-        if self.persist.lock().get(&id).is_some_and(|r| r.typed.is_some() && r.attached.is_none()) {
+        let fallback = self.persist.lock().get(&id).filter(|r| r.typed.is_some() && r.attached.is_none()).map(|r| r.epoch);
+        if let Some(epoch) = fallback {
             log::info!("terminal {id}: the typed session holder did not attach — this ssh is not persistent this time");
             // The remote fallback shell itself spoke (its init hook).
-            self.persist_release_input(id, "the promotion fell back to a plain shell", true);
+            self.persist_release_input(id, epoch, "the promotion fell back to a plain shell", true);
             self.persist.lock().remove(&id);
             typed_promotion_done(id);
             self.persist_status(id, |s| {
@@ -3819,26 +3854,27 @@ impl Core {
     /// The 250ms tick: close re-delivery windows whose mark never came, and
     /// retry queued remote kills now and then.
     pub(super) fn pump_persist(&self) {
-        let stale: Vec<Uuid> = self
+        // N2: each timeout is bound to the runtime it was found on.
+        let stale: Vec<(Uuid, u64)> = self
             .persist
             .lock()
             .iter()
             .filter(|(_, r)| r.replaying.is_some_and(|t| t.elapsed() >= REPLAY_MAX))
-            .map(|(id, _)| *id)
+            .map(|(id, r)| (*id, r.epoch))
             .collect();
-        for id in stale {
-            self.persist_end_replay(id, "timeout");
+        for (id, epoch) in stale {
+            self.persist_end_replay(id, epoch, "timeout");
         }
-        let slow: Vec<Uuid> = self
+        let slow: Vec<(Uuid, u64)> = self
             .persist
             .lock()
             .iter()
             .filter(|(_, r)| r.connecting.is_some_and(|t| t.elapsed() >= CONNECT_HOLD_MAX))
-            .map(|(id, _)| *id)
+            .map(|(id, r)| (*id, r.epoch))
             .collect();
-        for id in slow {
+        for (id, epoch) in slow {
             // M1: nothing established the target: discarded, not typed.
-            self.persist_release_input(id, "the connection took too long", false);
+            self.persist_release_input(id, epoch, "the connection took too long", false);
         }
         let late: Vec<Uuid> = uploads()
             .iter()
@@ -4642,6 +4678,41 @@ fn writer_is(w: &std::sync::Arc<Mutex<Box<dyn std::io::Write + Send>>>, sessions
     sessions.get(&id).is_some_and(|s| std::sync::Arc::ptr_eq(&s.writer, w))
 }
 
+/// TEST ONLY: terminal `id`'s held runtime is replaying (its re-delivery
+/// window opened `ago`), holding `held`.
+#[cfg(test)]
+pub(super) fn test_hold_replaying(core: &super::Core, id: Uuid, held: &[u8], ago: Duration) {
+    if let Some(rt) = core.persist.lock().get_mut(&id) {
+        rt.replaying = Some(Instant::now() - ago);
+        rt.held = held.to_vec();
+    }
+}
+
+/// TEST ONLY: terminal `id`'s runtime still holds input (connecting or
+/// replaying).
+#[cfg(test)]
+pub(super) fn test_holding(core: &super::Core, id: Uuid) -> bool {
+    core.persist.lock().get(&id).is_some_and(|r| r.connecting.is_some() || r.replaying.is_some())
+}
+
+/// TEST ONLY: what terminal `id`'s runtime holds.
+#[cfg(test)]
+pub(super) fn test_held(core: &super::Core, id: Uuid) -> Vec<u8> {
+    core.persist.lock().get(&id).map(|r| r.held.clone()).unwrap_or_default()
+}
+
+/// TEST ONLY: terminal `id`'s runtime has answered its holder's auth.
+#[cfg(test)]
+pub(super) fn test_auth_answered(core: &super::Core, id: Uuid) -> bool {
+    core.persist.lock().get(&id).is_some_and(|r| r.auth_answered)
+}
+
+/// TEST ONLY: terminal `id`'s current runtime epoch (0: none).
+#[cfg(test)]
+pub(super) fn test_epoch(core: &super::Core, id: Uuid) -> u64 {
+    core.persist.lock().get(&id).map_or(0, |r| r.epoch)
+}
+
 /// TEST ONLY: held input a persist release discarded (terminal -> bytes).
 #[cfg(test)]
 pub(super) static TEST_RELEASE_DISCARDED: Mutex<Option<HashMap<Uuid, usize>>> = Mutex::new(None);
@@ -5412,20 +5483,26 @@ impl Core {
 
         let evidenced = proven || (!u.ssh_pids.is_empty() && transport_alive(&u.ssh_pids));
         let deliver = deliver && evidenced;
+        let mut delivered = false;
         if let (Some(w), UpOwner::Owns) = (guard.as_mut(), owner) {
             if unblock && matches!(u.phase, UpPhase::Sending(_)) {
                 let _ = w.write_all(format!("\r{}{}\r", bootstrap::INBAND_END, bootstrap::INBAND_TAIL).as_bytes());
             }
-            if !u.held.is_empty() && deliver {
+            #[cfg(test)]
+            super::testpoint::hit_for("upload-terminator-written", id);
+            // N2: judged AGAIN after the terminator's (blocking) write: the
+            // held bytes go only to a shell still established in front.
+            let still = self.inband_owner_locked(id, &u) == UpOwner::Owns && (proven || transport_alive(&u.ssh_pids));
+            if !u.held.is_empty() && deliver && still {
                 let _ = w.write_all(&u.held);
+                delivered = true;
                 log::info!("terminal {id}: {} byte(s) typed during the holder install delivered", u.held.len());
             }
             let _ = w.flush();
         }
-        let delivered = owner == UpOwner::Owns && deliver;
         #[cfg(test)]
         {
-            TEST_LAST_FINISH.lock().get_or_insert_with(HashMap::new).insert(id, (owner, u.held.len(), delivered && !u.held.is_empty()));
+            TEST_LAST_FINISH.lock().get_or_insert_with(HashMap::new).insert(id, (owner, u.held.len(), delivered));
         }
         if !u.held.is_empty() && !delivered {
             log::info!(

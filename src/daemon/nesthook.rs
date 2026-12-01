@@ -159,6 +159,10 @@ pub(super) struct NestHook {
     /// consent, the depth, the token and the running program must all
     /// still be what they were — otherwise nothing is typed.
     guard: Option<PayloadGuard>,
+    /// N2: an UNGUARDED injection's transport evidence, captured at arm
+    /// (the Win32 ssh.exe below the tab's shell when the opener is an ssh;
+    /// none for a nested shell on the far side, or a WSL/MSYS ssh).
+    ssh: Vec<std::sync::Arc<super::procinfo::ProcWatch>>,
 }
 
 /// M1: who held input belongs to (copied out of a `NestHook`).
@@ -166,12 +170,13 @@ pub(super) struct HeldOwner {
     depth: usize,
     token: String,
     guard: Option<PayloadGuard>,
+    ssh: Vec<std::sync::Arc<super::procinfo::ProcWatch>>,
 }
 
 impl HeldOwner {
     fn of(e: &NestHook) -> Self {
         let token = e.guard.as_ref().map_or_else(|| e.token.clone(), |g| g.token.clone());
-        HeldOwner { depth: e.depth, token, guard: e.guard.clone() }
+        HeldOwner { depth: e.depth, token, guard: e.guard.clone(), ssh: e.ssh.clone() }
     }
 }
 
@@ -486,6 +491,7 @@ impl NestHook {
             held: Vec::new(),
             token: String::new(),
             guard: None,
+            ssh: Vec::new(),
         }
     }
 
@@ -698,6 +704,10 @@ pub(crate) enum NestState {
     Hooked,
 }
 
+/// TEST ONLY: overflowing chunks discarded with their hold (terminal -> bytes).
+#[cfg(test)]
+pub(super) static TEST_OVERFLOW_DISCARDED: parking_lot::Mutex<std::collections::BTreeMap<Uuid, usize>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
 /// TEST ONLY: held input an injection's removal discarded (terminal -> bytes).
 #[cfg(test)]
 pub(super) static TEST_HELD_DISCARDED: parking_lot::Mutex<std::collections::BTreeMap<Uuid, usize>> =
@@ -806,6 +816,7 @@ impl Core {
         self.remove_nesthook(id, None);
         let mut e = NestHook::new(depth, inj, opener.trim(), len, now);
         e.token = token.clone();
+        e.ssh = self.injection_transport(id, opener);
         self.nesthooks.lock().insert(id, e);
         log::info!(
             "terminal {id}: nested hook injection armed (depth {depth}, opener {}) — waiting for the nested prompt to settle",
@@ -913,21 +924,27 @@ impl Core {
     /// guarded episode its transport is positively alive (no process
     /// evidence — WSL, MSYS ssh — is not ownership) and the episode current.
     /// Called under the terminal's writer, with no map lock held.
+    ///
+    /// N2: the shell must be the one IN FRONT — exactly at its depth (a
+    /// deeper shell registered since is in front instead), the nested world
+    /// still open — and its transport positively alive when there is
+    /// process evidence of it (an unguarded injection's ssh.exe, captured at
+    /// arm). R8 accepted the token at its slot alone: a registration proves
+    /// neither that the shell took the token nor that it is still in front.
     fn held_owner(&self, id: Uuid, o: &HeldOwner) -> bool {
         if o.token.is_empty() || o.depth == 0 {
             return false;
         }
-        let same_shell = self
-            .blocks
-            .lock()
-            .get(&id)
-            .is_some_and(|s| s.tokens().1.get(o.depth - 1).is_some_and(|t| *t == o.token));
-        if !same_shell {
+        let in_front = self.blocks.lock().get(&id).is_some_and(|s| {
+            let (_, nested) = s.tokens();
+            nested.len() == o.depth && nested.get(o.depth - 1).is_some_and(|t| *t == o.token)
+        });
+        if !in_front || !self.nested_open.lock().contains(&id) {
             return false;
         }
         match &o.guard {
             Some(pg) => !pg.ssh.is_empty() && self.payload_guard_check(id, pg).is_ok(),
-            None => true,
+            None => super::persist::transport_alive(&o.ssh),
         }
     }
 
@@ -936,7 +953,7 @@ impl Core {
     #[cfg(test)]
     pub(super) fn test_injection_holding(&self, id: Uuid, depth: usize, held: &[u8]) {
         let now = Instant::now();
-        let mut e = NestHook::new(depth, bootstrap::nested_injection("T1"), "ssh u@h", 0, now);
+        let mut e = NestHook::new(depth, bootstrap::nested_injection("T1"), "sudo su", 0, now);
         e.token = "T1".into();
         e.phase = Phase::AwaitEcho { sent: now, last_len: 0, last_change: now, rtt: None };
         e.held = held.to_vec();
@@ -961,6 +978,17 @@ impl Core {
     #[cfg(test)]
     pub(super) fn test_send_payload(&self, id: Uuid) {
         self.send_nesthook_payload(id, "test");
+    }
+
+    /// N2: an unguarded injection's transport evidence — the Win32 ssh.exe
+    /// below the tab's shell, when the opener is an ssh (a process-table
+    /// walk, no lock held).
+    fn injection_transport(&self, id: Uuid, opener: &str) -> Vec<std::sync::Arc<super::procinfo::ProcWatch>> {
+        if super::tracker::typed_ssh_argv(opener).is_none() {
+            return Vec::new();
+        }
+        let root = self.sessions.lock().get(&id).and_then(|s| s.root_pid);
+        super::persist::ssh_transport_watch(root)
     }
 
     /// Stop an injection, logged (only when one was in flight).
@@ -1162,12 +1190,24 @@ impl Core {
         match route {
             InputRoute::Hold => false,
             InputRoute::FlushThenDeliver => {
-                self.write_nesthook_payload_locked(
+                // N2: the chunk that overflowed the hold is the same user's
+                // input for the same shell: it follows the held bytes'
+                // verdict, judged after the payload's writes (R8 wrote it
+                // unconditionally, even when the held bytes were discarded).
+                let (ok, owned) = self.write_nesthook_payload_verdict(
                     id,
                     w,
                     "the input held during the injection outgrew the hold",
                 );
-                true
+                if !(ok && owned) {
+                    #[cfg(test)]
+                    TEST_OVERFLOW_DISCARDED.lock().insert(id, bytes.len());
+                    log::info!(
+                        "terminal {id}: {} byte(s) that overflowed the injection's hold DISCARDED with it — the shell they were typed for is not established in front",
+                        bytes.len()
+                    );
+                }
+                ok && owned
             }
             _ => true,
         }
@@ -1256,6 +1296,18 @@ impl Core {
         w: &mut (dyn Write + Send),
         why: &str,
     ) -> bool {
+        self.write_nesthook_payload_verdict(id, w, why).0
+    }
+
+    /// `write_nesthook_payload_locked`, also returning the OWNERSHIP verdict
+    /// it reached after the payload's writes (true when nothing was held
+    /// back by this injection any more — the input goes where it goes).
+    fn write_nesthook_payload_verdict(
+        &self,
+        id: Uuid,
+        w: &mut (dyn Write + Send),
+        why: &str,
+    ) -> (bool, bool) {
         let (reader, rtt) = {
             let map = self.nesthooks.lock();
             match map.get(&id) {
@@ -1266,7 +1318,7 @@ impl Core {
                 }) => (inj.reader.clone(), *rtt),
                 // Already written (the pump and a held-input overflow can
                 // race to here; the writer lock makes the second a no-op).
-                _ => return true,
+                _ => return (true, true),
             }
         };
         // G5: a late payload's episode must still be in front HERE, under
@@ -1280,7 +1332,7 @@ impl Core {
                 // J7: an upload step's episode is gone — the upload ends NOW,
                 // held input or not (its input hold must not last 150 s).
                 self.inband_guard_failed(id, &why);
-                return false;
+                return (false, false);
             }
         }
         let erase_row = self.nesthook_erase_row(id, &reader);
@@ -1289,7 +1341,7 @@ impl Core {
             e.take_payload(erase_row, Instant::now()).map(|t| (t, owner))
         });
         let Some(((lines, held), owner)) = taken else {
-            return true;
+            return (true, true);
         };
         log::info!(
             "terminal {id}: nested hook payload written — {why} (link {})",
@@ -1307,11 +1359,13 @@ impl Core {
         let mut ok = lines.iter().all(|l| write_line(w, l));
         #[cfg(test)]
         super::testpoint::hit_for("payload-written", id);
+        // M1: ownership is judged AGAIN here — the payload's writes block,
+        // and the shell may have retired meanwhile (the payload itself is
+        // token-guarded; held bytes are not). N2: ONE verdict, also for an
+        // overflowing chunk that follows.
+        let owned = ok && self.held_owner(id, &owner);
         if ok && !held.is_empty() {
-            // M1: ownership is judged AGAIN here — the payload's writes block,
-            // and the shell may have retired meanwhile (the payload itself
-            // is token-guarded; these arbitrary bytes are not).
-            if self.held_owner(id, &owner) {
+            if owned {
                 ok = w.write_all(&held).is_ok() && w.flush().is_ok();
                 log::info!(
                     "terminal {id}: {} byte(s) of input held during the hook injection delivered after the payload",
@@ -1329,7 +1383,7 @@ impl Core {
         if !ok {
             self.nesthooks.lock().remove(&id);
         }
-        ok
+        (ok, owned)
     }
 
     /// The injection engine, riding the 250ms flush tick beside

@@ -1488,7 +1488,7 @@ fn held_input_is_never_flushed_into_the_shell_left_behind() {
 /// follow the payload.
 #[test]
 fn held_input_after_a_payload_goes_only_to_its_own_shell() {
-    for change in ["none", "retired", "replaced"] {
+    for change in ["none", "retired", "replaced", "deeper", "closed"] {
         let core = test_core();
         let id = Uuid::new_v4();
         let written = nested_injection_holding(&core, id);
@@ -1505,6 +1505,16 @@ fn held_input_after_a_payload_goes_only_to_its_own_shell() {
                 if let Some(s) = core.blocks.lock().get_mut(&id) {
                     s.restore_tokens_all("OUT".into(), vec!["T2".into()], true);
                 }
+            }
+            // N2: a DEEPER shell is in front now (registered since): the
+            // shell the bytes were typed for still holds its slot, but it is
+            // not the one reading.
+            "deeper" => {
+                core.blocks.lock().get_mut(&id).map(|s| s.push_nested_token("T9".into()));
+            }
+            // N2: the nested world closed (the local prompt is back).
+            "closed" => {
+                core.nested_open.lock().remove(&id);
             }
             _ => {}
         }
@@ -1535,7 +1545,8 @@ fn input_held_while_attaching_goes_only_to_its_own_spawn() {
         let (at, go) = testpoint::pause_for("release-selected", id);
         let c2 = core.clone();
         let confirmed = case != "timeout";
-        let release = std::thread::spawn(move || c2.persist_release_input(id, "test", confirmed));
+        let epoch = persist::test_epoch(&core, id);
+        let release = std::thread::spawn(move || c2.persist_release_input(id, epoch, "test", confirmed));
         at.recv_timeout(Duration::from_secs(10)).expect("premise: the release selected its writer");
         if case == "replaced" {
             add_session(&core, id, 5);
@@ -1549,6 +1560,147 @@ fn input_held_while_attaching_goes_only_to_its_own_spawn() {
         }
         persist::PersistFile::delete(id);
     }
+}
+
+/// N2: a chunk that OVERFLOWS the injection's hold is the same user's input
+/// for the same shell: it follows the held bytes' verdict, judged after the
+/// payload's writes. Shell retired meanwhile: neither the held bytes nor
+/// the chunk reach the PTY (R8 wrote the chunk raw whatever the verdict).
+/// Control: the shell still stands — payload, held bytes, then the chunk.
+#[test]
+fn an_overflowing_chunk_follows_the_held_verdict() {
+    for retired in [true, false] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        let written = nested_injection_holding(&core, id);
+        if retired {
+            core.blocks.lock().get_mut(&id).map(|s| s.pop_nested_below(0));
+        }
+        let mut chunk = vec![b'x'; 70 * 1024];
+        chunk.extend_from_slice(b"OVERFLOW-END");
+        let _ = core.write_user_input(id, &chunk, "test");
+        let out = String::from_utf8_lossy(&written.lock()).into_owned();
+        assert!(out.contains(" #pb:"), "{retired}: premise: the payload was written (the hold overflowed)");
+        assert_eq!(out.contains("OVERFLOW-END"), !retired, "{retired}: the overflowing chunk follows the verdict");
+        assert_eq!(out.contains("rm -rf build"), !retired, "{retired}: so do the held bytes");
+        if retired {
+            assert_eq!(nesthook::TEST_OVERFLOW_DISCARDED.lock().get(&id).copied(), Some(chunk.len()), "discarded, said");
+        }
+    }
+}
+
+/// N2: the replay window's TIMEOUT proves nothing about what is in front:
+/// the input typed meanwhile is discarded, never typed (R8 released it as
+/// confirmed — into the local shell when the link had died). Driven through
+/// the production timer (`pump_persist`).
+#[test]
+fn a_replay_timeout_never_types_held_input() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 4);
+    add_journal(&core, id);
+    persist::test_install_held(&core, id, 4);
+    persist::test_hold_replaying(&core, id, b"make deploy\r", Duration::from_secs(60));
+    let written = capture_writes(&core, id);
+    core.pump_persist();
+    assert!(!String::from_utf8_lossy(&written.lock()).contains("make deploy"), "never typed");
+    assert_eq!(persist::TEST_RELEASE_DISCARDED.lock().as_ref().and_then(|m| m.get(&id).copied()), Some(12), "discarded, said");
+    assert!(!persist::test_holding(&core, id), "the window closed");
+    persist::PersistFile::delete(id);
+}
+
+/// N2: a release decided for runtime A, while A was REPLACED by B (a
+/// relaunch, a new typed episode — same session, same writer), touches
+/// nothing of B: B's hold stays, its buffer is neither typed nor dropped
+/// (R8 opened B's hold and took its buffer).
+#[test]
+fn a_release_never_touches_a_successor_runtime() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 4);
+    add_journal(&core, id);
+    persist::test_install_held(&core, id, 4);
+    persist::test_hold_connecting(&core, id, b"for-A\r");
+    let a = persist::test_epoch(&core, id);
+    let written = capture_writes(&core, id);
+    let (at, go) = testpoint::pause_for("release-selected", id);
+    let c2 = core.clone();
+    let release = std::thread::spawn(move || c2.persist_release_input(id, a, "test", true));
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: A's release selected its writer");
+    persist::test_install_held(&core, id, 4);
+    persist::test_hold_connecting(&core, id, b"for-B\r");
+    assert_ne!(persist::test_epoch(&core, id), a, "premise: B replaced A");
+    go.send(()).expect("go");
+    join_within(release, 10, "release");
+    assert!(written.lock().is_empty(), "nothing typed");
+    assert!(persist::test_holding(&core, id), "B's hold stands");
+    assert_eq!(persist::test_held(&core, id), b"for-B\r".to_vec(), "B's buffer untouched");
+    persist::PersistFile::delete(id);
+}
+
+/// N2: a holder's auth request is answered only for the runtime that made
+/// it, on its own spawn, with its shell in front — judged under the
+/// writer. A successor installed while the answer waited for the writer:
+/// NO secret is typed (R8 typed the successor's secret and marked it
+/// answered). Control: the same request, nothing replaced — answered.
+#[test]
+fn an_auth_answer_only_ever_goes_to_its_own_runtime() {
+    for replaced in [false, true] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        add_ssh_terminal(&core, id);
+        add_session(&core, id, 4);
+        add_journal(&core, id);
+        persist::test_install_held(&core, id, 4);
+        let written = capture_writes(&core, id);
+        let htok = persist::test_htok(&core, id);
+        let (at, go) = testpoint::pause_for("auth-writer", id);
+        let c2 = core.clone();
+        let asker = std::thread::spawn(move || {
+            c2.on_holder_event(id, 4, persist::HolderAt { abs: 0, alt: false }, &blocks::BlockEvent {
+                token: htok,
+                verb: blocks::HookVerb::Holder { verb: "hauth".into(), json: b"{}".to_vec() },
+                offset_in_chunk: 0,
+            });
+        });
+        at.recv_timeout(Duration::from_secs(10)).expect("premise: the answer holds the writer");
+        if replaced {
+            persist::test_install_held(&core, id, 4);
+        }
+        go.send(()).expect("go");
+        join_within(asker, 10, "auth");
+        let typed = !written.lock().is_empty();
+        assert_eq!(typed, !replaced, "replaced={replaced}: a secret typed only for its own runtime");
+        assert_eq!(persist::test_auth_answered(&core, id), !replaced, "replaced={replaced}: the successor is never marked answered");
+        persist::PersistFile::delete(id);
+    }
+}
+
+/// N2: an in-band upload's held input is judged AGAIN after the
+/// terminator's (blocking) write: the shell retired meanwhile — it is not
+/// delivered (R8 judged once, before the terminator).
+#[test]
+fn an_upload_releases_held_input_only_to_a_shell_still_in_front() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 7);
+    core.nested_open.lock().insert(id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).push_nested_token("T1".into());
+    let tok = persist::test_start_upload(id, 7, "T1");
+    persist::test_hold_input(id, b"rm -rf build\r");
+    let (at, go) = testpoint::pause_for("upload-terminator-written", id);
+    let c2 = core.clone();
+    let finisher = std::thread::spawn(move || persist::test_upload_verified(&c2, id, &tok));
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: the terminator was written");
+    core.nested_open.lock().remove(&id);
+    core.blocks.lock().get_mut(&id).map(|s| s.pop_nested_below(0));
+    go.send(()).expect("go");
+    join_within(finisher, 10, "finish");
+    let last = persist::test_last_finish(id);
+    assert_eq!(last.map(|l| (l.1, l.2)), Some((13, false)), "the held bytes were not delivered to a retired shell");
 }
 
 /// K5: a GUARDED episode's held input needs POSITIVE transport evidence:
@@ -2430,7 +2582,7 @@ fn idle_reattach(core: &Arc<Core>, id: Uuid) {
         offset_in_chunk: 0,
     });
     assert_eq!(persist::test_attached(core, id), Some(false), "premise: the reattach was processed");
-    core.persist_end_replay(id, "complete");
+    core.persist_end_replay(id, persist::test_epoch(core, id), "complete");
     // The output has been quiet since the attach (the splice rewrote the
     // journal; the quiet clock follows it).
     let len = core.journal(id).map(|j| j.lock().absolute_len()).unwrap_or(0);
@@ -2966,7 +3118,7 @@ fn a_markless_replay_has_no_live_effects() {
     replay(&core, id, 70, pre("/old"));
     replay(&core, id, 71, blocks::HookVerb::PromptStart);
     replay(&core, id, 80, exec("claude"));
-    core.persist_end_replay(id, "complete");
+    core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
     let (recs, open, nested) = core.blocks.lock().get(&id).map(|s| (s.recs.clone(), s.open, s.tokens().1)).expect("store");
     assert_eq!(recs, before, "no record duplicated, none closed or added by the past");
     assert_eq!(open, Some(1), "claude's restored open block stays open");
@@ -3002,7 +3154,7 @@ fn a_markless_replay_rebuilds_only_what_the_splice_removed() {
     replay(&core, id, 60, exec("make"));
     replay(&core, id, 65, pre("/"));
     replay(&core, id, 66, blocks::HookVerb::PromptStart);
-    core.persist_end_replay(id, "complete");
+    core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
     let recs = core.blocks.lock().get(&id).map(|s| s.recs.clone()).expect("store");
     let cmds: Vec<&str> = recs.iter().map(|r| r.cmd.as_str()).collect();
     assert_eq!(cmds, vec!["ls", "build", "make"], "the removed record is rebuilt, nothing duplicated");
@@ -3039,7 +3191,7 @@ fn a_markless_replay_adopts_commands_run_while_detached() {
     replay(&core, id, 60, exec("deploy"));
     replay(&core, id, 65, pre("/"));
     replay(&core, id, 66, blocks::HookVerb::PromptStart);
-    core.persist_end_replay(id, "complete");
+    core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
     assert_eq!(cmds_of(&core, id), vec!["ls", "deploy"], "the unseen command is adopted, nothing duplicated");
     persist::PersistFile::delete(id);
 }
@@ -3058,7 +3210,7 @@ fn a_markless_replay_closes_a_command_that_ended_while_detached() {
     replay(&core, id, 60, exec("claude"));
     replay(&core, id, 65, pre_xn(3, 2));
     replay(&core, id, 66, blocks::HookVerb::PromptStart);
-    core.persist_end_replay(id, "complete");
+    core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
     let (recs, open) = core.blocks.lock().get(&id).map(|s| (s.recs.clone(), s.open)).expect("store");
     assert_eq!(recs.iter().map(|r| r.cmd.as_str()).collect::<Vec<_>>(), vec!["ls", "claude"], "nothing duplicated");
     assert_eq!((recs[1].exit, recs[1].end_off.is_some(), open), (Some(3), true, None), "claude is closed with its real exit");
@@ -3096,7 +3248,7 @@ fn records_carry_the_shell_that_ran_them() {
     replay(&core, id, 60, exec("deploy"));
     replay(&core, id, 65, pre("/"));
     replay(&core, id, 66, blocks::HookVerb::PromptStart);
-    core.persist_end_replay(id, "complete");
+    core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
     let last = core.blocks.lock().get(&id).and_then(|s| s.recs.last().cloned()).expect("adopted");
     assert_eq!((last.cmd.as_str(), last.shell), ("deploy", blocks::shell_id("TOKOLD")), "an adopted record names its shell");
     persist::PersistFile::delete(id);
@@ -3122,7 +3274,7 @@ fn a_cli_that_ended_while_detached_is_no_longer_running() {
     replay(&core, id, 60, exec("claude"));
     replay(&core, id, 65, pre_xn(0, 2));
     replay(&core, id, 66, blocks::HookVerb::PromptStart);
-    core.persist_end_replay(id, "complete");
+    core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
     assert!(core.blocks.lock().get(&id).is_some_and(|s| s.recs[1].end_off.is_some()), "premise: the history closed claude");
     assert_eq!(core.cli_blocks.lock().get(&id), None, "the CLI that ended while detached is not running");
     persist::PersistFile::delete(id);
@@ -3143,7 +3295,7 @@ fn a_markless_replay_rebuilds_the_removed_and_adds_the_unseen() {
         replay(&core, id, at + 3, pre("/"));
         replay(&core, id, at + 4, blocks::HookVerb::PromptStart);
     }
-    core.persist_end_replay(id, "complete");
+    core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
     assert_eq!(cmds_of(&core, id), vec!["ls", "build", "make", "deploy"], "the removed one rebuilt, the unseen one added");
     persist::PersistFile::delete(id);
 }
@@ -3161,7 +3313,7 @@ fn a_typed_markless_replay_without_a_splice_keeps_unseen_commands() {
     let token = core.blocks.lock().get(&id).and_then(|s| s.tokens().1.last().cloned()).expect("premise: the subtree's token");
     core.on_block_event(id, 90, blocks::BlockEvent { token: token.clone(), verb: exec("deploy"), offset_in_chunk: 0 });
     core.on_block_event(id, 93, blocks::BlockEvent { token, verb: pre("/"), offset_in_chunk: 0 });
-    core.persist_end_replay(id, "complete");
+    core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
     let after = cmds_of(&core, id);
     assert_eq!(after.len(), before.len() + 1, "one record added: {after:?}");
     assert_eq!(after.last().map(String::as_str), Some("deploy"), "the command run while detached is kept");
