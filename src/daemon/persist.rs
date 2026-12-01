@@ -822,7 +822,7 @@ pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) 
     let tries: Vec<String> = hashes
         .iter()
         .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(|h| format!("h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && \"$h\" version >/dev/null 2>&1 && {{ echo {LS_MARK}; exec \"$h\" ls; }}"))
+        .map(|h| ls_try(h))
         .collect();
     if tries.is_empty() {
         return Err("no holder build known for this host yet".into());
@@ -842,7 +842,15 @@ pub(crate) fn remote_ls(program: &str, meta_args: &[String], hashes: &[String]) 
 }
 
 /// The line the side lane prints right before it execs the holder's `ls`.
-pub(crate) const LS_MARK: &str = "#pulse-ls";
+/// A plain shell word (found by the probes: `echo #pulse-ls` printed an
+/// EMPTY line — `#` starts a comment — so no listing ever "started").
+pub(crate) const LS_MARK: &str = "PULSE-LS-BEGIN";
+
+/// One build's attempt in the side lane's `ls` body: trusted and runnable,
+/// then the marker, then the holder's own listing.
+pub(crate) fn ls_try(h: &str) -> String {
+    format!("h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && \"$h\" version >/dev/null 2>&1 && {{ echo {LS_MARK}; exec \"$h\" ls; }}")
+}
 
 /// M6 (pure): the holder's listing in the side lane's stdout — EVERY
 /// non-empty line after [`LS_MARK`] (whatever a login script printed

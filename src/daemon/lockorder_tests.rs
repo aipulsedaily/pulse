@@ -693,6 +693,14 @@ fn malformed_ls_output_is_never_an_authoritative_list() {
     let other = Uuid::new_v4();
     let later = now_ms() + 3_600_000;
     let mark = persist::LS_MARK;
+    // The marker survives the shell that prints it: `echo <mark>` prints
+    // exactly the mark only when it is a plain word (R8's `#pulse-ls` was a
+    // comment to sh — `echo` printed an empty line; the probes found it).
+    assert!(
+        !mark.is_empty() && mark.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') && !mark.starts_with('-'),
+        "the marker is a plain shell word: {mark:?}"
+    );
+    assert!(persist::ls_try("eba6ee0c157d").contains(&format!("{{ echo {mark}; exec \"$h\" ls; }}")), "printed right before the listing");
     for raw in ["", "Welcome to host\n", "NOHOLD\n"] {
         assert!(persist::ls_lines(raw).is_err(), "{raw:?}: no listing is an error, never an empty one");
     }
