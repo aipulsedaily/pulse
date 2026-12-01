@@ -2564,6 +2564,9 @@ fn idle_held(core: &Arc<Core>, id: Uuid, verified: bool) {
         f.outer_token = "TOKOLD".into();
         f.comp_shells = vec![(0, "bash".into(), true)];
         f.hooks_verified = verified;
+        // R10-D: verification is recorded per exact token (a bare legacy
+        // `hooks_verified` credits none).
+        f.verified_tokens = if verified { vec!["TOKOLD".into()] } else { Vec::new() };
     });
     persist::test_expect_reattach(core, id);
     core.blocks.lock().insert(id, blocks::BlockStore::load(id));
@@ -3055,11 +3058,16 @@ fn markless_held(core: &Core, id: Uuid, seed: &[(&str, u64, Option<u64>)]) {
     });
     persist::test_expect_reattach(core, id);
     let mut store = blocks::BlockStore::load(id);
+    // (Opened by the shell itself: its hooks carried TOKOLD, and its
+    // prompts its own counter — the first prompt is 1, R10-D.)
+    let sh = blocks::shell_id("TOKOLD");
+    let mut n = 1;
+    store.on_pre_from(sh, Some(0), n, "/".into(), 1, 1);
     for (cmd, start, end) in seed {
-        // (Opened by the shell itself: its hook carried TOKOLD.)
-        store.open_block_from(blocks::shell_id("TOKOLD"), (*cmd).to_string(), *start, 1);
+        store.open_block_from(sh, (*cmd).to_string(), *start, 1);
         if let Some(e) = end {
-            store.on_pre(Some(0), 1, "/".into(), *e, 1);
+            n += 1;
+            store.on_pre_from(sh, Some(0), n, "/".into(), *e, 1);
             store.on_prompt_start(*e, 1);
         }
     }
@@ -3083,6 +3091,12 @@ fn replay(core: &Core, id: Uuid, at: u64, verb: blocks::HookVerb) {
 
 fn pre(cwd: &str) -> blocks::HookVerb {
     blocks::HookVerb::Pre { exit: Some(0), n: 1, cwd: cwd.into(), native: None }
+}
+
+/// A prompt hook with the shell's own counter `n` (R10-D: one per prompt,
+/// as the shell counts them — a command's open identity is its prompt).
+fn pre_n(cwd: &str, n: u32) -> blocks::HookVerb {
+    blocks::HookVerb::Pre { exit: Some(0), n, cwd: cwd.into(), native: None }
 }
 
 fn exec(cmd: &str) -> blocks::HookVerb {
@@ -3112,10 +3126,10 @@ fn a_markless_replay_has_no_live_effects() {
     assert_eq!(core.comp_snapshot(id).len(), 2, "premise: completion restored at depths 0 and 1");
     // The past: an old prompt (depth 0, another directory), the old
     // commands again.
-    replay(&core, id, 50, pre("/old"));
+    replay(&core, id, 50, pre_n("/old", 1));
     replay(&core, id, 51, blocks::HookVerb::PromptStart);
     replay(&core, id, 60, exec("ls"));
-    replay(&core, id, 70, pre("/old"));
+    replay(&core, id, 70, pre_n("/old", 2));
     replay(&core, id, 71, blocks::HookVerb::PromptStart);
     replay(&core, id, 80, exec("claude"));
     core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
@@ -3146,13 +3160,13 @@ fn a_markless_replay_rebuilds_only_what_the_splice_removed() {
     let kept: Vec<String> = core.blocks.lock().get(&id).map(|s| s.recs.iter().map(|r| r.cmd.clone()).collect()).expect("store");
     assert_eq!(kept, vec!["ls".to_string(), "build".to_string()], "premise: the splice removed the record past its point");
     replay(&core, id, 50, exec("ls"));
-    replay(&core, id, 55, pre("/"));
+    replay(&core, id, 55, pre_n("/", 2));
     replay(&core, id, 56, blocks::HookVerb::PromptStart);
     replay(&core, id, 57, exec("build"));
-    replay(&core, id, 58, pre("/"));
+    replay(&core, id, 58, pre_n("/", 3));
     replay(&core, id, 59, blocks::HookVerb::PromptStart);
     replay(&core, id, 60, exec("make"));
-    replay(&core, id, 65, pre("/"));
+    replay(&core, id, 65, pre_n("/", 4));
     replay(&core, id, 66, blocks::HookVerb::PromptStart);
     core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
     let recs = core.blocks.lock().get(&id).map(|s| s.recs.clone()).expect("store");
@@ -3186,10 +3200,10 @@ fn a_markless_replay_adopts_commands_run_while_detached() {
     markless_attach(&core, id);
     assert_eq!(cmds_of(&core, id), vec!["ls"], "premise: nothing was removed");
     replay(&core, id, 50, exec("ls"));
-    replay(&core, id, 55, pre("/"));
+    replay(&core, id, 55, pre_n("/", 2));
     replay(&core, id, 56, blocks::HookVerb::PromptStart);
     replay(&core, id, 60, exec("deploy"));
-    replay(&core, id, 65, pre("/"));
+    replay(&core, id, 65, pre_n("/", 3));
     replay(&core, id, 66, blocks::HookVerb::PromptStart);
     core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
     assert_eq!(cmds_of(&core, id), vec!["ls", "deploy"], "the unseen command is adopted, nothing duplicated");
@@ -3205,10 +3219,10 @@ fn a_markless_replay_closes_a_command_that_ended_while_detached() {
     markless_held(&core, id, &[("ls", 2, Some(5)), ("claude", 6, None)]);
     markless_attach(&core, id);
     replay(&core, id, 50, exec("ls"));
-    replay(&core, id, 55, pre("/"));
+    replay(&core, id, 55, pre_n("/", 2));
     replay(&core, id, 56, blocks::HookVerb::PromptStart);
     replay(&core, id, 60, exec("claude"));
-    replay(&core, id, 65, pre_xn(3, 2));
+    replay(&core, id, 65, pre_xn(3, 3));
     replay(&core, id, 66, blocks::HookVerb::PromptStart);
     core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
     let (recs, open) = core.blocks.lock().get(&id).map(|s| (s.recs.clone(), s.open)).expect("store");
@@ -3269,10 +3283,10 @@ fn a_cli_that_ended_while_detached_is_no_longer_running() {
     markless_attach(&core, id);
     assert_eq!(core.cli_blocks.lock().get(&id).copied(), Some((epoch, 6)), "premise: the CLI block is set");
     replay(&core, id, 50, exec("ls"));
-    replay(&core, id, 55, pre("/"));
+    replay(&core, id, 55, pre_n("/", 2));
     replay(&core, id, 56, blocks::HookVerb::PromptStart);
     replay(&core, id, 60, exec("claude"));
-    replay(&core, id, 65, pre_xn(0, 2));
+    replay(&core, id, 65, pre_xn(0, 3));
     replay(&core, id, 66, blocks::HookVerb::PromptStart);
     core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
     assert!(core.blocks.lock().get(&id).is_some_and(|s| s.recs[1].end_off.is_some()), "premise: the history closed claude");
@@ -3290,9 +3304,9 @@ fn a_markless_replay_rebuilds_the_removed_and_adds_the_unseen() {
     markless_held(&core, id, &[("ls", 2, Some(5)), ("build", 7, Some(12)), ("make", 13, Some(15))]);
     markless_attach(&core, id);
     assert_eq!(cmds_of(&core, id), vec!["ls", "build"], "premise: the splice removed make");
-    for (at, c) in [(50, "ls"), (57, "build"), (60, "make"), (70, "deploy")] {
+    for (k, (at, c)) in [(50, "ls"), (57, "build"), (60, "make"), (70, "deploy")].into_iter().enumerate() {
         replay(&core, id, at, exec(c));
-        replay(&core, id, at + 3, pre("/"));
+        replay(&core, id, at + 3, pre_n("/", k as u32 + 2));
         replay(&core, id, at + 4, blocks::HookVerb::PromptStart);
     }
     core.persist_end_replay(id, persist::test_epoch(&core, id), "complete");
@@ -3621,3 +3635,6 @@ fn the_debug_dump_never_holds_sessions_while_waiting_for_a_master() {
     let job = std::thread::spawn(move || c2.handle_message(&gui_client(16), C2D::DebugDump));
     assert_never_holds_while_waiting("master", "sessions", &core.sessions, job, reached, move || drop(m));
 }
+
+#[path = "r10_d_tests.rs"]
+mod r10_d_tests;

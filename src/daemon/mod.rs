@@ -3390,7 +3390,7 @@ impl Core {
             log::debug!("terminal {id}: tcbeacon with a non-uuid session dropped");
             return;
         };
-        if !self.blocks.lock().get(&id).is_some_and(|s| s.hooks_live) {
+        if !self.blocks.lock().get(&id).is_some_and(|s| s.any_verified()) {
             log::debug!("terminal {id}: tcbeacon before hooks_live dropped");
             return;
         }
