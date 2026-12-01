@@ -14751,6 +14751,54 @@ fn case_generated_scripts() -> anyhow::Result<()> {
         r.reader_ran && r.out.contains("ATTACHED-OK") && r.out.contains(created_init) && r.out.contains("TOK=425555666677778888") && r.out.contains("RC2GONE"),
         format!("bash (interactive): the promotion execs the holder, whose shell is hooked with the created token ({})", r.tail()),
     );
+    // R10 (R-A1, for Section B): the INERT auth line — the secret, then
+    // `^U`, no CR — landing at an interactive prompt (the holder's read
+    // ended, or the link died) runs nothing and records nothing, in bash
+    // and zsh. Control: the same line with a CR (the legacy form) IS run
+    // and IS recorded — the history check sees a recorded line.
+    let secret_line = pulse_hold::verbs::secret_line(&[0x5a; 32], "0123456789abcdef");
+    let bare = secret_line.trim_end_matches(['\r', '\n']).to_string();
+    let hist = "echo HIST=$(fc -ln 1 | grep -c 'PULSE[-]SECRET'),$(fc -ln 1 | grep -c 'R[D]Y')".to_string();
+    for (label, sh) in interactive_legs(TH) {
+        for (form, raw, recorded) in [("inert", format!("{bare}\u{15}"), false), ("CR (control)", format!("{bare}\r"), true)] {
+            // (No history from an earlier leg: bash loads its history file at start.)
+            rig_exec(&rig, &format!("rm -f {TH}/.bash_history {TH}/.zsh_history"), b"")?;
+            let r = pty_session_raw(&rig, &sh, &[], &[raw], None, &[], std::slice::from_ref(&hist))?;
+            // (The last `HIST=` followed by a digit: the answer, not the echo of the typed command.)
+            let h = r.out.split("HIST=").filter(|t| t.starts_with(|c: char| c.is_ascii_digit())).last().and_then(|t| t.split(['\r', '\n']).next()).unwrap_or_default().to_string();
+            let (n, rdy) = h.split_once(',').unwrap_or(("?", "0"));
+            let ran = r.out.contains("not found: PULSE-SECRET") || (r.out.contains("PULSE-SECRET:") && r.out.contains("command not found"));
+            let ok = rdy.parse::<u32>().unwrap_or(0) > 0
+                && if recorded { n != "0" } else { n == "0" && !ran && r.answered && r.out.contains("TOK=42none") };
+            check(ok, format!("{label} (interactive): the {form} secret line at a prompt is {} (history {h:?}) ({})", if recorded { "run and recorded" } else { "neither run nor recorded" }, r.tail()));
+        }
+    }
+    // R10 (R-A2, for Section B): a REAL holder that refuses. The bundled
+    // pulse-hold is installed as the build; its attach refuses (an unsafe
+    // `~/.pulse/run`) and runs its plain-shell fallback — `bash --rcfile
+    // <the promotion's rc> -i` — whose init carries the CREATION token,
+    // never the login token.
+    match crate::daemon::persist::bin_for_machine("x86_64") {
+        None => check(false, "R-A2: this build bundles no x86_64 holder (scripts/build-holder.ps1)".into()),
+        Some(hb) => {
+            let h12 = hb.h12();
+            rig_run(
+                &rig,
+                &format!(
+                    "rm -rf {TH}/.pulse && mkdir -p {TH}/.pulse/rt/{h12} {TH}/.pulse/run && cat > {TH}/.pulse/rt/{h12}/pulse-hold && \
+                     chmod 700 {TH}/.pulse {TH}/.pulse/rt {TH}/.pulse/rt/{h12} {TH}/.pulse/rt/{h12}/pulse-hold && chmod 777 {TH}/.pulse/run"
+                ),
+                hb.bytes,
+            )?;
+            let real = bs::HeldSpawn { id: Uuid::new_v4(), htok: "0123456789abcdef".into(), since: None, hashes: vec![h12.to_string()], reap_days: 14 };
+            let inj = bs::nested_injection_with(&bs::typed_promotion_script("1111222233334444", "5555666677778888", &real, &bs::TypedExtras::default()));
+            let (_, out, err) = reader_run("bash", "__TC_TOK=1111222233334444", &inj, "echo NOT-EXECED")?;
+            check(
+                err.contains("continuing without persistence") && out.contains(created_init) && !out.contains("7717;1111222233334444;init;") && !out.contains("NOT-EXECED"),
+                format!("a real refused holder's fallback shell is hooked with the creation token ({:?} {:?})", err.trim(), out.chars().take(200).collect::<String>()),
+            );
+        }
+    }
     rig_script(&rig, &format!("rm -rf {TH}/.pulse /tmp/gs-*"), true)?;
     if bad.is_empty() {
         Ok(())
@@ -14833,6 +14881,8 @@ typed("echo RDY$((40+2))")
 res["ready"] = until(lambda: b"RDY42" in out, 20)
 for l in spec["pre"]:
     typed(l)
+for r in spec["raw"]:
+    os.write(fd, r.encode())
 res["reader_ran"] = False
 if spec["reader"] is not None:
     typed(spec["reader"])
@@ -14855,11 +14905,17 @@ print(json.dumps(res))
 /// type `pre`, then the reader (when given) and `lines` the way Pulse types
 /// a nested injection, then `post`, then `echo TOK=42${__TC_TOK-none}`.
 fn pty_session(rig: &[String], shell: &str, pre: &[String], reader: Option<&str>, lines: &[String], post: &[String]) -> anyhow::Result<PtyRun> {
+    pty_session_raw(rig, shell, pre, &[], reader, lines, post)
+}
+
+/// `pty_session`, with `raw` written as-is (no CR) right after `pre`.
+fn pty_session_raw(rig: &[String], shell: &str, pre: &[String], raw: &[String], reader: Option<&str>, lines: &[String], post: &[String]) -> anyhow::Result<PtyRun> {
     let b64 = crate::daemon::bootstrap::base64_encode(PTY_DRIVER.as_bytes());
     let spec = serde_json::json!({
         "shell": shell,
         "env": { "HOME": "/srv/th/tester", "TERM": "xterm-256color", "PS1": "$ " },
         "pre": pre,
+        "raw": raw,
         "reader": reader,
         "lines": lines,
         "post": post,
