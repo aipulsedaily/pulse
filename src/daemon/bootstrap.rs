@@ -1323,12 +1323,29 @@ __tc_hscrub; unset -f __tc_hscrub
 
 /// Hard cap on ONE injected line's bytes. While our `read` builtin runs, the
 /// remote tty is back in CANONICAL mode (readline hands the terminal back
-/// between commands) and Linux's line discipline SILENTLY DROPS a canonical
-/// line longer than `N_TTY_BUF_SIZE` (4096) — a truncated payload would eval
-/// to garbage. Every line stays well under it (≥ 290 bytes, tag and newline
-/// included); pinned by unit tests, including the longest payload there is
-/// — the REATTACH promotion with two builds listed and the longest
-/// `--since`, which exceeded the earlier 3500 (found in round 7).
+/// between commands) and Linux's line discipline SILENTLY DROPS what a
+/// canonical line holds beyond `N_TTY_BUF_SIZE` (4096). Every line stays
+/// under it with ≥ 290 bytes to spare, tag and newline included; pinned by
+/// unit tests, including the longest payload there is — the REATTACH
+/// promotion with two builds listed and the longest `--since` (3625 bytes
+/// as of round 8; it exceeded the earlier 3500 in round 7).
+///
+/// SUPPORTED PLATFORMS, precisely (M9): this is a LINUX budget.
+///   - Linux remote shells (any distro, bash or zsh): every Pulse line fits.
+///   - The persistence payloads (the typed promotion, the kill phase, the
+///     in-band upload steps) only ever go to holder hosts, and the holder is
+///     Linux-only (musl x86_64/aarch64 builds): Linux is the whole target.
+///   - macOS and the BSDs cap a canonical line at `MAX_CANON` (1024). The
+///     nested HOOK injection lines (2383 bytes today) were already above it
+///     on main (its zsh line ≥ 1429 bytes — measured in review R7-9), so
+///     nested hooks into a non-Linux remote shell were never supported; that
+///     is pre-existing and stays so. What changed (M9): a line the tty
+///     truncates no longer reaches `eval` — the reader checks each body's
+///     `cksum` first, so such a host gets NO hooks, never a fragment run.
+///
+/// Bounded multi-line framing under 1024 bytes per line was weighed and not
+/// done: it changes the reader's fixed four-line arity that every lane and
+/// the desync guards rely on, and buys a platform the holder does not run.
 pub const NESTED_LINE_MAX: usize = 3800;
 
 /// The reader line — the only line of the injection a terminal ever echoes,
@@ -1375,6 +1392,14 @@ pub const NESTED_LINE_MAX: usize = 3800;
 /// bytes were base64-decoded into the evaluated string, and the erase line
 /// was left to run at the prompt.
 ///
+/// M9: NOTHING IS EVALUATED UNLESS IT ARRIVED WHOLE. The erase line also
+/// carries the POSIX `cksum` (CRC and length) of the bash body's base64 and
+/// of the zsh body's (`#pe:<row>|<bash sum>|<zsh sum>`); the reader
+/// evaluates its family's body only when `cksum` of what it read equals the
+/// sum it was sent. A line the tty truncated (its tag survives a cut TAIL),
+/// a lost or merged line, or a host without `cksum` evaluates nothing — it
+/// fails closed (no hooks), it never runs a fragment of the body.
+///
 /// Pure POSIX: it has to parse in whatever shell the nested world turned out
 /// to be, before that shell has told us what it is.
 ///   - the BASH body arrives in TWO lines (`__pulse_b` + `__pulse_c`),
@@ -1386,7 +1411,7 @@ pub const NESTED_LINE_MAX: usize = 3800;
 ///     discipline silently truncates would eval to garbage. The arity is
 ///     FIXED at four lines in every branch — an empty continuation is still a
 ///     line `read` consumes — so an unknown shell can never fall out of step.
-const NESTED_READER: &str = " stty -echo 2>/dev/null;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};case $__pulse_e in ''|*[!0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_e\";;esac;[ -n \"$BASH_VERSION\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'};[ -n \"$ZSH_VERSION\" ]&&__pulse_h=${__pulse_z#' #pz:'};;esac;;esac;;esac;;esac;[ -n \"$__pulse_h\" ]&&eval \"$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)\";unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h";
+const NESTED_READER: &str = " stty -echo 2>/dev/null;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[!0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;[ -n \"$BASH_VERSION\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'}&&__pulse_k=${__pulse_e%%|*};[ -n \"$ZSH_VERSION\" ]&&__pulse_h=${__pulse_z#' #pz:'}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;[ -n \"$__pulse_h\" ]&&[ \"$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)\" = \"$__pulse_k\" ]&&eval \"$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)\";unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k";
 
 /// Is `cmd` the reader line Pulse itself typed to inject hooks (as a block
 /// records it — possibly shell-truncated)? Pulse's own noise, never a
@@ -1465,11 +1490,13 @@ impl NestedInjection {
         let (a, b) = self.bash_b64.split_at(self.bash_b64.len() / 2);
         let row = self.erase_row.map(|r| r.to_string()).unwrap_or_default();
         let [tb, tc, tz, te] = NESTED_TAGS;
+        // M9: each body's completeness proof rides the last line.
+        let (bs, zs) = (posix_cksum(self.bash_b64.as_bytes()), posix_cksum(self.zsh_b64.as_bytes()));
         [
             format!("{tb}{a}"),
             format!("{tc}{b}"),
             format!("{tz}{}", self.zsh_b64),
-            format!("{te}{row}"),
+            format!("{te}{row}|{bs}|{zs}"),
         ]
     }
     /// Every line fits the canonical-mode limit.
@@ -1477,6 +1504,28 @@ impl NestedInjection {
         self.reader.len() <= NESTED_LINE_MAX
             && self.payload_lines().iter().all(|l| l.len() <= NESTED_LINE_MAX)
     }
+}
+
+/// M9: the POSIX `cksum` of `data`, as the utility prints it for stdin:
+/// "<CRC> <length>". The CRC is CRC-32 (polynomial 0x04C11DB7, most
+/// significant bit first, no reflection) over the bytes and then over the
+/// length (least significant byte first, only its significant bytes),
+/// complemented.
+pub fn posix_cksum(data: &[u8]) -> String {
+    fn step(mut c: u32, b: u8) -> u32 {
+        c ^= (b as u32) << 24;
+        for _ in 0..8 {
+            c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04C1_1DB7 } else { c << 1 };
+        }
+        c
+    }
+    let mut crc = data.iter().fold(0u32, |c, &b| step(c, b));
+    let mut n = data.len();
+    while n > 0 {
+        crc = step(crc, (n & 0xff) as u8);
+        n >>= 8;
+    }
+    format!("{} {}", !crc, data.len())
 }
 
 // Mint a fresh 16-lowercase-hex-char session token (random u64).
@@ -1775,7 +1824,11 @@ mod tests {
             inj.bash_b64
         );
         assert_eq!(untag(&lines[2], NESTED_TAGS[2]), inj.zsh_b64);
-        assert_eq!(lines[3], NESTED_TAGS[3], "no row ⇒ an empty row ⇒ nothing is erased");
+        assert_eq!(
+            lines[3],
+            format!("{}|{}|{}", NESTED_TAGS[3], posix_cksum(inj.bash_b64.as_bytes()), posix_cksum(inj.zsh_b64.as_bytes())),
+            "no row ⇒ an empty row ⇒ nothing is erased; then each body's cksum"
+        );
         assert!(inj.reader.contains("$BASH_VERSION") && inj.reader.contains("$ZSH_VERSION"));
         assert_eq!(
             inj.reader.matches("read -r").count(),
@@ -1787,11 +1840,11 @@ mod tests {
             ..inj.clone()
         };
         assert!(with_erase.within_line_limit());
-        assert_eq!(with_erase.payload_lines()[3], format!("{}12", NESTED_TAGS[3]));
+        assert!(with_erase.payload_lines()[3].starts_with(&format!("{}12|", NESTED_TAGS[3])));
         // The erase is a ROW the shell formats itself — digits only — not a
         // blob it evaluates.
         assert!(
-            inj.reader.contains(r#"case $__pulse_e in ''|*[!0-9]*);;*)printf '\033[%s;1H\033[J' "$__pulse_e";;esac"#),
+            inj.reader.contains(r#"__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[!0-9]*);;*)printf '\033[%s;1H\033[J' "$__pulse_r";;esac"#),
             "the erase must be a digits-only row the shell formats"
         );
 
@@ -1799,7 +1852,7 @@ mod tests {
         // one eval, and the only string it can see is `__pulse_h`, which is
         // reset first and assigned ONLY inside the four nested tag cases.
         assert_eq!(inj.reader.matches("eval").count(), 1, "one eval, of the body only");
-        assert!(inj.reader.contains(r#"[ -n "$__pulse_h" ]&&eval "$(printf %s "$__pulse_h"|base64 -d"#));
+        assert!(inj.reader.contains(r#"[ -n "$__pulse_h" ]&&[ "$(printf %s "$__pulse_h"|cksum 2>/dev/null)" = "$__pulse_k" ]&&eval "$(printf %s "$__pulse_h"|base64 -d"#));
         let reset = inj.reader.find("__pulse_h=;").expect("the body string is reset first");
         let first_read = inj.reader.find("read -r").unwrap();
         assert!(reset < first_read, "a stale __pulse_h must never survive into the eval");
@@ -1916,6 +1969,49 @@ mod tests {
             }
         }
         out
+    }
+
+    /// M9: `posix_cksum` is the utility's — vectors printed by the cksum of
+    /// the disposable test distro (busybox), the multi-byte length included.
+    #[test]
+    fn posix_cksum_is_the_utilitys() {
+        assert_eq!(posix_cksum(b""), "4294967295 0");
+        assert_eq!(posix_cksum(b"abc"), "1219131554 3");
+        assert_eq!(posix_cksum(b"hello world"), "1135714720 11");
+        assert_eq!(posix_cksum(&[0u8; 300]), "351385237 300");
+        assert_eq!(posix_cksum(&[7u8; 70000]), "638236592 70000");
+    }
+
+    /// M9: each family's body is evaluated only when it arrived WHOLE. The
+    /// completeness line carries the row, then the bash body's cksum, then
+    /// the zsh body's; bash compares what it read against the FIRST, zsh
+    /// against the second, and the one eval needs that equality. A body
+    /// with its tail cut (the tag survives) no longer has its sum. (The
+    /// reader's real behaviour — complete, truncated, no sums, no cksum, in
+    /// bash and zsh — is checked live in the disposable distro: r8-M9.)
+    #[test]
+    fn a_body_is_evaluated_only_when_it_arrived_whole() {
+        let mut inj = nested_injection("cafebabe12345678");
+        inj.erase_row = Some(9);
+        let e = inj.payload_lines()[3].clone();
+        let sums = e.strip_prefix(NESTED_TAGS[3]).expect("tagged");
+        let (row, rest) = sums.split_once('|').expect("row|bash|zsh");
+        let (b, z) = rest.split_once('|').expect("bash|zsh");
+        assert_eq!(row, "9");
+        assert_eq!(b, posix_cksum(inj.bash_b64.as_bytes()), "the bash body's sum first");
+        assert_eq!(z, posix_cksum(inj.zsh_b64.as_bytes()), "the zsh body's second");
+        assert!(
+            inj.reader.contains(r#"[ -n "$BASH_VERSION" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'}&&__pulse_k=${__pulse_e%%|*}"#),
+            "bash checks against the first sum"
+        );
+        assert!(
+            inj.reader.contains(r#"[ -n "$ZSH_VERSION" ]&&__pulse_h=${__pulse_z#' #pz:'}&&__pulse_k=${__pulse_e#*|}"#),
+            "zsh against the second"
+        );
+        let guard = inj.reader.find(r#"[ "$(printf %s "$__pulse_h"|cksum 2>/dev/null)" = "$__pulse_k" ]&&eval"#).expect("the eval needs the sum");
+        assert_eq!(inj.reader.find("eval"), Some(guard + r#"[ "$(printf %s "$__pulse_h"|cksum 2>/dev/null)" = "$__pulse_k" ]&&"#.len()), "the only eval is the guarded one");
+        let cut = &inj.bash_b64[..inj.bash_b64.len() - 40];
+        assert_ne!(posix_cksum(cut.as_bytes()), b, "a truncated body does not have its sum");
     }
 
     /// M5: a hook injection installs only into a shell that has NO Pulse

@@ -1868,8 +1868,8 @@ mod tests {
             i.erase_row = r;
             i.payload_lines()[3].clone()
         };
-        assert_eq!(row(Some(7)), format!("{}7", bootstrap::NESTED_TAGS[3]));
-        assert_eq!(row(None), bootstrap::NESTED_TAGS[3]);
+        assert!(row(Some(7)).starts_with(&format!("{}7|", bootstrap::NESTED_TAGS[3])));
+        assert!(row(None).starts_with(&format!("{}|", bootstrap::NESTED_TAGS[3])));
     }
 
     /// User input during phase 1: a SUBMITTED line keeps the injection
