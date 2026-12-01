@@ -1159,6 +1159,10 @@ pub(super) struct PersistRt {
     /// unsettled creation chose it and may have run it), not minted by this
     /// promotion: only then can a found holder's shell carry it unseen.
     typed_new_recorded: bool,
+    /// R11 (B1-2): this promotion was typed ATTACH-ONLY (its checkpoint
+    /// could not record a creation token): it can reattach the live session,
+    /// never create one.
+    typed_attach_only: bool,
     /// Typed lane: the login shell's token on THIS connection (the one the
     /// promotion ran in; the plain shell on a fallback).
     typed_login_token: String,
@@ -1356,6 +1360,7 @@ impl PersistRt {
         PersistRt {
             typed_new_token: String::new(),
             typed_new_recorded: false,
+            typed_attach_only: false,
             typed_login_token: String::new(),
             typed_transport: nesthook::Evidence::Unknown,
             typed_slot: String::new(),
@@ -2560,6 +2565,9 @@ impl Core {
                         s.install_at(*depth, rt.typed_new_token.clone());
                     }
                 }
+            }
+            if info.created && rt.typed_attach_only {
+                log::warn!("terminal {id}: an attach-only promotion reports a created session — its holder does not honour attach-only");
             }
             rt.attached = Some(info.created);
             let typed = rt.typed.clone();
@@ -4287,17 +4295,28 @@ impl Core {
         // K2: a LIVE or unsettled session is already recorded (and may run
         // its claude on the host): a failed rewrite never abandons it.
         //
-        // R11 (B1-2): after a failed save the promotion goes ahead ONLY with
-        // the creation token the disk already names (`created_on_disk` —
-        // the same id, secret and token on disk as in the payload). One
-        // minted now is on no disk: R10 then substituted the recorded LIVE
-        // shell's token, which (the creation happens only when that shell
-        // is gone) gave a new shell a dead incarnation's identity (B1-6).
-        // That promotion is dropped instead; the recorded session stays
-        // recorded and the next promotion attaches it.
+        // R11 (B1-2): after a failed save, attach-only recovery is told apart
+        // from permission to create:
+        //  - the creation token is the one the disk already names
+        //    (`created_on_disk`): the promotion goes ahead as planned — the
+        //    same id, secret and token are on disk as in the payload;
+        //  - a LIVE record whose creation token was minted now (on no disk):
+        //    the promotion only REATTACHES (`attach_only`, no `--create`)
+        //    with the live shell's recorded token. R10 went ahead WITH
+        //    creation under that token — a creation happens only when that
+        //    shell is gone, so a new shell ran a dead incarnation's identity
+        //    (B1-6). If the session is gone, nothing is created;
+        //  - anything else is not made persistent (nothing is recorded).
+        let mut created = created;
+        let mut attach_only = false;
         if let Err(e) = file.save_checked(sid) {
             if recorded && created_on_disk {
                 log::warn!("terminal {id}: the typed checkpoint could not be rewritten ({e}) — attaching the recorded session anyway");
+            } else if live && reusable(&disk_typed) {
+                log::warn!("terminal {id}: the typed checkpoint could not be rewritten ({e}) — reattaching the live session only (no new session can be recorded)");
+                attach_only = true;
+                created = disk_typed.clone();
+                file.pending_token.clear();
             } else {
                 log::warn!("terminal {id}: typed ssh not made persistent — its checkpoint could not be written ({e})");
                 typed_promotion_done(id);
@@ -4320,7 +4339,7 @@ impl Core {
             hashes,
             reap_days: REAP_DAYS,
         };
-        let extras = bootstrap::TypedExtras { login_root, ..Default::default() };
+        let extras = bootstrap::TypedExtras { login_root, attach_only };
         // N7: a NEW held shell is its own incarnation — hooked with its own
         // token (`created`, recorded above; installed at its depth on
         // `hattach created`); a REATTACH finds a shell that still carries
@@ -4357,6 +4376,7 @@ impl Core {
         rt.typed = Some((depth, key));
         rt.typed_new_token = created.clone();
         rt.typed_new_recorded = created_on_disk;
+        rt.typed_attach_only = attach_only;
         rt.typed_login_token = token.clone();
         rt.typed_transport = transport;
         rt.staged = None;

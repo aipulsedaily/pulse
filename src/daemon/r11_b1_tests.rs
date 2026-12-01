@@ -317,6 +317,40 @@ fn two_concurrent_promotions_leave_one_owner_of_the_checkpoint() {
     PersistFile::delete(sid);
 }
 
+/// B1-2 (Astra 2, second half): a promotion whose checkpoint cannot be
+/// rewritten. Attach-only recovery is told apart from permission to create:
+/// a recorded creation token goes ahead as planned (it is on disk); a LIVE
+/// record whose creation token was only minted now reattaches ONLY — the
+/// live shell's own token, no `--create` (R10 went ahead with creation
+/// under that token: a new shell with a dead incarnation's identity); a new
+/// session that cannot be recorded is not made.
+#[test]
+fn a_failed_save_never_creates_under_a_token_no_disk_names() {
+    for leg in ["live, creation token recorded", "live, creation token minted now", "new"] {
+        let id = Uuid::new_v4();
+        let core = test_core();
+        let (sid, key) = typed_tab(&core, id, "L1");
+        PersistFile::delete(sid);
+        match leg {
+            "new" => {}
+            "live, creation token recorded" => live_record(id, sid, &key, "C1"),
+            _ => live_record(id, sid, &key, ""),
+        }
+        let path = test_checkpoint_path(sid);
+        crate::daemon::privfile::test_fail_writes(&path, true);
+        let ep = core.typed_episode(id, 1).expect("premise: the episode is in front");
+        core.typed_arm(ep);
+        crate::daemon::privfile::test_fail_writes(&path, false);
+        let rt = core.persist.lock().get(&id).map(|r| (r.typed_new_token.clone(), r.typed_attach_only));
+        let want = match leg {
+            "live, creation token recorded" => Some(("C1".to_string(), false)),
+            "live, creation token minted now" => Some(("T0".to_string(), true)),
+            _ => None,
+        };
+        assert_eq!(rt, want, "{leg}");
+        PersistFile::delete(sid);
+    }
+}
 // ───────────────────── B1-3: the credential ─────────────────────
 
 /// A writer that records every write call separately.
