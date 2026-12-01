@@ -492,10 +492,6 @@ impl StateSaveDebounce {
         self.mark_at(Instant::now());
     }
 
-    fn take_due(&self) -> bool {
-        self.take_due_at(Instant::now())
-    }
-
     fn mark_at(&self, now: Instant) {
         let mut d = self.dirty_since.lock();
         if d.is_none() {
@@ -815,11 +811,15 @@ impl Core {
         state.snapshot_to(&self.state_file)
     }
 
-    /// K8: write a snapshot taken under the state lock, now released (a
-    /// failure is logged).
+    /// K8: write a snapshot taken under the state lock, now released. L: a
+    /// failure is logged AND marks the state dirty — the flush tick's
+    /// coalesced save retries it (a transient failure is not the last word).
     fn write_state(&self, save: Option<crate::state::state_file::StateSave>, what: &str) {
         if let Some(save) = save {
-            save.write_logged(what);
+            if let Err(e) = save.write() {
+                log::error!("state.json save failed ({what}): {e}");
+                self.state_save.mark();
+            }
         }
     }
 
@@ -1640,6 +1640,7 @@ impl Core {
         // K8: written with the state lock released.
         if let Err(e) = save.write() {
             self.report_error(&format!("failed to save state on exit: {e}"));
+            self.state_save.mark();
         }
         // remote-persistence: a held session's shells outlive this process —
         // capture what they carry before the local teardown below (the
@@ -1888,7 +1889,7 @@ impl Core {
                         t.kind = meta.kind.clone();
                         let save = self.state_snapshot(&state);
                         drop(state);
-                        save.write_logged("claude session re-pin");
+                        self.write_state(Some(save), "claude session re-pin");
                     }
                 }
             }
@@ -2456,6 +2457,7 @@ impl Core {
                 frame::remove(id);
                 if let Err(e) = save.write() {
                     self.report_error(&format!("failed to save state: {e}"));
+                    self.state_save.mark();
                 }
                 // K7: an exit already reported (the child died at once) is
                 // checked BEFORE anything is applied to the session: nothing
@@ -2761,7 +2763,7 @@ impl Core {
                     };
                     let save = self.state_snapshot(&state);
                     drop(state);
-                    save.write_logged("claude pin follows live registry");
+                    self.write_state(Some(save), "claude pin follows live registry");
                     return true;
                 }
             }
@@ -3084,7 +3086,7 @@ impl Core {
                     t.inner_cli = None;
                     let save = self.state_snapshot(&state);
                     drop(state);
-                    save.write_logged("nested cli cleared (link died)");
+                    self.write_state(Some(save), "nested cli cleared (link died)");
                 }
             }
         }
@@ -3259,7 +3261,7 @@ impl Core {
         }
         let save = self.state_snapshot(&state);
         drop(state);
-        save.write_logged("explicit inner_cli (report/beacon)");
+        self.write_state(Some(save), "explicit inner_cli (report/beacon)");
         true
     }
 
@@ -3866,6 +3868,7 @@ impl Core {
             drop(state);
             if let Err(e) = save.write() {
                 self.report_error(&format!("failed to save state: {e}"));
+                self.state_save.mark();
             }
         }
         id
@@ -5024,6 +5027,15 @@ impl Core {
         }
     }
 
+    /// The flush tick's coalesced state.json save, when one is due at `now`
+    /// (a relabel-class change, or L: a save that failed and is retried).
+    fn pump_state_save(&self, now: Instant) {
+        if self.state_save.take_due_at(now) {
+            let save = self.state_snapshot(&self.state.lock());
+            self.write_state(Some(save), "coalesced relabel (cwd/track)");
+        }
+    }
+
     fn mutate(&self, f: impl FnOnce(&mut SharedState)) {
         let save = {
             let mut state = self.state.lock();
@@ -5032,6 +5044,7 @@ impl Core {
         };
         if let Err(e) = save.write() {
             self.report_error(&format!("failed to save state: {e}"));
+            self.state_save.mark();
         }
         self.broadcast_snapshot();
     }
@@ -6065,10 +6078,7 @@ pub fn run() -> anyhow::Result<()> {
                 // ingest/tracker threads. K8: serialized under the state
                 // mutex (ordered with every other save by its sequence),
                 // written after it is released. Idle cost: one lock probe.
-                if flush_core.state_save.take_due() {
-                    let save = flush_core.state_snapshot(&flush_core.state.lock());
-                    save.write_logged("coalesced relabel (cwd/track)");
-                }
+                flush_core.pump_state_save(Instant::now());
                 perf::dump_if_active();
             }));
             if let Err(e) = tick {

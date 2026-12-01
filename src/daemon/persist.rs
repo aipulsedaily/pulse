@@ -239,8 +239,13 @@ pub(crate) fn probe_flag(name: &str) -> bool {
 /// Global order of checkpoint-file writes: a save of a NEWER state never
 /// loses to a slower save of an older one (writes happen outside locks).
 static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-/// Per-file: the newest sequence on disk. A LEAF held only around one
-/// file write — nothing is acquired while holding it.
+/// The newest sequence on disk, per checkpoint file — but ONE mutex for all
+/// of them (L): it is held across a file's write I/O (the compare, the
+/// write and the record of its sequence are one step), so checkpoint writes
+/// of DIFFERENT terminals are serialized behind each other too. A LEAF:
+/// nothing else is acquired while it is held, and no caller holds another
+/// lock around a checkpoint write. Correct; its cost is that one slow disk
+/// write delays the other terminals' checkpoints (never a hook or a key).
 static SAVED_SEQ: Mutex<Option<HashMap<Uuid, Saved>>> = Mutex::new(None);
 
 /// K3: one checkpoint file's write order. `persisted` is the newest
@@ -3391,15 +3396,16 @@ impl Core {
         file.typed_program = program.clone();
         file.typed_args = args.clone();
         file.typed_depth = depth;
-        let fresh = !file.session_live && !file.pending;
         // K2: what `next_incarnation` reuses (exactly its condition).
         let had_pending = file.pending && file.hold_id.is_some() && file.secret_bytes().is_some();
         let (hold_id, live) = file.next_incarnation(sid);
         let recorded = live || had_pending;
-        if fresh {
-            // A brand-new session runs this episode's shell. (An unsettled
-            // one keeps the token its creation used: if it exists, its
-            // shell carries that one.)
+        if !recorded {
+            // A brand-new session runs this episode's shell — whatever the
+            // file said before (L: a corrupt `pending` without an identity
+            // is a new incarnation too). An unsettled one that is reused
+            // keeps the token its creation used: if it exists, its shell
+            // carries that one.
             file.typed_token = token.clone();
         }
         let secret = match file.secret_bytes() {

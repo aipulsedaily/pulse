@@ -1195,6 +1195,53 @@ fn typed_held_attach(core: &Arc<Core>, id: Uuid, verified: bool, created: bool) 
     sid
 }
 
+/// L (Neon 2 N7-8): a typed checkpoint left `pending` WITHOUT an identity
+/// (a corrupt file: no hold id, no secret) is a brand-new incarnation — it
+/// runs THIS episode's shell, and records this episode's token (R7 kept the
+/// stale one: `fresh` looked at the flag, not at what was reused).
+/// Control: a reused unsettled incarnation keeps its creation token.
+#[test]
+fn a_new_incarnation_records_its_episodes_token() {
+    for corrupt in [true, false] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        let port = 30000 + (id.as_u128() % 20000) as u32;
+        let opener = format!("ssh -p {port} u@localhost");
+        let args: Vec<String> = vec!["-p".into(), port.to_string(), "u@localhost".into()];
+        let key = persist::host_key("ssh", &args);
+        require_embedded_holders(&args);
+        add_typed_tab(&core, id, &opener);
+        add_session(&core, id, 5);
+        add_journal(&core, id);
+        core.nested_open.lock().insert(id);
+        core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens("OUT".into(), vec!["T1".into()], true);
+        let sid = persist::typed_session_id(id, &key);
+        persist::PersistFile {
+            v: 1,
+            pending: true,
+            hold_id: (!corrupt).then(Uuid::new_v4),
+            secret: if corrupt { String::new() } else { "ab".repeat(32) },
+            typed_host: key.clone(),
+            typed_token: "STALE".into(),
+            owner: Some(id),
+            ..Default::default()
+        }
+        .save(sid);
+        persist::test_ask_about_episode(&core, id, "u@localhost", &key);
+        persist::test_hooked_bash(id, "T1");
+        assert!(core.persist_set_host_consent(id, true, Some("u@localhost"), None).is_ok(), "premise: the answer is valid");
+        assert!(persist::test_is_typed(&core, id), "premise: promoted");
+        let recorded = persist::PersistFile::load(sid).typed_token;
+        if corrupt {
+            assert_ne!(recorded, "STALE", "a new incarnation records this episode's token");
+            assert!(!recorded.is_empty());
+        } else {
+            assert_eq!(recorded, "STALE", "control: a reused unsettled incarnation keeps its creation token");
+        }
+        persist::PersistFile::delete(sid);
+    }
+}
+
 /// K6: a typed tab whose held session (same instance, tokens known) is
 /// REATTACHED markless with an incomplete image — its splice does not run.
 fn typed_held_markless_attach(core: &Arc<Core>, id: Uuid) -> Uuid {
@@ -2993,8 +3040,11 @@ fn a_failed_state_write_is_reported_and_the_next_save_writes() {
     core.mutate(|s| s.next_order = 8);
     assert_ne!(core.last_error_ms.load(Ordering::SeqCst), 0, "mutate reported the failed save");
     assert!(!path.exists());
-    // The disk works again: the next save writes the state as it is now.
+    // L: the failed save is RETRIED by the flush tick's coalesced save once
+    // the disk works again — no further change needed to trigger it.
     TEST_FAIL.lock().get_or_insert_with(Default::default).remove(&path);
+    core.pump_state_save(Instant::now() + Duration::from_secs(5));
+    assert_eq!(state_on_disk(&core)["next_order"], 8, "the failed save is retried");
     core.mutate(|s| s.next_order = 9);
     assert_eq!(state_on_disk(&core)["next_order"], 9, "the next save writes");
     assert!(persisted(&path) > 0);

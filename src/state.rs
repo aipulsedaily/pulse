@@ -1694,14 +1694,6 @@ pub mod state_file {
             slot.persisted = self.seq;
             Ok(())
         }
-
-        /// `write()` with a failure LOGGED (C1: a silently dropped state
-        /// save loses resume identities, live cwds, claude pins).
-        pub fn write_logged(self, what: &str) {
-            if let Err(e) = self.write() {
-                log::error!("state.json save failed ({what}): {e}");
-            }
-        }
     }
 
     /// The newest sequence on disk for `path` (0: none this run).
