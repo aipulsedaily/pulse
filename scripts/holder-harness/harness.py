@@ -821,6 +821,11 @@ def s9_skew():
     nsha, nbin = upload_bin(HOLD_BIN_NEXT)
     check(nsha != SHA, "S9 the next build is a different binary")
     L = Local("a0000000-0000-0000-0000-000000000009")
+    # R11 (A5): a session an earlier, failed run left under this id (its
+    # secret is not ours: "attach REFUSED: wrong session secret") is ended
+    # first, and this run's is ended whatever happens below.
+    rsh(f"{BIN} kill --id {L.sid} >/dev/null 2>&1")
+    on_cleanup(f"{BIN} kill --id {L.sid} >/dev/null 2>&1")
     L.connect()
     L.wait_text("$ ")
     L.send("echo SKEW1=$$\r")
