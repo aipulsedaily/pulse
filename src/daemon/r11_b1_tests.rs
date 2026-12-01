@@ -507,7 +507,7 @@ fn owned(core: &Core, id: Uuid) -> Owned {
 /// R10 checked A's runtime once, before the pause, and acted by id.
 #[test]
 fn a_paused_late_attach_leaves_its_successor_exactly_as_it_was() {
-    for created in [false, true] {
+    for (created, rotation) in [(false, false), (true, true), (true, false)] {
         let core = test_core();
         let id = Uuid::new_v4();
         add_ssh_terminal(&core, id);
@@ -524,7 +524,7 @@ fn a_paused_late_attach_leaves_its_successor_exactly_as_it_was() {
             rt.file.nested_open = true;
             rt.file.cli_block = Some((1, 2));
             if created {
-                rt.staged = Some(Staged { rotation: Some(("AROT".into(), 0)), f2: Some((vec!["A-step".into()], None)), notices: vec!["A-notice".into()] });
+                rt.staged = Some(Staged { rotation: rotation.then(|| ("AROT".into(), 0)), f2: Some((vec!["A-step".into()], None)), notices: vec!["A-notice".into()] });
             }
         }
         let abs = j.lock().absolute_len();
@@ -550,7 +550,7 @@ fn a_paused_late_attach_leaves_its_successor_exactly_as_it_was() {
         go.send(()).expect("go");
         join_within(job, 10, "A's attach continuation");
         let after = owned(&core, id);
-        assert_eq!(after, before, "created={created}: A's late continuation changed nothing of B");
+        assert_eq!(after, before, "created={created} rotation={rotation}: A's late continuation changed nothing of B");
         let preface = core.sessions.lock().get(&id).map(|s| String::from_utf8_lossy(&s.preface.lock().bytes).into_owned()).unwrap_or_default();
         assert!(!preface.contains("A-notice"), "created={created}: no notice of A's launch in B's preface: {preface}");
         PersistFile::delete(id);
@@ -656,6 +656,68 @@ fn a_late_holder_note_never_lands_on_a_successor() {
             PersistFile::delete(id);
         }
     }
+}
+/// B1-4 (the journal cut): A's reattach got as far as its journal splice
+/// — paused inside the journal hold, right before the cut — when B took
+/// the terminal. The cut (A's offsets) is never applied to the journal B
+/// now owns: it is judged in that same journal hold.
+#[test]
+fn a_late_splice_never_cuts_a_successors_journal() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 3);
+    let j = add_journal(&core, id);
+    let _ = j.lock().append(b"A's session output, then the dead link's tail\r\n");
+    test_install_held(&core, id, 3);
+    if let Some(rt) = core.persist.lock().get_mut(&id) {
+        rt.attached = None;
+        rt.file.inst = "i1".into();
+    }
+    let abs = j.lock().absolute_len();
+    let before = (j.lock().tail(), abs);
+    let (at, go) = testpoint::pause_for("splice-journal", id);
+    let c2 = core.clone();
+    let job = std::thread::spawn(move || holder_at(&c2, id, 3, abs, "hattach", &attach_json(false, "i1")));
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: A's splice holds the journal");
+    add_session(&core, id, 4);
+    test_install_held(&core, id, 4);
+    go.send(()).expect("go");
+    join_within(job, 10, "A's splice");
+    let after = {
+        let g = j.lock();
+        (g.tail(), g.absolute_len())
+    };
+    assert_eq!(after, before, "B's journal is not cut with A's offsets");
+    PersistFile::delete(id);
+}
+
+/// B1-4, typed lane: A's typed reattach settled and paused; a new typed
+/// runtime B takes the tab with its own shells and queued chain. A's
+/// subtree restore, chain stop, completion and status never touch B.
+#[test]
+fn a_paused_late_typed_reattach_leaves_its_successor_exactly_as_it_was() {
+    let id = Uuid::new_v4();
+    let core = test_core();
+    let (sid, key) = typed_tab(&core, id, "L1");
+    live_record(id, sid, &key, "");
+    promote(&core, id);
+    let (at, go) = testpoint::pause_for("attach-settled", id);
+    let c2 = core.clone();
+    let job = std::thread::spawn(move || hattach(&c2, id, false, "old"));
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: A's typed attach settled");
+    test_install_held(&core, id, 5);
+    test_make_typed(&core, id);
+    core.blocks.lock().get_mut(&id).expect("store").restore_tokens_all("OUT".into(), vec!["BLOGIN".into()], true);
+    core.persist_status(id, |s| s.note = "B's note".into());
+    if let Some(e) = crate::daemon::reestablish::reestablish_entry(id, vec!["B-step".into()], None, 5) {
+        core.reestablish.lock().insert(id, e);
+    }
+    let before = owned(&core, id);
+    go.send(()).expect("go");
+    join_within(job, 10, "A's typed continuation");
+    assert_eq!(owned(&core, id), before, "A's late typed continuation changed nothing of B");
+    PersistFile::delete(sid);
 }
 /// B1-4: a holder's deliberate-end verdict (`hexit`) stamps the expected
 /// exit only while its own spawn is still running — judged with the stamp

@@ -238,6 +238,7 @@ impl PersistFile {
         self.hold_id = Some(fresh);
         self.pending = true;
         self.pending_token.clear();
+        self.pending_inst.clear();
         // Its own secret (minted by the caller).
         self.secret.clear();
         // A new session: nothing of the old incarnation applies to it.
