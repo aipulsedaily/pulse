@@ -384,6 +384,29 @@ fn a_stale_ladder_publication_never_overwrites_a_later_one() {
     }
 }
 
+/// R10-C2: the pump ADOPTS a terminal restored while its ladder waited —
+/// bound to that running spawn: its own exit advances the rung; an exit of
+/// any other generation leaves it alone.
+#[test]
+fn an_adopted_restore_is_judged_by_its_own_exit_only() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 5);
+    reconnect::test_wait_due(&core, id);
+    core.pump_reconnects();
+    assert_eq!(reconnect::test_rung(&core, id), Some((0, true)), "premise: the running spawn was adopted");
+    assert_eq!(reconnect::test_bound(&core, id), Some(5), "bound to the spawn it adopted");
+    // An older generation's exit, finalized late, claims nothing here.
+    core.maybe_schedule_reconnect(id, 4, Some(255), false, false, &[]);
+    assert_eq!(reconnect::test_rung(&core, id), Some((0, true)), "another spawn's exit leaves the rung alone");
+    // Its own exit (drained) advances it.
+    let drain = session::exit_drain(id).expect("session");
+    session::drain_settle(&drain, true);
+    core.on_exit(id, 5, Some(255));
+    assert!(reconnect::test_waiting(&core, id), "the adopted spawn's own exit advanced the rung");
+}
+
 /// powershell arguments: write `ready`, wait for one byte of stdin (the
 /// HELLO), write `rest`, exit.
 fn pipe_emitter(ready: &[u8], rest: &[u8]) -> Vec<String> {
