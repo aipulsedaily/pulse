@@ -823,7 +823,7 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
     let result = (|| {
         // K10: only a PROVEN absence starts a holder under this id — one
         // whose socket could not be checked may be running.
-        match super::ctl::connect_verdict(&UnixStream::connect(&sock).map(|_| ())) {
+        match super::ctl::path_verdict(&sock) {
             super::ctl::Liveness::Live => return Ok(false), // another attach created it meanwhile
             super::ctl::Liveness::Stale => {}
             super::ctl::Liveness::Unknown(why) => return Err(SpawnError::NotStarted(format!("the session's socket could not be checked: {why}"))),
@@ -921,7 +921,7 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
     // A holder that ended before starting anything because the session
     // came up meanwhile (`holder_main`'s staleness proof): it is up.
     match result {
-        Err(SpawnError::NotStarted(_)) if super::ctl::connect_verdict(&UnixStream::connect(&sock).map(|_| ())) == super::ctl::Liveness::Live => Ok(false),
+        Err(SpawnError::NotStarted(_)) if super::ctl::path_verdict(&sock) == super::ctl::Liveness::Live => Ok(false),
         r => r,
     }
 }

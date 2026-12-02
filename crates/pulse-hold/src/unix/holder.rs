@@ -1166,7 +1166,7 @@ impl std::fmt::Display for Cleanup {
 ///    file beside it — two starters, one id).
 pub fn cleanup(run: &Path, id: &str, pid: u32) -> Cleanup {
     let Ok(fd) = super::attach::reserve_creation(run, id, Duration::ZERO) else { return Cleanup::Busy };
-    let stale = super::ctl::connect_verdict(&UnixStream::connect(run.join(format!("{id}.sock"))).map(|_| ())) == super::ctl::Liveness::Stale;
+    let stale = super::ctl::sock_verdict(run, id) == super::ctl::Liveness::Stale;
     let ours = super::ctl::sidecar_read(run, id).ok().flatten().is_some_and(|sc| {
         sc.pid == i64::from(pid) && sys::boot_id().is_none_or(|b| sc.boot.is_empty() || sc.boot == b)
     });
@@ -1232,7 +1232,7 @@ pub fn holder_main(args: HoldArgs) -> ! {
     // A live (or unverifiable) one is another holder's: this one ends
     // before its first word (its starter then finds that session up).
     let sock_path = run.join(format!("{}.sock", args.id));
-    if super::ctl::connect_verdict(&UnixStream::connect(&sock_path).map(|_| ())) != super::ctl::Liveness::Stale {
+    if super::ctl::path_verdict(&sock_path) != super::ctl::Liveness::Stale {
         unsafe { libc::_exit(4) };
     }
     // Same-uid processes must not ptrace the holder to lift the PTY master
@@ -1341,7 +1341,7 @@ pub fn holder_main(args: HoldArgs) -> ! {
     // R14 (A2): the staleness proof again, at the unlink itself (the
     // reservation keeps every Pulse creator out meanwhile; this keeps a
     // live endpoint of anything else from ever being unlinked).
-    let stale = super::ctl::connect_verdict(&UnixStream::connect(&sock_path).map(|_| ())) == super::ctl::Liveness::Stale;
+    let stale = super::ctl::path_verdict(&sock_path) == super::ctl::Liveness::Stale;
     if stale {
         let _ = std::fs::remove_file(&sock_path);
     }

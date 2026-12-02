@@ -3,7 +3,6 @@
 
 use std::io::{BufRead, Write};
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -71,6 +70,22 @@ pub fn connect_verdict(r: &std::io::Result<()>) -> Liveness {
     }
 }
 
+/// R15 (A10, Opus B R14-2): how long a liveness check waits for a
+/// session's socket to take the connection — a holder that is alive but
+/// wedged (its backlog full) makes a unix `connect` WAIT — before the check
+/// says Unknown (never "gone").
+pub(super) const PROBE_WAIT: Duration = Duration::from_secs(2);
+
+/// The verdict of one bounded connect to session `id`'s socket in `run`.
+pub fn sock_verdict(run: &Path, id: &str) -> Liveness {
+    path_verdict(&run.join(format!("{id}.sock")))
+}
+
+/// The verdict of one bounded connect to the socket at `path`.
+pub fn path_verdict(path: &Path) -> Liveness {
+    connect_verdict(&super::attach::connect_bounded(path, PROBE_WAIT).map(|_| ()))
+}
+
 pub fn liveness(run: &Path, id: &str, sc: &Sidecar) -> Liveness {
     // R15 (A2, Astra 3): the SOCKET first. The run directory outlives a
     // boot: a holder started in this boot under the id of an old-boot
@@ -78,7 +93,7 @@ pub fn liveness(run: &Path, id: &str, sc: &Sidecar) -> Liveness {
     // one — R14 read the old boot id first and declared that live session
     // stale (gc then unlinked its socket). A socket that answers is live,
     // whatever the sidecar says; one that provably does not is gone.
-    match connect_verdict(&UnixStream::connect(run.join(format!("{id}.sock"))).map(|_| ())) {
+    match sock_verdict(run, id) {
         Liveness::Unknown(why) => {
             // M6: "another boot" only when BOTH boot ids are known and
             // differ — a boot id that could not be read here proves
@@ -150,7 +165,7 @@ fn reexec_build(sc: &Sidecar) -> Option<String> {
 
 pub(super) fn ctl(run: &Path, id: &str, msg: &C2H) -> Result<H2C, String> {
     let sock = run.join(format!("{id}.sock"));
-    let mut s = UnixStream::connect(&sock).map_err(|e| format!("no session {id}: {e}"))?;
+    let mut s = super::attach::connect_bounded(&sock, PROBE_WAIT).map_err(|e| format!("no session {id}: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
     wire::write_frame(&mut s, msg).map_err(|e| e.to_string())?;
     wire::read_frame::<H2C>(&mut s).map_err(|e| e.to_string())
@@ -184,7 +199,7 @@ pub(super) fn ls_at(run: &Path, out: &mut impl Write) {
                 // M6: no sidecar (only a socket, or it vanished since the
                 // scan): never a default (proto 0) session. Only a socket
                 // proven dead is stale; anything else is unknown.
-                match connect_verdict(&UnixStream::connect(run.join(format!("{id}.sock"))).map(|_| ())) {
+                match sock_verdict(&run, &id) {
                     Liveness::Stale => {
                         listed_stale(&run, &id, out, &mut incomplete);
                         continue;
@@ -388,7 +403,7 @@ fn kill_verdict(run: &Path, id: &str) -> Result<Sidecar, (String, i32)> {
     let sc = match sidecar_read(run, id) {
         Ok(Some(sc)) => sc,
         Ok(None) => {
-            return Err(match connect_verdict(&UnixStream::connect(run.join(format!("{id}.sock"))).map(|_| ())) {
+            return Err(match sock_verdict(run, id) {
                 Liveness::Stale => {
                     collect_dead_held(run, id);
                     (format!("absent {id}"), 0)
