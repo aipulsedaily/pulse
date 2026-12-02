@@ -5,7 +5,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -77,28 +77,60 @@ pub fn parse(args: &[String]) -> Result<AttachArgs, String> {
     Ok(a)
 }
 
+/// What raw mode came to on the attach's input (see `RawTty::enter`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RawState {
+    /// A terminal, raw now — no echo, no line editing, no signal keys.
+    Raw,
+    /// Not a terminal (a pipe): no line discipline that could echo the
+    /// credential or erase it at its `^U`.
+    NotTty,
+    /// A terminal that did NOT become raw (R12, A3 / Astra 3): the
+    /// credential typed into it would be echoed and its line-kill would
+    /// erase it — the read must not ask for one.
+    Failed,
+}
+
 /// Put the tty in raw mode for the bridge's lifetime; restored on drop.
-struct RawTty {
+pub(super) struct RawTty {
+    fd: i32,
     saved: Option<libc::termios>,
+    pub(super) state: RawState,
+}
+
+/// R12 (A3): the line discipline the inert credential depends on is off:
+/// no echo (the secret on screen), no canonical editing (its `^U` is the
+/// line-kill: the line would be erased before anyone read it), no signal
+/// or literal-next keys, no input translation.
+fn is_raw(t: &libc::termios) -> bool {
+    t.c_lflag & (libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN) == 0
+        && t.c_iflag & (libc::ICRNL | libc::INLCR | libc::IGNCR | libc::ISTRIP | libc::IXON) == 0
 }
 
 impl RawTty {
-    fn enter() -> Self {
+    /// R12 (A3, Astra 3): `tcsetattr` reports success when ANY of the
+    /// requested changes was made (POSIX), and its result went unchecked
+    /// (R11 advertised the handshake on a terminal that never became raw).
+    /// The terminal's settings are read back and judged instead.
+    pub(super) fn enter(fd: i32) -> Self {
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
-            return Self { saved: None };
+        // SAFETY: a termios out-parameter of the right type.
+        if unsafe { libc::tcgetattr(fd, &mut t) } != 0 {
+            return Self { fd, saved: None, state: RawState::NotTty };
         }
         let mut raw = t;
-        unsafe {
+        let mut now: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: termios values of the right type, on the caller's fd.
+        let ok = unsafe {
             libc::cfmakeraw(&mut raw);
-            libc::tcsetattr(0, libc::TCSANOW, &raw);
-        }
-        Self { saved: Some(t) }
+            libc::tcsetattr(fd, libc::TCSANOW, &raw) == 0 && libc::tcgetattr(fd, &mut now) == 0
+        } && is_raw(&now);
+        Self { fd, saved: Some(t), state: if ok { RawState::Raw } else { RawState::Failed } }
     }
 
     fn restore(&self) {
         if let Some(t) = &self.saved {
-            unsafe { libc::tcsetattr(0, libc::TCSANOW, t) };
+            unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, t) };
         }
     }
 }
@@ -109,12 +141,44 @@ impl Drop for RawTty {
     }
 }
 
+/// R12 (A1, Astra 1): the exit status of a client that could not attach
+/// and may not start its command either: an ATTACH-ONLY client (no
+/// `--create`) — Pulse refused it, the holder refused or closed the
+/// connection, the run directory or raw mode failed — or one whose holder,
+/// created by THIS attach, already runs that command. Its command (an rc
+/// whose token another shell runs) is never run: see `exec_fallback`.
+pub(super) const NO_SHELL_RC: i32 = 8;
+
+/// The rc file this connection was handed (`TC_RC`) when nothing will ever
+/// source it: no shell runs here (the connection ends), or the session it
+/// attached to already has its shell.
+fn drop_rc() {
+    if let Ok(rc) = std::env::var("TC_RC") {
+        if !rc.is_empty() && Path::new(&rc).is_file() {
+            let _ = std::fs::remove_file(&rc);
+        }
+    }
+}
+
 /// Run the session's command directly (today's non-persistent behaviour):
 /// every failure to reach or create a holder degrades to a working shell,
 /// never a dead login.
-fn exec_fallback(tty: &RawTty, cmd: &[String], why: &str) -> i32 {
+///
+/// R12 (A1, Astra 1): EXCEPT an attach-only client (no `--create`): its
+/// command is the promotion's rc, which may carry the token of the live
+/// session it was sent to reattach — a second shell running it would speak
+/// with that shell's identity. It runs nothing: the rc is removed and the
+/// connection ends with `NO_SHELL_RC`. Every fallback of `cmd_attach`
+/// comes through here, so no path can run that rc.
+fn exec_fallback(tty: &RawTty, a: &AttachArgs, why: &str) -> i32 {
     tty.restore();
+    if !a.create {
+        drop_rc();
+        eprintln!("pulse-hold: {why}; this connection only reattaches — ending it (no shell started)");
+        return NO_SHELL_RC;
+    }
     eprintln!("pulse-hold: {why}; continuing without persistence");
+    let cmd = &a.cmd;
     if cmd.is_empty() {
         return 5;
     }
@@ -211,7 +275,8 @@ pub(super) enum Split {
     /// A complete inert secret line whose trailer may still be on its way.
     Trailer,
     /// Pulse's refusal for THIS read (`verbs::noauth_line(nonce)` + `^U`):
-    /// no credential follows.
+    /// no credential follows. (`read_secret` never reads past its `^U`:
+    /// what follows it is still in the terminal, the fallback's input.)
     Refused,
     /// Nothing complete yet.
     Open,
@@ -260,7 +325,7 @@ pub(super) fn split_secret(seen: &[u8], nonce: &str, last: bool) -> Split {
                     }
                 }
                 user.extend_from_slice(after);
-                return Split::Secret(secret, htok, user);
+                return Split::Secret(secret, htok, strip_refusals(user));
             }
         }
         line_start = i + 1;
@@ -270,6 +335,45 @@ pub(super) fn split_secret(seen: &[u8], nonce: &str, last: bool) -> Split {
 
 /// The inert secret line's terminator: `^U`, the line-kill character.
 const INERT_END: u8 = 0x15;
+
+/// R12 (A5, Opus B R11-1): a refusal Pulse typed for ANOTHER read
+/// (`PULSE-NOAUTH:<nonce>^U`, any nonce) is Pulse's bytes, not the user's:
+/// it is taken out of the type-ahead the held session receives (R11 sent it
+/// on, where the session's line editor killed it). Everything around it —
+/// what the user typed before it on the same line included — is kept.
+fn strip_refusals(mut v: Vec<u8>) -> Vec<u8> {
+    let pre = verbs::NOAUTH_PREFIX.as_bytes();
+    let mut from = 0;
+    while let Some(at) = memchr::memmem::find(&v[from..], pre).map(|p| from + p) {
+        let body = v[at + pre.len()..]
+            .iter()
+            .take(65)
+            .take_while(|&&c| c.is_ascii_alphanumeric() || c == b':' || c == b'-')
+            .count();
+        let end = at + pre.len() + body;
+        if (1..=64).contains(&body) && v.get(end) == Some(&INERT_END) {
+            v.drain(at..=end);
+            from = at;
+        } else {
+            from = at + 1;
+        }
+    }
+    v
+}
+
+/// R12 (A2, Astra medium): how many bytes the read may take next without
+/// reading past THIS read's refusal (`pat` = the refusal line + `^U`):
+/// the bytes still missing from the longest partial refusal `seen` ends
+/// with. A refusal can complete no earlier than that, so every byte typed
+/// after it stays in the terminal for the fallback shell (R11 read 4 KiB at
+/// a time, and a refusal coalesced with the next keystrokes swallowed them).
+fn refusal_room(seen: &[u8], pat: &[u8], max: usize) -> usize {
+    if pat.is_empty() {
+        return max;
+    }
+    let have = (1..pat.len()).rev().find(|&k| seen.ends_with(&pat[..k])).unwrap_or(0);
+    (pat.len() - have).clamp(1, max)
+}
 
 /// The `hauth` payload: the inert secret line is understood, this read
 /// waits `AUTH_WAIT`, and (R11, A3: `verbs::HAUTH_ACK`) it never hands its
@@ -326,6 +430,14 @@ pub(super) fn read_secret(fd: i32, out: &mut dyn Write, nonce: &str, waits: Auth
     let mut deadline = Instant::now() + waits.ask;
     let mut closed = false;
     let mut trailer_by: Option<Instant> = None;
+    // R12 (A2): this read's refusal, as it ends (see `refusal_room`).
+    let refusal: Vec<u8> = if nonce.is_empty() {
+        Vec::new()
+    } else {
+        let mut r = verbs::noauth_line(nonce).into_bytes();
+        r.push(INERT_END);
+        r
+    };
     loop {
         let now = Instant::now();
         if let Some(t) = trailer_by {
@@ -361,8 +473,11 @@ pub(super) fn read_secret(fd: i32, out: &mut dyn Write, nonce: &str, waits: Auth
         if r <= 0 {
             continue;
         }
-        // SAFETY: reads into a buffer of its length.
-        let n = unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+        // R12 (A2): never past the end of this read's refusal — what follows
+        // it is the fallback shell's input, left in the terminal.
+        let room = refusal_room(&seen, &refusal, b.len());
+        // SAFETY: reads into a buffer of at least `room` bytes.
+        let n = unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, room) };
         if n < 0 && sys::errno().kind() == io::ErrorKind::Interrupted {
             continue;
         }
@@ -606,16 +721,12 @@ pub fn cmd_attach(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let run = match sys::run_dir() {
-        Ok(r) => r,
-        Err(e) => {
-            let tty = RawTty { saved: None };
-            return exec_fallback(&tty, &a.cmd, &e.to_string());
+    let run = sys::run_dir();
+    if let Ok(run) = &run {
+        maybe_reexec(run, &a.id);
+        if a.pipe {
+            return super::pipe::run(run, a);
         }
-    };
-    maybe_reexec(&run, &a.id);
-    if a.pipe {
-        return super::pipe::run(&run, a);
     }
     // PULSE_HTOK on the command line is a one-shot NONCE (argv is world-
     // readable): it stamps `hauth` only. The token every later verb is
@@ -624,54 +735,84 @@ pub fn cmd_attach(args: &[String]) -> i32 {
     // The secret will sit in this process's memory: same-uid processes
     // must not be able to read it out (or core-dump it).
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    attach_tty(&a, run, 0, &mut io::stdout(), &nonce, AUTH_WAITS)
+}
+
+/// The tty lane of `cmd_attach` from raw mode on: `fd` is the terminal
+/// (0 in production), `out` the stream `hauth` goes to (stdout).
+pub(super) fn attach_tty(a: &AttachArgs, run: io::Result<PathBuf>, fd: i32, out: &mut dyn Write, nonce: &str, waits: AuthWaits) -> i32 {
     // Raw mode keeps what is already queued: keystrokes typed into the
     // reconnecting terminal are the session's first input (read_secret
     // separates them from the secret line and keeps their order).
-    let tty = RawTty::enter();
-    let mut out = io::stdout();
+    let tty = RawTty::enter(fd);
+    let run = match run {
+        Ok(r) => r,
+        Err(e) => return exec_fallback(&tty, a, &e.to_string()),
+    };
+    // R12 (A3, Astra 3): the handshake (and its `ack`) is advertised only
+    // on a terminal that IS raw: in a cooked one the credential would echo
+    // and its own `^U` would erase it. Nothing is asked — so Pulse types
+    // nothing — and this connection does not attach.
+    if tty.state == RawState::Failed {
+        return exec_fallback(&tty, a, "the terminal could not be put in raw mode, so no session secret was asked for");
+    }
     // R10 (R-A1): Pulse may answer with the INERT line (`^U`-terminated,
     // see `split_secret`); how long this read waits is said, so Pulse never
     // answers a read that has ended.
-    let _ = out.write_all(&verbs::osc(&nonce, verbs::HAUTH, &hauth_json()));
+    let _ = out.write_all(&verbs::osc(nonce, verbs::HAUTH, &hauth_json()));
     let _ = out.flush();
     // R11 (A3): a plain shell gets this tty only once Pulse said no
     // credential follows; otherwise the connection ends (see `read_secret`).
-    let auth = match read_secret(0, &mut out, &nonce, AUTH_WAITS) {
+    let auth = match read_secret(fd, out, nonce, waits) {
         AuthRead::Got(auth) => auth,
-        AuthRead::Refused => return exec_fallback(&tty, &a.cmd, "Pulse sent no session secret"),
+        AuthRead::Refused => return exec_fallback(&tty, a, "Pulse sent no session secret"),
         AuthRead::Closed(why) => {
             tty.restore();
+            drop_rc();
             eprintln!("pulse-hold: {why}; ending this connection (a plain shell here could still receive it)");
             return AUTH_CLOSED_RC;
         }
     };
     let Auth { secret, htok, rest } = auth;
-    let htok = if htok.is_empty() { nonce } else { htok };
-    let (cols, rows) = a.size.or_else(|| sys::get_winsize(0)).unwrap_or((80, 24));
+    let htok = if htok.is_empty() { nonce.to_string() } else { htok };
+    let (cols, rows) = a.size.or_else(|| sys::get_winsize(fd)).unwrap_or((80, 24));
     let sock = run.join(format!("{}.sock", a.id));
     let mut created_here = false;
     let stream = match UnixStream::connect(&sock) {
         Ok(s) => s,
         Err(_) if a.create => {
-            match spawn_holder(&run, &a, cols, rows, secret) {
+            match spawn_holder(&run, a, cols, rows, secret) {
                 Ok(c) => created_here = c,
-                Err(e) => {
-                    return exec_fallback(&tty, &a.cmd, &format!("could not start the session holder: {e}"))
-                }
+                Err(e) => return exec_fallback(&tty, a, &format!("could not start the session holder: {e}")),
             }
             match UnixStream::connect(&sock) {
                 Ok(s) => s,
-                Err(e) => return exec_fallback(&tty, &a.cmd, &format!("holder socket: {e}")),
+                Err(e) => return fallback_after_spawn(&tty, a, created_here, &format!("holder socket: {e}")),
             }
         }
         Err(e) => {
             tty.restore();
+            drop_rc();
             eprintln!("pulse-hold: no session {}: {e}", a.id);
             return 3;
         }
     };
     let link = Link { secret, htok, cols, rows, created_here, early: rest };
-    bridge(stream, &a, &tty, link)
+    bridge(stream, a, &tty, link)
+}
+
+/// R12 (A1): a holder THIS attach created (`created_here`) already runs
+/// `a.cmd` — its rc, its token: when the link to it fails, no second shell
+/// may run the same rc. The connection ends instead (`NO_SHELL_RC`); the rc
+/// stays (that holder's shell sources and removes it). Otherwise: the
+/// ordinary fallback (`exec_fallback`, attach-only included).
+pub(super) fn fallback_after_spawn(tty: &RawTty, a: &AttachArgs, created_here: bool, why: &str) -> i32 {
+    if created_here {
+        tty.restore();
+        eprintln!("pulse-hold: {why}; the session's shell was started by this connection — ending it (no second shell)");
+        return NO_SHELL_RC;
+    }
+    exec_fallback(tty, a, why)
 }
 
 /// What one attach brings to the holder.
@@ -687,6 +828,7 @@ struct Link {
 
 fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
     let Link { secret, htok, cols, rows, created_here, early } = link;
+    let fail = |why: &str| -> i32 { fallback_after_spawn(tty, a, created_here, why) };
     let req = AttachReq {
         proto: PROTO,
         cols,
@@ -700,7 +842,7 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
     };
     let w = match stream.try_clone() {
         Ok(w) => w,
-        Err(e) => return exec_fallback(tty, &a.cmd, &e.to_string()),
+        Err(e) => return fail(&e.to_string()),
     };
     // ONE writer for the socket: input and resize frames are written whole,
     // never interleaved (two threads on dup'ed fds would splice frames).
@@ -717,16 +859,16 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
         std::thread::sleep(std::time::Duration::from_millis(ms.min(10_000)));
     }
     if !send(&w, &C2H::Attach(req)) {
-        return exec_fallback(tty, &a.cmd, "holder went away");
+        return fail("holder went away");
     }
     let mut rd = match stream.try_clone() {
         Ok(r) => r,
-        Err(e) => return exec_fallback(tty, &a.cmd, &e.to_string()),
+        Err(e) => return fail(&e.to_string()),
     };
     // The first frame decides: output (attached) or a refusal.
     let first = match wire::read_frame::<H2C>(&mut rd) {
         Ok(f) => f,
-        Err(_) => return exec_fallback(tty, &a.cmd, "holder closed the connection"),
+        Err(_) => return fail("holder closed the connection"),
     };
     let mut out = io::stdout().lock();
     match first {
@@ -734,20 +876,16 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
             let _ = out.write_all(&b);
             let _ = out.flush();
         }
-        H2C::Refused(r) => return exec_fallback(tty, &a.cmd, &format!("holder refused: {r}")),
+        H2C::Refused(r) => return fail(&format!("holder refused: {r}")),
         H2C::Exit(c) => return c,
-        _ => return exec_fallback(tty, &a.cmd, "unexpected holder reply"),
+        _ => return fail("unexpected holder reply"),
     }
     // Attached to a session that already existed: the rcfile (and the hook
     // token in it) we were handed for a fresh shell will never be sourced —
     // remove it now. A shell this attach created sources it and deletes it
     // itself (removing it here would race that read).
     if !created_here {
-        if let Ok(rc) = std::env::var("TC_RC") {
-            if !rc.is_empty() && Path::new(&rc).is_file() {
-                let _ = std::fs::remove_file(&rc);
-            }
-        }
+        drop_rc();
     }
     // Every attach tidies up: stale sockets and old binary versions (this
     // build was marked used, and is held, since `cmd_attach` began).
@@ -755,7 +893,7 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
         let _ = super::ctl::gc();
     });
     if !early.is_empty() && !send(&w, &C2H::Input(early)) {
-        return exec_fallback(tty, &a.cmd, "holder went away");
+        return fail("holder went away");
     }
     {
         let w = w.clone();
