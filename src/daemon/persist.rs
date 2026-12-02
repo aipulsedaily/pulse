@@ -2178,6 +2178,22 @@ pub(super) fn note_typed_while_down(id: Uuid) {
     TYPED_DOWN.lock().get_or_insert_with(HashMap::new).insert(id, Instant::now());
 }
 
+/// R16 integration (A10 x B3): terminals whose attach-only launch proved
+/// their known session ABSENT (a leaf). The separate launch that creates
+/// the replacement consumes it at its `created` settle: it is that same
+/// replacement R15's creating reattach made ("the held session was gone —
+/// a new one started; re-establishing as before"), only now authorized on
+/// its own.
+static ABSENT_RECREATE: Mutex<Option<HashSet<Uuid>>> = Mutex::new(None);
+
+fn absent_recreate_mark(id: Uuid) {
+    ABSENT_RECREATE.lock().get_or_insert_with(HashSet::new).insert(id);
+}
+
+fn absent_recreate_take(id: Uuid) -> bool {
+    ABSENT_RECREATE.lock().as_mut().is_some_and(|s| s.remove(&id))
+}
+
 /// Consume the mark (pure clock aside): typed recently enough to count?
 fn take_typed_while_down(id: Uuid) -> bool {
     TYPED_DOWN
@@ -3148,6 +3164,12 @@ impl Core {
                 {
                     rt.absent_seen = true;
                     rt.expect_reattach = false;
+                    // What the user typed while the link was down belongs to
+                    // the connection that creates the replacement: its chain
+                    // must not type behind it either (H1).
+                    if rt.typed_ahead {
+                        note_typed_while_down(id);
+                    }
                     rt.file.session_live = false;
                     rt.file.pending = false;
                     rt.file.mark = None;
@@ -3164,6 +3186,7 @@ impl Core {
         };
         #[cfg(test)]
         super::testpoint::hit_for("attach-absent-settled", id);
+        absent_recreate_mark(id);
         let _ = self.persist_run(job);
         log::info!("terminal {id}: the held session is gone from the host (proven absent) — a new one is started by a separate launch");
         self.persist_status_for(id, epoch, |s| {
@@ -4523,7 +4546,8 @@ impl Core {
             }
         }
         if created {
-            if file.mark.is_some() || self.persist.lock().get(&id).is_some_and(|r| r.epoch == epoch && r.expect_reattach) {
+            let replaces_absent = absent_recreate_take(id);
+            if replaces_absent || file.mark.is_some() || self.persist.lock().get(&id).is_some_and(|r| r.epoch == epoch && r.expect_reattach) {
                 log::info!(
                     "terminal {id}: the held session was gone (server restarted or session ended) — a new one started; re-establishing as before"
                 );

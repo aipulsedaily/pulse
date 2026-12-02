@@ -682,6 +682,9 @@ struct NestedLife {
 ///     `load`); the test-only `TEST_QUEUE_LOCK` serializes the kill-queue
 ///     tests and is held across nothing else. `persist_before_hook`'s
 ///     retarget takes `blocks` under `persist` (the order above).
+///     R16 integration: `persist::ABSENT_RECREATE` (terminals whose known
+///     session an attach-only launch proved absent) is a leaf, taken with
+///     nothing held.
 ///
 /// Blocking calls and the locks held across them (the complete list):
 /// - a PTY write: that session's `Session.writer` only;

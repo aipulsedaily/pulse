@@ -121,6 +121,11 @@ fn a_proven_absence_is_settled_and_the_creation_is_a_separate_launch() {
             revoke_launches(id);
             assert!(core.persist.lock().get(&id).is_some_and(|r| r.hexit.is_none() && r.launch_auth.is_some_and(|a| !a.valid())), "premise: revoked, the runtime itself untouched");
         }
+        if leg == "absent" {
+            // The user typed while the link was down (this connection took
+            // that mark): the replacement's connection must inherit it.
+            core.persist.lock().get_mut(&id).expect("rt").typed_ahead = true;
+        }
         let settled = testpoint::arm_for("attach-absent-settled", id);
         hnote_absent(&core, id, 4, if leg == "wrong-token" { &htok } else { &nonce });
         let note = core.state.lock().terminal(id).and_then(|t| t.persist.clone()).map(|p| p.note).unwrap_or_default();
@@ -136,6 +141,8 @@ fn a_proven_absence_is_settled_and_the_creation_is_a_separate_launch() {
             assert!(!next.expect_reattach && next.spawn.id != s1, "the next launch is a NEW incarnation: {:?}", next.spawn.id);
             assert_eq!(held_mode_of(&next), bootstrap::HeldMode::Create, "which creates");
             assert!(next.auth.is_some_and(|a| a.valid()), "under its own authorization");
+            assert!(absent_recreate_take(id), "the creation that follows is marked as the absent session's replacement");
+            assert!(take_typed_while_down(id), "the type-ahead carries over to the replacement's connection (no chain typed behind it)");
         } else {
             assert!(settled.try_recv().is_err(), "({leg}) nothing settled");
             assert!(!core.persist_attached_spawn(id, 4), "({leg}) no ladder qualification from it");
