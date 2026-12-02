@@ -15786,7 +15786,22 @@ fn case_wsl_inband_upload() -> anyhow::Result<()> {
     await_log(log0, 120, "the session credential was WITHHELD")?;
     await_log(log0, 60, "the typed session holder did not attach")?;
     await_screen(&mut ctl, &mut rid, id, 30, "the fallback prompt", |l| last_nonblank(l).ends_with('$'))?;
-    std::thread::sleep(Duration::from_millis(800));
+    // R15 (B2-1, Astra 2a): the fallback shell gets Pulse's hook injection,
+    // and in a WSL tab nothing proves which shell reads the tty (`Evidence::
+    // Unknown`): what is typed before that injection is acknowledged (or
+    // given up) is DISCARDED and said — never written raw into a reader
+    // still parked in its reads (R14 wrote it). So: wait for the injection
+    // into the fallback shell to resolve, then type.
+    let resolved = Instant::now() + Duration::from_secs(60);
+    loop {
+        let s = log_since(log0);
+        let after = s.find("the typed session holder did not attach").map(|i| &s[i..]).unwrap_or("");
+        if after.contains("nested shell hooked (depth 1") || after.contains("nested hook injection stopped at depth 1") {
+            break;
+        }
+        anyhow::ensure!(Instant::now() < resolved, "the hook injection into the fallback shell never resolved:\n{after}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
     c.send(&C2D::Input { id, bytes: b"echo UP$((40+2))\r".to_vec() })?;
     await_screen(&mut ctl, &mut rid, id, 20, "UP42", |l| l.iter().any(|x| x.starts_with("UP42")))?;
     anyhow::ensure!(!log_since(log0).contains("new held session"), "a held session started although the credential was withheld");
