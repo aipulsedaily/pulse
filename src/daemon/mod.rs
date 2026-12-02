@@ -612,6 +612,11 @@ struct NestedLife {
 ///  4. `sessions`
 ///  5. `Session.master` (taken with `state` and `sessions` released — the
 ///     debug dump, resizes, launch's catch-up resize)
+///     R13 (r13-b, its branch): `persist::RT_OWNERS`, a terminal's runtime
+///     owner, ranks here — after `Session.master`, before the journals map
+///     (`persist_splice` and `persist_append_for` hold it across journal →
+///     term → preface → clients → persist; runtime installs take it, then
+///     `persist`).
 ///  6. the `journals` map, then a terminal's `Journal`
 ///  7. `Session.term`, then `Session.preface` (a serialization reads the
 ///     preface under the term); `Session.prompt` · `Session.osc_cwd` are
@@ -629,7 +634,9 @@ struct NestedLife {
 ///     `CONSENT` / `VAULT`, `SAVED_SEQ` (one checkpoint file's write),
 ///     `PENDING_LOCK` (the kill queue file), a spawn's publication gates,
 ///     and state.json's per-file save mutex (`state::state_file`; its path
-///     map is held only for the lookup).
+///     map is held only for the lookup); R13 (r13-b, its branch):
+///     `remote_probe::SIDECAR_GUARD`, held across one probe sidecar's write
+///     or removal.
 ///
 /// Blocking calls and the locks held across them (the complete list):
 /// - a PTY write: that session's `Session.writer` only;
@@ -1546,7 +1553,7 @@ impl Core {
             // evicted records would offer Copy-output clicks the daemon then
             // silently drops. Full sync (attach-style state transfer, no
             // events); once per ~8MB of output, not a hot path.
-            self.notify_blocks(id, s.epoch, true, s.recs.clone());
+            self.notify_blocks(id, true, Vec::new());
         }
     }
 
@@ -1975,7 +1982,7 @@ impl Core {
                 .filter(|r| r.end_off.is_some())
                 .cloned()
                 .collect();
-            self.notify_blocks(id, epoch, false, recs);
+            self.notify_blocks(id, false, recs);
             self.resolve_block_close(id, &closed);
         }
     }
@@ -2019,13 +2026,13 @@ impl Core {
                 None => store.flush_pending_close(),
             };
             idx.and_then(|i| store.recs.get(i).cloned())
-                .map(|rec| (store.epoch, vec![rec], store.snapshot()))
+                .map(|rec| (vec![rec], store.snapshot()))
         };
-        let Some((epoch, recs, snap)) = outcome else { return };
+        let Some((recs, snap)) = outcome else { return };
         self.clear_cli_block_on_close(id, &recs);
         snap.save(id);
         let closed = recs.clone();
-        self.notify_blocks(id, epoch, false, recs);
+        self.notify_blocks(id, false, recs);
         self.resolve_block_close(id, &closed);
     }
 
@@ -2047,7 +2054,7 @@ impl Core {
 
     /// Enqueue a Blocks frame to every client attached to `id` (same
     /// recipient filter as fanout(), but callable without the journal lock).
-    fn notify_blocks(&self, id: Uuid, epoch: u32, full: bool, recs: Vec<crate::state::BlockRec>) {
+    fn notify_blocks(&self, id: Uuid, full: bool, recs: Vec<crate::state::BlockRec>) {
         // P5 events ride the incremental notifications only: a full sync is
         // attach-time state transfer, not news.
         if !full {
@@ -2066,8 +2073,34 @@ impl Core {
                 self.emit_event(Some(id), EV_BLOCKS, &ev);
             }
         }
+        // R13 (CD-4, Astra 5's publication part): every block publication
+        // of a terminal is enqueued under `clients` and carries the store's
+        // state READ IN THAT HOLD (clients → blocks, forward) — the records
+        // it names as they stand now, and the store's epoch now. A publisher
+        // that stalled after its save (an ingest close, an eviction, a
+        // staged rotation) therefore never enqueues an older state after a
+        // newer publication, and a record gone from the store meanwhile
+        // (evicted, spliced away) is not published again. R12 enqueued the
+        // caller's snapshot, after every lock was released.
+        #[cfg(test)]
+        testpoint::hit_for("blocks-publish", id);
+        let clients = self.clients.lock();
+        let live = {
+            let map = self.blocks.lock();
+            map.get(&id).map(|s| {
+                let recs: Vec<crate::state::BlockRec> = if full {
+                    s.recs.clone()
+                } else {
+                    recs.iter()
+                        .filter_map(|r| s.recs.iter().find(|x| (x.epoch, x.start_off) == (r.epoch, r.start_off)).cloned())
+                        .collect()
+                };
+                (s.epoch, recs)
+            })
+        };
+        let Some((epoch, recs)) = live.filter(|(_, recs)| full || !recs.is_empty()) else { return };
         if let Some(frame) = frame_bytes(&D2C::Blocks { id, epoch, full, recs }) {
-            for client in self.clients.lock().iter() {
+            for client in clients.iter() {
                 if client.alive.load(Ordering::Relaxed) && client.attached.lock().contains(&id) {
                     client.enqueue(&frame);
                 }
@@ -2256,16 +2289,16 @@ impl Core {
                             .into_iter()
                             .filter_map(|i| store.recs.get(i).cloned())
                             .collect();
-                        (store.epoch, recs, store.snapshot())
+                        (recs, store.snapshot())
                     })
                 })
             };
-            if let Some((epoch, recs, snap)) = outcome {
+            if let Some((recs, snap)) = outcome {
                 snap.save(id);
                 // P5: dangling closes first (a Run composite gets its honest
                 // RunDone with exit None), then the exit resolution below.
                 let closed = recs.clone();
-                self.notify_blocks(id, epoch, false, recs);
+                self.notify_blocks(id, false, recs);
                 self.resolve_block_close(id, &closed);
             }
         }
@@ -5690,16 +5723,16 @@ impl Core {
                 .into_iter()
                 .filter_map(|i| store.recs.get(i).cloned())
                 .collect();
-            (store.epoch, recs)
+            recs
         };
-        let (epoch, recs) = outcome;
+        let recs = outcome;
         if !recs.is_empty() {
             let closed: Vec<crate::state::BlockRec> = recs
                 .iter()
                 .filter(|r| r.end_off.is_some())
                 .cloned()
                 .collect();
-            self.notify_blocks(id, epoch, false, recs);
+            self.notify_blocks(id, false, recs);
             self.resolve_block_close(id, &closed);
         }
         // F1 spec §2.4: a submission inside a LIVE nested episode extends

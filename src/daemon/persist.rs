@@ -2468,7 +2468,7 @@ impl Core {
             };
             if let Some(s) = snap {
                 s.save(id);
-                self.notify_blocks(id, s.epoch, true, s.recs.clone());
+                self.notify_blocks(id, true, Vec::new());
             }
         }
         if let Some((steps, resume)) = st.f2 {

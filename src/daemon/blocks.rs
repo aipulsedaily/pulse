@@ -506,7 +506,7 @@ impl Snapshot {
     /// Write this snapshot as `id`'s sidecar — unless a newer snapshot (or
     /// the file's deletion) was written already (`BlockStore::save_at`).
     pub fn save(&self, id: Uuid) {
-        self.store.save_at(id, self.seq);
+        self.store.save_at(id, self.seq());
     }
 }
 

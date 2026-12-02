@@ -260,3 +260,46 @@ fn a_copied_snapshot_keeps_its_place_in_the_sequence() {
     newer.clone().save(id);
     assert!(!crate::state::journals_dir().join(format!("{id}.blocks.json")).exists(), "a copy of a pre-deletion snapshot never writes a deleted sidecar back");
 }
+
+// ─────────────── CD-4: block publications only move forward ───────────────
+
+/// CD-4 (Astra 5, its publication part, handed over by r13-b): a command's
+/// deferred close lands (`resolve_pre_close`: the record closes, the
+/// sidecar is saved) and its publisher stalls just before it enqueues the
+/// update. Meanwhile a compaction evicts that record and publishes the
+/// store's full state (no records). The stalled publisher then resumes: it
+/// must not enqueue the evicted record after the newer full state — the GUI
+/// would hold a ghost record whose Copy-output the daemon drops. Every
+/// publication carries the store's state read in its `clients` hold. R12
+/// enqueued each publisher's own snapshot after its locks were gone.
+#[test]
+fn a_stalled_block_publication_never_lands_after_a_newer_one() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let sh = blocks::shell_id("TOK");
+    let mut st = blocks::BlockStore::empty();
+    st.rotate("TOK".into());
+    st.open_block_from(sh, "one".into(), 2, 1);
+    assert_eq!(st.on_pre_from(sh, Some(0), 2, "/".into(), 5, 1), None, "premise: the close is armed, not landed");
+    core.blocks.lock().insert(id, st);
+    let (_gui, rx) = attached_client(&core, id, crate::protocol::PROTO);
+    let (stalled, go) = testpoint::pause_for("blocks-publish", id);
+    let c2 = core.clone();
+    let closer = std::thread::spawn(move || c2.resolve_pre_close(id, Some(6)));
+    stalled.recv_timeout(T).expect("premise: the close landed and its publisher stalled before enqueueing");
+    assert_eq!(core.blocks.lock().get(&id).map(|s| s.recs[0].end_off), Some(Some(6)), "premise: the record closed");
+    // The newer publication: a compaction past the record.
+    core.on_journal_compact(id, 100);
+    assert_eq!(core.blocks.lock().get(&id).map(|s| s.recs.len()), Some(0), "premise: the record was evicted");
+    go.send(()).expect("go");
+    join_within(closer, 20, "the stalled publisher");
+    let blocks: Vec<(bool, Vec<String>)> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|f| decode(&f))
+        .filter_map(|m| match m {
+            D2C::Blocks { id: x, full, recs, .. } if x == id => Some((full, recs.into_iter().map(|r| r.cmd).collect())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blocks.last(), Some(&(true, Vec::<String>::new())), "the last block state the GUI receives is the newest — no record (got {blocks:?})");
+    blocks::BlockStore::delete_sidecar(id);
+}
