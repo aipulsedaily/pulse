@@ -14700,7 +14700,8 @@ fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
     gate_at("entered")?;
     gate_at("in-reads")?;
     anyhow::ensure!(log_since(log0).contains(&format!("terminal {id}: nested hook payload written")), "premise: the payload was written before the reader's last read");
-    let line = b"echo NOHOOK$((6*7))\r";
+    // (fish has no `$((…))`: its own arithmetic.)
+    let line: &[u8] = if shell == "fish" { b"echo NOHOOK(math 40 + 2)\r" } else { b"echo NOHOOK$((6*7))\r" };
     c.send(&C2D::Input { id, bytes: line.to_vec() })?;
     // The line is not in the nested shell's tty while the note is withheld
     // (the daemon holds it). Read as root from the shell's own stdin.

@@ -307,6 +307,10 @@ struct Holder {
     /// Queries the attached client has not answered yet, oldest first:
     /// (when, the reply that settles it, the answer the mirror would give).
     unanswered: Pending<Instant>,
+    /// R14: when the active client last sent input (None: nothing yet). A
+    /// client that sent something AFTER a query it left unanswered is a
+    /// live link whose terminal declined that query — never a dead one.
+    client_input_at: Option<Instant>,
     /// The active client's input, scanned for the replies that settle them
     /// (across frames; reset with every new client).
     rscan: ReplyScan,
@@ -594,10 +598,26 @@ impl Holder {
         // must not hang on its DSR. Answer from the mirror and hand that
         // client off — closing it is what guarantees its terminal's late
         // answer can never arrive as a second one.
+        //
+        // R14: a client that DID send something back after the query (a
+        // reply to another query, a key) is no dead link: its terminal
+        // declined this query — a Windows console swallows some (OSC 11, the
+        // background colour fish 4 and others ask for at every start) — and
+        // the attached terminal stays the one responder: the query is
+        // retired unanswered, as by any terminal that does not support it.
+        // R13 handed such a live client off three seconds into every fish
+        // start (the ssh link closed, the terminal reconnected).
         if self.unanswered.oldest().is_some_and(|t| t.elapsed() >= QUERY_WAIT) {
-            self.log("terminal query unanswered by the client — holder answers, client handed off");
-            // drop_active answers every unsettled query, once.
-            self.drop_active();
+            let input_at = self.client_input_at;
+            let declined = self.unanswered.retire_front_while(|t| t.elapsed() >= QUERY_WAIT && input_at.is_some_and(|at| at > *t));
+            if declined > 0 {
+                self.log(&format!("{declined} terminal query(ies) declined by a live client — left unanswered"));
+            }
+            if self.unanswered.oldest().is_some_and(|t| t.elapsed() >= QUERY_WAIT) {
+                self.log("terminal query unanswered by the client — holder answers, client handed off");
+                // drop_active answers every unsettled query, once.
+                self.drop_active();
+            }
         }
     }
 
@@ -830,6 +850,7 @@ impl Holder {
         self.rscan = ReplyScan::default();
         self.engine.set_direct_client(req.pipe);
         self.active = Some(Active { conn, htok: req.htok });
+        self.client_input_at = None;
         self.detached_since = None;
         // A fresh mark right after the image, even when nothing new arrived
         // since the last one (an idle session): it ends Pulse's re-delivery
@@ -1052,6 +1073,7 @@ impl Holder {
                             // THAT query (an arrow key, Esc or a paste
                             // settles nothing; replies may span frames).
                             self.note_client_input(&b);
+                            self.client_input_at = Some(Instant::now());
                             self.inq.extend(b);
                         }
                         C2H::Resize { cols, rows } => self.resize(cols, rows),
@@ -1326,6 +1348,7 @@ pub fn holder_main(args: HoldArgs) -> ! {
         killing: None,
         queries_answered: 0,
         unanswered: Pending::default(),
+        client_input_at: None,
         rscan: ReplyScan::default(),
         idle_owed: false,
         started: Instant::now(),
@@ -1401,6 +1424,7 @@ mod poll_set_tests {
             killing: None,
             queries_answered: 0,
             unanswered: Pending::default(),
+        client_input_at: None,
             rscan: ReplyScan::default(),
             idle_owed: false,
             started: Instant::now(),
@@ -1422,6 +1446,90 @@ mod poll_set_tests {
         let ev = |fd: i32| set.fds.iter().find(|p| p.fd == fd).map(|p| p.events);
         assert_eq!(ev(busy_fd), Some(libc::POLLOUT), "a draining peer with bytes pending wakes the loop");
         assert_eq!(ev(idle_fd), None, "nothing pending: not polled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod r14_query_tests {
+    use super::*;
+
+    /// A holder (no PTY, no child) with an attached client: (holder, the
+    /// client's end of its connection, its scratch dir).
+    fn attached(tag: &str) -> (Holder, UnixStream, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pulse-r14q-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = UnixListener::bind(dir.join("t.sock")).unwrap();
+        let args = HoldArgs { id: "a0000000-0000-0000-0000-0000000000bb".into(), cols: 80, rows: 24, cmd: Vec::new(), secret: [0; 32], reap_days: 0, ring_mb: 1, persist: String::new(), status_fd: -1, run: None, lock_fd: -1 };
+        let (mine, peer) = UnixStream::pair().unwrap();
+        let h = Holder {
+            run: dir.clone(),
+            engine: Engine::new(80, 24, "i".into(), Config::default()),
+            master: -1,
+            child: -1,
+            listener,
+            pending: Vec::new(),
+            draining: Vec::new(),
+            master_hup: None,
+            sigkilled: None,
+            waiting: None,
+            active: Some(Active { conn: Conn::new(mine), htok: "t".into() }),
+            inq: Vec::new(),
+            attaches: 1,
+            last_out: Instant::now(),
+            last_mark: Instant::now(),
+            detached_since: None,
+            leader_exit: None,
+            killing: None,
+            queries_answered: 0,
+            unanswered: Pending::default(),
+            client_input_at: None,
+            rscan: ReplyScan::default(),
+            idle_owed: false,
+            started: Instant::now(),
+            log: None,
+            log_bytes: 0,
+            build: String::new(),
+            last_reap_check: Instant::now(),
+            args,
+        };
+        (h, peer, dir)
+    }
+
+    /// R14: a client that sent something back after a query it left
+    /// unanswered (here: an OSC 11 its Windows console swallowed) is a live
+    /// link — it stays attached, and the query is retired UNANSWERED (the
+    /// attached terminal remains the one responder). R13 handed it off
+    /// (`QUERY_WAIT` into every fish start). Control: a client silent since
+    /// the query is the dead link Phase 4 is for — handed off, answered
+    /// once by the mirror.
+    #[test]
+    fn a_live_client_that_declines_a_query_stays_attached() {
+        let answer = b"\x1b]11;rgb:0000/0000/0000\x1b\\".to_vec();
+        let Some(asked) = Instant::now().checked_sub(QUERY_WAIT + Duration::from_millis(200)) else { return };
+        let (mut h, _peer, dir) = attached("live");
+        h.unanswered.push(asked, answer.clone());
+        h.client_input_at = Some(asked + Duration::from_millis(50));
+        h.answer_queries();
+        assert!(h.active.is_some(), "a live client is never handed off");
+        assert!(h.unanswered.is_empty() && h.inq.is_empty(), "the declined query is retired, never answered by the mirror");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut h, _peer, dir) = attached("dead");
+        h.unanswered.push(asked, answer.clone());
+        h.client_input_at = asked.checked_sub(Duration::from_millis(50));
+        h.answer_queries();
+        assert!(h.active.is_none(), "control: silent since the query — handed off");
+        assert_eq!(h.inq, answer, "and answered once, by the mirror");
+        let _ = std::fs::remove_dir_all(&dir);
+        // A newer query the live client sent nothing after is still the
+        // dead-link case.
+        let (mut h, _peer, dir) = attached("newer");
+        h.unanswered.push(asked, answer.clone());
+        h.unanswered.push(asked + Duration::from_millis(100), answer.clone());
+        h.client_input_at = Some(asked + Duration::from_millis(50));
+        h.answer_queries();
+        assert!(h.active.is_none() && h.inq == answer, "the newer, unanswered query hands it off (answered once)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
