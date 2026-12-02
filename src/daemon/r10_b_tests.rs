@@ -395,6 +395,10 @@ fn held_input_needs_positive_evidence_of_its_transport() {
         let held = core.write_user_input(id, b"rm -rf build\r", "test").expect("input");
         assert_eq!(held, nesthook::Delivery::Held, "premise: held in the injection's reads");
         core.test_send_payload(id);
+        // R12 (Astra 4): the spawn vouches for the nested shell only once
+        // that shell acknowledged its payload (its `init`).
+        core.nesthook_on_init(id, 1);
+        core.test_release_acknowledged(id);
         assert_eq!(text(&written).contains("rm -rf build"), !typed, "typed={typed}: released only on positive transport evidence");
     }
 }
@@ -422,11 +426,16 @@ fn transport_evidence_by_family_and_hops() {
 }
 
 /// B4 (Neon 1 R9-3a): a chunk that overflowed the hold of an injection
-/// holding NOTHING, whose injection was removed (a stand-down never waits
-/// for the writer) between the route decision and the payload write, is
-/// judged on the owner captured with its route: its shell retired — it is
-/// discarded (R9 found no entry and wrote it raw into the local shell).
-/// Control: the shell still in front — delivered.
+/// holding NOTHING, with a removal of that injection racing it, is judged on
+/// the owner captured with its route: its shell retired — it is discarded
+/// (R9 found no entry and wrote it raw into the local shell). Control: the
+/// shell still in front — delivered.
+///
+/// R12 (Astra 5): the injection's reader is typed (its shell parked in the
+/// reads), so its removal no longer skips the writer — it waits for it, to
+/// give the reads their neutral completion — and the overflow, which holds
+/// the writer, finds its injection still there: the payload goes out, and
+/// the chunk follows it on the owner's verdict.
 #[test]
 fn an_overflow_whose_injection_vanished_follows_its_captured_owner() {
     for retired in [true, false] {
@@ -447,16 +456,21 @@ fn an_overflow_whose_injection_vanished_follows_its_captured_owner() {
             c2.write_user_input(id, &chunk, "test")
         });
         at.recv_timeout(Duration::from_secs(10)).expect("premise: the overflow was routed (the input holds the writer)");
-        core.remove_nesthook(id, None);
-        assert!(core.test_injection(id).is_none(), "premise: removed while the input held the writer");
+        let waiting = testpoint::arm_for("remove-writer", id);
+        let c3 = core.clone();
+        let remover = std::thread::spawn(move || c3.remove_nesthook(id, None));
+        waiting.recv_timeout(Duration::from_secs(10)).expect("premise: the removal waits for the writer");
+        assert!(core.test_injection(id).is_some(), "a parked reader is not removed behind the writer's back");
         if retired {
             core.blocks.lock().get_mut(&id).map(|s| s.pop_nested_below(0));
         }
         go.send(()).expect("go");
         let _ = join_within(job, 10, "input");
+        join_within(remover, 10, "the removal");
         let out = text(&written);
-        assert!(!out.contains(" #pb:"), "premise: no payload (its injection was gone)");
+        assert!(out.contains(" #pb:"), "the payload went out ahead of the chunk");
         assert_eq!(out.contains("OVERFLOW-END"), !retired, "retired={retired}: the chunk follows its captured owner");
+        assert!(core.test_injection(id).is_none(), "removed after");
     }
 }
 

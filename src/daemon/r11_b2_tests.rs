@@ -38,10 +38,10 @@ fn fake_ssh() -> std::path::PathBuf {
 
 /// A running stand-in `ssh.exe -t <addr>` (a child of this process),
 /// killed by its own handle when dropped.
-struct FakeSsh(std::process::Child);
+pub(super) struct FakeSsh(pub(super) std::process::Child);
 
 impl FakeSsh {
-    fn spawn(addr: &str) -> FakeSsh {
+    pub(super) fn spawn(addr: &str) -> FakeSsh {
         let child = std::process::Command::new(fake_ssh())
             .args(["-t", addr])
             .stdin(std::process::Stdio::null())
@@ -53,7 +53,7 @@ impl FakeSsh {
     }
 
     /// End it (by its handle) and wait for it.
-    fn end(&mut self) {
+    pub(super) fn end(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -66,23 +66,30 @@ impl Drop for FakeSsh {
 }
 
 /// A loopback address of this test's own (`n` tells several apart).
-fn addr(id: Uuid, n: u8) -> String {
+pub(super) fn addr(id: Uuid, n: u8) -> String {
     let b = id.as_bytes();
     format!("127.{}.{}.{}", 1 + b[0] % 250, b[1], 1 + n)
 }
 
-fn wall_ms() -> u64 {
+pub(super) fn wall_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// A pwsh tab (spawn 5) whose shell is THIS process (its children are the
 /// tab's subtree), with the typed episode `opener` just witnessed, the
 /// nested world open and `nested` registered below the tab's own `OUT`.
-fn pwsh_rig(core: &Arc<Core>, id: Uuid, opener: &str, nested: &[&str]) {
+///
+/// R12: the sighting is stamped a second ahead of the wall clock, so every
+/// stand-in spawned by the test lands inside the episode's creation window
+/// however slowly it starts; the episode clock is pinned just past the
+/// window's close, so the first look binds for good (no wall-clock wait).
+pub(super) fn pwsh_rig(core: &Arc<Core>, id: Uuid, opener: &str, nested: &[&str]) {
     add_typed_tab(core, id, opener);
+    let since = wall_ms() + 1_000;
     if let Some(c) = core.state.lock().terminal_mut(id).and_then(|t| t.nested_chain.as_mut()) {
-        c.opened_ms = wall_ms();
+        c.opened_ms = since;
     }
+    TEST_EPISODE_NOW.lock().get_or_insert_with(HashMap::new).insert(id, since + EPISODE_SSH_AFTER_MS + 50);
     add_session(core, id, 5);
     if let Some(s) = core.sessions.lock().get_mut(&id) {
         s.root_pid = Some(std::process::id());
@@ -93,12 +100,12 @@ fn pwsh_rig(core: &Arc<Core>, id: Uuid, opener: &str, nested: &[&str]) {
     core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens_all("OUT".into(), nested, true);
 }
 
-fn text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
+pub(super) fn text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&buf.lock()).into_owned()
 }
 
 /// The watches of a `Watched` evidence (None: another kind).
-fn watched(ev: &nesthook::Evidence) -> Option<usize> {
+pub(super) fn watched(ev: &nesthook::Evidence) -> Option<usize> {
     match ev {
         nesthook::Evidence::Watched(_, w) => Some(w.len()),
         _ => None,
@@ -107,7 +114,7 @@ fn watched(ev: &nesthook::Evidence) -> Option<usize> {
 
 /// An upload of spawn `gen` for the depth-1 shell `T1` of `opener`, in
 /// `phase`, holding `held`, with transport evidence `pids`.
-fn put_upload(id: Uuid, gen: u64, tok: &str, opener: &str, phase: UpPhase, held: &[u8], pids: Vec<Arc<procinfo::ProcWatch>>) {
+pub(super) fn put_upload(id: Uuid, gen: u64, tok: &str, opener: &str, phase: UpPhase, held: &[u8], pids: Vec<Arc<procinfo::ProcWatch>>) {
     let (program, args) = tracker::typed_ssh_argv(opener).expect("a typed ssh opener");
     let ep = Episode {
         id,
@@ -123,7 +130,7 @@ fn put_upload(id: Uuid, gen: u64, tok: &str, opener: &str, phase: UpPhase, held:
     uploads().insert(id, Upload { tok: tok.into(), ep, phase, held: held.to_vec(), started: Instant::now(), acked: 0, sent: 0, ssh_pids: pids });
 }
 
-fn holder_note(core: &Core, id: Uuid, gen: u64, tok: &str, json: &str) {
+pub(super) fn holder_note(core: &Core, id: Uuid, gen: u64, tok: &str, json: &str) {
     core.on_holder_event(id, gen, HolderAt { abs: 0, alt: false }, &blocks::BlockEvent {
         token: tok.into(),
         verb: blocks::HookVerb::Holder { verb: "hnote".into(), json: json.as_bytes().to_vec() },
@@ -305,7 +312,12 @@ fn an_enclosing_transport_vouches_only_after_the_injections_own_payload() {
         let written = capture_writes(&core, id);
         assert_eq!(core.write_user_input(id, b"rm -rf build\r", "test").expect("input"), nesthook::Delivery::Held, "premise: held");
         if after_payload {
+            // R12: the payload alone is not enough — the injected shell's
+            // own acknowledgement (its `init`) releases the bytes.
             core.test_send_payload(id);
+            let depth = core.blocks.lock().get(&id).map_or(0, |s| s.nested_depth());
+            core.nesthook_on_init(id, depth);
+            core.test_release_acknowledged(id);
         } else {
             core.cancel_nesthook(id, "test stand-down");
         }
@@ -390,7 +402,7 @@ fn an_upload_reply_proves_nothing_after_a_writer_wait() {
 // ─────────────── item 2: a stale step ends its callback ───────────────
 
 /// A typed pwsh tab for an upload: `T1` in front at depth 1, consent given.
-fn upload_tab(core: &Arc<Core>, id: Uuid) -> String {
+pub(super) fn upload_tab(core: &Arc<Core>, id: Uuid) -> String {
     let opener = format!("ssh -t {}", addr(id, 1));
     let args: Vec<String> = vec!["-t".into(), addr(id, 1)];
     require_embedded_holders(&args);
