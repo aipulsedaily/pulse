@@ -684,21 +684,20 @@ fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Judg
 /// child has published its own record or has exited (`spawn_acked`).
 fn spawn_daemon(held: &crate::gui::daemon_gate::GateHeld) -> anyhow::Result<()> {
     use crate::gui::daemon_gate::{spawn_acked, Ack, ACK_WAIT};
-    use std::os::windows::process::CommandExt;
     // DETACHED_PROCESS only — NEVER CREATE_NEW_PROCESS_GROUP: that flag
     // starts the new group with Ctrl+C DISABLED, a default that ConPTY
     // children inherit, so native commands in every terminal the daemon owns
     // (ping, ssh, …) silently ignore Ctrl+C. Found by the keys probe: it
     // passed against a directly-started daemon and failed against an
     // installed/GUI-spawned one. The flag bought nothing here anyway — a
-    // detached process has no console to share signals with.
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    // detached process has no console to share signals with
+    // (`crate::detached_command`).
     // Prefer the stable installed copy so a moved build dir can't orphan things.
     let exe = crate::installed_exe_path()
         .filter(|p| p.exists())
         .map(Ok)
         .unwrap_or_else(std::env::current_exe)?;
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = crate::detached_command(exe);
     cmd.arg("--daemon")
         // v0.1.2 field bug A (hygiene): a shortcut/Update.exe-launched GUI
         // runs with CWD=<velopack-root>\current\, and everything it spawns
@@ -707,8 +706,7 @@ fn spawn_daemon(held: &crate::gui::daemon_gate::GateHeld) -> anyhow::Result<()> 
         // only kills exes under the root; the daemon runs from data bin\ and
         // survives it). Pin the long-lived daemon to the data dir, which
         // exists before this call and outlives every install.
-        .current_dir(crate::state::data_dir())
-        .creation_flags(DETACHED_PROCESS);
+        .current_dir(crate::state::data_dir());
     match spawn_acked(held, &mut cmd, ACK_WAIT)? {
         Ack::Ready | Ack::Exited => Ok(()),
         Ack::Killed(why) | Ack::Unended(why) => anyhow::bail!("{why}"),
@@ -1690,8 +1688,7 @@ mod tests {
     #[test]
     fn the_recorded_pid_is_judged_by_its_process() {
         assert_eq!(judge_recorded_pid(std::process::id()), RecordedPid::NotPulse);
-        use std::os::windows::process::CommandExt;
-        let mut child = std::process::Command::new("cmd.exe").args(["/d", "/c", "exit 0"]).creation_flags(crate::NO_WINDOW).spawn().expect("child");
+        let mut child = crate::hidden_command("cmd.exe").args(["/d", "/c", "exit 0"]).spawn().expect("child");
         let pid = child.id();
         let _ = child.wait();
         assert_eq!(judge_recorded_pid(pid), RecordedPid::Gone);

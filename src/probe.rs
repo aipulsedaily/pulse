@@ -783,8 +783,7 @@ fn case_dead_relaunch() -> anyhow::Result<()> {
 /// lives in `ssh_reconnect` (WSL-gated); this case pins the manual entry +
 /// cancel on any box with an OpenSSH client.
 fn case_dead_retry_manual() -> anyhow::Result<()> {
-    use std::os::windows::process::CommandExt;
-    if std::process::Command::new("ssh.exe").arg("-V").creation_flags(crate::NO_WINDOW).output().is_err() {
+    if crate::hidden_command("ssh.exe").arg("-V").output().is_err() {
         return Err(skip("no ssh.exe on PATH (Windows OpenSSH client)".into()));
     }
     let name = "__probe_dead_retry__";
@@ -3711,8 +3710,6 @@ fn verify_bare_prompt_coverage(
 /// (exit:None synthetic records).
 fn case_history_parity() -> anyhow::Result<()> {
     ensure_isolated_daemon("history_parity")?;
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     let log0 = daemon_log_len();
     let master = master_token()?;
 
@@ -3794,9 +3791,8 @@ fn case_history_parity() -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    std::process::Command::new(std::env::current_exe()?)
+    crate::detached_command(std::env::current_exe()?)
         .arg("--daemon")
-        .creation_flags(DETACHED_PROCESS)
         .spawn()?;
     let mut c2 = {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -3950,8 +3946,6 @@ fn case_history_parity_wsl() -> anyhow::Result<()> {
 ///   row in order, seam-free.
 fn case_restore_fidelity() -> anyhow::Result<()> {
     ensure_isolated_daemon("restore_fidelity")?;
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     // Fixture dir with known file names (real filesystem enumeration through
     // the real PowerShell formatter — echo loops arrive in one chunk and
@@ -4013,9 +4007,8 @@ fn case_restore_fidelity() -> anyhow::Result<()> {
 
     // Phase 2: respawn the daemon exactly as --install does and wait for the
     // auto-restore to bring the terminal back.
-    std::process::Command::new(std::env::current_exe()?)
+    crate::detached_command(std::env::current_exe()?)
         .arg("--daemon")
-        .creation_flags(DETACHED_PROCESS)
         .spawn()?;
     let mut c2 = {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -4088,8 +4081,6 @@ fn case_restore_fidelity() -> anyhow::Result<()> {
 ///      full compat push.
 fn case_width_mismatch_replay() -> anyhow::Result<()> {
     ensure_isolated_daemon("width_mismatch_replay")?;
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     let log0 = daemon_log_len();
 
     // `await_output` also scans Replay frames, and after the restore the
@@ -4156,9 +4147,8 @@ fn case_width_mismatch_replay() -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    std::process::Command::new(std::env::current_exe()?)
+    crate::detached_command(std::env::current_exe()?)
         .arg("--daemon")
-        .creation_flags(DETACHED_PROCESS)
         .spawn()?;
     let mut c2 = {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -4636,8 +4626,6 @@ fn case_attach_alt_flood() -> anyhow::Result<()> {
 /// a restarted daemon's full restore→attach replay reproduces the tail.
 fn case_compact_crash() -> anyhow::Result<()> {
     ensure_isolated_daemon("compact_crash")?;
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     fn kill_pid_hard(pid: u32) -> anyhow::Result<()> {
         use windows::Win32::Foundation::CloseHandle;
@@ -4712,9 +4700,8 @@ fn case_compact_crash() -> anyhow::Result<()> {
     );
 
     // Restart, restore, and prove full replay of the compacted tail.
-    std::process::Command::new(std::env::current_exe()?)
+    crate::detached_command(std::env::current_exe()?)
         .arg("--daemon")
-        .creation_flags(DETACHED_PROCESS)
         .spawn()?;
     let mut c2 = {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -8437,8 +8424,6 @@ fn case_wsl_hostile_prompt_command() -> anyhow::Result<()> {
 /// seam rules hold (old output present, nothing visible leaked).
 fn case_wsl_restore() -> anyhow::Result<()> {
     ensure_isolated_daemon("wsl_restore")?;
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     let Some(distro) = wsl_probe_distro() else {
         return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
@@ -8504,9 +8489,8 @@ fn case_wsl_restore() -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    std::process::Command::new(std::env::current_exe()?)
+    crate::detached_command(std::env::current_exe()?)
         .arg("--daemon")
-        .creation_flags(DETACHED_PROCESS)
         .spawn()?;
     let mut c2 = {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -9008,9 +8992,7 @@ fn case_ssh_reconnect() -> anyhow::Result<()> {
 /// — only wsl's OWN messages are UTF-16.
 fn run_wsl_sh(script: &str) -> anyhow::Result<String> {
     use std::io::Write;
-    use std::os::windows::process::CommandExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     static NONCE: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
         "tc-rr-{}-{}.sh",
@@ -9028,9 +9010,8 @@ fn run_wsl_sh(script: &str) -> anyhow::Result<String> {
         let _ = std::fs::remove_file(&path);
         anyhow::bail!("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>) — never the default one");
     };
-    let out = std::process::Command::new("wsl.exe")
+    let out = crate::hidden_command("wsl.exe")
         .args(["-d", distro.as_str(), "--", "sh", &mnt])
-        .creation_flags(CREATE_NO_WINDOW)
         .output();
     let _ = std::fs::remove_file(&path);
     let out = out?;
@@ -9634,11 +9615,8 @@ fn case_ssh_cli_resume() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        std::process::Command::new(std::env::current_exe()?)
+        crate::detached_command(std::env::current_exe()?)
             .arg("--daemon")
-            .creation_flags(DETACHED_PROCESS)
             .spawn()?;
     }
     let mut c2 = {
@@ -9759,11 +9737,8 @@ fn case_ssh_cli_resume() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        std::process::Command::new(std::env::current_exe()?)
+        crate::detached_command(std::env::current_exe()?)
             .arg("--daemon")
-            .creation_flags(DETACHED_PROCESS)
             .spawn()?;
     }
     let mut c3 = {
@@ -10687,11 +10662,8 @@ fn case_sleep_roundtrip() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        std::process::Command::new(std::env::current_exe()?)
+        crate::detached_command(std::env::current_exe()?)
             .arg("--daemon")
-            .creation_flags(DETACHED_PROCESS)
             .spawn()?;
     }
     let mut c2 = {
@@ -11767,11 +11739,8 @@ fn ssh_nested_claude_body(host: &str, sid: Uuid) -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        std::process::Command::new(std::env::current_exe()?)
+        crate::detached_command(std::env::current_exe()?)
             .arg("--daemon")
-            .creation_flags(DETACHED_PROCESS)
             .spawn()?;
     }
     let mut c2 = {
@@ -13067,8 +13036,6 @@ fn redelivered_hooks(log: &str) -> usize {
 
 // ───────────── remote persistence, review round 2: end-to-end invariants ─────────────
 
-use std::os::windows::process::CommandExt as _;
-const R2_DETACHED_PROCESS: u32 = 0x0000_0008;
 
 /// Stop the isolated daemon and start it again. `power_cut`: no Shutdown —
 /// its shells and their ssh are killed with it first (a PC that lost power);
@@ -13105,9 +13072,8 @@ fn restart_isolated_daemon(c: Conn, power_cut: bool) -> anyhow::Result<Conn> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    std::process::Command::new(std::env::current_exe()?)
+    crate::detached_command(std::env::current_exe()?)
         .arg("--daemon")
-        .creation_flags(R2_DETACHED_PROCESS)
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -13154,11 +13120,10 @@ fn terminate_pid(pid: u32) {
 
 /// Run `cmd` on the rig host over a side ssh (BatchMode) and return stdout.
 fn rig_ssh(rig: &[String], cmd: &str) -> anyhow::Result<String> {
-    let out = std::process::Command::new("ssh.exe")
+    let out = crate::hidden_command("ssh.exe")
         .args(["-o", "BatchMode=yes", "-T"])
         .args(rig)
         .arg(cmd)
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -13860,9 +13825,8 @@ fn restart_isolated_daemon_with(c: Conn, between: impl FnOnce()) -> anyhow::Resu
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    std::process::Command::new(std::env::current_exe()?)
+    crate::detached_command(std::env::current_exe()?)
         .arg("--daemon")
-        .creation_flags(R2_DETACHED_PROCESS)
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -14812,9 +14776,7 @@ fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
 /// `stdin` fed in. Returns stdout + stderr.
 fn rig_run(rig: &[String], cmd: &str, stdin: &[u8]) -> anyhow::Result<String> {
     use std::io::Write as _;
-    use std::os::windows::process::CommandExt;
-    let mut child = std::process::Command::new("ssh.exe")
-        .creation_flags(crate::NO_WINDOW)
+    let mut child = crate::hidden_command("ssh.exe")
         .args(["-o", "BatchMode=yes", "-T"])
         .args(rig)
         .arg(cmd)
@@ -14839,9 +14801,7 @@ fn rig_script(rig: &[String], script: &str, root: bool) -> anyhow::Result<String
 /// `cmd` run on the rig as the test user: (exit status, stdout, stderr).
 fn rig_exec(rig: &[String], cmd: &str, stdin: &[u8]) -> anyhow::Result<(Option<i32>, String, String)> {
     use std::io::Write as _;
-    use std::os::windows::process::CommandExt;
-    let mut child = std::process::Command::new("ssh.exe")
-        .creation_flags(crate::NO_WINDOW)
+    let mut child = crate::hidden_command("ssh.exe")
         .args(["-o", "BatchMode=yes", "-T"])
         .args(rig)
         .arg(cmd)

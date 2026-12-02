@@ -287,10 +287,22 @@ impl Deploy<'_> {
     /// After a successful deploy of `version` into bin\ (its `.version`
     /// committed last): the update whose exact target this is, and whose
     /// generation the check saw, is done.
+    ///
+    /// R16-E (Astra 14b): ONLY if bin\ now holds the handoff's whole file
+    /// set (`handoff_deployed`: `.version` naming the target, `pulse.exe`
+    /// AND `pulse-ctl.exe`), checked here, at the marker-clearing operation
+    /// itself, for every deployer and every path (install and bin-sync, the
+    /// already-deployed fast paths too). A deploy whose copy set lacked the
+    /// controller (a package without its sibling) leaves the hold in place:
+    /// it ends when a complete deploy lands, or at the handoff's bound.
     pub fn deployed(self) {
         let Some(gen) = self.gen else {
             return;
         };
+        if !handoff_deployed(self.held.dir(), &self.version) {
+            log::warn!("update to v{} (gen {gen}): bin\\ does not hold both executables of the target; the hold stays", self.version);
+            return;
+        }
         if remove_marker_if(self.held.dir(), &gen) {
             log::info!("update to v{} (gen {gen}): deployed, starts are open again", self.version);
         }
@@ -359,9 +371,7 @@ impl GateHeld {
         // released the hold). The sources are not known here (the update's
         // GUI has exited): each target must exist; their bytes were checked
         // by that deploy before it committed `.version` (`verify_copies`).
-        let bin = self.dir.join("bin");
-        let (exe, ctl) = (bin.join("pulse.exe"), bin.join("pulse-ctl.exe"));
-        let deployed = is_deployed(&bin, &m.to, &[(&exe, None), (&ctl, None)]);
+        let deployed = handoff_deployed(&self.dir, &m.to);
         match hold_verdict(&m, deployed.then_some(m.to.as_str()), unix_now()) {
             UpdateHold::Holds => Holding::Update(m),
             other => {
@@ -388,6 +398,16 @@ impl GateHeld {
         };
         Ok(Deploy { held: self, version: version.to_string(), gen })
     }
+}
+
+/// R15-E/R16-E (Astra 14): THE handoff's "its target is deployed": bin\'s
+/// `.version` names `version` and BOTH executables every package carries
+/// are there. One predicate for the reader (`holding_update`) and the
+/// marker-clearing operation (`Deploy::deployed`).
+fn handoff_deployed(dir: &Path, version: &str) -> bool {
+    let bin = dir.join("bin");
+    let (exe, ctl) = (bin.join("pulse.exe"), bin.join("pulse-ctl.exe"));
+    is_deployed(&bin, version, &[(&exe, None), (&ctl, None)])
 }
 
 fn unix_now() -> u64 {
@@ -507,6 +527,10 @@ pub(crate) fn file_key(p: &Path) -> Option<FileKey> {
         GetFileInformationByHandleEx, FileBasicInfo, FileIdInfo, FileStandardInfo, FILE_BASIC_INFO, FILE_ID_INFO, FILE_STANDARD_INFO,
     };
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    #[cfg(test)]
+    if tests::NO_IDENTITY.lock().iter().any(|q| q == p) {
+        return None;
+    }
     let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(0x1 | 0x2 | 0x4).open(p).ok()?;
     let h = HANDLE(f.as_raw_handle());
     let mut basic = FILE_BASIC_INFO::default();
@@ -556,9 +580,17 @@ fn record_pair(bin: &Path, src: &Path, ks: &FileKey, dst: &Path, kd: &FileKey) {
 /// R15-E: does `dst` hold exactly `src`'s bytes? Vouched for by the
 /// manifest under both current identities, or compared in full while both
 /// identities stayed the same (then recorded).
+///
+/// R16-E (Astra 14a): when either identity cannot be read (a volume or a
+/// redirector without `FileIdInfo`), nothing can vouch for the pair and
+/// nothing is recorded for it, but equal files are still equal: they are
+/// compared through handles that hold both files still
+/// (`same_bytes_held`). R15 returned false there, so `verify_copies` failed
+/// every deploy to such a volume, for good.
 fn same_content(bin: &Path, src: &Path, dst: &Path) -> bool {
     let (Some(ks), Some(kd)) = (file_key(src), file_key(dst)) else {
-        return false;
+        log::info!("{} or {} has no file identity here: compared in full, not recorded", src.display(), dst.display());
+        return same_bytes_held(src, dst);
     };
     if ks.len != kd.len {
         return false;
@@ -581,16 +613,47 @@ fn same_content(bin: &Path, src: &Path, dst: &Path) -> bool {
 /// Do two files hold the same bytes (lengths first, then streamed)? Always
 /// a full read: identity is `same_content`'s, never this one's.
 fn same_bytes(a: &Path, b: &Path) -> bool {
-    use std::io::Read as _;
     let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
         return false;
     };
     if ma.len() != mb.len() {
         return false;
     }
-    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
+    let (Ok(fa), Ok(fb)) = (File::open(a), File::open(b)) else {
         return false;
     };
+    same_stream(fa, fb)
+}
+
+/// R16-E (Astra 14a): the comparison when no identity can be read: both
+/// files are opened for reading with FILE_SHARE_READ only, so for as long
+/// as both handles are open no one can write, truncate, rename over or
+/// delete either one (each of those needs a sharing mode this open does
+/// not grant), and an open that already holds one of those accesses makes
+/// this open fail (not equal: the deploy runs, or the check is made again
+/// next time). The bytes compared are therefore the files' bytes for the
+/// whole comparison, with no identity to re-check.
+fn same_bytes_held(a: &Path, b: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+    let open = |p: &Path| std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(p);
+    let (Ok(fa), Ok(fb)) = (open(a), open(b)) else {
+        return false;
+    };
+    #[cfg(test)]
+    tests::held_hook(b);
+    same_stream(fa, fb)
+}
+
+/// Do two open files hold the same bytes (their lengths first)?
+fn same_stream(mut fa: File, mut fb: File) -> bool {
+    use std::io::Read as _;
+    let (Ok(ma), Ok(mb)) = (fa.metadata(), fb.metadata()) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
     let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
     loop {
         let Ok(n) = fa.read(&mut ba) else { return false };
@@ -1348,6 +1411,26 @@ pub(crate) mod tests {
         acquire_with(dir, wait, &|| {})
     }
 
+    /// R16-E: paths whose identity `file_key` cannot read (a volume or a
+    /// redirector without `FileIdInfo`), for the tests that need one.
+    pub(crate) static NO_IDENTITY: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
+    type HeldHook = Box<dyn Fn() + Send>;
+    /// R16-E: run by `same_bytes_held` while it holds both files open (keyed
+    /// by the second file's path), once.
+    pub(crate) static HELD_HOOKS: parking_lot::Mutex<Vec<(PathBuf, HeldHook)>> = parking_lot::Mutex::new(Vec::new());
+
+    pub(crate) fn held_hook(p: &Path) {
+        let hook = {
+            let mut hooks = HELD_HOOKS.lock();
+            let at = hooks.iter().position(|(q, _)| q == p);
+            at.map(|k| hooks.remove(k).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     pub(crate) fn temp_dir(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("tc-r10e-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
@@ -1433,9 +1516,7 @@ pub(crate) mod tests {
 
     /// The fake service as a command (this test binary, that one test).
     pub(crate) fn fake_daemon(dir: &Path) -> Command {
-        use std::os::windows::process::CommandExt;
-        let mut c = Command::new(std::env::current_exe().unwrap());
-        c.creation_flags(crate::NO_WINDOW);
+        let mut c = crate::hidden_command(std::env::current_exe().unwrap());
         c.args(["gui::daemon_gate::tests::fake_daemon_child", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
             .env("PULSE_R10E_FAKE_DAEMON", dir)
             .stdin(std::process::Stdio::piped())

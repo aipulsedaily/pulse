@@ -505,16 +505,13 @@ pub fn run_sftp(
     timeout: Option<Duration>,
     kill_slot: Option<&KillSlot>,
 ) -> std::io::Result<std::process::Output> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     #[cfg(test)]
     test_no_network(&[&sftp.to_string_lossy()], args)?;
-    let child = std::process::Command::new(sftp)
+    let child = crate::hidden_command(sftp)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     let pid = child.id();
     if let Some(slot) = kill_slot {
@@ -573,11 +570,9 @@ pub fn run_hidden(
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
     use std::io::Write;
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     #[cfg(test)]
     test_no_network(&[program], args)?;
-    let mut child = std::process::Command::new(program)
+    let mut child = crate::hidden_command(program)
         .args(args)
         .stdin(if stdin.is_some() {
             std::process::Stdio::piped()
@@ -586,7 +581,6 @@ pub fn run_hidden(
         })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     let pid = child.id();
     // Feed stdin from its own thread: a remote that stops reading must never

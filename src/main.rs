@@ -42,7 +42,38 @@ pub const RUN_KEY_VALUE: &str = "Pulse";
 /// visible window (Windows Terminal, where it is the default console host,
 /// left "[process exited with code N]" behind each one). Pinned by
 /// `spawn_audit::every_process_spawn_is_windowless`.
-pub(crate) const NO_WINDOW: u32 = 0x0800_0000;
+///
+/// R16-E (Astra 16a, Opus A): the SDK's named constant, not a literal.
+pub(crate) const NO_WINDOW: u32 = windows::Win32::System::Threading::CREATE_NO_WINDOW.0;
+/// `DETACHED_PROCESS`: no console at all (the service and the lifecycle
+/// helper outlive every console). NEVER with `CREATE_NEW_PROCESS_GROUP`
+/// (see `gui::ipc::spawn_daemon`).
+pub(crate) const DETACHED_PROCESS: u32 = windows::Win32::System::Threading::DETACHED_PROCESS.0;
+
+/// R16-E (Astra 16a, Opus A): THE constructor of every child process Pulse
+/// (or a test) starts outside a pseudoconsole: a console of its own that is
+/// never shown (`NO_WINDOW`). The only other is `detached_command`.
+/// `spawn_audit` rejects a `Command::new` anywhere else, any
+/// `creation_flags` call outside these two bodies (it would REPLACE the
+/// flags set here), an alias of `Command`, and the raw process-creation
+/// APIs; it also pins both bodies token for token. Pseudoconsole spawns
+/// (`portable_pty`'s `CommandBuilder`) have a console that is never shown
+/// and do not come through here.
+pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    let mut c = std::process::Command::new(program);
+    c.creation_flags(NO_WINDOW);
+    c
+}
+
+/// R16-E: the constructor of a process with NO console (`DETACHED_PROCESS`):
+/// the service and the lifecycle helper. See `hidden_command`.
+pub(crate) fn detached_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    let mut c = std::process::Command::new(program);
+    c.creation_flags(DETACHED_PROCESS);
+    c
+}
 const LEGACY_RUN_KEY_VALUE: &str = "TerminalControlDaemon";
 /// Pre-rebrand data-dir name (%LOCALAPPDATA%\TerminalControl); referenced
 /// only by the one-time migration.
@@ -635,12 +666,10 @@ fn uninstall_cleanup() {
 /// chrome must never block the actual install/update/uninstall work.
 pub fn spawn_lifecycle_helper(args: &[&str]) {
     let run = || -> std::io::Result<()> {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
         let me = std::env::current_exe()?;
         let dst = std::env::temp_dir().join(format!("pulse-lifecycle-{}.exe", std::process::id()));
         std::fs::copy(&me, &dst)?;
-        std::process::Command::new(&dst)
+        crate::detached_command(&dst)
             .args(args)
             // v0.1.2 field bug A: the spawner usually runs from `current\`
             // (Start-Menu shortcut and Update.exe relaunches both set
@@ -650,7 +679,6 @@ pub fn spawn_lifecycle_helper(args: &[&str]) {
             // exe lives in %TEMP%, so Update.exe's process sweep never kills
             // it and its CWD wins. Pin it to %TEMP% (proven unblocker).
             .current_dir(std::env::temp_dir())
-            .creation_flags(DETACHED_PROCESS)
             .spawn()?;
         Ok(())
     };
@@ -692,18 +720,15 @@ fn install() -> anyhow::Result<()> {
     // CREATE_NEW_PROCESS_GROUP would start the daemon with Ctrl+C disabled,
     // and ConPTY children inherit that: native commands in every terminal
     // would ignore Ctrl+C (see gui::ipc::spawn_daemon).
-    let mut daemon = std::process::Command::new(&target);
+    let mut daemon = crate::detached_command(&target);
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
         daemon
             .arg("--daemon")
             // v0.1.2 field bug A (hygiene): never let the long-lived daemon
             // inherit a CWD inside the Velopack `current\` dir — an open CWD
             // handle there blocks the update swap / uninstall rmdir. The
             // data dir exists (created above) and outlives every install.
-            .current_dir(state::data_dir())
-            .creation_flags(DETACHED_PROCESS);
+            .current_dir(state::data_dir());
     }
 
     // R11-E/R12-E: ask a running daemon to exit, replace the binaries and
@@ -761,24 +786,313 @@ fn install() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// R15 integration (the visible-window spawns): a SOURCE audit, run with
-/// the tests, so no process spawn can come back without a window guard.
-/// Every `Command::new(` in the crate's sources must set its creation flags
-/// (`creation_flags(` — `NO_WINDOW`, or `DETACHED_PROCESS`) within the
-/// statement that builds it (the next 14 lines), or carry a reviewed
-/// `spawn-audit: <why>` note on that line or the one above. Pseudoconsole
-/// spawns (`portable_pty`'s `CommandBuilder`) have a console that is never
-/// shown and are not this rule's. The repo's PowerShell scripts may not use
-/// `-WindowStyle Hidden` for a console program (Windows Terminal ignores
-/// it): they use `scripts/persist-rig/nowin.ps1`.
+/// R15 integration, R16-E (Astra 16a, Opus A): a SOURCE audit, run with the
+/// tests, so no process spawn can come back without a window guard. It
+/// checks the constructed command itself: every child process is built by
+/// one of the two constructors in this file (`hidden_command`: `NO_WINDOW`;
+/// `detached_command`: `DETACHED_PROCESS`), whose bodies are pinned token for
+/// token. Outside those two bodies, in every Rust source that runs on
+/// Windows (`src/`, and `crates/` except the Linux holder's `unix/`), the
+/// audit rejects:
+/// - any `Command::new` (any spelling: a path, spaces, `<Command>::new`, a
+///   function pointer);
+/// - any `creation_flags` (it REPLACES the constructor's flags, so
+///   `hidden_command(..).creation_flags(0)` would open a window);
+/// - an alias of `Command` (`use .. Command as X`, `type X = ..Command`);
+/// - the raw process-creation APIs (`CreateProcess*`, `ShellExecute*`,
+///   `WinExec`).
+///
+/// Comments and string literals are not code: a tokenizer drops them, so
+/// neither hides a spawn nor fakes a guard. Pseudoconsole spawns
+/// (`portable_pty`'s `CommandBuilder`, ConPTY) have a console that is never
+/// shown and are not this rule's.
+///
+/// The repo's PowerShell scripts may not ask for a hidden window style in
+/// any spelling (Windows Terminal ignores it): they use
+/// `scripts/persist-rig/nowin.ps1`'s `Start-NoWindow`.
 #[cfg(test)]
-mod spawn_audit {
-    fn sources(dir: &std::path::Path, ext: &str, out: &mut Vec<std::path::PathBuf>) {
-        for e in std::fs::read_dir(dir).expect("read the source dir").flatten() {
+pub(crate) mod spawn_audit {
+    use std::path::{Path, PathBuf};
+
+    /// The constructors and their reviewed bodies, as `tokens` spells them.
+    pub(crate) const CONSTRUCTORS: [(&str, &str); 2] = [
+        (
+            "hidden_command",
+            "{ use std : : os : : windows : : process : : CommandExt as _ ; let mut c = std : : process : : Command : : new ( program ) ; c . creation_flags ( NO_WINDOW ) ; c }",
+        ),
+        (
+            "detached_command",
+            "{ use std : : os : : windows : : process : : CommandExt as _ ; let mut c = std : : process : : Command : : new ( program ) ; c . creation_flags ( DETACHED_PROCESS ) ; c }",
+        ),
+    ];
+
+    const RAW_SPAWNS: [&str; 10] = [
+        "CreateProcessW",
+        "CreateProcessA",
+        "CreateProcessAsUserW",
+        "CreateProcessAsUserA",
+        "CreateProcessWithTokenW",
+        "CreateProcessWithLogonW",
+        "ShellExecuteW",
+        "ShellExecuteA",
+        "ShellExecuteExW",
+        "WinExec",
+    ];
+
+    /// One token of Rust code (identifier, number or punctuation char) and
+    /// its line. Comments (nested block comments too), string, raw-string,
+    /// byte-string and char literals, and whitespace are dropped.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct Tok {
+        pub text: String,
+        pub line: usize,
+    }
+
+    pub(crate) fn tokens(src: &str) -> Vec<Tok> {
+        let c: Vec<char> = src.chars().collect();
+        let (mut i, mut line, mut out) = (0, 1, Vec::new());
+        let at = |k: usize| c.get(k).copied().unwrap_or('\0');
+        let ident = |ch: char| ch == '_' || ch.is_alphanumeric();
+        while i < c.len() {
+            let ch = c[i];
+            if ch == '\n' {
+                line += 1;
+                i += 1;
+            } else if ch.is_whitespace() {
+                i += 1;
+            } else if ch == '/' && at(i + 1) == '/' {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            } else if ch == '/' && at(i + 1) == '*' {
+                let mut depth = 0;
+                while i < c.len() {
+                    if c[i] == '/' && at(i + 1) == '*' {
+                        depth += 1;
+                        i += 2;
+                    } else if c[i] == '*' && at(i + 1) == '/' {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        line += usize::from(c[i] == '\n');
+                        i += 1;
+                    }
+                }
+            } else if let Some(hashes) = raw_string_at(&c, i) {
+                // r"..", r#".."#, br#".."#: up to `"` and the same hashes.
+                let mut k = i;
+                while c[k] != '"' {
+                    k += 1;
+                }
+                k += 1;
+                while k < c.len() {
+                    if c[k] == '"' && (1..=hashes).all(|h| at(k + h) == '#') {
+                        k += 1 + hashes;
+                        break;
+                    }
+                    line += usize::from(c[k] == '\n');
+                    k += 1;
+                }
+                i = k;
+            } else if ch == '"' || (ch == 'b' && at(i + 1) == '"' && !(i > 0 && ident(c[i - 1]))) {
+                i += if ch == 'b' { 2 } else { 1 };
+                while i < c.len() && c[i] != '"' {
+                    if c[i] == '\\' {
+                        line += usize::from(at(i + 1) == '\n');
+                        i += 1;
+                    } else if c[i] == '\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            } else if ch == '\'' || (ch == 'b' && at(i + 1) == '\'' && !(i > 0 && ident(c[i - 1]))) {
+                // A char literal ('x', '\n', '\u{..}', b'x'), else a lifetime.
+                let q = if ch == 'b' { i + 1 } else { i };
+                if at(q + 1) == '\\' {
+                    let mut k = q + 2;
+                    while k < c.len() && c[k] != '\'' {
+                        k += 1;
+                    }
+                    i = k + 1;
+                } else if at(q + 2) == '\'' {
+                    i = q + 3;
+                } else {
+                    // A lifetime or label: the quote alone; its name follows
+                    // as an identifier.
+                    out.push(Tok { text: "'".into(), line });
+                    i = q + 1;
+                }
+            } else if ident(ch) {
+                let s = i;
+                while i < c.len() && ident(c[i]) {
+                    i += 1;
+                }
+                out.push(Tok { text: c[s..i].iter().collect(), line });
+            } else {
+                out.push(Tok { text: ch.to_string(), line });
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// At `i`, a raw (byte) string literal's start: its number of hashes.
+    fn raw_string_at(c: &[char], i: usize) -> Option<usize> {
+        if i > 0 && (c[i - 1] == '_' || c[i - 1].is_alphanumeric()) {
+            return None;
+        }
+        let mut k = i;
+        if c.get(k) == Some(&'b') {
+            k += 1;
+        }
+        if c.get(k) != Some(&'r') {
+            return None;
+        }
+        k += 1;
+        let h = c[k..].iter().take_while(|&&x| x == '#').count();
+        (c.get(k + h) == Some(&'"')).then_some(h)
+    }
+
+    /// What one Rust source does wrong ("line: why"), and how many of the
+    /// constructors it defines (`constructors_here`: the one file that may).
+    pub(crate) fn scan_rust(src: &str, constructors_here: bool) -> (Vec<String>, usize) {
+        let t = tokens(src);
+        let is = |k: usize, s: &str| t.get(k).is_some_and(|x| x.text == s);
+        let mut allowed: Vec<(usize, usize)> = Vec::new();
+        let mut bad = Vec::new();
+        if constructors_here {
+            for k in 0..t.len() {
+                let Some(&(name, body)) = CONSTRUCTORS.iter().find(|(n, _)| is(k, "fn") && is(k + 1, n)) else {
+                    continue;
+                };
+                let Some(open) = (k..t.len()).find(|&j| is(j, "{")) else { continue };
+                let mut depth = 0usize;
+                let mut close = t.len() - 1;
+                for (j, x) in t.iter().enumerate().skip(open) {
+                    match x.text.as_str() {
+                        "{" => depth += 1,
+                        "}" => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = j;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let got: Vec<&str> = t[open..=close].iter().map(|x| x.text.as_str()).collect();
+                if got.join(" ") != body {
+                    bad.push(format!("{}: the constructor `{name}` is not the reviewed one: {}", t[k].line, got.join(" ")));
+                }
+                allowed.push((open, close));
+            }
+        }
+        for (k, x) in t.iter().enumerate() {
+            if allowed.iter().any(|&(a, b)| (a..=b).contains(&k)) {
+                continue;
+            }
+            let why = match x.text.as_str() {
+                "Command" => {
+                    let n = k + 1 + usize::from(is(k + 1, ">"));
+                    if is(n, ":") && is(n + 1, ":") && is(n + 2, "new") {
+                        Some("a process built outside `crate::hidden_command`/`crate::detached_command`")
+                    } else if is(k + 1, "as") {
+                        Some("an alias of `Command` (its `new` would escape this audit)")
+                    } else {
+                        None
+                    }
+                }
+                "type" if (k..t.len()).take_while(|&j| !is(j, ";")).any(|j| is(j, "Command")) => {
+                    Some("a type alias of `Command` (its `new` would escape this audit)")
+                }
+                "creation_flags" => Some("`creation_flags` outside the constructors replaces their window guard"),
+                s if RAW_SPAWNS.contains(&s) => Some("a raw process-creation API (no window guard of Pulse's)"),
+                _ => None,
+            };
+            if let Some(why) = why {
+                bad.push(format!("{}: {why}", x.line));
+            }
+        }
+        (bad, allowed.len())
+    }
+
+    /// The lines of a PowerShell script that ask for a hidden window style,
+    /// in any spelling: `WindowStyle` anywhere in code (a parameter, a
+    /// splatted key, `ProcessWindowStyle`, a `ProcessStartInfo` property, an
+    /// argument to `powershell.exe`), and any abbreviation of
+    /// `-WindowStyle` (`-w`, `-wi`, `:`-joined or not) given `Hidden` or
+    /// `1`, quoted or not; from `-win` on, with any value. Case is ignored,
+    /// backticks (escapes and line continuations) are removed and continued
+    /// lines joined. Whole-line `#` comments and `<# .. #>` blocks are
+    /// skipped; a trailing comment is checked (fails closed).
+    pub(crate) fn hidden_window_lines(src: &str) -> Vec<usize> {
+        let mut bad = Vec::new();
+        let mut in_block = false;
+        let mut joined = String::new();
+        let mut first = 0;
+        for (n, raw) in src.lines().enumerate() {
+            let t = raw.trim();
+            if in_block {
+                in_block = !t.contains("#>");
+                continue;
+            }
+            if joined.is_empty() {
+                if t.starts_with("<#") {
+                    in_block = !t.contains("#>");
+                    continue;
+                }
+                if t.starts_with('#') {
+                    continue;
+                }
+                first = n + 1;
+            }
+            let cont = t.ends_with('`');
+            joined.push_str(t.trim_end_matches('`'));
+            joined.push(' ');
+            if cont {
+                continue;
+            }
+            let code = std::mem::take(&mut joined).replace('`', "").to_lowercase();
+            if asks_hidden(&code) {
+                bad.push(first);
+            }
+        }
+        bad
+    }
+
+    fn asks_hidden(code: &str) -> bool {
+        if code.contains("windowstyle") {
+            return true;
+        }
+        let words: Vec<&str> = code.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '(' | ')' | '@' | '{' | '}')).filter(|w| !w.is_empty()).collect();
+        let hidden = |v: &str| matches!(v.trim_matches(|ch| ch == '\'' || ch == '"'), "hidden" | "1");
+        words.iter().enumerate().any(|(k, w)| {
+            let (name, joined_value) = match w.split_once(':') {
+                Some((a, b)) => (a, Some(b)),
+                None => (*w, None),
+            };
+            let Some(p) = name.strip_prefix('-') else { return false };
+            if p.is_empty() || !"windowstyle".starts_with(p) {
+                return false;
+            }
+            p.len() >= 3 || joined_value.or_else(|| words.get(k + 1).copied()).is_some_and(hidden)
+        })
+    }
+
+    fn sources(dir: &Path, exts: &[&str], skip: &[&str], out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).expect("read a source dir").flatten() {
             let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
             if p.is_dir() {
-                sources(&p, ext, out);
-            } else if p.extension().is_some_and(|x| x == ext) {
+                if !skip.contains(&name.as_str()) {
+                    sources(&p, exts, skip, out);
+                }
+            } else if p.extension().is_some_and(|x| exts.iter().any(|e| x.eq_ignore_ascii_case(e))) {
                 out.push(p);
             }
         }
@@ -786,36 +1100,36 @@ mod spawn_audit {
 
     #[test]
     fn every_process_spawn_is_windowless() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let needle = ["Command", "::new("].concat();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
-        sources(&root.join("src"), "rs", &mut files);
-        let mut bare = Vec::new();
-        let mut seen = 0;
+        sources(&root.join("src"), &["rs"], &[], &mut files);
+        // The Linux holder's `unix/` never runs on Windows.
+        sources(&root.join("crates"), &["rs"], &["unix", "target"], &mut files);
+        let main = root.join("src").join("main.rs");
+        let (mut bad, mut constructors, mut calls) = (Vec::new(), 0, 0);
         for f in &files {
             let text = std::fs::read_to_string(f).expect("read a source");
-            let lines: Vec<&str> = text.lines().collect();
-            for (i, l) in lines.iter().enumerate() {
-                if !l.contains(&needle) || l.trim_start().starts_with("//") {
-                    continue;
-                }
-                seen += 1;
-                let noted = l.contains("spawn-audit:") || i.checked_sub(1).is_some_and(|j| lines[j].contains("spawn-audit:"));
-                let flagged = lines[i..lines.len().min(i + 15)].iter().any(|x| x.contains("creation_flags("));
-                if !noted && !flagged {
-                    bare.push(format!("{}:{}: {}", f.strip_prefix(root).unwrap_or(f).display(), i + 1, l.trim()));
-                }
-            }
+            let (b, n) = scan_rust(&text, *f == main);
+            constructors += n;
+            calls += tokens(&text).iter().filter(|x| x.text == "hidden_command" || x.text == "detached_command").count();
+            let shown = f.strip_prefix(root).unwrap_or(f).display().to_string();
+            bad.extend(b.into_iter().map(|b| format!("{shown}:{b}")));
         }
-        assert!(seen >= 20, "premise: the audit sees the crate's spawns ({seen})");
-        assert!(bare.is_empty(), "process spawns without a window guard (CREATE_NO_WINDOW / DETACHED_PROCESS):\n{}", bare.join("\n"));
+        assert_eq!(constructors, CONSTRUCTORS.len(), "premise: both constructors are found in src/main.rs");
+        assert!(calls >= 30, "premise: the audit sees the crate's spawns through the constructors ({calls})");
+        assert!(bad.is_empty(), "process spawns without the window guard:\n{}", bad.join("\n"));
+        assert_eq!(crate::NO_WINDOW, 0x0800_0000, "CREATE_NO_WINDOW");
+        assert_eq!(crate::DETACHED_PROCESS, 0x0000_0008, "DETACHED_PROCESS");
         let mut scripts = Vec::new();
-        sources(&root.join("scripts"), "ps1", &mut scripts);
+        sources(root, &["ps1", "psm1", "psd1"], &["target", ".git", ".claude", "node_modules"], &mut scripts);
+        assert!(scripts.iter().any(|s| s.ends_with("nowin.ps1")), "premise: the scripts are scanned");
         let hidden: Vec<String> = scripts
             .iter()
-            .filter(|f| std::fs::read_to_string(f).is_ok_and(|t| t.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("-WindowStyle Hidden"))))
-            .map(|f| f.display().to_string())
+            .flat_map(|f| {
+                let lines = hidden_window_lines(&std::fs::read_to_string(f).unwrap_or_default());
+                lines.into_iter().map(move |l| format!("{}:{l}", f.display()))
+            })
             .collect();
-        assert!(hidden.is_empty(), "scripts that start a console program with -WindowStyle Hidden (Windows Terminal shows it): {hidden:?}");
+        assert!(hidden.is_empty(), "scripts that ask for a hidden window style (Windows Terminal shows it; use nowin.ps1's Start-NoWindow): {hidden:?}");
     }
 }

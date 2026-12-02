@@ -60,15 +60,12 @@ fn schedule_self_delete() {
     if !me.starts_with(std::env::temp_dir()) {
         return;
     }
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("cmd")
+    let _ = crate::hidden_command("cmd")
         .arg("/C")
         .arg(format!(
             "ping -n 3 127.0.0.1 >nul & del /f \"{}\"",
             me.display()
         ))
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }
 
