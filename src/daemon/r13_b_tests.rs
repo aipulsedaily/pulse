@@ -3,8 +3,9 @@
 //! persist.rs items — an instance change (B2), owner-versioned post-settle
 //! effects (B3), a late remote end (B4), the direct-save order (B5) and the
 //! status notices (B6). Production paths; interleavings forced with
-//! testpoints (never a sleep — the two negative observations below are a
-//! bounded wait for an event that must NOT happen, released right after);
+//! testpoints (never a sleep; R14: each negative contention observation
+//! has a witness that the competing worker reached the disputed
+//! acquisition and found it held);
 //! every premise asserted; each test fails when the fix it pins is reverted
 //! (the mutations are recorded in `scratchpad/r13-b.md`).
 //!
@@ -123,10 +124,6 @@ fn subscribed_client(core: &Core, id: Uuid) -> std::sync::mpsc::Receiver<Arc<[u8
     rx
 }
 
-/// How long a NEGATIVE observation waits for an event that must not
-/// happen while its blocker is paused (released right after; never used to
-/// order events).
-const MUST_NOT_HAPPEN: Duration = Duration::from_millis(400);
 
 // ───────────────────── B1: THE GATE ─────────────────────
 
@@ -505,12 +502,18 @@ fn an_owner_checked_sidecar_delete_never_removes_a_save_made_after_its_judgement
     let del = std::thread::spawn(move || remote_probe::delete_sidecar_of(id, a));
     at.recv_timeout(Duration::from_secs(10)).expect("premise: A's sidecar judged A's");
     let (tx, rx) = std::sync::mpsc::channel();
+    // R14: a WITNESS that B's save reached the disputed acquisition (the
+    // point right before it) and that the guard is held — so the absence
+    // below is the guard's doing, never an unscheduled worker's.
+    let reached = testpoint::arm_for("sidecar-guard-wait", id);
     let save = std::thread::spawn(move || {
         let ok = remote_probe::save_sidecar(id, &sidecar(b)).is_ok();
         let _ = tx.send(());
         ok
     });
-    assert!(rx.recv_timeout(MUST_NOT_HAPPEN).is_err(), "B's save waits for the judged delete");
+    reached.recv_timeout(Duration::from_secs(10)).expect("witness: B's save reached the sidecar guard");
+    assert!(remote_probe::test_sidecar_guard_held(id), "witness: the guard is held (by the paused delete)");
+    assert!(rx.try_recv().is_err(), "B's save waits for the judged delete");
     go.send(()).expect("go");
     assert!(join_within(del, 10, "A's delete"), "A's own sidecar is deleted");
     assert!(join_within(save, 10, "B's save"), "B's sidecar is saved");
@@ -546,6 +549,9 @@ fn a_successor_is_never_installed_between_a_splices_judgement_and_publication() 
     at.recv_timeout(Duration::from_secs(10)).expect("premise: A's publication is judged A's own");
     let (tx, rx) = std::sync::mpsc::channel();
     let c3 = core.clone();
+    // R14: a WITNESS that B's installation reached the ownership
+    // acquisition and that the owner is held (see the sidecar test).
+    let reached = testpoint::arm_for("rt-owner-wait", id);
     let successor = std::thread::spawn(move || {
         test_install_held(&c3, id, 3);
         if let Some(s) = c3.sessions.lock().get(&id) {
@@ -553,7 +559,9 @@ fn a_successor_is_never_installed_between_a_splices_judgement_and_publication() 
         }
         let _ = tx.send(());
     });
-    assert!(rx.recv_timeout(MUST_NOT_HAPPEN).is_err(), "B's installation waits for A's publication");
+    reached.recv_timeout(Duration::from_secs(10)).expect("witness: B's installation reached the runtime ownership");
+    assert!(test_rt_owner_held(id), "witness: the owner is held (by A's paused splice)");
+    assert!(rx.try_recv().is_err(), "B's installation waits for A's publication");
     assert_eq!(test_epoch(&core, id), a, "premise: still A's runtime");
     go.send(()).expect("go");
     join_within(job, 10, "A's splice");
@@ -582,11 +590,14 @@ fn a_successor_is_never_installed_between_an_appends_judgement_and_the_append() 
     at.recv_timeout(Duration::from_secs(10)).expect("premise: A's append is judged A's own");
     let (tx, rx) = std::sync::mpsc::channel();
     let c3 = core.clone();
+    let reached = testpoint::arm_for("rt-owner-wait", id);
     let successor = std::thread::spawn(move || {
         test_install_held(&c3, id, 5);
         let _ = tx.send(());
     });
-    assert!(rx.recv_timeout(MUST_NOT_HAPPEN).is_err(), "B's installation waits for A's append");
+    reached.recv_timeout(Duration::from_secs(10)).expect("witness: B's installation reached the runtime ownership");
+    assert!(test_rt_owner_held(id), "witness: the owner is held (by A's paused append)");
+    assert!(rx.try_recv().is_err(), "B's installation waits for A's append");
     go.send(()).expect("go");
     join_within(job, 10, "A's append");
     join_within(successor, 10, "B's installation");
