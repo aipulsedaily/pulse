@@ -14691,8 +14691,42 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     // R11 (A2, Astra 10): nor when the promotion's OWN names arrive already
     // exported (by the user): `set +a` keeps an existing export attribute —
     // the promotion clears the names before it assigns them.
-    let (_, out, _) = reader_run("bash", "export __pr=U1 __h=U2 __PH=U3 __pra=U4 __ph_=U5 __pa_=U6; __TC_TOK=1111222233334444", &promo_inj, "")?;
+    let (_, out, _) = reader_run("bash", "export __pr=U1 __h=U2 __PH=U3 __pra=U4 __ph_=U5 __pa_=U6 __pn=U7; __TC_TOK=1111222233334444", &promo_inj, "")?;
     check(out.contains("ATTACHED-OK ENVP=0") && out.contains(created_init), format!("promotion with its own names pre-exported: none reaches the holder's environment ({:?})", out.trim()));
+    // R12 (A4, Astra medium): a promotion that does NOT exec the attach
+    // client says so, and why — ONE `{"kind":"promo"}` note stamped with
+    // the spawn's nonce (`held.htok`) — so Pulse retires the runtime it
+    // installed for it; the shell carries on. A decoder that fails (a
+    // `gzip` that exits 1, as on a damaged pack), no usable holder, a shell
+    // inside a held session. Controls: a promotion that execs, and one
+    // typed into another shell, print none.
+    let promo_note = |held: &bs::HeldSpawn, why: &str| {
+        format!("7717;{};hnote;{}", held.htok, pulse_hold::hex(format!(r#"{{"kind":"promo","text":"{why}"}}"#).as_bytes()))
+    };
+    let any_note = format!("7717;{};hnote;", held.htok);
+    rig_exec(&rig, "rm -rf /tmp/gs-gzbad; mkdir -p /tmp/gs-gzbad; printf '#!/bin/sh\\nexit 1\\n' > /tmp/gs-gzbad/gzip; chmod 755 /tmp/gs-gzbad/gzip", b"")?;
+    let gzbad = Some("/tmp/gs-gzbad:/usr/local/bin:/usr/bin:/bin");
+    let (_, out, _) = run_lines("bash", "__TC_TOK=1111222233334444", &promo_inj.reader, &promo_inj.payload_lines(), "echo NOT-EXECED", gzbad)?;
+    check(
+        out.contains(&promo_note(&held, "undecoded")) && out.matches(&any_note).count() == 1 && out.contains("NOT-EXECED") && !out.contains("ATTACHED-OK"),
+        format!("promotion whose rc does not unpack: no exec, Pulse told why (undecoded) ({:?})", out.trim()),
+    );
+    let nobin = bs::HeldSpawn { hashes: vec!["0000000000aa".into()], ..held.clone() };
+    let nobin_inj = bs::nested_injection_with(&bs::typed_promotion_script("1111222233334444", "5555666677778888", &nobin, &bs::TypedExtras::default()));
+    let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &nobin_inj, "echo NOT-EXECED")?;
+    check(
+        out.contains(&promo_note(&nobin, "no-holder")) && out.matches(&any_note).count() == 1 && out.contains("NOT-EXECED"),
+        format!("promotion with no usable holder: Pulse told why (no-holder) ({:?})", out.trim()),
+    );
+    let (_, out, _) = reader_run("bash", "PULSE_HOLD_ID=x; __TC_TOK=1111222233334444", &promo_inj, "echo NOT-EXECED")?;
+    check(
+        out.contains(&promo_note(&held, "not-run")) && out.matches(&any_note).count() == 1 && out.contains("NOT-EXECED") && !out.contains("ATTACHED-OK"),
+        format!("promotion inside a held session: Pulse told why (not-run) ({:?})", out.trim()),
+    );
+    let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &promo_inj, "echo NOT-EXECED")?;
+    check(out.contains("ATTACHED-OK") && !out.contains(&any_note), format!("control: a promotion that execs prints no note ({:?})", out.trim()));
+    let (_, out, _) = run_lines("bash", "__TC_TOK=OTHERSHELL", &promo_inj.reader, &promo_inj.payload_lines(), "echo NOT-EXECED", gzbad)?;
+    check(!out.contains(&any_note) && out.contains("NOT-EXECED"), format!("control: in another shell the promotion prints nothing ({:?})", out.trim()));
     // The kill phase and the arch step (token-guarded payloads).
     let ack = "a1a2a3a4a5a6a7a8";
     let ks = bs::typed_kill_script(&hashes, &[kid], ack, false);
