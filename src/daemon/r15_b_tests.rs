@@ -13,7 +13,7 @@
 //! A child of `persist` (registered there), like `r14_b_tests`.
 
 use super::*;
-use crate::daemon::lockorder_tests::{add_journal, add_session, add_ssh_terminal, capture_writes, join_within, require_embedded_holders, test_core};
+use crate::daemon::lockorder_tests::{add_journal, add_session, add_ssh_terminal, capture_writes, join_within, test_core};
 use crate::daemon::{blocks, privfile, remote_probe, testpoint, ClientConn, Core};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::mpsc::{sync_channel, Receiver};
@@ -456,48 +456,66 @@ fn a_fallback_retirement_is_owed_from_its_hold_and_written_to_the_record_on_disk
 // ───────────────── B3: the launch authorization ─────────────────
 
 /// B3 (Astra 7), B:287 extended to CONSUME the plan: the Remote End of S1
-/// decided first; paused there, a launch plan rewrites S1's record
-/// (reattach). The end then commits — and the plan is installed and its
-/// holder asks for the credential: REFUSED (the attach client can neither
-/// attach nor create S1). Control: no end — the credential is answered.
-/// R14 dropped the plan in the test; in production its spawn ran
-/// `attach --create` of the ended session.
+/// decided first (no runtime yet: its disk branch); paused there, a launch
+/// plan rewrites S1's record (reattach) and is INSTALLED for its spawn
+/// ("after-install"; "before-install": installed only after the end). The
+/// end then commits. The holder asks for the credential: REFUSED — the
+/// attach client can neither attach nor create S1 — and the refused
+/// client's fallback shell, speaking its rc token, never writes S1 live
+/// again. Control: no end — the credential is answered. R14 dropped the
+/// plan in the test; in production its spawn ran `attach --create` of the
+/// ended session, and its saves named it live.
 #[test]
 fn a_plan_decided_before_an_end_never_reaches_the_ended_session() {
-    for ended in [true, false] {
+    for leg in ["after-install", "before-install", "control"] {
         let core = test_core();
         let id = Uuid::new_v4();
-        add_ssh_terminal(&core, id);
+        ssh_tab(&core, id);
         let meta = core.state.lock().terminal(id).cloned().expect("meta");
-        require_embedded_holders(&meta.args);
         let s1 = Uuid::new_v4();
         PersistFile { v: 0, ..live_file(s1, "a1") }.save(id);
-        let p = if ended {
+        add_session(&core, id, 4);
+        let written = capture_writes(&core, id);
+        let mut end = None;
+        let mut go_end = None;
+        if leg != "control" {
             let ids = core.remote_end_identities(s1);
             let (at, go) = testpoint::pause_for("remote-end-decided", id);
             let c2 = core.clone();
-            let end = std::thread::spawn(move || c2.persist_remote_ended(s1, &ids));
-            at.recv_timeout(T).expect("premise: the end minted its sequence");
-            let p = core.persist_plan(id, &meta).expect("held");
-            assert!(p.expect_reattach && p.spawn.id == s1, "premise: the plan rewrote S1's record");
-            go.send(()).expect("go");
-            join_within(end, 10, "the end");
-            assert!(!PersistFile::load(id).session_live, "premise: S1 is recorded ended");
-            p
-        } else {
-            core.persist_plan(id, &meta).expect("held")
+            end = Some(std::thread::spawn(move || c2.persist_remote_ended(s1, &ids)));
+            at.recv_timeout(T).expect("premise: the end decided (no runtime: the disk branch)");
+            go_end = Some(go);
+        }
+        let mut p = core.persist_plan(id, &meta).expect("held");
+        assert!(p.expect_reattach && p.spawn.id == s1, "({leg}) premise: the plan decided to reattach S1");
+        let rc = p.rc_token.clone();
+        p.staged.rotation = Some((rc.clone(), 0));
+        let finish_end = |go: Option<std::sync::mpsc::Sender<()>>, end: Option<std::thread::JoinHandle<()>>| {
+            if let (Some(go), Some(end)) = (go, end) {
+                go.send(()).expect("go");
+                join_within(end, 10, "the end");
+                assert!(!PersistFile::load(id).session_live, "({leg}) premise: S1 is recorded ended");
+            }
         };
-        // The plan is consumed: installed and spawned, its holder asks.
-        add_session(&core, id, 4);
-        let written = capture_writes(&core, id);
-        core.persist_install(id, 4, p, 0);
+        if leg == "after-install" {
+            core.persist_install(id, 4, p, 0);
+            finish_end(go_end.take(), end.take());
+        } else {
+            finish_end(go_end.take(), end.take());
+            core.persist_install(id, 4, p, 0);
+        }
+        // The plan is consumed: its holder asks for the credential.
         holder_at(&core, id, 4, 0, "hauth", ACK);
         let out = text(&written);
-        if ended {
-            assert!(out.starts_with(pulse_hold::verbs::NOAUTH_PREFIX) && !out.contains(pulse_hold::verbs::SECRET_PREFIX), "the ended session's credential is refused: {out:?}");
-            assert!(!test_auth_answered(&core, id));
-        } else {
+        if leg == "control" {
             assert!(out.starts_with(pulse_hold::verbs::SECRET_PREFIX), "control: answered: {out:?}");
+        } else {
+            assert!(out.starts_with(pulse_hold::verbs::NOAUTH_PREFIX) && !out.contains(pulse_hold::verbs::SECRET_PREFIX), "({leg}) the ended session's credential is refused: {out:?}");
+            assert!(!test_auth_answered(&core, id), "({leg})");
+            // The refused client falls back to a plain shell of its own rc.
+            core.persist_before_hook(id, &rc);
+            let disk = PersistFile::load(id);
+            assert!(!disk.session_live, "({leg}) the ended session is never recorded live again: {disk:?}");
         }
         PersistFile::delete(id);
     }
@@ -512,9 +530,8 @@ fn a_plan_decided_before_an_end_never_reaches_the_ended_session() {
 fn a_plan_never_records_a_checkpoint_for_a_terminal_deleted_meanwhile() {
     let core = test_core();
     let id = Uuid::new_v4();
-    add_ssh_terminal(&core, id);
+    ssh_tab(&core, id);
     let meta = core.state.lock().terminal(id).cloned().expect("meta");
-    require_embedded_holders(&meta.args);
     live_file(Uuid::new_v4(), "a1").save(id);
     let (at, go) = testpoint::pause_for("plan-decided", id);
     let c2 = core.clone();
@@ -528,22 +545,37 @@ fn a_plan_never_records_a_checkpoint_for_a_terminal_deleted_meanwhile() {
     assert!(testpoint::trace_for(id).contains(&"checkpoint-commit"), "witness: the plan reached its commit");
 }
 
+/// Open checkpoint `id` so that nobody may READ it while the handle lives
+/// (FILE_SHARE_WRITE | FILE_SHARE_DELETE — as a backup or a scanner holds
+/// it). A reader that holds it right now (the system's own scanner, just
+/// after a write) is waited out — bounded, by the open's own outcome.
+fn deny_reads(id: Uuid) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let deadline = Instant::now() + T;
+    loop {
+        match std::fs::OpenOptions::new().read(true).share_mode(0x2 | 0x4).open(test_checkpoint_path(id)) {
+            Ok(f) => return f,
+            Err(e) if e.raw_os_error() == Some(32) && Instant::now() < deadline => std::thread::yield_now(),
+            Err(e) => panic!("premise: the checkpoint is held: {e}"),
+        }
+    }
+}
+
 /// B3 (Astra 7): a plan paused after its decision while another writer
-/// changes the record AND the record then cannot be read (a sharing
-/// violation, as an antivirus scan or a backup holds it): the re-read is
-/// UNREADABLE — never a first creation. The plan aborts and the live
-/// holder's identity on disk is left exactly as it was. Control: readable
-/// — the plan decides again and reattaches. R14 read it as a default
+/// changes the record — and the record then cannot be read: "denied" (a
+/// sharing violation, as a backup or a scanner holds it) or "malformed"
+/// (it does not parse). The re-read is UNREADABLE — never a first
+/// creation: the plan aborts and what is on disk is left exactly as it
+/// was. Control: readable — the plan decides again and reattaches.
+/// WITNESS: the plan read the record again. R14 read it as a default
 /// record and recorded a brand-new incarnation over the live one.
 #[test]
 fn an_unreadable_checkpoint_is_never_taken_for_a_first_creation() {
-    use std::os::windows::fs::OpenOptionsExt;
-    for deny in [true, false] {
+    for leg in ["denied", "malformed", "control"] {
         let core = test_core();
         let id = Uuid::new_v4();
-        add_ssh_terminal(&core, id);
+        ssh_tab(&core, id);
         let meta = core.state.lock().terminal(id).cloned().expect("meta");
-        require_embedded_holders(&meta.args);
         let s1 = Uuid::new_v4();
         live_file(s1, "a1").save(id);
         let (at, go) = testpoint::pause_for("plan-decided", id);
@@ -555,19 +587,21 @@ fn an_unreadable_checkpoint_is_never_taken_for_a_first_creation() {
             true
         })
         .expect("premise: another writer changed the record"));
-        // FILE_SHARE_WRITE | FILE_SHARE_DELETE: nobody may READ it now.
-        let handle = deny.then(|| std::fs::OpenOptions::new().read(true).share_mode(0x2 | 0x4).open(test_checkpoint_path(id)).expect("premise: held"));
+        if leg == "malformed" {
+            std::fs::write(test_checkpoint_path(id), b"{\"v\":1,\"hold_id\":").expect("premise: a torn record");
+        }
+        let before = std::fs::read(test_checkpoint_path(id)).expect("premise: on disk");
+        let handle = (leg == "denied").then(|| deny_reads(id));
         go.send(()).expect("go");
         let res = join_within(plan, 10, "the plan");
         let reread = testpoint::trace_for(id).iter().filter(|p| **p == "checkpoint-load").count();
         drop(handle);
-        assert!(reread >= 2, "({deny}) witness: the plan read the record again");
-        let disk = PersistFile::load(id);
-        if deny {
-            assert!(res.is_none(), "an unreadable record decides nothing: {res:?}");
-            assert!(disk.hold_id == Some(s1) && disk.session_live && disk.inst == "a1", "the live holder's identity is left as it was: {disk:?}");
-        } else {
+        assert!(reread >= 2, "({leg}) witness: the plan read the record again");
+        if leg == "control" {
             assert_eq!(res, Some((s1, true)), "control: it reattaches the live session");
+        } else {
+            assert!(res.is_none(), "({leg}) an unreadable record decides nothing: {res:?}");
+            assert_eq!(std::fs::read(test_checkpoint_path(id)).expect("on disk"), before, "({leg}) the record on disk is left exactly as it was");
         }
         PersistFile::delete(id);
     }

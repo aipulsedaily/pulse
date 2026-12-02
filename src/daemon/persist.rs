@@ -399,6 +399,20 @@ impl LaunchAuth {
     }
 }
 
+/// R15 (B3, Astra 7): a runtime whose launch authorization was revoked — an
+/// End, Kill or Delete ended the incarnation its plan decided on: its
+/// record says so (as the End's own live branch writes it), so none of its
+/// later saves (the refused attach client's fallback shell, a mark) can
+/// name the ended session live again over what the End wrote.
+fn end_revoked(rt: &mut PersistRt) {
+    rt.file.session_live = false;
+    rt.file.pending = false;
+    rt.file.mark = None;
+    rt.file.mark_off = None;
+    rt.file.inst.clear();
+    rt.hexit = Some(0);
+}
+
 /// R15 (B3, Astra 7): why a checkpoint could not be read as a decision's
 /// basis. Genuine absence (no file, never deleted here) is NOT an error —
 /// a first creation.
@@ -2671,12 +2685,20 @@ impl Core {
     /// the spawn can neither attach nor create the ended session.
     pub(super) fn persist_install(&self, id: Uuid, gen: u64, plan: PersistPlan, launch_off: u64) -> u64 {
         let auth = plan.auth;
-        let rt = PersistRt::from_plan(id, gen, plan, launch_off);
+        let mut rt = PersistRt::from_plan(id, gen, plan, launch_off);
+        let revoked = auth.is_some_and(|a| !a.valid());
+        if revoked {
+            // Its record says what the revocation wrote (ended): no save of
+            // this runtime names the session live again. (A revocation after
+            // this check is caught at the credential read, which does the
+            // same.)
+            end_revoked(&mut rt);
+        }
         let epoch = rt.epoch;
         self.rt_install(id, rt, |_| true);
         #[cfg(test)]
         super::testpoint::hit_for("plan-installed", id);
-        if auth.is_some_and(|a| !a.valid()) {
+        if revoked {
             log::info!("terminal {id}: the session this launch planned was ended (or its record removed) before the spawn — it will not be attached or created");
         }
         self.persist_installed_status(id);
@@ -3779,6 +3801,11 @@ impl Core {
             let revoked = rt.launch_auth.is_some_and(|a| !a.valid());
             let decided = if revoked {
                 rt.auth = AuthState::Refused;
+                // ...and its record is the ENDED one from here (the
+                // revocation's End/Kill wrote it to disk): no later save of
+                // this runtime (its fallback shell's, a mark) names the
+                // session live again.
+                end_revoked(rt);
                 Err(rt.nonce.clone())
             } else if ask.closed || withhold {
                 rt.auth = AuthState::Refused;
