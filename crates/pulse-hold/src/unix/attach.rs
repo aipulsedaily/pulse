@@ -149,17 +149,15 @@ impl RawTty {
 fn tc_get(fd: i32, t: &mut libc::termios) -> Result<(), i32> {
     loop {
         #[cfg(test)]
-        if let Some(e) = TEST_TCGET_FAULTS.with(|f| f.borrow_mut().pop_front()) {
-            if e == libc::EINTR {
-                continue;
-            }
-            return Err(e);
-        }
+        let fault = TEST_TCGET_FAULTS.with(|f| f.borrow_mut().pop_front());
+        #[cfg(not(test))]
+        let fault: Option<i32> = None;
         // SAFETY: a termios out-parameter of the right type.
-        if unsafe { libc::tcgetattr(fd, t) } == 0 {
-            return Ok(());
-        }
-        let e = sys::errno().raw_os_error().unwrap_or(0);
+        let e = match fault {
+            Some(e) => e,
+            None if unsafe { libc::tcgetattr(fd, t) } == 0 => return Ok(()),
+            None => sys::errno().raw_os_error().unwrap_or(0),
+        };
         if e != libc::EINTR {
             return Err(e);
         }

@@ -245,15 +245,23 @@ fn a_holder_paused_after_its_fork_is_never_doubled_by_a_fallback() {
     hook("forked", At::Pause, pidf.clone());
     let code = create_attach(&run, Duration::from_millis(1500));
     no_hook();
-    assert_eq!(code, NO_SHELL_RC, "a holder that may run the command: no second shell");
-    until("the paused holder's pid", Duration::from_secs(30), || pidf.exists());
+    until("the paused holder's pid", Duration::from_secs(30), || std::fs::read_to_string(&pidf).is_ok_and(|s| !s.is_empty()));
     let pid: i32 = std::fs::read_to_string(&pidf).unwrap().trim().parse().unwrap();
-    // SAFETY: the holder this test started (its pid from its own file).
+    // The holder this test started (its pid from its own file) never
+    // outlives the test, whatever is asserted.
+    struct Reap(i32);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            // SAFETY: a process this test started.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+    let _reap = Reap(pid);
+    assert_eq!(code, NO_SHELL_RC, "a holder that may run the command: no second shell");
+    // SAFETY: as above.
     unsafe { libc::kill(pid, libc::SIGCONT) };
     let sock = run.join(format!("{ID}.sock"));
     until("the continued holder's socket", Duration::from_secs(30), || std::os::unix::net::UnixStream::connect(&sock).is_ok());
-    // SAFETY: as above.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
     let _ = std::fs::remove_dir_all(&run);
 }
 

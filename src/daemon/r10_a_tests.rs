@@ -91,7 +91,8 @@ fn excerpt(l: &str, c: char) -> String {
 #[test]
 fn the_reader_clears_inherited_staging_first() {
     let r = bootstrap::nested_injection("cafebabe12345678").reader;
-    let names = ["a", "b", "c", "z", "e", "h", "r", "k", "s", "d"];
+    // (R13, A4: and the "no hooks here" note's o, t, v, x.)
+    let names = ["a", "b", "c", "z", "e", "h", "r", "k", "s", "d", "o", "t", "v", "x"];
     let clear = format!(" unset {};", names.iter().map(|n| format!("__pulse_{n}")).collect::<Vec<_>>().join(" "));
     assert!(r.starts_with(&clear), "the reader starts by clearing its staging: {}", &r[..120]);
     let after = clear.len();
