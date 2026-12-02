@@ -328,7 +328,7 @@ pub(super) fn maybe_reexec(run: &Path, id: &str, args: &[String]) -> Option<i32>
         return Some(NO_SHELL_RC);
     }
     eprintln!(
-        "pulse-hold: holder {} runs another build (proto {}) — attaching (never creating) through its own binary {}",
+        "pulse-hold: holder {} runs another build (proto {}) — attaching through its own binary {} (attach only: never creating)",
         sc.pid,
         sc.proto,
         bin.display()

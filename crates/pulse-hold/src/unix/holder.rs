@@ -918,16 +918,13 @@ impl Holder {
     /// R16 (A2, Astra 2b): a holder whose sidecar could not be published
     /// retires everything it started — still under the creation reservation
     /// (its caller holds it): the listener closed and its socket unlinked
-    /// (only the inode it bound), the PTY closed (a hangup for the session),
-    /// the shell's process group killed and reaped. Nothing of it answers
-    /// under the id afterwards; no client ever attached.
-    fn retire_unpublished(&mut self, sock: &Path) {
+    /// (only the inode it bound — `bound`, its path's identity read right
+    /// after the bind: a socket's own `fstat` names its sockfs inode, never
+    /// the path's), the PTY closed (a hangup for the session), the shell's
+    /// process group killed and reaped. Nothing of it answers under the id
+    /// afterwards; no client ever attached.
+    fn retire_unpublished(&mut self, sock: &Path, bound: Option<(u64, u64)>) {
         use std::os::unix::fs::MetadataExt;
-        let bound = self.listener.as_ref().and_then(|l| {
-            // SAFETY: a stat out-parameter of the right type, on our listener.
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            (unsafe { libc::fstat(l.as_raw_fd(), &mut st) } == 0).then_some((st.st_dev, st.st_ino))
-        });
         self.listener = None;
         if bound.is_some_and(|b| std::fs::symlink_metadata(sock).is_ok_and(|m| (m.dev(), m.ino()) == b)) {
             let _ = std::fs::remove_file(sock);
@@ -1392,6 +1389,9 @@ pub fn holder_main(args: HoldArgs) -> ! {
         }
     };
     let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+    // R16 (A2): the identity of the endpoint THIS holder bound (see
+    // `Holder::retire_unpublished`).
+    let bound = std::fs::symlink_metadata(&sock_path).ok().map(|m| (std::os::unix::fs::MetadataExt::dev(&m), std::os::unix::fs::MetadataExt::ino(&m)));
     let _ = listener.set_nonblocking(true);
     sys::set_cloexec(listener.as_raw_fd());
     // Only now (the socket answers): a gc that finds this session's log
@@ -1455,7 +1455,7 @@ pub fn holder_main(args: HoldArgs) -> ! {
     // runs no second shell (no fallback); nothing is left under the id.
     if let Err(e) = write_atomic(&run.join(format!("{}.json", h.args.id)), side.as_bytes()) {
         h.log(&format!("the session's sidecar could not be published ({e}) — its shell and socket are retired, nothing announced"));
-        h.retire_unpublished(&sock_path);
+        h.retire_unpublished(&sock_path, bound);
         // The reservation is released only now (the endpoint is gone): its
         // file is unlinked while held, as every lock is (and only when this
         // holder holds it: an older starter passes none).
