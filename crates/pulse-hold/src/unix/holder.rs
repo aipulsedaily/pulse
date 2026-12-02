@@ -65,6 +65,53 @@ pub struct HoldArgs {
     pub ring_mb: usize,
     /// logind verdict computed at creation ("", ok, linger, killed-on-logout).
     pub persist: String,
+    /// R13 (A2): the creating attach's status pipe (-1: none) — the
+    /// holder's `STATUS_*` words go there, and it closes when the holder
+    /// is up or ends.
+    pub status_fd: i32,
+    /// The run directory the creating attach validated (None: resolved here).
+    pub run: Option<PathBuf>,
+}
+
+/// R13 (A2): "about to start the session's shell" — written BEFORE the fork:
+/// from here on the command may run, so the attach may not run it too.
+pub const STATUS_STARTING: u8 = b'S';
+/// R13 (A2): the shell's fork failed: no shell runs the command (the
+/// holder ends) — the attach may fall back.
+pub const STATUS_NO_SHELL: u8 = b'F';
+/// R13 (A2): the socket is bound: the session is up.
+pub const STATUS_READY: u8 = b'R';
+
+/// One status word to the creating attach (best effort: an attach that is
+/// gone has nothing left to decide).
+fn status_word(fd: i32, w: u8) {
+    if fd >= 0 {
+        let _ = sys::write_all_fd(fd, &[w]);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: called in the holder at "starting" (its word written, the
+    /// shell not yet forked) and "forked" (the shell forked, the socket not
+    /// yet bound); a hook may pause the holder there.
+    pub(super) static TEST_HOLDER_POINT: std::cell::RefCell<Option<HolderHook>> = std::cell::RefCell::new(None);
+    /// TEST ONLY: the shell's fork fails (as `PULSE_HOLD_TEST_FORKFAIL`).
+    pub(super) static TEST_FORK_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// TEST ONLY: a hook at a named point of `holder_main`.
+#[cfg(test)]
+pub(super) type HolderHook = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
+fn holder_point(what: &str) {
+    if let Some(mut f) = TEST_HOLDER_POINT.with(|h| h.borrow_mut().take()) {
+        f(what);
+        TEST_HOLDER_POINT.with(|h| {
+            h.borrow_mut().get_or_insert(f);
+        });
+    }
 }
 
 struct Conn {
@@ -1032,15 +1079,31 @@ pub fn cleanup(run: &Path, id: &str) {
 }
 
 /// Become the holder (called in the detached grandchild, or by `__hold`).
+///
+/// R13 (A2): it tells the creating attach (`args.status_fd`) what it did —
+/// see `STATUS_*`. Every end before `STATUS_STARTING` (no run directory, no
+/// pty) closes the pipe unannounced: proven, no shell. The shell never
+/// inherits the pipe (close-on-exec, and closed in the child).
 pub fn holder_main(args: HoldArgs) -> ! {
-    let run = match sys::run_dir() {
+    let status = args.status_fd;
+    if status >= 0 {
+        sys::set_cloexec(status);
+    }
+    #[cfg(test)]
+    holder_point("begin");
+    let run = match args.run.clone().map_or_else(sys::run_dir, Ok) {
         Ok(r) => r,
         Err(_) => unsafe { libc::_exit(4) },
     };
     // R10: the holder runs its build for its whole life: held, so no gc on
     // this machine collects it — even before (or without) the sidecar that
     // names it. (Opened here: the fds it inherited are closed by now.)
-    let _use = sys::hold_build();
+    // R13 (A3): its RUNNING image's build — installed again from the image
+    // if a collection took it meanwhile (see `sys::hold_own_build`).
+    let _use = match sys::hold_own_build() {
+        sys::OwnBuild::Held(u) => Some(u),
+        sys::OwnBuild::NotABuild | sys::OwnBuild::Unheld(_) => None,
+    };
     // Same-uid processes must not ptrace the holder to lift the PTY master
     // or the session secret, and a crash must not leave a core with them.
     unsafe {
@@ -1076,6 +1139,12 @@ pub fn holder_main(args: HoldArgs) -> ! {
     if std::env::var_os("SSH_AUTH_SOCK").is_some() {
         std::env::set_var("SSH_AUTH_SOCK", run.join(format!("{}.agent", args.id)));
     }
+    // R13 (A2): from the fork on, the command may run: said BEFORE it, so
+    // a holder stopped anywhere past this point is never taken for one
+    // that started nothing.
+    status_word(status, STATUS_STARTING);
+    #[cfg(test)]
+    holder_point("starting");
     let child = unsafe { libc::fork() };
     // TEST ONLY (harness S15): a fork that fails, as under RLIMIT_NPROC.
     #[cfg(feature = "test-faults")]
@@ -1087,10 +1156,21 @@ pub fn holder_main(args: HoldArgs) -> ! {
     } else {
         child
     };
+    #[cfg(test)]
+    let child = if TEST_FORK_FAIL.with(|f| f.get()) {
+        if child == 0 {
+            unsafe { libc::_exit(0) };
+        }
+        -1
+    } else {
+        child
+    };
     if child < 0 {
         // No session could start (RLIMIT_NPROC, EAGAIN): end here — never
         // carry on with pid -1, which signal/wait calls read as "every
-        // process of this user".
+        // process of this user". R13 (A2): and said — no shell runs the
+        // command, so the attach may run it (S15's plain-shell fallback).
+        status_word(status, STATUS_NO_SHELL);
         unsafe {
             libc::close(master);
             libc::close(slave);
@@ -1124,6 +1204,8 @@ pub fn holder_main(args: HoldArgs) -> ! {
     unsafe { libc::close(slave) };
     sys::set_cloexec(master);
     let _ = sys::set_nonblocking(master, true);
+    #[cfg(test)]
+    holder_point("forked");
 
     let sock_path = run.join(format!("{}.sock", args.id));
     let _ = std::fs::remove_file(&sock_path);
@@ -1142,6 +1224,11 @@ pub fn holder_main(args: HoldArgs) -> ! {
     let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
     let _ = listener.set_nonblocking(true);
     sys::set_cloexec(listener.as_raw_fd());
+    // R13 (A2): up — the last word; the pipe is closed.
+    status_word(status, STATUS_READY);
+    if status >= 0 {
+        unsafe { libc::close(status) };
+    }
     // Only now (the socket answers): a gc that finds this session's log
     // finds a live session behind it, never a half-started one.
     let log = log_open(&run, &args.id);
@@ -1228,7 +1315,7 @@ mod poll_set_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let listener = UnixListener::bind(dir.join("t.sock")).unwrap();
-        let args = HoldArgs { id: "a0000000-0000-0000-0000-0000000000aa".into(), cols: 80, rows: 24, cmd: Vec::new(), secret: [0; 32], reap_days: 0, ring_mb: 1, persist: String::new() };
+        let args = HoldArgs { id: "a0000000-0000-0000-0000-0000000000aa".into(), cols: 80, rows: 24, cmd: Vec::new(), secret: [0; 32], reap_days: 0, ring_mb: 1, persist: String::new(), status_fd: -1, run: None };
         let mut h = Holder {
             run: dir.clone(),
             engine: Engine::new(80, 24, "i".into(), Config::default()),

@@ -394,6 +394,105 @@ pub fn hold_build_at(exe: &Path, rt: &Path) -> Option<BuildUse> {
     None
 }
 
+/// R13 (A3): what this process's use of its OWN running image came to.
+#[derive(Debug)]
+pub enum OwnBuild {
+    /// The installed build that is this image, held (see `BUILD_LOCK`).
+    Held(BuildUse),
+    /// This image is not an installed build (not under `~/.pulse/rt`).
+    NotABuild,
+    /// This image WAS an installed build, collected before its use was
+    /// held, and it could not be installed again: nothing holds it — no
+    /// holder may be started from it (a session would run a deleted binary
+    /// no later Pulse can find or re-exec).
+    Unheld(String),
+}
+
+/// `hold_own_build_at` for this process: its executable path and its
+/// running image (`/proc/self/exe`, readable even once unlinked).
+pub fn hold_own_build() -> OwnBuild {
+    let (Ok(exe), Ok(rt)) = (std::env::current_exe(), rt_dir()) else { return OwnBuild::NotABuild };
+    hold_own_build_at(&exe, Path::new("/proc/self/exe"), &rt)
+}
+
+/// R13 (A3, Opus B R12-1): hold the installed build this process RUNS.
+/// `exe` is the path it was started as (`current_exe`: physical, with
+/// " (deleted)" once unlinked), `image` a path that reads the running image
+/// itself (`/proc/self/exe` in production), `rt` the build root.
+///
+/// R12 held by PATH only (`hold_build_at`): an attach exec'd from a build
+/// that a collection then took — between the exec and its `LOCK_SH`, the
+/// collection's whole critical section fits — held nothing and went on to
+/// start a holder from the deleted binary. Now the build held must BE the
+/// running image (same inode, under the lock); when it is not — collected,
+/// or replaced — the image is installed again from itself (content-
+/// addressed: `rt/<sha12>`, published under the publish lock like an
+/// upload) and that copy is held, after its bytes are checked to be the
+/// image's. When even that fails: `Unheld`.
+pub fn hold_own_build_at(exe: &Path, image: &Path, rt: &Path) -> OwnBuild {
+    let Ok(rt_c) = std::fs::canonicalize(rt) else { return OwnBuild::NotABuild };
+    if !exe.starts_with(&rt_c) {
+        return OwnBuild::NotABuild;
+    }
+    let ino = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let Some(me) = ino(image) else { return OwnBuild::Unheld("the running image could not be read".into()) };
+    // The path it was started as, when that is still a build's binary.
+    if exe.file_name().is_some_and(|n| n == "pulse-hold") {
+        if let Some(u) = hold_build_at(exe, rt) {
+            if ino(exe) == Some(me) {
+                return OwnBuild::Held(u);
+            }
+        }
+    }
+    // Collected (or replaced) before the use was held: install the image
+    // again and hold THAT.
+    match reinstall_image(image, &rt_c) {
+        Ok(u) => OwnBuild::Held(u),
+        Err(why) => OwnBuild::Unheld(why),
+    }
+}
+
+/// `hold_own_build_at`'s recovery: the image's bytes at `rt/<sha12>/pulse-hold`
+/// (reused when a binary with exactly those bytes is there already, else
+/// published from an upload temp), held and checked under the hold.
+fn reinstall_image(image: &Path, rt: &Path) -> Result<BuildUse, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let bytes = std::fs::read(image).map_err(|e| format!("the running image could not be read ({e})"))?;
+    let sha = pulse_hold::sha256_hex(&bytes);
+    let dir = rt.join(&sha[..12]);
+    let bin = dir.join("pulse-hold");
+    let held_ok = |u: BuildUse| -> Option<BuildUse> { (std::fs::read(&bin).ok().map(|b| pulse_hold::sha256_hex(&b)) == Some(sha.clone())).then_some(u) };
+    if let Some(u) = hold_build_at(&bin, rt).and_then(held_ok) {
+        return Ok(u);
+    }
+    // The rule a build directory is held to everywhere (`verified_build`):
+    // a real directory, ours, nobody else can write it.
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(md) if md.file_type().is_dir() && md.uid() == euid() && md.mode() & 0o022 == 0 => {}
+        Ok(md) => return Err(format!("refusing unsafe build directory {} (uid {} mode {:o})", dir.display(), md.uid(), md.mode() & 0o7777)),
+        Err(e) => return Err(format!("its build directory could not be made ({e})")),
+    }
+    let tmp = dir.join(format!(".up.r{}{}", std::process::id(), pulse_hold::hex(&random_bytes::<4>())));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("the image could not be written again ({e})"));
+    }
+    if let Err(why) = super::ctl::publish_at(&tmp, &dir, rt, super::ctl::PUBLISH_WAIT) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("the image could not be installed again ({why})"));
+    }
+    hold_build_at(&bin, rt).and_then(held_ok).ok_or_else(|| "the build installed again was taken before it was held".into())
+}
+
 /// R11 (A1, Astra 9): the STABLE publication lock (`~/.pulse/rt/.publish.lock`,
 /// never removed — gc removes build directories only). An upload's
 /// `pulse-hold publish` holds it SHARED across its rename into place; gc

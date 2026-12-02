@@ -111,7 +111,7 @@ const LONG: Duration = Duration::from_secs(60);
 /// at its deadline: a credential typed late reached that shell).
 #[test]
 fn a_read_whose_wait_ran_out_ends_without_a_shell() {
-    let mut r = start(AuthWaits { ask: SHORT, ack: SHORT, trailer: SHORT });
+    let mut r = start(AuthWaits { ask: SHORT, ack: SHORT, trailer: SHORT, spawn: SHORT });
     r.type_bytes(b"typed ahead");
     r.await_close_notice();
     assert_eq!(r.outcome(), "closed");
@@ -121,7 +121,7 @@ fn a_read_whose_wait_ran_out_ends_without_a_shell() {
 /// READ's: the reader owns the tty until Pulse said which.
 #[test]
 fn a_late_credential_is_still_the_reads() {
-    let mut r = start(AuthWaits { ask: SHORT, ack: LONG, trailer: LONG });
+    let mut r = start(AuthWaits { ask: SHORT, ack: LONG, trailer: LONG, spawn: LONG });
     r.type_bytes(b"ls ");
     r.await_close_notice();
     r.type_bytes(&credential());
@@ -133,7 +133,7 @@ fn a_late_credential_is_still_the_reads() {
 /// follow (Pulse writes at most one of credential and refusal per read).
 #[test]
 fn only_this_reads_refusal_frees_the_tty() {
-    let mut r = start(AuthWaits { ask: SHORT, ack: LONG, trailer: LONG });
+    let mut r = start(AuthWaits { ask: SHORT, ack: LONG, trailer: LONG, spawn: LONG });
     r.await_close_notice();
     r.type_bytes(&refusal("ffffffff"));
     r.type_bytes(format!("{}\r", verbs::noauth_line(NONCE)).as_bytes());
@@ -146,7 +146,7 @@ fn only_this_reads_refusal_frees_the_tty() {
 /// it, the read ends — no shell.
 #[test]
 fn another_reads_refusal_frees_nothing() {
-    let mut r = start(AuthWaits { ask: SHORT, ack: SHORT, trailer: SHORT });
+    let mut r = start(AuthWaits { ask: SHORT, ack: SHORT, trailer: SHORT, spawn: SHORT });
     r.await_close_notice();
     r.type_bytes(&refusal("ffffffff"));
     assert_eq!(r.outcome(), "closed");
@@ -155,7 +155,7 @@ fn another_reads_refusal_frees_nothing() {
 /// The tty gone (EOF) while waiting: the read ends — no shell.
 #[test]
 fn an_eof_ends_the_read_without_a_shell() {
-    let mut r = start(AuthWaits { ask: LONG, ack: LONG, trailer: LONG });
+    let mut r = start(AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn: LONG });
     r.type_bytes(b"ls");
     drop(r.tty.take());
     assert_eq!(r.outcome(), "closed");
@@ -165,7 +165,7 @@ fn an_eof_ends_the_read_without_a_shell() {
 /// (the notice) and still takes Pulse's word.
 #[test]
 fn type_ahead_past_the_cap_closes_the_read_but_keeps_it() {
-    let mut r = start(AuthWaits { ask: LONG, ack: LONG, trailer: LONG });
+    let mut r = start(AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn: LONG });
     let junk = vec![b'j'; (256 << 10) + 8192];
     let mut w = r.tty.take().unwrap();
     let feeder = std::thread::spawn(move || {
@@ -183,7 +183,7 @@ fn type_ahead_past_the_cap_closes_the_read_but_keeps_it() {
 /// consumed — not handed to the session as the user's first input.
 #[test]
 fn a_split_trailer_is_awaited_and_consumed() {
-    let mut r = start(AuthWaits { ask: LONG, ack: LONG, trailer: LONG });
+    let mut r = start(AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn: LONG });
     let c = credential();
     r.type_bytes(&c[..c.len() - 2]);
     r.await_drained();

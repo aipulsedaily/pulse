@@ -816,7 +816,7 @@ fn collect_build(root: &Path, p: &Path, name: &str, judged: (u64, u64)) -> Resul
 
 /// How long `publish` waits for a running collection (bounded local
 /// filesystem work under the lock) before it gives up.
-const PUBLISH_WAIT: Duration = Duration::from_secs(30);
+pub(super) const PUBLISH_WAIT: Duration = Duration::from_secs(30);
 
 /// `pulse-hold publish <build dir>` — R11 (A1, Astra 9): what an upload
 /// runs, as the freshly uploaded and self-checked binary itself, instead of
@@ -1034,6 +1034,7 @@ pub fn cmd_hold(args: &[String]) -> i32 {
     let mut ring_mb = 48;
     let mut persist = String::new();
     let mut fd = -1;
+    let mut status_fd = -1;
     let mut cmd = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1050,6 +1051,9 @@ pub fn cmd_hold(args: &[String]) -> i32 {
             "--ring-mb" => ring_mb = v.parse().unwrap_or(48),
             "--persist" => persist = v,
             "--secret-fd" => fd = v.parse().unwrap_or(-1),
+            // R13 (A2): the status pipe its starter waits on (see
+            // `holder::STATUS_*`); kept open across the detach.
+            "--status-fd" => status_fd = v.parse().unwrap_or(-1),
             "--" => {
                 cmd = args[i + 1..].to_vec();
                 break;
@@ -1065,7 +1069,8 @@ pub fn cmd_hold(args: &[String]) -> i32 {
         return 2;
     }
     let secret = read_secret_fd(fd);
-    detach_stdio(&[]);
+    let status_fd = if status_fd > 2 { status_fd } else { -1 };
+    detach_stdio(&[status_fd]);
     holder::holder_main(HoldArgs {
         id,
         cols,
@@ -1075,6 +1080,8 @@ pub fn cmd_hold(args: &[String]) -> i32 {
         reap_days,
         ring_mb,
         persist,
+        status_fd,
+        run: None,
     })
 }
 
