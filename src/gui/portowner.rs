@@ -41,7 +41,10 @@ pub enum PortOwner {
 
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 23;
+const CLOSED: u32 = 1; // MIB_TCP_STATE_CLOSED
 const LISTEN: u32 = 2; // MIB_TCP_STATE_LISTEN
+const TIME_WAIT: u32 = 11; // MIB_TCP_STATE_TIME_WAIT
+const DELETE_TCB: u32 = 12; // MIB_TCP_STATE_DELETE_TCB
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 /// One table row: local and remote address (v4 as 4 bytes, v6 as 16),
@@ -95,8 +98,9 @@ pub(crate) fn owner_in(v4: &[Row], v6: Option<&[Row]>, port: u16) -> PortOwner {
         // which the table does not say.
         return PortOwner::Unknown;
     }
-    if v4_rows.iter().chain(&v6_rows).any(|r| r.pid != first.pid) {
-        // Several processes could take the connection.
+    if v4_rows.iter().chain(&v6_rows).any(|r| r.pid != first.pid || r.pid == 0) {
+        // Several processes could take the connection (or a row only the
+        // kernel holds names nobody: R12-E).
         return PortOwner::Unknown;
     }
     PortOwner::Pid(first.pid)
@@ -108,10 +112,25 @@ pub fn server_of(stream: &TcpStream) -> PortOwner {
     let (Ok(client), Ok(server)) = (stream.local_addr(), stream.peer_addr()) else {
         return PortOwner::Unknown;
     };
+    server_for(client, server)
+}
+
+/// `server_of` by the connection's two ends (the real tables).
+pub(crate) fn server_for(client: SocketAddr, server: SocketAddr) -> PortOwner {
     let (Some(v4), Some(v6)) = (rows(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS), rows(AF_INET6, TCP_TABLE_OWNER_PID_CONNECTIONS)) else {
         return PortOwner::Unknown;
     };
     server_in(&v4, &v6, client, server)
+}
+
+/// R12-E (Neon 1 F5): a connection row that can name the process holding
+/// it: not a listener, not a closed tuple the KERNEL keeps (`TIME_WAIT`,
+/// `DELETE_TCB`, `CLOSED`: once the server closed its accepted socket, the
+/// row stays with `dwOwningPid` 0), and never pid 0 at all. R11 took such a
+/// row for "pid 0 accepted the connection: a stale record" and started a
+/// second service over a live one.
+fn accepting(r: &Row) -> bool {
+    r.state != LISTEN && !matches!(r.state, CLOSED | TIME_WAIT | DELETE_TCB) && r.pid != 0
 }
 
 /// (pure) The row whose LOCAL end is `server` and REMOTE end is `client`:
@@ -124,9 +143,9 @@ pub(crate) fn server_in(v4: &[Row], v6: &[Row], client: SocketAddr, server: Sock
     };
     let hits: Vec<u32> = v4
         .iter()
-        .filter(|r| r.state != LISTEN && r.addr == s.octets() && r.port == server.port() && r.raddr == c.octets() && r.rport == client.port())
+        .filter(|r| accepting(r) && r.addr == s.octets() && r.port == server.port() && r.raddr == c.octets() && r.rport == client.port())
         .chain(v6.iter().filter(|r| {
-            r.state != LISTEN
+            accepting(r)
                 && r.addr == v4_mapped(s.octets())
                 && r.port == server.port()
                 && r.raddr == v4_mapped(c.octets())
@@ -241,6 +260,49 @@ mod tests {
         assert_eq!(server_in(std::slice::from_ref(&ours), &[], client, server), PortOwner::Unknown, "no server row");
         let other = conn(vec![127, 0, 0, 1], 4000, vec![127, 0, 0, 1], 50001, 9);
         assert_eq!(server_in(&[ours, other], &[], client, server), PortOwner::Unknown, "another client's connection");
+    }
+
+    /// R12-E (Neon 1 F5): a closed tuple the kernel keeps (`TIME_WAIT`,
+    /// `DELETE_TCB`, `CLOSED`) or any pid-0 row never names who accepted:
+    /// Unknown, never `Pid(0)` ("pid 0 accepted it: a stale record").
+    #[test]
+    fn a_closed_or_kernel_owned_row_names_nobody() {
+        let client: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let server: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let conn = |state, pid| Row { addr: vec![127, 0, 0, 1], port: 4000, raddr: vec![127, 0, 0, 1], rport: 50000, state, pid };
+        for state in [TIME_WAIT, DELETE_TCB, CLOSED] {
+            assert_eq!(server_in(&[conn(state, 0)], &[], client, server), PortOwner::Unknown, "state {state}, pid 0");
+            assert_eq!(server_in(&[conn(state, 7)], &[], client, server), PortOwner::Unknown, "state {state}: closed");
+        }
+        assert_eq!(server_in(&[conn(5, 0)], &[], client, server), PortOwner::Unknown, "an established row of pid 0");
+        assert_eq!(server_in(&[conn(TIME_WAIT, 0), conn(5, 7)], &[], client, server), PortOwner::Pid(7), "the live row still names its pid");
+        assert_eq!(server_in(&[conn(8 /* CLOSE_WAIT */, 7)], &[], client, server), PortOwner::Pid(7), "a half-closed live socket is still its process's");
+        assert_eq!(owner_in(&[row(&[127, 0, 0, 1], 88, 0)], Some(&[]), 88), PortOwner::Unknown, "a pid-0 listener row");
+    }
+
+    /// The real tables: the server side of a connection whose server closed
+    /// first sits in TIME_WAIT owned by pid 0 once both ends are closed, and
+    /// is never named (R11 named "pid 0").
+    #[test]
+    fn a_real_time_wait_tuple_is_not_an_owner() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let (client, server) = (c.local_addr().unwrap(), c.peer_addr().unwrap());
+        // The server closes first (it enters TIME_WAIT), then the client.
+        drop(s);
+        let mut buf = [0u8; 1];
+        use std::io::Read as _;
+        assert_eq!((&c).read(&mut buf).unwrap(), 0, "the server's close reached the client");
+        drop(c);
+        drop(l);
+        let v4 = rows(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS).unwrap();
+        let row = v4
+            .iter()
+            .find(|r| r.addr == [127, 0, 0, 1] && r.port == server.port() && r.rport == client.port())
+            .expect("premise: the server side's tuple is still in the table");
+        assert_eq!((row.state, row.pid), (TIME_WAIT, 0), "premise: a kernel-held TIME_WAIT row");
+        assert_eq!(server_for(client, server), PortOwner::Unknown);
     }
 
     /// The real tables: a listener this test binds on 127.0.0.1 is owned by
