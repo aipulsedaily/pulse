@@ -133,7 +133,7 @@ fn an_overflow_never_lets_the_next_chunk_through_before_the_acknowledgement() {
     assert_eq!(waiting(&core, id), Some(AckWait::Discard), "the wait outlives the bytes it discarded");
     assert_eq!(note(&core, id), undelivered_note(10 + HOLD_CAP), "the discard is said");
     assert_eq!(core.write_user_input(id, b"rm -rf TAIL\r", "test").expect("input"), Delivery::Held, "the paste's tail waits as well");
-    assert_eq!(note(&core, id), undelivered_note(12), "and so is the tail's");
+    assert_eq!(note(&core, id), undelivered_note(10 + HOLD_CAP + 12), "and so is the tail's (R14: the episode's total)");
     assert!(!text(&out).contains("TAIL"), "never written ahead of the acknowledgement");
     assert!(!text(&out).contains("HEAD"), "nor the head");
     // The shell acknowledges (its own `init`, through the ingest).
@@ -287,7 +287,7 @@ fn a_reader_whose_completion_failed_part_way_is_quarantined_until_it_is_gone() {
         // The user's next line never reaches the reads.
         assert_eq!(core.write_user_input(id, b"ls\r", "test").expect("input"), Delivery::Held, "{leg}");
         assert!(!text(&out).contains("ls\r"), "{leg}: discarded, not written");
-        assert_eq!(note(&core, id), undelivered_note(3), "{leg}: said");
+        assert_eq!(note(&core, id), undelivered_note(13), "{leg}: said (R14: the episode's total)");
         // No new injection is armed into it (no token registered either).
         let tokens = core.blocks.lock().get(&id).map(|s| s.tokens().1.len());
         core.arm_nesthook(id, "sudo su");
@@ -525,5 +525,5 @@ fn undelivered_input_is_counted_in_keystrokes() {
     assert_eq!(keystrokes(b"\x1b[A\x1b[Bx"), 3);
     let id = Uuid::new_v4();
     note_undelivered(id, b"\x1b[A\x1b[B");
-    assert_eq!(UNDELIVERED.lock().remove(&id), Some(2));
+    assert_eq!(UNDELIVERED.lock().remove(&id).map(|v| v.iter().map(|p| p.keys).sum::<usize>()), Some(2));
 }

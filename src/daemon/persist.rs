@@ -4267,11 +4267,18 @@ impl Core {
                 rt.replaying = None;
                 rt.history_hooks_off = false;
                 rt.connecting = None;
-                rt.held.clear();
-                rt.history.take()
+                // R14 (Astra 14): no writer, nothing delivered — said, not
+                // cleared silently (R13).
+                (std::mem::take(&mut rt.held), rt.history.take())
             });
             let closed = scratch.is_some();
-            self.persist_history_adopt(id, scratch.flatten());
+            let (held, history) = scratch.unwrap_or_default();
+            if !held.is_empty() {
+                super::nesthook::note_discard(id, &held, super::nesthook::DiscardEp::Reattach(epoch), super::nesthook::reason::NO_WRITER);
+                log::info!("terminal {id}: {} byte(s) of input typed while (re)attaching DISCARDED ({why}) — the session is gone", held.len());
+            }
+            self.flush_undelivered_notice(id);
+            self.persist_history_adopt(id, history);
             return closed;
         };
         // R13 (Astra lock table): what is logged under the writer is written
@@ -4313,14 +4320,13 @@ impl Core {
                 ours && self.nested_open.lock().contains(&id) && transport.proves(now_gen)
             }
         };
-        // R13 (Astra 9): never into a nested reader whose write failed
-        // part-way (it may still be parked in its reads).
-        let owned = confirmed && same_spawn && episode && !self.nesthook_quarantined(id);
+        let owned = confirmed && same_spawn && episode;
+        let ep = super::nesthook::DiscardEp::Reattach(epoch);
         if !held.is_empty() && !owned {
             #[cfg(test)]
             TEST_RELEASE_DISCARDED.lock().get_or_insert_with(HashMap::new).insert(id, held.len());
             // R12 (Opus A N4): said on the tab, not only in the log.
-            super::nesthook::note_undelivered(id, &held);
+            super::nesthook::note_discard(id, &held, ep, super::nesthook::reason::REATTACH);
             super::nesthook::emit_log(log::Level::Info, format!(
                 "terminal {id}: {} byte(s) of input typed while (re)attaching DISCARDED ({why}) — the shell they were typed for is not established in front",
                 held.len()
@@ -4330,19 +4336,30 @@ impl Core {
             // driving the shell — no chain re-establish may type after it
             // (today's rule for input typed after a spawn).
             self.cancel_reestablish(id, "input typed while connecting");
-            // R11 (Astra 4): the write's outcome, not an assumption — a
-            // failed write or flush is said, never logged as delivered.
-            let delivered = w.write_all(&held).and_then(|_| w.flush());
-            #[cfg(test)]
-            TEST_RELEASE_WRITTEN.lock().get_or_insert_with(HashMap::new).insert(id, delivered.is_ok());
-            match delivered {
-                Ok(()) => super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: {} byte(s) of input typed while (re)attaching delivered ({why})", held.len())),
-                Err(e) => {
-                    super::nesthook::note_undelivered(id, &held);
-                    super::nesthook::emit_log(log::Level::Warn, format!(
-                        "terminal {id}: {} byte(s) of input typed while (re)attaching could NOT be delivered ({why}): {e}",
-                        held.len()
-                    ))
+            // R14 (Astra 4c): a nested injection's reader exposed in its
+            // reads (or quarantined), or a wait for its shell's
+            // acknowledgement, admits these bytes exactly as it admits
+            // typed input — held behind it or discarded and said, never
+            // written through (R13 checked the quarantine only).
+            if self.nesthook_admit_locked(id, &held, &mut **w) {
+                #[cfg(test)]
+                TEST_RELEASE_WRITTEN.lock().get_or_insert_with(HashMap::new).insert(id, false);
+                super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: {} byte(s) of input typed while (re)attaching handed to the nested injection in flight ({why})", held.len()));
+            } else {
+                // R11 (Astra 4): the write's outcome, not an assumption — a
+                // failed write or flush is said, never logged as delivered.
+                let delivered = w.write_all(&held).and_then(|_| w.flush());
+                #[cfg(test)]
+                TEST_RELEASE_WRITTEN.lock().get_or_insert_with(HashMap::new).insert(id, delivered.is_ok());
+                match delivered {
+                    Ok(()) => super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: {} byte(s) of input typed while (re)attaching delivered ({why})", held.len())),
+                    Err(e) => {
+                        super::nesthook::note_discard(id, &held, ep, super::nesthook::reason::WRITE_FAILED);
+                        super::nesthook::emit_log(log::Level::Warn, format!(
+                            "terminal {id}: {} byte(s) of input typed while (re)attaching could NOT be delivered ({why}): {e}",
+                            held.len()
+                        ))
+                    }
                 }
             }
         }
