@@ -305,7 +305,9 @@ static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// disk write delayed every other terminal's checkpoint. Both are LEAVES:
 /// nothing else is acquired while either is held (the table is released
 /// before a file's entry is taken), and no caller holds another lock around
-/// a checkpoint write.
+/// a checkpoint write. R12 (B1-4): `PersistFile::update_ordered` also READS
+/// that one file under its entry (a read-compare-write, the remote end's
+/// per-file commit guard) — still that file's own I/O, nothing acquired.
 static SAVED_SEQ: Mutex<Option<HashMap<Uuid, Arc<Mutex<Saved>>>>> = Mutex::new(None);
 
 /// A checkpoint file's own write-order entry (see `SAVED_SEQ`).
@@ -1623,7 +1625,7 @@ struct RetireDue {
 impl RetireDue {
     /// Apply it to a record read from disk (pure).
     fn apply(&self, f: &mut PersistFile) {
-        if !f.retired_tokens.iter().any(|t| *t == self.token) {
+        if !f.retired_tokens.contains(&self.token) {
             f.retired_tokens.push(self.token.clone());
             let over = f.retired_tokens.len().saturating_sub(RETIRED_KEEP);
             f.retired_tokens.drain(..over);
@@ -2147,11 +2149,7 @@ impl Core {
             // installed meanwhile was cleared for a record it never had.
             let cli_closed = {
                 let mut cli = self.cli_blocks.lock();
-                let hit = closed
-                    .iter()
-                    .filter(|r| r.end_off.is_some())
-                    .map(|r| (r.epoch, r.start_off))
-                    .find(|k| cli.get(&id) == Some(k));
+                let hit = closed.iter().filter(|r| r.end_off.is_some()).map(|r| (r.epoch, r.start_off)).find(|k| cli.get(&id) == Some(k));
                 if hit.is_some() {
                     cli.remove(&id);
                 }
@@ -2678,11 +2676,12 @@ impl Core {
     /// (the writer still the session's, its generation exactly the
     /// runtime's — 0, not yet bound, is no spawn) and, for a typed runtime,
     /// its episode EXACTLY in front (the nested world open, the login
-    /// shell's token at its depth, nothing deeper) with its transport not
-    /// known dead (a watched ssh.exe must be alive; a WSL tab's cannot be
-    /// observed) — all judged under the writer. Anything else and NOTHING
-    /// is typed: the reader then waits out its close notice unanswered and
-    /// ends its connection (A3: no fallback without a refusal).
+    /// shell's token at its depth, nothing deeper) — all judged under the
+    /// writer. Anything else and NOTHING is typed: the reader then waits
+    /// out its close notice unanswered and ends its connection (A3: no
+    /// fallback without a refusal). R12 (B1-3): a typed episode's
+    /// credential further needs its transport PROVEN (`Evidence::proves`);
+    /// unproven, the read is refused (the clean fallback) — see below.
     ///
     /// R11 (B1-3, agreed with A3): only a reader that announced `ack` is
     /// answered — a legacy reader (`{}`, R10's `inert`) would exec a plain
@@ -5243,6 +5242,8 @@ impl Core {
                     continue;
                 }
                 let seen_inst = f.inst.clone();
+                #[cfg(test)]
+                super::testpoint::hit_for("remote-end-loaded", fid);
                 let (job, seq) = {
                     let mut map = self.persist.lock();
                     match map.get_mut(&tab).filter(|r| r.file_id == fid) {

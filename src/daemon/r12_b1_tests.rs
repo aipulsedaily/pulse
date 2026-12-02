@@ -528,15 +528,24 @@ fn a_late_history_merge_never_clears_a_successors_cli_key_or_publishes_into_it()
     }
 }
 
-/// B1-4 (Astra 6, the remote end): a remote kill of incarnation S1 was
-/// decided from the checkpoint (no runtime owned it then) and is paused
-/// right before its write; a successor runtime saves the file naming its
-/// own incarnation S2 meanwhile. The end must not overwrite it: after a
-/// disk reload the record names S2, live. R11 saved its stale copy with a
-/// NEW sequence. Control: with no successor, S1 is recorded ended.
+/// B1-4 (Astra 6, the remote end): a remote kill of incarnation S1 is
+/// recorded from the checkpoint while a successor (its own incarnation S2)
+/// takes the file. The end must never overwrite the successor: after a
+/// disk reload the record names S2, live. Legs:
+///  - "saved after": the end was decided (no runtime owned the file) and
+///    is paused before its write; the successor's runtime saves meanwhile;
+///  - "job in flight": the successor's save was TAKEN after the decision
+///    but is written only after the end's write (its sequence is newer —
+///    the end's must be older, so the successor's write still lands);
+///  - "plan saved": the successor's pre-install save lands between the
+///    end's read of the file and its decision (an older sequence than the
+///    end's: only the on-disk comparison under the per-file guard stops it).
+///
+/// R11 saved its stale copy with a NEW sequence. Control: with no
+/// successor, S1 is recorded ended.
 #[test]
 fn a_remote_end_never_overwrites_a_successors_checkpoint() {
-    for successor in [true, false] {
+    for leg in ["saved after", "job in flight", "plan saved", "control"] {
         let core = test_core();
         let id = Uuid::new_v4();
         add_ssh_terminal(&core, id);
@@ -544,28 +553,37 @@ fn a_remote_end_never_overwrites_a_successors_checkpoint() {
         add_journal(&core, id);
         let (s1, s2) = (Uuid::new_v4(), Uuid::new_v4());
         PersistFile { v: 1, hold_id: Some(s1), session_live: true, inst: "i1".into(), secret: "ab".repeat(32), ..Default::default() }.save(id);
-        let (at, go) = testpoint::pause_for("remote-end-decided", id);
+        let successor_file = || PersistFile { v: 1, hold_id: Some(s2), session_live: true, inst: "i2".into(), secret: "cd".repeat(32), ..Default::default() };
+        let point = if leg == "plan saved" { "remote-end-loaded" } else { "remote-end-decided" };
+        let (at, go) = testpoint::pause_for(point, id);
         let c2 = core.clone();
         let job = std::thread::spawn(move || c2.persist_remote_ended(s1));
-        at.recv_timeout(Duration::from_secs(10)).expect("premise: the end was decided");
-        if successor {
-            test_install_held(&core, id, 4);
-            test_edit_file(&core, id, |f| {
-                *f = PersistFile::load(id);
-                f.hold_id = Some(s2);
-                f.session_live = true;
-                f.inst = "i2".into();
-            });
-            let job = core.persist.lock().get(&id).map(|rt| SaveJob::of(id, rt)).expect("runtime");
-            core.persist_run(job).expect("premise: the successor's checkpoint is written");
+        at.recv_timeout(Duration::from_secs(10)).expect("premise: the end reached its pause");
+        let mut in_flight = None;
+        match leg {
+            "saved after" | "job in flight" => {
+                test_install_held(&core, id, 4);
+                test_edit_file(&core, id, |f| *f = successor_file());
+                let j = core.persist.lock().get(&id).map(|rt| SaveJob::of(id, rt)).expect("runtime");
+                if leg == "saved after" {
+                    core.persist_run(j).expect("premise: the successor's checkpoint is written");
+                } else {
+                    in_flight = Some(j);
+                }
+            }
+            "plan saved" => successor_file().save_checked(id).expect("premise: the successor's plan is saved"),
+            _ => {}
         }
         go.send(()).expect("go");
         join_within(job, 10, "the remote end");
+        if let Some(j) = in_flight {
+            core.persist_run(j).expect("the successor's checkpoint is written after the end");
+        }
         let disk = PersistFile::load(id);
-        if successor {
-            assert_eq!((disk.hold_id, disk.session_live, disk.inst.as_str()), (Some(s2), true, "i2"), "the successor's checkpoint survives: {disk:?}");
-        } else {
+        if leg == "control" {
             assert_eq!((disk.hold_id, disk.session_live), (Some(s1), false), "control: the ended incarnation is recorded ended");
+        } else {
+            assert_eq!((disk.hold_id, disk.session_live, disk.inst.as_str()), (Some(s2), true, "i2"), "({leg}) the successor's checkpoint survives: {disk:?}");
         }
         PersistFile::delete(id);
     }
@@ -660,9 +678,12 @@ fn a_promotion_payload_that_stops_unanswered_retires_only_its_runtime() {
 
 // ───────────────────── B1-7: logging under locks ─────────────────────
 
+/// What the logger asks: which global locks this thread holds now.
+type HeldProbe = Box<dyn Fn() -> Vec<&'static str>>;
+
 thread_local! {
     /// The locks the current test thread must not hold while logging.
-    static LOCK_PROBE: std::cell::RefCell<Option<Box<dyn Fn() -> Vec<&'static str>>>> = const { std::cell::RefCell::new(None) };
+    static LOCK_PROBE: std::cell::RefCell<Option<HeldProbe>> = const { std::cell::RefCell::new(None) };
     static LOGGED: std::cell::RefCell<Vec<(String, Vec<&'static str>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
