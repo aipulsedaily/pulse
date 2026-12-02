@@ -338,7 +338,7 @@ pub(super) enum Ack {
 /// R13 (Opus A R12-1, agreed with Section A): the `kind` of the nested
 /// reader's "no hooks here" `hnote` (`{"v":1,"kind":"nohook","why":…}`,
 /// under the injection's own token).
-pub(crate) const NOHOOK_KIND: &str = "nohook";
+pub(crate) const NOHOOK_KIND: &str = super::bootstrap::NOHOOK_KIND;
 
 /// R10: the source of `NestHook::serial`.
 static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

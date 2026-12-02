@@ -23,7 +23,7 @@ if ! grep -Eq '^nameserver [0-9]+\.' /etc/resolv.conf 2>/dev/null && [ "$dns" !=
     printf '[network]\ngenerateResolvConf = false\n' > /etc/wsl.conf
 fi
 apk update >/dev/null
-apk add --no-cache openssh bash zsh sudo procps python3 coreutils >/dev/null
+apk add --no-cache openssh bash zsh dash sudo procps python3 coreutils >/dev/null
 id tester >/dev/null 2>&1 || adduser -D -s /bin/bash tester
 # An unlocked account with no password: key auth only.
 sed -i 's/^tester:!/tester:*/' /etc/shadow

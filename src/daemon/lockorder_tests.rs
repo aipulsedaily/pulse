@@ -736,7 +736,17 @@ fn malformed_ls_output_is_never_an_authoritative_list() {
 fn an_orphan_is_surfaced_once() {
     test_data_dir();
     let o = Uuid::new_v4();
+    // R13 (integration): an orphan is a KEPT session — its secret is in the
+    // vault. Without it, a concurrent test's listing prune (`vault_prune`
+    // keeps `noted` only for kept sessions) dropped `o` between the two
+    // notes, and it was surfaced again (~1 in 25 parallel runs). Kept under
+    // a host key of its own, inside the prune's grace window, as a real
+    // orphan's secret is.
+    persist::vault_put(o, &"ab".repeat(32), &format!("probe-orphan-{o}"));
     assert_eq!(persist::test_vault_note(&[o]), 1);
+    // What a parallel test's (or another host's) complete listing does in
+    // between — deterministically, here: it prunes `noted` to kept sessions.
+    assert!(persist::vault_after_listing(&format!("another-host-{o}"), &[], &[], &HashSet::new(), now_ms()));
     assert_eq!(persist::test_vault_note(&[o]), 0, "already surfaced");
 }
 
@@ -3661,3 +3671,6 @@ mod r12_cd_tests;
 
 #[path = "r13_cd_tests.rs"]
 mod r13_cd_tests;
+
+#[path = "r13_int_tests.rs"]
+mod r13_int_tests;

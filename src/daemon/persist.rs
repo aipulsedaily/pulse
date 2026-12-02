@@ -3558,19 +3558,23 @@ impl Core {
                 if let Some(k) = file.cli_block.filter(|_| same_inst) {
                     cli.entry(id).or_insert(k);
                 }
-                let hit = cli.get(&id).is_some_and(|k| closed_keys.contains(k));
-                if hit {
-                    cli.remove(&id);
+                match cli.get(&id).copied() {
+                    Some(k) if closed_keys.contains(&k) => {
+                        cli.remove(&id);
+                        Some(k)
+                    }
+                    _ => None,
                 }
-                hit
             };
             (repaired.map(|(s, _)| s), cli_closed)
         };
-        if cli_closed {
+        if let Some(key) = cli_closed {
             // The removal above was this record's own: its follow-ons are too
-            // (the same follow-ons as a history adoption's).
-            self.set_inner_cli(id, None);
-            super::remote_probe::delete_sidecar(id);
+            // (the same follow-ons as a history adoption's) — R13
+            // (integration, r13-b's B3): versioned by that key, never by id.
+            #[cfg(test)]
+            super::testpoint::hit_for("restore-cli-closed", id);
+            self.cli_block_ended(id, key);
         }
         if let Some(s) = repaired {
             s.save(id);

@@ -14394,6 +14394,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("typed_consent_binding", case_typed_consent_binding),
         ("wsl_inband_upload", case_wsl_inband_upload),
         ("typed_lane_off", case_typed_lane_off),
+        ("nohook_after_sudo_su", case_nohook_after_sudo_su),
     ];
 
     let selected: Vec<_> = match case {
@@ -14584,6 +14585,51 @@ fn case_typed_lane_off() -> anyhow::Result<()> {
     let snap = c.snapshot_until(10, |s| s.terminals.iter().any(|t| t.id == id))?;
     let t = snap.terminals.iter().find(|t| t.id == id).expect("the tab");
     anyhow::ensure!(t.persist.is_none(), "the tab carries a persist status with the lane off: {:?}", t.persist);
+    ensure_no_new_panics(log0)?;
+    c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// R13 (integration: A4's reader note × B2's dispatch, end to end). In a
+/// Pulse ssh terminal, `sudo su -s /bin/dash` opens a nested shell Pulse's
+/// hook bodies do not fit (dash is neither bash nor zsh). Its injection's
+/// REAL reader runs in that dash and says "no hooks here" (`hnote`
+/// `{"kind":"nohook"}` under the injection's own token); the daemon takes it
+/// as the injection's acknowledgement and releases at once what the user
+/// typed while the injection was in flight — the dash runs it — instead of
+/// holding it for INIT_TIMEOUT (10 s) and discarding it (R12). The line is
+/// typed only after the injection is ARMED (the barrier), so it is held,
+/// never passed straight through.
+fn case_nohook_after_sudo_su() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with sudo and dash)".into()));
+    };
+    let dash = rig_run(&rig, "command -v dash; sudo -n true && echo SUDO-OK", b"")?;
+    anyhow::ensure!(dash.contains("/dash") && dash.contains("SUDO-OK"), "premise: the rig has dash and passwordless sudo: {dash:?}");
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, "__probe_nohook__", &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 13700u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 120)?;
+    std::thread::sleep(Duration::from_millis(500));
+    c.send(&C2D::Input { id, bytes: b"sudo su -s /bin/dash\r".to_vec() })?;
+    await_log(log0, 30, &format!("terminal {id}: nested hook injection armed (depth 1"))?;
+    let armed = Instant::now();
+    c.send(&C2D::Input { id, bytes: b"echo NOHOOK$((6*7))\r".to_vec() })?;
+    await_log(log0, 30, &format!("terminal {id}: the nested shell at depth 1 (opener sudo su -s /bin/dash) has no Pulse hooks"))?;
+    let acked = armed.elapsed();
+    anyhow::ensure!(acked < Duration::from_secs(8), "the no-hooks note came {acked:?} after the arm — not before INIT_TIMEOUT's backstop");
+    await_screen(&mut ctl, &mut rid, id, 15, "NOHOOK42", |l| l.iter().any(|x| x.trim_start().starts_with("NOHOOK42")))?;
+    let mine: String = log_since(log0).lines().filter(|l| l.contains(&id.to_string())).collect::<Vec<_>>().join("\n");
+    for forbidden in ["were not delivered", "could not be delivered", "nested shell hooked (depth 1"] {
+        anyhow::ensure!(!mine.contains(forbidden), "the no-hooks dash: the daemon logged {forbidden:?}:\n{mine}");
+    }
+    println!("[probe]   no-hooks note acknowledged {acked:?} after the arm; the held line ran in the dash");
     ensure_no_new_panics(log0)?;
     c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
     delete_terminal(&mut c, id);
