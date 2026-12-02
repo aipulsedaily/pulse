@@ -34,6 +34,15 @@ pub fn installed_exe_path() -> Option<PathBuf> {
 /// name ("TerminalControlDaemon") is deleted by the one-time data-dir
 /// migration below and by uninstall_cleanup.
 pub const RUN_KEY_VALUE: &str = "Pulse";
+
+/// `CREATE_NO_WINDOW`: a console child gets a console of its own that is
+/// never shown. R15 integration: EVERY console program Pulse (or a test)
+/// starts outside a pseudoconsole carries it (or `DETACHED_PROCESS`) — the
+/// GUI and a detached daemon have no console, so a bare spawn opened a
+/// visible window (Windows Terminal, where it is the default console host,
+/// left "[process exited with code N]" behind each one). Pinned by
+/// `spawn_audit::every_process_spawn_is_windowless`.
+pub(crate) const NO_WINDOW: u32 = 0x0800_0000;
 const LEGACY_RUN_KEY_VALUE: &str = "TerminalControlDaemon";
 /// Pre-rebrand data-dir name (%LOCALAPPDATA%\TerminalControl); referenced
 /// only by the one-time migration.
@@ -750,4 +759,63 @@ fn install() -> anyhow::Result<()> {
         println!("Autostart registered; {launched}.");
     }
     Ok(())
+}
+
+/// R15 integration (the visible-window spawns): a SOURCE audit, run with
+/// the tests, so no process spawn can come back without a window guard.
+/// Every `Command::new(` in the crate's sources must set its creation flags
+/// (`creation_flags(` — `NO_WINDOW`, or `DETACHED_PROCESS`) within the
+/// statement that builds it (the next 14 lines), or carry a reviewed
+/// `spawn-audit: <why>` note on that line or the one above. Pseudoconsole
+/// spawns (`portable_pty`'s `CommandBuilder`) have a console that is never
+/// shown and are not this rule's. The repo's PowerShell scripts may not use
+/// `-WindowStyle Hidden` for a console program (Windows Terminal ignores
+/// it): they use `scripts/persist-rig/nowin.ps1`.
+#[cfg(test)]
+mod spawn_audit {
+    fn sources(dir: &std::path::Path, ext: &str, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).expect("read the source dir").flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                sources(&p, ext, out);
+            } else if p.extension().is_some_and(|x| x == ext) {
+                out.push(p);
+            }
+        }
+    }
+
+    #[test]
+    fn every_process_spawn_is_windowless() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let needle = ["Command", "::new("].concat();
+        let mut files = Vec::new();
+        sources(&root.join("src"), "rs", &mut files);
+        let mut bare = Vec::new();
+        let mut seen = 0;
+        for f in &files {
+            let text = std::fs::read_to_string(f).expect("read a source");
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, l) in lines.iter().enumerate() {
+                if !l.contains(&needle) || l.trim_start().starts_with("//") {
+                    continue;
+                }
+                seen += 1;
+                let noted = l.contains("spawn-audit:") || i.checked_sub(1).is_some_and(|j| lines[j].contains("spawn-audit:"));
+                let flagged = lines[i..lines.len().min(i + 15)].iter().any(|x| x.contains("creation_flags("));
+                if !noted && !flagged {
+                    bare.push(format!("{}:{}: {}", f.strip_prefix(root).unwrap_or(f).display(), i + 1, l.trim()));
+                }
+            }
+        }
+        assert!(seen >= 20, "premise: the audit sees the crate's spawns ({seen})");
+        assert!(bare.is_empty(), "process spawns without a window guard (CREATE_NO_WINDOW / DETACHED_PROCESS):\n{}", bare.join("\n"));
+        let mut scripts = Vec::new();
+        sources(&root.join("scripts"), "ps1", &mut scripts);
+        let hidden: Vec<String> = scripts
+            .iter()
+            .filter(|f| std::fs::read_to_string(f).is_ok_and(|t| t.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("-WindowStyle Hidden"))))
+            .map(|f| f.display().to_string())
+            .collect();
+        assert!(hidden.is_empty(), "scripts that start a console program with -WindowStyle Hidden (Windows Terminal shows it): {hidden:?}");
+    }
 }

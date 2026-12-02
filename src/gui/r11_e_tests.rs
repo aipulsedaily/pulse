@@ -38,7 +38,10 @@ pub(crate) fn stop_fake(dir: &Path) {
 }
 
 pub(crate) fn this_test_as_child(name: &str) -> Command {
+    use std::os::windows::process::CommandExt;
     let mut c = Command::new(std::env::current_exe().unwrap());
+    // R15 integration: no window (a caller may replace it: DETACHED).
+    c.creation_flags(crate::NO_WINDOW);
     c.args([name, "--exact", "--ignored", "--nocapture", "--test-threads=1"]);
     c
 }

@@ -1690,7 +1690,8 @@ mod tests {
     #[test]
     fn the_recorded_pid_is_judged_by_its_process() {
         assert_eq!(judge_recorded_pid(std::process::id()), RecordedPid::NotPulse);
-        let mut child = std::process::Command::new("cmd.exe").args(["/d", "/c", "exit 0"]).spawn().expect("child");
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new("cmd.exe").args(["/d", "/c", "exit 0"]).creation_flags(crate::NO_WINDOW).spawn().expect("child");
         let pid = child.id();
         let _ = child.wait();
         assert_eq!(judge_recorded_pid(pid), RecordedPid::Gone);

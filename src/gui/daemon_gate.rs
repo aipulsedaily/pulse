@@ -1433,7 +1433,9 @@ pub(crate) mod tests {
 
     /// The fake service as a command (this test binary, that one test).
     pub(crate) fn fake_daemon(dir: &Path) -> Command {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new(std::env::current_exe().unwrap());
+        c.creation_flags(crate::NO_WINDOW);
         c.args(["gui::daemon_gate::tests::fake_daemon_child", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
             .env("PULSE_R10E_FAKE_DAEMON", dir)
             .stdin(std::process::Stdio::piped())

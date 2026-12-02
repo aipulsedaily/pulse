@@ -783,7 +783,8 @@ fn case_dead_relaunch() -> anyhow::Result<()> {
 /// lives in `ssh_reconnect` (WSL-gated); this case pins the manual entry +
 /// cancel on any box with an OpenSSH client.
 fn case_dead_retry_manual() -> anyhow::Result<()> {
-    if std::process::Command::new("ssh.exe").arg("-V").output().is_err() {
+    use std::os::windows::process::CommandExt;
+    if std::process::Command::new("ssh.exe").arg("-V").creation_flags(crate::NO_WINDOW).output().is_err() {
         return Err(skip("no ssh.exe on PATH (Windows OpenSSH client)".into()));
     }
     let name = "__probe_dead_retry__";
@@ -13245,9 +13246,11 @@ fn typed_root_episode(name: &str) -> anyhow::Result<(Uuid, Conn, Conn, u64, Stri
 ///     process itself is not run here) touches nothing;
 ///   - a DAEMON restart reattaches the very same root shell, hooks accepted,
 ///     remote completion alive;
-///   - a lost (corrupted) checkpoint never kills the session it lost: the
-///     relaunch starts a NEW incarnation and the old holder lives on as an
-///     orphan (Pulse cannot prove it owns it any more).
+///   - a lost (corrupted) checkpoint never kills the session it lost, and
+///     (R15, B3 / Astra 7: an unreadable record is never a first creation)
+///     never starts a new one either: the relaunch is not persistent this
+///     time and says why; the old holder lives on, listed as an orphan of
+///     this PC (Pulse cannot prove it owns it any more) and attachable.
 fn case_held_restart() -> anyhow::Result<()> {
     ensure_isolated_daemon("held_restart")?;
     let Some(rig) = persist_rig() else {
@@ -13309,8 +13312,10 @@ fn case_held_restart() -> anyhow::Result<()> {
     assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "DAEMON")?;
 
     // A LOST checkpoint (corrupted on disk), then a restart: Pulse cannot
-    // prove it owns that session any more — it must start a new one and
-    // leave the old one running (an orphan to list and end), never kill it.
+    // prove it owns that session any more — it leaves the old one running
+    // (an orphan to list and end), never kills it. R15 (B3, Astra 7): an
+    // unreadable record is never taken for a first creation, so no new
+    // session starts either (R2..R14 started one).
     let old_hold = hold_id_of(id);
     std::thread::sleep(Duration::from_millis(1000));
     let log_c = daemon_log_len();
@@ -13320,22 +13325,20 @@ fn case_held_restart() -> anyhow::Result<()> {
     })?;
     let mut ctl = Conn::open_ctl(&master_token()?, None)?;
     c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
-    await_log(log_c, 120, "new held session")?;
-    let new_hold = hold_id_of(id);
-    anyhow::ensure!(new_hold != old_hold, "a lost checkpoint reused the old session id {old_hold}");
+    let lost = await_log(log_c, 120, "the remote checkpoint could not be read")?;
+    anyhow::ensure!(!lost.contains("new held session"), "a lost checkpoint was taken for a new session:
+{lost}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut said = false;
+    while Instant::now() < deadline && !said {
+        if let Ok(D2C::Snapshot { state }) = c.recv() {
+            said = state.terminal(id).and_then(|t| t.persist.as_ref()).is_some_and(|p| !p.held && p.note.contains("could not be read"));
+        }
+    }
+    anyhow::ensure!(said, "the tab never said why it is not persistent this time");
     std::thread::sleep(Duration::from_secs(2));
     let alive = rig_ssh(&rig, &format!("pgrep -f '[p]ulse-hold.*{old_hold}' >/dev/null && echo OLDALIVE"))?;
     anyhow::ensure!(alive.contains("OLDALIVE"), "the session whose checkpoint was lost was killed (old id {old_hold})");
-
-    // Round 3 (E3): the orphan is surfaced on the tab, once, honestly.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut surfaced = false;
-    while Instant::now() < deadline && !surfaced {
-        if let Ok(D2C::Snapshot { state }) = c.recv() {
-            surfaced = state.terminal(id).and_then(|t| t.persist.as_ref()).is_some_and(|p| p.orphans >= 1);
-        }
-    }
-    anyhow::ensure!(surfaced, "the orphan the lost checkpoint left was never surfaced on the tab");
     // E2: the in-app list shows it as an orphan of THIS PC, attachable.
     let list = remote_list(&mut c, C2D::RemoteSessions { id }, id, 60)?;
     let orphan = list.iter().find(|s| s.session == old_hold);
@@ -14809,7 +14812,9 @@ fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
 /// `stdin` fed in. Returns stdout + stderr.
 fn rig_run(rig: &[String], cmd: &str, stdin: &[u8]) -> anyhow::Result<String> {
     use std::io::Write as _;
+    use std::os::windows::process::CommandExt;
     let mut child = std::process::Command::new("ssh.exe")
+        .creation_flags(crate::NO_WINDOW)
         .args(["-o", "BatchMode=yes", "-T"])
         .args(rig)
         .arg(cmd)
@@ -14834,7 +14839,9 @@ fn rig_script(rig: &[String], script: &str, root: bool) -> anyhow::Result<String
 /// `cmd` run on the rig as the test user: (exit status, stdout, stderr).
 fn rig_exec(rig: &[String], cmd: &str, stdin: &[u8]) -> anyhow::Result<(Option<i32>, String, String)> {
     use std::io::Write as _;
+    use std::os::windows::process::CommandExt;
     let mut child = std::process::Command::new("ssh.exe")
+        .creation_flags(crate::NO_WINDOW)
         .args(["-o", "BatchMode=yes", "-T"])
         .args(rig)
         .arg(cmd)

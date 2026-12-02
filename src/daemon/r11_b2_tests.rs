@@ -42,8 +42,10 @@ pub(super) struct FakeSsh(pub(super) std::process::Child);
 
 impl FakeSsh {
     pub(super) fn spawn(addr: &str) -> FakeSsh {
+        use std::os::windows::process::CommandExt;
         let child = std::process::Command::new(fake_ssh())
             .args(["-t", addr])
+            .creation_flags(crate::NO_WINDOW)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

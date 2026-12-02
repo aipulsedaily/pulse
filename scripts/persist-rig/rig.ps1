@@ -117,8 +117,11 @@ if (-not ($out -match 'setup-ok')) { throw "rig setup failed in $Name" }
 # Start-Process redirection: that path creates the launcher with inherited
 # handles, and a long-lived child holding the caller's stdout pipe hangs
 # whoever reads it (a CI step never ends). sshd logs to a file in the distro.
-$p = Start-Process -FilePath wsl.exe -ArgumentList "-d $Name -u root -- sh -c `"exec /usr/sbin/sshd -D -e -f /etc/ssh/sshd_rig 2>>/var/log/sshd_rig.log`"" `
-    -PassThru -WindowStyle Hidden
+# R15: started with NO window at all (`nowin.ps1`): where Windows Terminal
+# is the default console host it ignores -WindowStyle Hidden, and the
+# launcher stood on the desktop for the rig's life.
+. (Join-Path $PSScriptRoot 'nowin.ps1')
+$p = Start-NoWindow "wsl.exe -d $Name -u root -- sh -c `"exec /usr/sbin/sshd -D -e -f /etc/ssh/sshd_rig 2>>/var/log/sshd_rig.log`""
 $p.Id | Set-Content $pidFile
 
 # 6. Wait for it, pin its host key, prove key auth.

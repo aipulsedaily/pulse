@@ -50,7 +50,9 @@ $out = Join-Path $DataDir 'probe.out'
 $err = Join-Path $DataDir 'probe.err'
 $failed = $true
 try {
-    $d = Start-Process -FilePath $Exe -ArgumentList '--daemon' -PassThru -WindowStyle Hidden
+    # R15: no window, ever (a debug pulse.exe is a console program; see nowin.ps1).
+    . (Join-Path $PSScriptRoot 'nowin.ps1')
+    $d = Start-NoWindow "`"$Exe`" --daemon"
     "isolated daemon pid $($d.Id), data dir $DataDir"
     for ($i = 0; $i -lt 60 -and -not (Test-Path (Join-Path $DataDir 'daemon.json')); $i++) { Start-Sleep -Milliseconds 500 }
     if (-not (Test-Path (Join-Path $DataDir 'daemon.json'))) { throw 'the isolated daemon never wrote daemon.json' }

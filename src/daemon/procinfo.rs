@@ -315,7 +315,8 @@ pub fn process_image(pid: u32) -> ProcImage {
 /// live process.)
 #[cfg(test)]
 pub fn dead_watch() -> ProcWatch {
-    let mut child = std::process::Command::new("cmd.exe").args(["/d", "/c", "exit 0"]).spawn().expect("child");
+    use std::os::windows::process::CommandExt;
+    let mut child = std::process::Command::new("cmd.exe").args(["/d", "/c", "exit 0"]).creation_flags(crate::NO_WINDOW).spawn().expect("child");
     let w = ProcWatch::new(child.id());
     let _ = child.wait();
     assert!(!w.alive(), "premise: the watched process exited");
