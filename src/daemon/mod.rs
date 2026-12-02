@@ -2000,15 +2000,12 @@ impl Core {
             .find(|r| r.end_off.is_some())
             .map(|r| (r.epoch, r.start_off))
         {
-            let was_cli_block = self.cli_blocks.lock().get(&id) == Some(&key);
-            if was_cli_block {
-                self.cli_blocks.lock().remove(&id);
-                self.set_inner_cli(id, None);
-                // M1 (remote-cli-resume-spec): the CLI exited back to a
-                // prompt — nothing to resume, the M0 snapshot basis is
-                // obsolete. NO connection here, just the sidecar delete.
-                remote_probe::delete_sidecar(id);
-            }
+            // M1 (remote-cli-resume-spec): the CLI exited back to a prompt —
+            // nothing to resume, the M0 snapshot basis is obsolete. NO
+            // connection here, just the sidecar delete. R13 (B3, Astra 5):
+            // compared and removed in ONE hold, and the follow-ons (inner_cli,
+            // the sidecar) judged against their own owner — never by id.
+            self.cli_block_close_if(id, key);
         }
     }
 

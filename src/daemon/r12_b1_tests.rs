@@ -439,10 +439,10 @@ fn a_late_splice_never_publishes_into_a_successors_preface_or_clients() {
         }
         let rx = subscribed_client(&core, id);
         let abs = j.lock().absolute_len();
-        let (at, go) = testpoint::pause_for("splice-publish", id);
+        let (at, go) = testpoint::pause_for("splice-enter", id);
         let c2 = core.clone();
         let job = std::thread::spawn(move || holder_at(&c2, id, 3, abs, "hattach", &attach_json(false, "i1")));
-        at.recv_timeout(Duration::from_secs(10)).expect("premise: A's splice is about to publish");
+        at.recv_timeout(Duration::from_secs(10)).expect("premise: A's splice is about to take the terminal's runtime ownership (R13: no successor installs inside it — see r13_b_tests)");
         if replaced {
             test_install_held(&core, id, 3);
             if let Some(s) = core.sessions.lock().get(&id) {
@@ -557,7 +557,10 @@ fn a_remote_end_never_overwrites_a_successors_checkpoint() {
         let point = if leg == "plan saved" { "remote-end-loaded" } else { "remote-end-decided" };
         let (at, go) = testpoint::pause_for(point, id);
         let c2 = core.clone();
-        let job = std::thread::spawn(move || c2.persist_remote_ended(s1));
+        let job = std::thread::spawn(move || {
+            let ended = c2.remote_end_identities(s1);
+            c2.persist_remote_ended(s1, &ended)
+        });
         at.recv_timeout(Duration::from_secs(10)).expect("premise: the end reached its pause");
         let mut in_flight = None;
         match leg {

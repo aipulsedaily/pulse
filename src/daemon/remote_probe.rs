@@ -264,8 +264,33 @@ pub fn load_sidecar_in(dir: &Path, id: Uuid) -> Option<ProbeSidecar> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// R13 (B3, Astra 5): the resume sidecars' commit guard — every save and
+/// every owner-checked delete of a `probes\<id>.json` runs under it (a
+/// leaf, held across that one small file's write/rename or read/remove;
+/// nothing is acquired under it), so a delete judged on a sidecar's owner
+/// (`delete_sidecar_of`) can never remove one a successor saved after the
+/// judgement.
+static SIDECAR_GUARD: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 pub fn save_sidecar(id: Uuid, s: &ProbeSidecar) -> std::io::Result<()> {
+    let _g = SIDECAR_GUARD.lock();
     save_sidecar_in(&crate::state::data_probes_dir(), id, s)
+}
+
+/// R13 (B3, Astra 5, Neon 2 N12-4a): the CLI block `key` ended — delete
+/// terminal `id`'s resume sidecar only when it is THAT block's
+/// (`block_key == key`), compared and removed under `SIDECAR_GUARD`. A
+/// sidecar of another block (a successor CLI's M0 snapshot) stays.
+/// Returns whether one was deleted.
+pub fn delete_sidecar_of(id: Uuid, key: (u32, u64)) -> bool {
+    let _g = SIDECAR_GUARD.lock();
+    let dir = crate::state::data_probes_dir();
+    if load_sidecar_in(&dir, id).is_none_or(|s| s.block_key != key) {
+        return false;
+    }
+    #[cfg(test)]
+    super::testpoint::hit_for("sidecar-delete-judged", id);
+    std::fs::remove_file(sidecar_path_in(&dir, id)).is_ok()
 }
 
 pub fn load_sidecar(id: Uuid) -> Option<ProbeSidecar> {
@@ -278,6 +303,7 @@ pub fn sidecar_exists(id: Uuid) -> bool {
 
 /// M1 (block close) / DeleteTerminal: the basis is obsolete.
 pub fn delete_sidecar(id: Uuid) {
+    let _g = SIDECAR_GUARD.lock();
     let _ = std::fs::remove_file(sidecar_path_in(&crate::state::data_probes_dir(), id));
 }
 
