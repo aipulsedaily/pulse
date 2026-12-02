@@ -1128,8 +1128,6 @@ impl Core {
                 .is_none_or(|(tok, step)| super::persist::inband_step_current(id, tok, *step, e.guard.as_ref().map(|g| g.gen)))
         };
         for _ in 0..8 {
-            #[cfg(test)]
-            super::testpoint::hit_for("install-superseding", id);
             // R12 (Astra 5): the step's currency is judged in the SAME map
             // hold as the supersede's removal (R11 checked, then removed:
             // an upload that expired in between still had its successor's
@@ -1537,6 +1535,10 @@ impl Core {
     /// not (`AwaitEcho`) is removed under the writer, and its parked reads
     /// get a neutral completion before anything else is written.
     fn remove_nesthook_cond(&self, id: Uuid, serial: Option<u64>, why: Option<&str>, pre: &dyn Fn() -> bool) -> bool {
+        // (A caller that judged its precondition BEFORE this call would be
+        // judging it here, before the hold.)
+        #[cfg(test)]
+        super::testpoint::hit_for("remove-judging", id);
         let target = {
             let map = self.nesthooks.lock();
             if !pre() {

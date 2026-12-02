@@ -322,7 +322,9 @@ fn an_expired_installer_never_removes_a_successor() {
     put_upload(id, 5, "mmmmmmmmmmmmmmmm", &opener, UpPhase::Arch, b"", Vec::new());
     core.test_injection_holding(id, 1, b"succ\r");
     let (serial, _) = core.test_injection(id).expect("premise: a successor in flight");
-    let (at, go) = testpoint::pause_for("install-superseding", id);
+    // Paused where the supersede's removal begins: its precondition must be
+    // judged AFTER this point, in the removal's own map hold.
+    let (at, go) = testpoint::pause_for("remove-judging", id);
     let c2 = core.clone();
     let job = std::thread::spawn(move || c2.inband_inject(id, 1, "true", "T1".into()));
     at.recv_timeout(Duration::from_secs(10)).expect("premise: the installer passed its callback's check");
@@ -497,5 +499,13 @@ fn an_unidentified_ssh_says_why_it_is_not_persistent() {
     let _fg = FakeSsh::spawn(&addr(id, 1));
     let _twin = FakeSsh::spawn(&addr(id, 1));
     assert!(!core.test_send_guarded_payload(id, &opener, b""), "premise: no late payload armed");
+    assert_eq!(note(&core, id), UNIDENTIFIED_SSH_NOTE, "the tab says why");
+    // The in-band upload is not started on it either (R11 started it with
+    // no process evidence — judged by the shell token alone), and says so.
+    core.persist_status(id, |s| s.note.clear());
+    require_embedded_holders(&args);
+    let ep = core.typed_episode(id, 1).expect("premise: the typed episode is in front");
+    core.inband_start(ep);
+    assert!(!test_upload_present(id), "no upload on an unidentified transport");
     assert_eq!(note(&core, id), UNIDENTIFIED_SSH_NOTE, "the tab says why");
 }
