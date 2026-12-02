@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::gui::daemon_gate::tests::{acquire, fake_daemon, temp_dir, GoEvent, Reap, GO_EVENT_ENV};
+use crate::gui::daemon_gate::tests::{acquire, fake_daemon, temp_dir, GoEvent, Reap, GO_EVENT_ENV, PAUSE_ADMIT_ENV};
 use crate::gui::daemon_gate::{self, Ack, StartUnderWay, UpdateHeld, UpdatePending, ACK_WAIT};
 use crate::gui::ipc::{self, SpawnGate};
 use crate::gui::r11_e_tests::{fake_daemon_now, stop_fake, this_test_as_child};
@@ -132,6 +132,9 @@ fn starter_child() {
     let held = acquire(&dir, Duration::from_secs(10)).unwrap();
     let mut cmd = fake_daemon(&dir);
     cmd.env(GO_EVENT_ENV, ev).stdin(Stdio::null()).stdout(Stdio::inherit());
+    if let Ok(p) = std::env::var(PAUSE_ADMIT_ENV) {
+        cmd.env(PAUSE_ADMIT_ENV, p);
+    }
     let _ = daemon_gate::spawn_acked_with(
         &held,
         &mut cmd,
@@ -220,6 +223,52 @@ fn a_starter_that_dies_after_admitting_leaves_its_child_reserved() {
     assert!(reap_child.wait_exit(Duration::from_secs(20)));
     assert_eq!(reservations(&dir), 0, "a published start's reservation is settled");
     quiescer.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Astra 13, the other order: the starter dies AFTER its child's first
+/// admission check and BEFORE its reservation is on disk. The child's
+/// second check (after the reservation) finds no live starter, so it is NOT
+/// let in by it: it takes the gate and the same decision (a reservation
+/// written once the starter was gone proves nothing about who held the
+/// gate meanwhile).
+#[test]
+fn a_starter_that_dies_before_its_child_reserved_admits_nothing_by_itself() {
+    let dir = temp_dir("r13-starter-death-early");
+    let (go, pause) = (GoEvent::new(), GoEvent::new());
+    let mut starter = this_test_as_child("gui::r13_e_tests::starter_child")
+        .env("PULSE_R13E_STARTER_DIR", &dir)
+        .env(GO_EVENT_ENV, &go.name)
+        .env(PAUSE_ADMIT_ENV, &pause.name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let reap_starter = Reap::of(starter.id());
+    let mut out = std::io::BufReader::new(starter.stdout.take().unwrap());
+    let (mut child_pid, mut paused) = (None, false);
+    let mut line = String::new();
+    while child_pid.is_none() || !paused {
+        line.clear();
+        assert!(out.read_line(&mut line).unwrap() > 0, "the starter and its child said what happened");
+        if let Some(at) = line.find("spawned ") {
+            child_pid = line[at + 8..].trim().parse::<u32>().ok();
+        }
+        assert!(!line.contains("admitted"), "premise: paused before any admission: {line}");
+        paused |= line.contains("paused-admit");
+    }
+    let reap_child = Reap::of(child_pid.unwrap());
+    drop(reap_starter);
+    let _ = starter.wait();
+    pause.go();
+    assert_eq!(line_starting(&mut out, "admitted"), "admitted UnderGate", "not let in by a starter that died before its reservation");
+    assert_eq!(reservations(&dir), 1, "reserved under the gate instead (its first one withdrawn)");
+    go.go();
+    let q = daemon_gate::quiesce_with(&dir, Duration::from_secs(60), &|| {});
+    assert!(q.is_ok(), "{:?}", q.as_ref().err());
+    drop(q);
+    assert!(reap_child.wait_exit(Duration::from_secs(20)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -405,6 +454,14 @@ fn bin_sync_stops_nothing_that_is_already_deployed() {
     assert_eq!(crate::bin_sync_in(&dir, &src, "3.0.0"), Ok(true), "a version claim over no executable is not deployed");
     assert_eq!(bin_bytes(&dir), b"v3");
     assert_eq!(sidecar(&dir).as_deref(), Some("3.0.0"));
+    // Half-way: pulse.exe replaced, then its required controller copy
+    // fails (the source is a directory): no claim survives over v4 bytes.
+    let pkg = dir.join("pkg");
+    std::fs::create_dir_all(pkg.join("pulse-ctl.exe")).unwrap();
+    std::fs::write(pkg.join("pulse.exe"), b"v4").unwrap();
+    assert!(crate::bin_sync_in(&dir, &pkg.join("pulse.exe"), "4.0.0").is_err());
+    assert_eq!(bin_bytes(&dir), b"v4", "premise: an executable was replaced");
+    assert_eq!(sidecar(&dir), None, "v3's claim was withdrawn before the replace, and no claim was committed");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -421,6 +478,9 @@ fn a_refused_install_stops_nothing() {
     assert!(err.is::<UpdateHeld>(), "{err}");
     still_serving(&dir, pid);
     assert_eq!(bin_bytes(&dir), b"v1");
+    // A second handoff is refused before anything is stopped, too.
+    assert!(daemon_gate::hand_off_update_with(&dir, "1.0.0", "4.0.0", Duration::from_secs(5)).is_err());
+    still_serving(&dir, pid);
     stop_fake(&dir);
     let _ = std::fs::remove_dir_all(&dir);
 }

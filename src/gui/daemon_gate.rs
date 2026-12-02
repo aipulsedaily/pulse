@@ -646,6 +646,8 @@ pub enum DaemonAdmission {
 pub fn admit_daemon(dir: &Path, nonce: Option<&str>, gate_wait: Duration) -> anyhow::Result<DaemonAdmission> {
     if let Some(n) = nonce {
         if admission_is(dir, n) {
+            #[cfg(test)]
+            tests::pause_point(tests::PAUSE_ADMIT_ENV, "paused-admit");
             let reserved = reserve_self(dir)?;
             if admission_is(dir, n) {
                 return Ok(DaemonAdmission::ByStarter);
@@ -1113,6 +1115,26 @@ pub(crate) mod tests {
     /// R13-E: the fake service waits on this named event (instead of its
     /// stdin) before it takes its lock.
     pub(crate) const GO_EVENT_ENV: &str = "PULSE_R13E_GO_EVENT";
+    /// R13-E: a start admitted by its starter's nonce pauses on this named
+    /// event between its first admission check and its reservation.
+    pub(crate) const PAUSE_ADMIT_ENV: &str = "PULSE_R13E_PAUSE_ADMIT";
+
+    /// (test processes only) If `env` names an event: say `said` on stdout,
+    /// then wait for that event.
+    pub(crate) fn pause_point(env: &str, said: &str) {
+        let Ok(ev) = std::env::var(env) else {
+            return;
+        };
+        use windows::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+        // SAFETY: plain open by name; the handle lives until exit.
+        let h = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &windows::core::HSTRING::from(ev)) }.unwrap_or_else(|_| std::process::exit(5));
+        println!("{said}");
+        std::io::stdout().flush().unwrap();
+        // SAFETY: valid handle.
+        if unsafe { WaitForSingleObject(h, 120_000) } != WAIT_OBJECT_0 {
+            std::process::exit(4);
+        }
+    }
 
     /// A named manual-reset event the test owns: a fake service started with
     /// `name` in `GO_EVENT_ENV` is paused before its lock until `go`.
