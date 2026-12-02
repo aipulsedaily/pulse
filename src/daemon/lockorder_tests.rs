@@ -853,10 +853,11 @@ fn the_upload_stream_never_runs_ahead_of_the_hosts_acknowledgements() {
 
 /// G1: an unsettled incarnation reused by the next launch keeps its hook
 /// identity. Production path: plan → install → (link dies before hattach)
-/// → plan → install → hattach{created:false}. The second launch's rc
-/// carries the FIRST launch's recorded token, the reattach commits exactly
-/// that token, and nothing a fresh shell would need (the chain
-/// re-establish, notices) is typed into the live session.
+/// → plan → install → hattach{created:false}. R15 (B2): the second
+/// launch's rc carries its OWN token; the FIRST launch's recorded token is
+/// its attach candidate — the reattach commits exactly that token, and
+/// nothing a fresh shell would need (the chain re-establish, notices) is
+/// typed into the live session.
 #[test]
 fn a_reused_unsettled_incarnation_keeps_its_creation_token() {
     let core = test_core();
@@ -875,9 +876,11 @@ fn a_reused_unsettled_incarnation_keeps_its_creation_token() {
     core.persist_install(id, 1, p1, 0);
     // The link dies before any hattach: the runtime goes, the file stays.
     core.persist.lock().remove(&id);
-    // Launch 2 reuses it — with launch 1's token.
+    // Launch 2 reuses it — launch 1's token is its attach candidate, never
+    // its own rc token (R15 B2).
     let mut p2 = core.persist_plan(id, &meta).expect("held");
-    assert_eq!((p2.spawn.id, p2.rc_token.as_str(), p2.reused_pending), (hold1, tok1.as_str(), true));
+    assert_eq!((p2.spawn.id, p2.reused_pending, p2.attach_tokens.clone()), (hold1, true, vec![tok1.clone()]));
+    assert_ne!(p2.rc_token, tok1, "every launch runs its own token");
     p2.staged.rotation = Some((p2.rc_token.clone(), 0));
     p2.staged.f2 = Some((vec!["sudo su".into()], None));
     p2.staged.notices = vec!["NOTICE".into()];
@@ -1113,7 +1116,8 @@ fn a_failed_save_never_unholds_a_reused_unsettled_incarnation() {
     privfile::test_fail_writes(&path, false);
     let plan = plan.expect("an unsettled incarnation stays held when its checkpoint cannot be rewritten");
     assert!(plan.reused_pending && !plan.expect_reattach && plan.spawn.id == old, "it attaches the recorded unsettled incarnation");
-    assert_eq!(plan.rc_token, "P", "with the token its creation used");
+    assert_eq!(plan.attach_tokens, vec!["P".to_string()], "the token its creation used is its attach candidate");
+    assert_ne!(plan.rc_token, "P", "R15 (B2): never run again by this launch");
     persist::PersistFile::delete(id);
 }
 

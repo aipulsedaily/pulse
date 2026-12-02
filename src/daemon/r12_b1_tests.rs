@@ -743,7 +743,7 @@ fn a_staged_chain_is_logged_after_its_locks_are_released() {
     test_install_held(&core, id, 4);
     let epoch = test_epoch(&core, id);
     install_probe(&core);
-    core.persist_commit_staged(id, epoch, Staged { rotation: None, f2: Some((vec!["ssh inner".into()], None)), notices: Vec::new() });
+    core.persist_commit_staged(id, epoch, Staged { rotation: None, alts: Vec::new(), f2: Some((vec!["ssh inner".into()], None)), notices: Vec::new() });
     LOCK_PROBE.with(|p| *p.borrow_mut() = None);
     let logged = LOGGED.with(|l| l.borrow().clone());
     let armed: Vec<_> = logged.iter().filter(|(m, _)| m.contains("nested chain re-establish armed")).collect();

@@ -301,11 +301,43 @@ pub(crate) fn test_sidecar_guard_held(id: Uuid) -> bool {
     slot.is_some_and(|g| g.try_lock().is_none())
 }
 
+/// R15 (B4, Astra 8): terminals whose sidecar state was DELETED with the
+/// terminal (`delete_sidecar`) — a reservation for one is refused from then
+/// on (a CLI block accepted just before the deletion must not reserve, and
+/// so recreate, what the deletion removed). Inserted and judged under the
+/// terminal's sidecar guard (guard → this leaf). One small entry per
+/// deleted terminal for the daemon's life.
+static SIDECAR_GONE: Mutex<Option<std::collections::HashSet<Uuid>>> = Mutex::new(None);
+
+fn sidecar_gone(id: Uuid) -> bool {
+    SIDECAR_GONE.lock().as_ref().is_some_and(|s| s.contains(&id))
+}
+
 /// R14 (B5, Astra 8): the M0 snapshot of CLI block `key` is dispatched —
 /// from now on only ITS listing may become terminal `id`'s resume sidecar
 /// (an older block's listing still in flight saves nothing).
-pub fn reserve_sidecar_owner(id: Uuid, key: (u32, u64)) {
-    sidecar_slot(id).lock().owner = Some(key);
+///
+/// R15 (B4, Astra 8): taken AS PART OF accepting the CLI block (the hook
+/// exec that installs its CLI key, `Core::track_hook_exec`), before the
+/// block sidecar save and the M0 dispatch — never later. Refused (false)
+/// once the terminal's sidecar was deleted: a deletion that finished in
+/// between leaves nothing that could recreate the file. R14 reserved at
+/// the dispatch, unconditionally: a Delete completing between the accept
+/// and the dispatch was undone by the late reservation and save.
+pub fn reserve_sidecar_owner(id: Uuid, key: (u32, u64)) -> bool {
+    let slot = sidecar_slot(id);
+    let mut g = slot.lock();
+    if sidecar_gone(id) {
+        return false;
+    }
+    g.owner = Some(key);
+    true
+}
+
+/// R15 (B4): does CLI block `key` still own terminal `id`'s sidecar (its
+/// reservation not ended, replaced or deleted since)?
+pub fn sidecar_owned_by(id: Uuid, key: (u32, u64)) -> bool {
+    sidecar_slot(id).lock().owner == Some(key)
 }
 
 /// R14 (B5, Astra 8): the M0 leg's save — only while the snapshot's own CLI
@@ -376,6 +408,8 @@ pub fn delete_sidecar(id: Uuid) {
         let slot = sidecar_slot(id);
         let mut g = slot.lock();
         g.owner = None;
+        // R15 (B4, Astra 8): no reservation is taken for it again.
+        SIDECAR_GONE.lock().get_or_insert_with(Default::default).insert(id);
         let _ = std::fs::remove_file(sidecar_path_in(&crate::state::data_probes_dir(), id));
     }
     if let Some(m) = SIDECARS.lock().as_mut() {
@@ -417,17 +451,33 @@ fn sidecar_valid(core: &super::Core, id: Uuid, s: &ProbeSidecar, cli: &InnerCli)
         return false;
     }
     let pre = core.block_store_preload(id);
-    let (rec_cmd, later) = {
+    let (rec_cmd, finished, later) = {
         let mut map = core.blocks.lock();
         let store = map
             .entry(id)
             .or_insert_with(|| pre.unwrap_or_else(super::blocks::BlockStore::empty));
         match store.recs.iter().position(|r| (r.epoch, r.start_off) == s.block_key) {
-            Some(i) => (Some(store.recs[i].cmd.clone()), store.recs[i + 1..].iter().map(|r| r.cmd.clone()).collect::<Vec<_>>()),
-            None => (None, Vec::new()),
+            Some(i) => (
+                Some(store.recs[i].cmd.clone()),
+                cli_command_finished(store.recs[i].end_off, store.recs[i].exit),
+                store.recs[i + 1..].iter().map(|r| r.cmd.clone()).collect::<Vec<_>>(),
+            ),
+            None => (None, false, Vec::new()),
         }
     };
-    block_key_confirms(rec_cmd.as_deref(), cli) && !later.iter().any(|c| super::tracker::analyze_cmdline(c, &cli.cwd).is_some())
+    #[cfg(test)]
+    super::testpoint::note_gen("probe-sidecar-finished", id, u64::from(finished));
+    block_key_confirms(rec_cmd.as_deref(), cli) && !finished && !later.iter().any(|c| super::tracker::analyze_cmdline(c, &cli.cwd).is_some())
+}
+
+/// R15 (B4, Astra 8), pure: did the CLI command of a block record END on
+/// its own — closed by its shell's own prompt with an exit status? Such a
+/// command's sidecar is no restore basis (no active key held: R14 accepted
+/// it). A record still open, or closed with NO status (its process tree
+/// died with the link, `close_dangling`), is the CLI a resume may still
+/// continue.
+pub fn cli_command_finished(end_off: Option<u64>, exit: Option<i64>) -> bool {
+    end_off.is_some() && exit.is_some()
 }
 
 // ─────────────────────────── §5 correlation rules ───────────────────────────
@@ -831,8 +881,17 @@ pub(super) fn spawn_snapshot_leg(
     let rt = core.probe_rt.clone();
     let adapter = inner.adapter.clone();
     let cwd = inner.cwd.clone();
-    // R14 (B5, Astra 8): this block owns the sidecar from its dispatch on.
-    reserve_sidecar_owner(id, block_key);
+    // R15 (B4, Astra 8): this block reserved the sidecar when it was
+    // accepted (`reserve_sidecar_owner`); a reservation ended since — its
+    // CLI ended, a successor reserved, the terminal was deleted — dispatches
+    // nothing. R14 reserved HERE, unconditionally: a Delete that finished
+    // between the accept and this dispatch was undone.
+    if !sidecar_owned_by(id, block_key) {
+        #[cfg(test)]
+        super::testpoint::hit_for("m0-not-owned", id);
+        log::info!("[probe] {id}: M0 skipped — its CLI block no longer owns the resume sidecar");
+        return;
+    }
     // C7: a failed spawn silently forfeits this run's correlation basis —
     // the module contract says every failure leaves a [probe] line.
     if let Err(e) = std::thread::Builder::new()
