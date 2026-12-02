@@ -3745,20 +3745,11 @@ impl Core {
             *preface.lock() = p;
         }
         // Discard-and-replace for every attached client (they re-attach on
-        // Reset at their real size — the proto-12 contract).
-        let suspended: Vec<Arc<ClientConn>> = {
-            let clients = self.clients.lock();
-            clients
-                .iter()
-                .filter(|c| c.alive.load(Ordering::Relaxed) && c.attached.lock().remove(&id))
-                .cloned()
-                .collect()
-        };
-        if let Some(f) = frame_bytes(&D2C::Reset { id }) {
-            for c in &suspended {
-                c.enqueue(&f);
-            }
-        }
+        // Reset at their real size — the proto-12 contract). R14 (CD-1,
+        // Astra 10a): each is unsubscribed and sent its Reset, carrying its
+        // desired-subscription generation, in one hold — a Detach is never
+        // left behind a Reset that re-subscribes it.
+        self.reset_attached(id);
         drop(j);
         delta
     }

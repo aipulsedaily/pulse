@@ -286,6 +286,14 @@ pub enum C2D {
     /// Attach an ORPHAN this PC made (its checkpoint was lost, its secret
     /// was kept) in a new terminal; answered with the fresh list. APPENDED.
     RemoteAdopt { id: Uuid, session: String },
+    /// R14 (CD-1, Astra 10a): a proto >= 12 client's re-attach on
+    /// `D2C::Reset { sub }`, echoing that Reset's `sub`. The daemon serves
+    /// it as `Attach` ONLY while `sub` is still this client's desired-
+    /// subscription generation for `id` — no `Detach` (or `Attach`) of
+    /// `id` from it since the Reset was queued. A plain `Attach` here
+    /// would re-subscribe a client that detached after its reset was
+    /// queued. APPENDED (proto 16, unreleased).
+    Reattach { id: Uuid, cols: u16, rows: u16, sub: u64 },
 }
 
 /// remote-completion: one directory entry as the remote shell reported it.
@@ -333,7 +341,14 @@ pub enum D2C {
     Output { id: Uuid, bytes: Vec<u8> },
     /// The client must discard its terminal state for `id`; a fresh Replay
     /// follows. Sent when the daemon rewrites a terminal's world (restore).
-    Reset { id: Uuid },
+    /// R14 (CD-1, Astra 10a): `sub` is the client's desired-subscription
+    /// generation for `id` at the moment the reset unsubscribed it — a
+    /// proto >= 12 client re-attaches with `C2D::Reattach { sub }`, which
+    /// the daemon refuses once the client has detached (or attached
+    /// afresh) since. (Proto 16 is unreleased: the field is not a
+    /// cross-version change — mismatched generations are refused at the
+    /// handshake.)
+    Reset { id: Uuid, sub: u64 },
     /// Terminal process exited.
     Exited { id: Uuid, code: Option<u32> },
     Error { message: String },

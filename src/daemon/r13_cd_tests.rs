@@ -64,7 +64,7 @@ fn frames_of(rx: &Receiver<Arc<[u8]>>, id: Uuid) -> Vec<String> {
         .filter_map(|f| decode(&f))
         .filter_map(|m| match m {
             D2C::Output { id: x, .. } if x == id => Some("Output".to_string()),
-            D2C::Reset { id: x } if x == id => Some("Reset".to_string()),
+            D2C::Reset { id: x, .. } if x == id => Some("Reset".to_string()),
             D2C::Replay { id: x, .. } if x == id => Some("Replay".to_string()),
             D2C::StreamPos { id: x, .. } if x == id => Some("StreamPos".to_string()),
             D2C::Blocks { id: x, .. } if x == id => Some("Blocks".to_string()),

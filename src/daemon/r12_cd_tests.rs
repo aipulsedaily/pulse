@@ -150,7 +150,7 @@ fn a_revoked_attempt_rolls_back_what_it_suspended_and_staged() {
         assert_eq!(core.state.lock().terminal(id).map(|t| t.status), Some(TermStatus::Running), "leg {report_first}: the successor stays Running");
         // The GUIs follow the restored terminal: the modern one is told to
         // re-attach, the legacy one receives its output.
-        wait_frame(&mrx, "the modern GUI was reset onto the restored terminal", |m| matches!(m, D2C::Reset { id: x } if *x == id));
+        wait_frame(&mrx, "the modern GUI was reset onto the restored terminal", |m| matches!(m, D2C::Reset { id: x, .. } if *x == id));
         let writer = core.sessions.lock().get(&id).map(|s| s.writer.clone()).expect("writer");
         {
             let mut w = writer.lock();

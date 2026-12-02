@@ -624,8 +624,11 @@ struct NestedLife {
 ///     preface under the term); `Session.prompt` · `Session.osc_cwd` are
 ///     leaves of the session
 ///  8. `clients` → `SUSPENDED` (R13: which clients a launch's suspension
-///     holds; map operations and non-blocking enqueues only) →
-///     `ClientConn.attached`
+///     holds; R14: each client's desired-subscription generations and the
+///     deleted terminals; map operations and non-blocking enqueues only) →
+///     `ClientConn.attached`. R14 (CD-2): `clients` is the block
+///     publication boundary — a subscription's full sync reads `blocks`
+///     (a leaf) and enqueues in the same hold as every Blocks publication
 ///  9. `persist`
 /// 10. `nesthooks` · `reestablish` · `nested_life` · `nested_retry`
 /// 11. leaf maps: `blocks` · `completion` · `comp_quiet` · `nested_open` ·
@@ -944,25 +947,81 @@ struct Suspension {
 /// `Suspension::begin` (taken out), a client's `Detach` (released, never
 /// given back), and the rollback and legacy resync (given back while still
 /// held). Map operations and a non-blocking enqueue only.
-type SuspendedMap = HashMap<(Uuid, usize), u64>;
-static SUSPENDED: Mutex<Option<SuspendedMap>> = Mutex::new(None);
+///
+/// R14 (CD-1, Astra 10a): the same hold also keeps each client's DESIRED-
+/// SUBSCRIPTION GENERATION per terminal (`desired`): a fresh serial (one
+/// global counter, so a reused connection address never repeats one) at
+/// every `Attach` and `Detach` the client sends. A reset that unsubscribes
+/// a client (the splice's, a launch's modern resync) reads it in the hold
+/// that takes the client out and sends it in `D2C::Reset { sub }`; the
+/// client's `C2D::Reattach { sub }` is served only while it is still
+/// current. A `Detach` after the reset was queued therefore withdraws the
+/// re-attach the reset asks for. R13's splice collected its clients and
+/// enqueued `Reset` later, from a private list, and the GUI re-attached on
+/// any Reset — a detach in between could not withdraw it.
+///
+/// R14 (CD-3, Neon 1 R13-7): a terminal's deletion (`forget_terminal_subs`)
+/// drops its entries here and its id from every client's `attached` in one
+/// hold — a suspension that gives back afterwards finds nothing to give.
+#[derive(Default)]
+struct Subscriptions {
+    held: HashMap<(Uuid, usize), u64>,
+    desired: HashMap<(Uuid, usize), u64>,
+    /// R14 (CD-3): deleted terminals (ids are never reused): no client is
+    /// ever subscribed to one again. 16 bytes per deletion.
+    deleted: HashSet<Uuid>,
+}
+static SUSPENDED: Mutex<Option<Subscriptions>> = Mutex::new(None);
 static NEXT_SUSPENSION: AtomicU64 = AtomicU64::new(1);
+/// R14 (CD-1): the desired-subscription serials (0 = never asked: a client
+/// that has sent no Attach/Detach of the terminal).
+static NEXT_DESIRE: AtomicU64 = AtomicU64::new(1);
 
 fn suspended_key(id: Uuid, c: &Arc<ClientConn>) -> (Uuid, usize) {
     // The address names the connection: the suspension (or the Detach's
-    // caller) holds the Arc for as long as the key is in use.
+    // caller) holds the Arc for as long as the key is in use. (A `desired`
+    // entry outliving its connection is dropped at disconnect —
+    // `forget_client_subs` — and could not mislead a successor at the same
+    // address anyway: serials are never reused.)
     (id, Arc::as_ptr(c) as usize)
+}
+
+/// R14 (CD-1): `client`'s desired-subscription generation for `id`, read
+/// in the caller's `SUSPENDED` hold.
+fn desired_sub(subs: &Option<Subscriptions>, id: Uuid, c: &Arc<ClientConn>) -> u64 {
+    subs.as_ref()
+        .and_then(|s| s.desired.get(&suspended_key(id, c)).copied())
+        .unwrap_or(0)
+}
+
+/// R14 (CD-1): is `sub` still `client`'s desired-subscription generation
+/// for `id` (no Attach/Detach of it since the reset that carried `sub`)?
+fn sub_current(client: &Arc<ClientConn>, id: Uuid, sub: u64) -> bool {
+    desired_sub(&SUSPENDED.lock(), id, client) == sub
 }
 
 /// R13 (CD-1): `client` asked to stop receiving `id`: unsubscribed, and
 /// released from any suspension holding it (which then never gives it
-/// back) — one `SUSPENDED` hold.
+/// back) — one `SUSPENDED` hold. R14 (CD-1): and a new desired-subscription
+/// generation in the same hold, so a reset already queued to it can no
+/// longer re-subscribe it (its `C2D::Reattach` is refused).
 fn detach_client(client: &Arc<ClientConn>, id: Uuid) {
+    let serial = NEXT_DESIRE.fetch_add(1, Ordering::SeqCst);
     let mut held = SUSPENDED.lock();
-    if let Some(map) = held.as_mut() {
-        map.remove(&suspended_key(id, client));
-    }
+    let subs = held.get_or_insert_with(Subscriptions::default);
+    let key = suspended_key(id, client);
+    subs.held.remove(&key);
+    subs.desired.insert(key, serial);
     client.attached.lock().remove(&id);
+}
+
+/// R14 (CD-1): the connection is gone — its entries go too.
+fn forget_client_subs(client: &Arc<ClientConn>) {
+    let addr = Arc::as_ptr(client) as usize;
+    if let Some(subs) = SUSPENDED.lock().as_mut() {
+        subs.desired.retain(|(_, a), _| *a != addr);
+        subs.held.retain(|(_, a), _| *a != addr);
+    }
 }
 
 impl Suspension {
@@ -971,7 +1030,7 @@ impl Suspension {
         let clients = {
             let clients = core.clients.lock();
             let mut held = SUSPENDED.lock();
-            let map = held.get_or_insert_with(HashMap::new);
+            let map = &mut held.get_or_insert_with(Subscriptions::default).held;
             clients
                 .iter()
                 .filter(|c| c.alive.load(Ordering::Relaxed) && c.attached.lock().remove(&id))
@@ -987,26 +1046,28 @@ impl Suspension {
     /// Give `c` back to the terminal if this suspension still holds it (it
     /// did not `Detach` meanwhile): subscribed again and `then` run, both in
     /// the hold that judged it. Returns whether it was given back.
-    fn give_back(&self, c: &Arc<ClientConn>, then: impl FnOnce()) -> bool {
+    fn give_back(&self, c: &Arc<ClientConn>, then: impl FnOnce(u64)) -> bool {
         let mut held = SUSPENDED.lock();
         let key = suspended_key(self.id, c);
-        let ours = held.as_ref().and_then(|m| m.get(&key)) == Some(&self.serial);
+        let ours = held.as_ref().and_then(|m| m.held.get(&key)) == Some(&self.serial);
         if ours {
             if let Some(m) = held.as_mut() {
-                m.remove(&key);
+                m.held.remove(&key);
             }
             c.attached.lock().insert(self.id);
-            then();
+            then(desired_sub(&held, self.id, c));
         }
         ours
     }
 
     /// Run `then` for `c` only while this suspension still holds it (a
-    /// modern client's Reset: never to one that detached).
-    fn while_held(&self, c: &Arc<ClientConn>, then: impl FnOnce()) {
+    /// modern client's Reset: never to one that detached), with `c`'s
+    /// desired-subscription generation read in that hold (R14 CD-1: the
+    /// Reset carries it).
+    fn while_held(&self, c: &Arc<ClientConn>, then: impl FnOnce(u64)) {
         let held = SUSPENDED.lock();
-        if held.as_ref().and_then(|m| m.get(&suspended_key(self.id, c))) == Some(&self.serial) {
-            then();
+        if held.as_ref().and_then(|m| m.held.get(&suspended_key(self.id, c))) == Some(&self.serial) {
+            then(desired_sub(&held, self.id, c));
         }
     }
 
@@ -1030,17 +1091,17 @@ impl Drop for Suspension {
             // R13 (CD-1): only the clients it still holds — never one that
             // detached meanwhile.
             for c in &self.clients {
-                self.give_back(c, || {});
+                self.give_back(c, |_| {});
             }
         }
         // Whatever it still holds (settled: the modern clients, which
         // re-attach on their Reset) is released.
         let mut held = SUSPENDED.lock();
-        if let Some(map) = held.as_mut() {
+        if let Some(subs) = held.as_mut() {
             for c in &self.clients {
                 let key = suspended_key(self.id, c);
-                if map.get(&key) == Some(&self.serial) {
-                    map.remove(&key);
+                if subs.held.get(&key) == Some(&self.serial) {
+                    subs.held.remove(&key);
                 }
             }
         }
@@ -2051,6 +2112,99 @@ impl Core {
     /// pre position, byte-identical to the pre-sleep era.
     pub fn flush_block_pre_close(&self, id: Uuid) {
         self.resolve_pre_close(id, None);
+    }
+
+    /// R14 (CD-2, Astra 10b): subscribe `client` to `id`, then enqueue
+    /// `frames` and the terminal's full block state read NOW — in ONE hold
+    /// of `clients`, the boundary every block publication enqueues under
+    /// (`notify_blocks`, `notify_blocks_if_current`). A publication either
+    /// completed before (its state is in this read) or enqueues after this
+    /// frame, to the subscribed client: the client never ends on an older
+    /// block state than the store's. `reattach`: the `sub` of the reset
+    /// this answers (R14 CD-1) — refused unless still the client's desired
+    /// generation; a plain Attach mints a new one. A deleted terminal (R14
+    /// CD-3) is refused. `None` = refused (nothing enqueued); else the
+    /// records published (for the hint job).
+    fn subscribe_synced(
+        &self,
+        client: &Arc<ClientConn>,
+        id: Uuid,
+        reattach: Option<u64>,
+        frames: &[Arc<[u8]>],
+    ) -> Option<Option<(u32, Vec<crate::state::BlockRec>)>> {
+        let _boundary = self.clients.lock();
+        {
+            let mut held = SUSPENDED.lock();
+            let subs = held.get_or_insert_with(Subscriptions::default);
+            if subs.deleted.contains(&id) {
+                return None;
+            }
+            let key = suspended_key(id, client);
+            match reattach {
+                Some(sub) if subs.desired.get(&key).copied().unwrap_or(0) != sub => return None,
+                Some(_) => {}
+                None => {
+                    subs.desired.insert(key, NEXT_DESIRE.fetch_add(1, Ordering::SeqCst));
+                }
+            }
+            client.attached.lock().insert(id);
+        }
+        for f in frames {
+            client.enqueue(f);
+        }
+        let full = self.blocks.lock().get(&id).map(|s| (s.epoch, s.recs.clone()));
+        Some(full.map(|(epoch, recs)| {
+            // r4 perf-daemon LOW-2: serialize from the MOVED recs, then
+            // recover them for the hint job — one recs clone per attach.
+            let msg = D2C::Blocks { id, epoch, full: true, recs };
+            if let Some(f) = frame_bytes(&msg) {
+                client.enqueue(&f);
+            }
+            let D2C::Blocks { recs, .. } = msg else { unreachable!() };
+            (epoch, recs)
+        }))
+    }
+
+    /// R14 (CD-1, Astra 10a): discard-and-replace for every client
+    /// subscribed to `id` (the splice's): each is unsubscribed and sent
+    /// `Reset { sub }` — its desired-subscription generation — in ONE hold
+    /// (`clients` → `SUSPENDED` → its `attached`). A `Detach` (which takes
+    /// `SUSPENDED`) is therefore either before it (not subscribed: no
+    /// Reset) or after it (a new generation: the client's re-attach on this
+    /// Reset is refused). R13 collected the clients, released, and enqueued
+    /// the Reset from its private list later.
+    pub(super) fn reset_attached(&self, id: Uuid) {
+        #[cfg(test)]
+        testpoint::hit_for("splice-reset", id);
+        let clients = self.clients.lock();
+        let held = SUSPENDED.lock();
+        for c in clients.iter().filter(|c| c.alive.load(Ordering::Relaxed)) {
+            let mut a = c.attached.lock();
+            if a.remove(&id) {
+                if let Some(f) = frame_bytes(&D2C::Reset { id, sub: desired_sub(&held, id, c) }) {
+                    c.enqueue(&f);
+                }
+            }
+        }
+    }
+
+    /// R14 (CD-3, Neon 1 R13-7): `id` was deleted — no client is subscribed
+    /// to it again: every client's subscription and every suspension's
+    /// hold of it end, and later subscriptions are refused, in one hold
+    /// (`clients` → `SUSPENDED` → `attached`). A launch that gives its
+    /// spawn up (or resyncs) after this finds nothing to give back; one
+    /// that gave back before is undone here. R13 left a suspension's
+    /// rollback to re-insert the deleted id into `attached`.
+    fn forget_terminal_subs(&self, id: Uuid) {
+        let clients = self.clients.lock();
+        let mut held = SUSPENDED.lock();
+        let subs = held.get_or_insert_with(Subscriptions::default);
+        subs.deleted.insert(id);
+        subs.held.retain(|(t, _), _| *t != id);
+        subs.desired.retain(|(t, _), _| *t != id);
+        for c in clients.iter() {
+            c.attached.lock().remove(&id);
+        }
     }
 
     /// Enqueue a Blocks frame to every client attached to `id` (same
@@ -3414,10 +3568,14 @@ impl Core {
                     // needs nothing of the live session — sent whatever.
                     // R13 (CD-1): only to a client the suspension still
                     // holds — one that detached asked for nothing more.
-                    if let Some(f) = frame_bytes(&D2C::Reset { id }) {
-                        for c in suspended.iter().filter(|c| c.proto >= 12) {
-                            suspended.while_held(c, || c.enqueue(&f));
-                        }
+                    // R14 (CD-1): carrying its desired-subscription
+                    // generation, read in the hold that judged it.
+                    for c in suspended.iter().filter(|c| c.proto >= 12) {
+                        suspended.while_held(c, |sub| {
+                            if let Some(f) = frame_bytes(&D2C::Reset { id, sub }) {
+                                c.enqueue(&f);
+                            }
+                        });
                     }
                     // R13 (CD-1): the legacy clients actually given back
                     // (those that did not detach meanwhile) — the only ones
@@ -3486,8 +3644,8 @@ impl Core {
                                 // still holds it, in the hold that judged
                                 // it — R12 re-subscribed a GUI that had
                                 // detached during the launch.
-                                let given = suspended.give_back(c, || {
-                                    if let Some(f) = frame_bytes(&D2C::Reset { id }) {
+                                let given = suspended.give_back(c, |sub| {
+                                    if let Some(f) = frame_bytes(&D2C::Reset { id, sub }) {
                                         c.enqueue(&f);
                                     }
                                     if let Some(f) = &rframe {
@@ -3511,34 +3669,47 @@ impl Core {
                     // launch() close_dangling()s BEFORE clients are suspended
                     // and never notified them, so a reconnected GUI kept a
                     // stale open record forever — wrongly disabling Re-run.
+                    // R14 (CD-2, Astra 10b): read and enqueued in ONE
+                    // publication boundary (`clients`, notify_blocks's): the
+                    // clients given back are subscribed already, so a close
+                    // published before it reached them (and is in this
+                    // read), and one published after it follows this frame.
+                    // R13 read here and enqueued after: a close published in
+                    // between landed BEFORE the older full state, which then
+                    // replaced it.
+                    #[cfg(test)]
+                    testpoint::hit_for("resync-sync", id);
                     let full = {
-                        let map = self.blocks.lock();
-                        map.get(&id).map(|s| (s.epoch, s.recs.clone()))
-                    };
-                    // r4 perf-daemon LOW-2 (same shape as the attach arm):
-                    // serialize ONCE from the moved recs — shared across all
-                    // legacy clients — then recover them for the hint job.
-                    // Proto ≥ 12 clients get their full sync from the attach
-                    // arm (Replay → StreamPos → Blocks under one lock hold).
-                    let full = match full {
-                        Some((epoch, recs)) => {
-                            let msg = D2C::Blocks { id, epoch, full: true, recs };
-                            if let Some(f) = frame_bytes(&msg) {
-                                // R13 (CD-1): to the clients given back that
-                                // are still subscribed (judged in the
-                                // `attached` hold the enqueue runs in — a
-                                // `Detach` takes it too).
-                                for c in &resubscribed {
-                                    let a = c.attached.lock();
-                                    if a.contains(&id) {
-                                        c.enqueue(&f);
+                        let _boundary = self.clients.lock();
+                        let full = {
+                            let map = self.blocks.lock();
+                            map.get(&id).map(|s| (s.epoch, s.recs.clone()))
+                        };
+                        // r4 perf-daemon LOW-2 (same shape as the attach
+                        // arm): serialize ONCE from the moved recs — shared
+                        // across all legacy clients — then recover them for
+                        // the hint job. Proto ≥ 12 clients get their full
+                        // sync from the attach arm.
+                        match full {
+                            Some((epoch, recs)) => {
+                                let msg = D2C::Blocks { id, epoch, full: true, recs };
+                                if let Some(f) = frame_bytes(&msg) {
+                                    // R13 (CD-1): to the clients given back
+                                    // that are still subscribed (judged in
+                                    // the `attached` hold the enqueue runs
+                                    // in — a `Detach` takes it too).
+                                    for c in &resubscribed {
+                                        let a = c.attached.lock();
+                                        if a.contains(&id) {
+                                            c.enqueue(&f);
+                                        }
                                     }
                                 }
+                                let D2C::Blocks { recs, .. } = msg else { unreachable!() };
+                                Some((epoch, recs))
                             }
-                            let D2C::Blocks { recs, .. } = msg else { unreachable!() };
-                            Some((epoch, recs))
+                            None => None,
                         }
-                        None => None,
                     };
                     // Restored-history anchors: computed on the hint worker
                     // pool (r2 boot-perf 1 — crash recovery resyncs every
@@ -4792,6 +4963,9 @@ impl Core {
         self.nesthooks.lock().remove(&id);
         self.inband_on_teardown(id, None);
         self.mutate(|s| s.terminals.retain(|t| t.id != id));
+        // R14 (CD-3): after the state mutate (no launch judges it present
+        // from here on): no client is subscribed to it again.
+        self.forget_terminal_subs(id);
         // F1: every parked waiter for this id (ALL kinds — Exit included)
         // fails "deleted" NOW. on_exit early-returns for a deleted id, so
         // nothing else can ever resolve them; without this sweep a
@@ -4880,10 +5054,19 @@ impl Core {
                 }
             }
         }
+        // R14 (CD-1, Astra 10a): a re-attach on `D2C::Reset { sub }` is an
+        // `Attach` served only while `sub` is still the client's desired-
+        // subscription generation (judged on arrival — before it resizes
+        // anything — and again at the subscription itself).
+        let (msg, reattach) = match msg {
+            C2D::Reattach { id, cols, rows, sub } => (C2D::Attach { id, cols, rows }, Some(sub)),
+            m => (m, None),
+        };
         match msg {
             // Handshake frames are only valid as the FIRST frame (consumed
             // by handle_client); ignored here.
-            C2D::Hello { .. } | C2D::Hello2 { .. } => {}
+            // (A Reattach was turned into its Attach above.)
+            C2D::Hello { .. } | C2D::Hello2 { .. } | C2D::Reattach { .. } => {}
             C2D::Ping => {
                 if let Some(f) = frame_bytes(&D2C::Pong) {
                     client.enqueue(&f);
@@ -5019,6 +5202,12 @@ impl Core {
             }
 
             C2D::Attach { id, cols, rows } => {
+                if let Some(sub) = reattach {
+                    if !sub_current(client, id, sub) {
+                        log::info!("terminal {id}: a stale re-attach (the client detached or attached again since its reset) — ignored");
+                        return;
+                    }
+                }
                 // Bring the session to the attacher's grid size FIRST (0 =
                 // unknown, skip): serialization then happens at the client's
                 // own height, so the relative cursor placement is exact — a
@@ -5269,58 +5458,50 @@ impl Core {
                     // append+fanout, so absolute_len here is exactly where
                     // the first post-Replay Output frame begins.
                     let stream_off = j.absolute_len();
-                    // Block-store snapshot (read under the journal lock like
-                    // everything else in this sequence; blocks is a leaf
-                    // lock, journal→blocks nesting is one-way).
-                    let full = {
-                        let map = self.blocks.lock();
-                        map.get(&id).map(|s| (s.epoch, s.recs.clone()))
-                    };
-                    // r4 perf-daemon LOW-2: serialize the Blocks frame NOW
-                    // from the MOVED recs, then recover them for the hint
-                    // job below — one recs clone per attach (the map copy)
-                    // instead of two. Enqueue position is unchanged (Replay
-                    // → StreamPos → Blocks, all under this journal lock).
-                    let (blocks_frame, mut full) = match full {
-                        Some((epoch, recs)) => {
-                            let msg = D2C::Blocks { id, epoch, full: true, recs };
-                            let f = frame_bytes(&msg);
-                            let D2C::Blocks { recs, .. } = msg else { unreachable!() };
-                            (f, Some((epoch, recs)))
-                        }
-                        None => (None, None),
-                    };
                     // Hint inputs (proto 7): hooked sessions with a
                     // grid-serialized replay. The tail + base are snapshotted
                     // under this same lock so they are exactly the bytes the
-                    // replay reflects. The Replay frame is built from a
-                    // BORROW of `bytes` (replay_frame), so the serialized
-                    // grid MOVES into the hint job — no clone; and the dead
-                    // arm's already-read tail is reused instead of re-read.
+                    // replay reflects — and BEFORE the publication boundary
+                    // below (a file read never runs under `clients`); the
+                    // block records they pair with are the ones the boundary
+                    // publishes. The Replay frame is built from a BORROW of
+                    // `bytes` (replay_frame), so the serialized grid MOVES
+                    // into the hint job — no clone; and the dead arm's
+                    // already-read tail is reused instead of re-read.
                     let rframe = replay_frame(id, &bytes);
-                    if !raw_tail_replay && !frame_overlay && full.as_ref().is_some_and(|(e, _)| *e > 0) {
+                    let hint_tail = if !raw_tail_replay
+                        && !frame_overlay
+                        && self.blocks.lock().get(&id).is_some_and(|s| s.epoch > 0)
+                    {
                         let tail = dead_tail.take().unwrap_or_else(|| j.tail());
-                        if !tail.is_empty() {
-                            let tail_base = j.absolute_len() - tail.len() as u64;
-                            // The frame bytes are already built — the recs
-                            // MOVE into the hint job (LOW-2).
-                            let (_, recs) = full.take().expect("checked is_some above");
+                        let tail_base = j.absolute_len() - tail.len() as u64;
+                        (!tail.is_empty()).then_some((tail, tail_base))
+                    } else {
+                        None
+                    };
+                    #[cfg(test)]
+                    testpoint::hit_for("attach-sync", id);
+                    // R14 (CD-2, Astra 10b): subscribe, read the block state
+                    // and enqueue Replay → StreamPos → Blocks in ONE
+                    // publication boundary (`subscribe_synced`), still under
+                    // the journal lock (no live Output before them). R13
+                    // read the block state here, subscribed later and
+                    // enqueued the frame it had read: a close published in
+                    // between (`resolve_pre_close` needs no journal lock)
+                    // reached no one, and the new subscriber kept the old
+                    // open record.
+                    let frames: Vec<Arc<[u8]>> = rframe
+                        .into_iter()
+                        .chain(frame_bytes(&D2C::StreamPos { id, off: stream_off }))
+                        .collect();
+                    let Some(full) = self.subscribe_synced(client, id, reattach, &frames) else {
+                        log::info!("terminal {id}: attach refused (deleted, or a stale re-attach)");
+                        return;
+                    };
+                    if let (Some((tail, tail_base)), Some((epoch, recs))) = (hint_tail, full) {
+                        if epoch > 0 {
                             hint_job = Some((tail, tail_base, bytes, recs));
                         }
-                    }
-                    client.attached.lock().insert(id);
-                    if let Some(f) = rframe {
-                        client.enqueue(&f);
-                    }
-                    if let Some(f) = frame_bytes(&D2C::StreamPos { id, off: stream_off }) {
-                        client.enqueue(&f);
-                    }
-                    // Full block sync, still under the journal lock so the
-                    // queue order is Replay → StreamPos → Blocks → live
-                    // Output: the epoch that enables the GUI's scanner must
-                    // reach it before the first live hook byte.
-                    if let Some(f) = blocks_frame {
-                        client.enqueue(&f);
                     }
                     // Cold-attach prompt certification (task #15): enqueued
                     // AFTER Replay/StreamPos/Blocks so the GUI has the mirror
@@ -6696,6 +6877,7 @@ fn handle_client(core: Arc<Core>, stream: TcpStream, token: &str) {
     client.alive.store(false, Ordering::Relaxed);
     // P5: a gone controller must pin no waiters/subscriptions.
     core.purge_client(&client);
+    forget_client_subs(&client);
     // Prune so the last Arc<ClientConn> drops with this stack frame; that drops
     // the SyncSender and unblocks the writer thread's recv().
     core.clients.lock().retain(|c| c.alive.load(Ordering::Relaxed));

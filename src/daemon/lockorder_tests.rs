@@ -2337,7 +2337,7 @@ fn an_early_exit_never_detaches_an_attached_gui() {
     assert_eq!(join_within(launcher, 20, "launch"), LaunchOutcome::Spawned);
     let mut got_reset = false;
     while let Ok(f) = rx.try_recv() {
-        if let Ok(D2C::Reset { id: rid }) = crate::protocol::read_frame::<_, D2C>(&mut std::io::Cursor::new(&f[..])) {
+        if let Ok(D2C::Reset { id: rid, .. }) = crate::protocol::read_frame::<_, D2C>(&mut std::io::Cursor::new(&f[..])) {
             got_reset |= rid == id;
         }
     }
@@ -3674,3 +3674,6 @@ mod r13_cd_tests;
 
 #[path = "r13_int_tests.rs"]
 mod r13_int_tests;
+
+#[path = "r14_cd_tests.rs"]
+mod r14_cd_tests;

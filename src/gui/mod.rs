@@ -3026,7 +3026,7 @@ impl App {
                         st.cli_stream = true;
                     }
                 }
-                D2C::Reset { id } => {
+                D2C::Reset { id, sub } => {
                     // remote-completion: the world this terminal's listings
                     // describe is being rewritten. Drop them.
                     self.comp_cache.remove(&id);
@@ -3076,7 +3076,11 @@ impl App {
                         if self.selected == Some(id) {
                             self.search = None;
                         }
-                        self.send(C2D::Attach { id, cols, rows });
+                        // R14 (CD-1): echoing the Reset's desired-
+                        // subscription generation — the daemon serves it only
+                        // if this client has not detached (or attached
+                        // again) since the Reset was queued.
+                        self.send(C2D::Reattach { id, cols, rows, sub });
                     }
                     // Composer: fresh session — draft kept, latches cleared;
                     // the new session's first live `pre` re-arms (§2.4).
