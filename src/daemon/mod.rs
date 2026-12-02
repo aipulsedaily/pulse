@@ -1471,9 +1471,26 @@ impl Core {
     }
 
     fn journal(&self, id: Uuid) -> anyhow::Result<Arc<Mutex<Journal>>> {
+        self.journal_with(id, None)
+    }
+
+    /// R16 (B7, Astra 9): `journal`, for an operation that may change the
+    /// terminal's durable history only under an ADMISSION (`admit`: a held
+    /// splice or append bound to the live spawn). A cold open is itself
+    /// durable recovery — it creates the file and may save a repaired
+    /// blocks sidecar — so it runs only while `admit` holds: asked before
+    /// the open and again before the repair is saved. A warm journal is
+    /// returned as is (the caller judges again under its ownership). R15
+    /// cold-opened first and judged after.
+    pub(super) fn journal_admitted(&self, id: Uuid, admit: &dyn Fn() -> bool) -> anyhow::Result<Arc<Mutex<Journal>>> {
+        self.journal_with(id, Some(admit))
+    }
+
+    fn journal_with(&self, id: Uuid, admit: Option<&dyn Fn() -> bool>) -> anyhow::Result<Arc<Mutex<Journal>>> {
         if let Some(j) = self.journals.lock().get(&id) {
             return Ok(j.clone());
         }
+        anyhow::ensure!(admit.is_none_or(|a| a()), "terminal {id}: not admitted to open its journal");
         // Miss: do the file IO (open + sidecar rehydrate + the r2-F6
         // reconcile save below) OUTSIDE the map lock — every terminal's
         // ingest calls journal() per chunk, so one terminal's first-open
@@ -1516,6 +1533,10 @@ impl Core {
         // (journal bytes are intact, only block chrome is lost) instead of
         // minting colliding offsets and returning cross-wired Copy-output.
         let head = j.lock().absolute_len();
+        // R16 (B7): the repair is durable — only under the admission.
+        anyhow::ensure!(admit.is_none_or(|a| a()), "terminal {id}: not admitted to recover its journal");
+        #[cfg(test)]
+        testpoint::hit_for("journal-cold-recover", id);
         let snap = {
             let mut map = self.blocks.lock();
             map.get_mut(&id)
@@ -2420,6 +2441,12 @@ impl Core {
                 self.inband_on_teardown(id, Some(gen));
                 return;
             }
+            // R16 (B7, Astra 9): recorded in the hold that removes the
+            // session (a leaf): a held splice or append judged from here on
+            // changes nothing of this spawn's history; one admitted before
+            // publishes before `persist_on_exit` retires the runtime (it
+            // takes the terminal's ownership after the drain below).
+            persist::session_removed(id, gen);
             (sessions.remove(&id), Retiring::begin(id, gen))
         };
         #[cfg(test)]

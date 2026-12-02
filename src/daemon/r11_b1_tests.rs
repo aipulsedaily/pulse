@@ -184,7 +184,7 @@ fn an_unseen_replacement_survives_a_reload_before_its_first_hook_and_a_second_id
     assert_eq!((disk.pending_token.as_str(), disk.inst.as_str(), disk.pending_inst.as_str()), ("", "new", ""), "settled on the found instance");
     assert!(!disk.verified_tokens.contains(&"T0".to_string()) && disk.comp_shells.is_empty(), "nothing of the old instance's shells: {disk:?}");
     assert!(!disk.nested_tokens.contains(&"T0".to_string()), "not its subtree either: {:?}", disk.nested_tokens);
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 /// B1-1: the RECORDED token spoke while the candidate was unresolved —
@@ -207,7 +207,7 @@ fn the_recorded_shells_own_hook_settles_an_unresolved_instance() {
     assert_eq!((disk.pending_token.as_str(), disk.inst.as_str(), disk.pending_inst.as_str()), ("", "new", ""), "settled: {disk:?}");
     hook(&core, id, "C1", pre_verb(0, 3, "/home/u"));
     assert_eq!(accepted_at(&core, id, "C1"), None, "the dropped candidate is no longer accepted");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 /// B1-1: a found instance that is not the recorded one, when no creation
@@ -227,7 +227,7 @@ fn a_found_instance_with_no_recorded_creation_is_committed_at_once() {
     let disk = PersistFile::load(sid);
     assert_eq!((disk.inst.as_str(), disk.pending_inst.as_str(), disk.pending_token.as_str()), ("new", "", ""), "no candidate: {disk:?}");
     assert!(core.persist.lock().get(&id).is_some_and(|r| r.typed_alt.is_empty()), "the minted token {fresh} is no alternative");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 // ───────────────────── B1-6: one token per shell incarnation ─────────────────────
 
@@ -245,7 +245,7 @@ fn a_fallback_shells_creation_token_is_never_run_by_another_shell() {
         let id = Uuid::new_v4();
         let core = test_core();
         let (sid, key) = typed_tab(&core, id, "L1");
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
         if leg != "new" {
             live_record(id, sid, &key, "");
         }
@@ -280,7 +280,7 @@ fn a_fallback_shells_creation_token_is_never_run_by_another_shell() {
         } else {
             assert_eq!(disk.hold_id, hold1, "({leg}) the live session stays the one attached");
         }
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
     }
 }
 
@@ -299,7 +299,7 @@ fn two_concurrent_promotions_leave_one_owner_of_the_checkpoint() {
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, _) = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     let ep = core.typed_episode(id, 1).expect("premise: the episode is in front");
     let (at, go) = testpoint::pause_for("typed-arm-loaded", id);
     let c2 = core.clone();
@@ -314,7 +314,7 @@ fn two_concurrent_promotions_leave_one_owner_of_the_checkpoint() {
     let disk = PersistFile::load(sid);
     let (hold, token) = core.persist.lock().get(&id).map(|r| (r.file.hold_id, r.typed_new_token.clone())).expect("premise: promoted once");
     assert_eq!((disk.hold_id, disk.pending_token.clone()), (hold, token), "the record on disk is the installed runtime's");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 /// B1-2 (Astra 2, second half): a promotion whose checkpoint cannot be
@@ -330,7 +330,7 @@ fn a_failed_save_never_creates_under_a_token_no_disk_names() {
         let id = Uuid::new_v4();
         let core = test_core();
         let (sid, key) = typed_tab(&core, id, "L1");
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
         match leg {
             "new" => {}
             "live, creation token recorded" => live_record(id, sid, &key, "C1"),
@@ -351,7 +351,7 @@ fn a_failed_save_never_creates_under_a_token_no_disk_names() {
             _ => None,
         };
         assert_eq!(rt, want, "{leg}");
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
     }
 }
 // ───────────────────── B1-3: the credential ─────────────────────
@@ -416,7 +416,7 @@ fn the_credential_and_the_refusal_are_one_decision_per_read() {
     assert_eq!(auth_state(&core, id), Some(AuthState::Answered));
     holder_at(&core, id, 4, 0, "hauth", CLOSED);
     assert_eq!(calls.lock().len(), 1, "a close notice behind the credential gets nothing");
-    PersistFile::delete(id);
+    PersistFile::test_reset(id);
     // Closed first.
     let (core, id, calls) = auth_terminal();
     holder_at(&core, id, 4, 0, "hauth", CLOSED);
@@ -426,7 +426,7 @@ fn the_credential_and_the_refusal_are_one_decision_per_read() {
     holder_at(&core, id, 4, 0, "hauth", ASK);
     holder_at(&core, id, 4, 0, "hauth", CLOSED);
     assert_eq!(calls.lock().len(), 1, "a refused read never gets the credential (nor a second refusal)");
-    PersistFile::delete(id);
+    PersistFile::test_reset(id);
 }
 
 /// B1-3: a legacy reader (`{}` from R9, R10's `inert` form) gets nothing —
@@ -439,7 +439,7 @@ fn a_reader_that_does_not_wait_for_pulse_fails_closed() {
         holder_at(&core, id, 4, 0, "hauth", json);
         assert!(calls.lock().is_empty(), "{json}: nothing typed");
         assert_eq!(auth_state(&core, id), Some(AuthState::Open), "{json}");
-        PersistFile::delete(id);
+        PersistFile::test_reset(id);
     }
 }
 
@@ -461,7 +461,7 @@ fn a_racing_close_notice_never_adds_a_refusal_to_a_credential() {
     let w = calls.lock().clone();
     assert_eq!(w.len(), 1, "one decision: {:?}", w.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect::<Vec<_>>());
     assert!(w[0].starts_with(pulse_hold::verbs::SECRET_PREFIX.as_bytes()), "the ask that took the writer first decided it");
-    PersistFile::delete(id);
+    PersistFile::test_reset(id);
 }
 
 // ───────────────────── B1-4: a settled attach acts only for its runtime ─────────────────────
@@ -527,7 +527,7 @@ fn a_paused_late_attach_leaves_its_successor_exactly_as_it_was() {
             rt.file.nested_open = true;
             rt.file.cli_block = Some((1, 2));
             if created {
-                rt.staged = Some(Staged { alts: Vec::new(), rotation: rotation.then(|| ("AROT".into(), 0)), f2: Some((vec!["A-step".into()], None)), notices: vec!["A-notice".into()] });
+                rt.staged = Some(Staged { rotation: rotation.then(|| ("AROT".into(), 0)), f2: Some((vec!["A-step".into()], None)), notices: vec!["A-notice".into()] });
             }
         }
         let abs = j.lock().absolute_len();
@@ -556,7 +556,7 @@ fn a_paused_late_attach_leaves_its_successor_exactly_as_it_was() {
         assert_eq!(after, before, "created={created} rotation={rotation}: A's late continuation changed nothing of B");
         let preface = core.sessions.lock().get(&id).map(|s| String::from_utf8_lossy(&s.preface.lock().bytes).into_owned()).unwrap_or_default();
         assert!(!preface.contains("A-notice"), "created={created}: no notice of A's launch in B's preface: {preface}");
-        PersistFile::delete(id);
+        PersistFile::test_reset(id);
     }
 }
 
@@ -591,7 +591,7 @@ fn a_late_history_merge_never_joins_a_successors_store() {
         core.persist_history_adopt(id, Some(HistoryScratch { epoch: a, store }));
         let n = core.blocks.lock().get(&id).map_or(0, |s| s.recs.len());
         assert_eq!(n > 0, !replaced, "replaced={replaced}: merged only into its own runtime's store");
-        PersistFile::delete(id);
+        PersistFile::test_reset(id);
     }
 }
 
@@ -627,7 +627,7 @@ fn a_history_hook_is_recorded_only_in_its_own_window() {
     go.send(()).expect("go");
     assert!(join_within(job, 10, "the history hook"), "premise: it was a history hook");
     assert!(core.persist.lock().get(&id).is_some_and(|r| r.history.is_none()), "B's window holds nothing of A's past");
-    PersistFile::delete(id);
+    PersistFile::test_reset(id);
 }
 
 /// B1-4 (Note and Kick publish): a verdict trusted for runtime A, paused
@@ -656,7 +656,7 @@ fn a_late_holder_note_never_lands_on_a_successor() {
             join_within(job, 10, "the verdict");
             let note = core.state.lock().terminal(id).and_then(|t| t.persist.clone()).map(|s| s.note).unwrap_or_default();
             assert_eq!(note == "B's note", replaced, "{verb} replaced={replaced}: {note:?}");
-            PersistFile::delete(id);
+            PersistFile::test_reset(id);
         }
     }
 }
@@ -692,7 +692,7 @@ fn a_late_splice_never_cuts_a_successors_journal() {
         (g.tail(), g.absolute_len())
     };
     assert_eq!(after, before, "B's journal is not cut with A's offsets");
-    PersistFile::delete(id);
+    PersistFile::test_reset(id);
 }
 
 /// B1-4, typed lane: A's typed reattach settled and paused; a new typed
@@ -720,7 +720,7 @@ fn a_paused_late_typed_reattach_leaves_its_successor_exactly_as_it_was() {
     go.send(()).expect("go");
     join_within(job, 10, "A's typed continuation");
     assert_eq!(owned(&core, id), before, "A's late typed continuation changed nothing of B");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 /// B1-4: a holder's deliberate-end verdict (`hexit`) stamps the expected
 /// exit only while its own spawn is still running — judged with the stamp
@@ -744,7 +744,7 @@ fn a_late_exit_verdict_never_stamps_a_successors_exit() {
         assert_eq!(test_attached(&core, id), Some(false), "premise: the verdict's runtime is there");
         assert!(core.persist.lock().get(&id).is_some_and(|r| r.hexit == Some(0)), "premise: the verdict was taken");
         assert_eq!(core.expected_exits.lock().contains(&id), running, "running={running}: stamped only for its own running spawn");
-        PersistFile::delete(id);
+        PersistFile::test_reset(id);
     }
 }
 
@@ -756,7 +756,7 @@ fn an_outer_prompt_removes_only_the_typed_runtime_it_retires() {
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, _) = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     promote(&core, id);
     let (at, go) = testpoint::pause_for("outer-pre-certified", id);
     let c2 = core.clone();
@@ -768,7 +768,7 @@ fn an_outer_prompt_removes_only_the_typed_runtime_it_retires() {
     go.send(()).expect("go");
     join_within(job, 10, "the outer prompt");
     assert_eq!(core.persist.lock().get(&id).map(|r| r.epoch), Some(successor), "the successor runtime stays");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 /// B1-4: a remote kill of one incarnation ends only that incarnation's
@@ -815,7 +815,7 @@ fn a_failed_drain_before_any_verdict_is_unconfirmed() {
         if !drained {
             assert!(!core.reconnects.lock().contains_key(&id), "an unconfirmed end is never retried on its own");
         }
-        PersistFile::delete(id);
+        PersistFile::test_reset(id);
     }
 }
 
@@ -834,8 +834,8 @@ fn one_checkpoint_write_never_waits_for_another_files() {
     assert!(join_within(other, 10, "Y's checkpoint waited for X's write"), "Y's checkpoint is written");
     go.send(()).expect("go");
     assert!(join_within(slow, 10, "X's write"), "X's checkpoint is written");
-    PersistFile::delete(x);
-    PersistFile::delete(y);
+    PersistFile::test_reset(x);
+    PersistFile::test_reset(y);
 }
 
 /// B1-7: the pipe-lane routing decision reads the host store with the
@@ -866,7 +866,7 @@ fn a_retired_token_still_hooks_its_own_fallback_shell() {
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, _) = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     promote(&core, id);
     let c = created_token(&core, id);
     let written = capture_writes(&core, id);
@@ -874,5 +874,5 @@ fn a_retired_token_still_hooks_its_own_fallback_shell() {
     hook(&core, id, &c, pre_verb(0, 1, "/home/u"));
     assert_eq!(accepted_at(&core, id, &c), Some(1), "the fallback shell is hooked");
     assert!(written.lock().is_empty(), "premise: nothing held, nothing typed");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }

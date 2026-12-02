@@ -95,7 +95,7 @@ fn fake_holder(h: Arc<FakeHost>) -> impl FnMut(&str) -> (i32, String) + Send + '
             return (0, out);
         }
         // The shell's view of the kill body: the capability gate.
-        let gated = body.contains(&format!("case \"$__pv\" in *\"{KILL_INST_CAP}\"*)"));
+        let gated = body.contains(&format!("if {SH_CAP_FN} \"$__pv\" {KILL_INST_CAP}; then"));
         if gated && h.old_build {
             return (9, format!("{KILL_NOQUAL}\n"));
         }
@@ -266,8 +266,8 @@ fn an_old_holder_build_is_never_handed_a_kill_it_would_not_qualify() {
             _ => {
                 let entry = host_get(&host_key("ssh", &args));
                 let (hashes, _) = Core::usable_hashes(entry.as_ref(), &PersistFile::default());
-                let p = PendingKill { program: "ssh".into(), args: args.clone(), id: s1, hashes, at_ms: 0, tries: 0, interactive: false, next_ms: 0, handed_ms: 0, inst: "a1".into(), typed: None };
-                pending_kill_run(&p).is_ok()
+                let mut p = PendingKill { program: "ssh".into(), args: args.clone(), id: s1, hashes, at_ms: 0, tries: 0, interactive: false, next_ms: 0, handed_ms: 0, inst: "a1".into(), typed: None, ..Default::default() };
+                pending_kill_run(&mut p).is_ok()
             }
         };
         if old {
@@ -338,6 +338,7 @@ fn a_typed_sessions_queued_kill_waits_while_the_typed_lane_is_off() {
         handed_ms: 0,
         inst: "a1".into(),
         typed: Some(tab),
+        ..Default::default()
     };
     test_typed_lane_env(tab, None);
     assert!(!pending_due(&p, 1), "lane off: a typed session's kill is not run");
@@ -733,7 +734,7 @@ fn a_finished_cli_commands_sidecar_is_never_the_restore_basis() {
             }
             (r.epoch, r.start_off)
         };
-        remote_probe::save_sidecar(id, &remote_probe::ProbeSidecar { adapter: "claude".into(), cwd: cwd.into(), block_key: a, taken_ms: 0, listings: Vec::new(), overflow: false })
+        remote_probe::save_sidecar(id, &remote_probe::ProbeSidecar { adapter: "claude".into(), cwd: cwd.into(), block_key: a, taken_ms: 0, listings: Vec::new(), overflow: false, holder: String::new() })
             .expect("premise: A's sidecar");
         remote_probe::test_prime_listing(&core.probe_rt, id, "claude", std::path::Path::new(cwd));
         let mut meta = core.state.lock().terminal(id).cloned().expect("meta");
@@ -858,7 +859,7 @@ fn a_splice_mutates_nothing_unless_its_runtime_is_bound_to_the_spawn() {
         let abs = j.lock().absolute_len();
         holder_at(&core, id, 3, abs, "hattach", &attach_json(false, "i1", false));
         assert_eq!(test_attached(&core, id), Some(false), "({leg}) premise: the reattach was processed");
-        assert!(testpoint::trace_for(id).contains(&"splice-journal"), "({leg}) witness: the splice reached its judgement");
+        assert!(testpoint::trace_for(id).contains(&"splice-session-read"), "({leg}) witness: the splice reached its admission (R16: judged before the journal)");
         let after = world(&core, id, &j);
         // The terminal's stream frames (its status is not the splice's).
         let frames = std::iter::from_fn(|| rx.try_recv().ok())
@@ -907,7 +908,7 @@ fn an_append_writes_only_into_the_spawn_its_runtime_is_bound_to() {
         }
         let before = world(&core, id, &j);
         core.typed_keep_screen(id, test_epoch(&core, id));
-        assert!(testpoint::trace_for(id).contains(&"append-for-journal"), "({leg}) witness: the append reached its judgement");
+        assert!(testpoint::trace_for(id).contains(&"append-session-read"), "({leg}) witness: the append reached its admission (R16: judged before the journal)");
         let after = world(&core, id, &j);
         if leg == "control" {
             assert_ne!(after.journal, before.journal, "control: appended");
@@ -1031,7 +1032,7 @@ fn a_typed_fallback_retirement_is_owed_from_its_hold_and_written_to_the_record_o
     let id = Uuid::new_v4();
     let core = test_core();
     let sid = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     let ep = core.typed_episode(id, 1).expect("premise: the typed episode is in front");
     core.typed_arm(ep);
     let c = core.persist.lock().get(&id).map(|r| r.typed_new_token.clone()).unwrap_or_default();

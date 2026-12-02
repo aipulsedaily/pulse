@@ -108,7 +108,7 @@ fn cli(adapter: &str) -> crate::state::InnerCli {
 }
 
 fn sidecar(key: (u32, u64)) -> remote_probe::ProbeSidecar {
-    remote_probe::ProbeSidecar { adapter: "claude".into(), cwd: "/".into(), block_key: key, taken_ms: 0, listings: Vec::new(), overflow: false }
+    remote_probe::ProbeSidecar { adapter: "claude".into(), cwd: "/".into(), block_key: key, taken_ms: 0, listings: Vec::new(), overflow: false, holder: String::new() }
 }
 
 fn inner_cli(core: &Core, id: Uuid) -> Option<crate::state::InnerCli> {
@@ -159,13 +159,13 @@ fn with_the_typed_lane_unset_a_typed_ssh_is_never_promoted_or_asked_about() {
         let id = Uuid::new_v4();
         test_typed_lane_env(id, lane);
         let (sid, _, _) = typed_tab_with(&core, id, "L1", consent);
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
         let written = capture_writes(&core, id);
         hook(&core, id, "L1", init_verb());
         assert_eq!(accepted_at(&core, id, "L1"), Some(1), "premise: the login shell's init was accepted at depth 1");
         if lane.is_some() {
             assert!(test_is_typed(&core, id), "control: with the flag set the init promotes");
-            PersistFile::delete(sid);
+            PersistFile::test_reset(sid);
             continue;
         }
         assert!(!test_is_typed(&core, id), "({consent:?}) no typed runtime");
@@ -196,7 +196,7 @@ fn with_the_typed_lane_unset_no_typed_entry_point_arms_or_records_anything() {
     let core = test_core();
     let id = Uuid::new_v4();
     let (sid, key, opener) = typed_tab_with(&core, id, "L1", None);
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     let written = capture_writes(&core, id);
     let ep = core.typed_episode(id, 1).expect("premise: the episode is in front");
     // The question.
@@ -231,7 +231,7 @@ fn with_the_typed_lane_unset_no_typed_entry_point_arms_or_records_anything() {
     // Control: the same transport with the flag set.
     test_typed_lane_env(id, Some("1"));
     assert!(core.remote_transport(id).is_ok(), "control: listed with the flag set");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 /// THE GATE at the PTY: a typed runtime's credential read is never
@@ -247,7 +247,7 @@ fn with_the_typed_lane_unset_a_typed_runtimes_auth_read_gets_nothing() {
         let core = test_core();
         let id = Uuid::new_v4();
         let (sid, _) = typed_tab(&core, id, "L1");
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
         promote(&core, id);
         let written = capture_writes(&core, id);
         test_typed_lane_env(id, lane);
@@ -259,7 +259,7 @@ fn with_the_typed_lane_unset_a_typed_runtimes_auth_read_gets_nothing() {
             assert!(out.is_empty(), "nothing typed into the typed tab: {out:?}");
             assert_eq!(core.persist.lock().get(&id).map(|r| r.auth), Some(AuthState::Open), "no decision taken");
         }
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
     }
 }
 
@@ -297,7 +297,7 @@ fn an_instance_change_drops_the_old_instances_cut_and_deeper_shells_across_reloa
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, key) = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     let j = core.journal(id).expect("journal");
     let cut = j.lock().absolute_len();
     let _ = j.lock().append(b"A-SESSION-TAIL\r\n");
@@ -338,7 +338,7 @@ fn an_instance_change_drops_the_old_instances_cut_and_deeper_shells_across_reloa
     assert!(String::from_utf8_lossy(&j.lock().tail()).contains("A-SESSION-TAIL"), "the old instance's cut never splices the tab");
     assert_eq!(accepted_at(&core, id, "D2"), None, "nor is its depth-two shell registered after the reload");
     assert_eq!(accepted_at(&core, id, "T0"), Some(1), "control: the found shell's token is");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 /// B2 (Astra 4), the Pulse ssh lane: the same transition. The record of
@@ -381,7 +381,7 @@ fn a_pulse_lane_instance_change_registers_no_deeper_shell_across_reloads() {
     holder_at(&core, id, 4, 0, "hattach", &attach_json_full(false, "new", false));
     assert!(matches!(scope(&core, id, "AOUT"), Some(blocks::HookScope::Outer)), "control: the outer token is restored");
     assert_eq!(accepted_at(&core, id, "N1"), None, "the old instance's nested shell is not, after the reload");
-    PersistFile::delete(id);
+    PersistFile::test_reset(id);
 }
 
 // ───────────────────── B3: post-settle effects ─────────────────────
@@ -448,7 +448,7 @@ fn a_late_history_merge_never_erases_a_successors_cli_or_resume_sidecar() {
             assert!(remote_probe::load_sidecar(id).is_none(), "control: A's sidecar is deleted");
         }
         remote_probe::delete_sidecar(id);
-        PersistFile::delete(id);
+        PersistFile::test_reset(id);
         blocks::BlockStore::delete_sidecar(id);
     }
 }
@@ -569,7 +569,7 @@ fn a_successor_is_never_installed_between_a_splices_judgement_and_publication() 
     assert_ne!(test_epoch(&core, id), a, "premise: B took the terminal");
     let preface = core.sessions.lock().get(&id).map(|s| s.preface.lock().bytes.clone()).unwrap_or_default();
     assert!(String::from_utf8_lossy(&preface).contains("B's preface"), "B's preface is not replaced by A's");
-    PersistFile::delete(id);
+    PersistFile::test_reset(id);
 }
 
 /// B3 (Astra 5, the outer-pre append): a daemon-authored append for typed
@@ -580,7 +580,7 @@ fn a_successor_is_never_installed_between_an_appends_judgement_and_the_append() 
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, _) = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     let a = promote(&core, id);
     let term = core.sessions.lock().get(&id).map(|s| s.term.clone()).expect("session");
     core.ingest(id, &term, &mut crate::daemon::ImmediateProcessor::new(), b"\x1b[?1049hA's full-screen program", false);
@@ -602,7 +602,7 @@ fn a_successor_is_never_installed_between_an_appends_judgement_and_the_append() 
     join_within(job, 10, "A's append");
     join_within(successor, 10, "B's installation");
     assert_ne!(test_epoch(&core, id), a, "premise: B took the terminal afterwards");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 // ───────────────────── B4: a late remote end ─────────────────────
@@ -663,7 +663,7 @@ fn a_late_remote_end_never_retires_a_new_instance_under_the_same_id() {
                 assert_eq!(hexit, Some(0), "control: the instance the end was for is ended");
             }
         }
-        PersistFile::delete(id);
+        PersistFile::test_reset(id);
     }
 }
 
@@ -695,7 +695,7 @@ fn a_direct_checkpoint_save_is_never_dropped_behind_a_remote_end() {
     assert!(join_within(plan, 10, "the plan's save"), "the save reports success");
     let disk = PersistFile::load(id);
     assert_eq!((disk.hold_id, disk.session_live, disk.secret.as_str()), (Some(s2), true, "cd".repeat(32).as_str()), "the new incarnation is on disk: {disk:?}");
-    PersistFile::delete(id);
+    PersistFile::test_reset(id);
 }
 
 /// B5 control: a direct save DECIDED before a delete still never writes
@@ -749,7 +749,7 @@ fn a_later_status_never_overwrites_a_specific_reason_or_the_undelivered_notice()
         rt.attached = None;
         // A host of its own (the fallback forgets the host's delivery).
         rt.args = vec![format!("u@{id}")];
-        rt.staged = Some(Staged { rotation: Some(("ROT1".into(), 0)), alts: Vec::new(), f2: None, notices: Vec::new() });
+        rt.staged = Some(Staged { rotation: Some(("ROT1".into(), 0)), f2: None, notices: Vec::new() });
     }
     let und = super::super::nesthook::with_undelivered("", 2);
     holder_at(&core, id, 4, 0, "hnote", r#"{"kind":"note","text":"maintenance at 5"}"#);
@@ -761,5 +761,5 @@ fn a_later_status_never_overwrites_a_specific_reason_or_the_undelivered_notice()
     holder_at(&core, id, 4, 0, "hkick", r#"{"by":"laptop"}"#);
     assert!(note(&core, id).starts_with("attached elsewhere (laptop)"), "premise: a new reason: {}", note(&core, id));
     assert!(note(&core, id).ends_with(&und), "the undelivered notice stays: {}", note(&core, id));
-    PersistFile::delete(id);
+    PersistFile::test_reset(id);
 }

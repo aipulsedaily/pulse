@@ -575,6 +575,7 @@ fn a_restore_uses_only_the_active_clis_sidecar() {
             taken_ms: 0,
             listings: Vec::new(),
             overflow: false,
+            holder: String::new(),
         })
         .expect("premise: A's sidecar");
         remote_probe::test_prime_listing(&core.probe_rt, id, "claude", std::path::Path::new(cwd));
@@ -597,7 +598,7 @@ fn one_terminals_sidecar_write_never_waits_for_anothers() {
     crate::daemon::lockorder_tests::test_data_dir();
     let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
     let key = (1u32, 21u64);
-    let side = |k| remote_probe::ProbeSidecar { adapter: "claude".into(), cwd: "/".into(), block_key: k, taken_ms: 0, listings: Vec::new(), overflow: false };
+    let side = |k| remote_probe::ProbeSidecar { adapter: "claude".into(), cwd: "/".into(), block_key: k, taken_ms: 0, listings: Vec::new(), overflow: false, holder: String::new() };
     assert!(remote_probe::reserve_sidecar_owner(x, key));
     let (at, go) = testpoint::pause_for("sidecar-save-judging", x);
     let sx = side(key);
