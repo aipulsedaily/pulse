@@ -318,9 +318,12 @@ pub enum Ack {
 /// The record a starter writes under its gate for the child it admitted;
 /// removed (by its nonce) when the ack is over, still under the gate.
 #[derive(Serialize, Deserialize)]
-struct AdmissionRecord {
-    nonce: String,
-    starter: u32,
+pub(crate) struct AdmissionRecord {
+    pub nonce: String,
+    /// The starter (pid and creation time): an admission whose starter is
+    /// gone (it crashed mid-ack, its gate went with it) admits nothing.
+    pub starter: u32,
+    pub starter_created: u64,
 }
 
 struct Admitted<'a> {
@@ -331,7 +334,9 @@ struct Admitted<'a> {
 impl<'a> Admitted<'a> {
     fn write(dir: &'a Path) -> anyhow::Result<Self> {
         let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let body = serde_json::to_vec(&AdmissionRecord { nonce: nonce.clone(), starter: std::process::id() })?;
+        // SAFETY: the current-process pseudo handle needs no closing.
+        let starter_created = handle_created(unsafe { windows::Win32::System::Threading::GetCurrentProcess() }).unwrap_or(0);
+        let body = serde_json::to_vec(&AdmissionRecord { nonce: nonce.clone(), starter: std::process::id(), starter_created })?;
         write_replace(&dir.join(ADMISSION_FILE), &body).context("record the start's admission")?;
         Ok(Admitted { dir, nonce })
     }
@@ -345,11 +350,13 @@ impl Drop for Admitted<'_> {
     }
 }
 
+/// Is `nonce` the current admission, issued by a starter that is still
+/// alive (and so still holds the gate across its ack)?
 fn admission_is(dir: &Path, nonce: &str) -> bool {
     std::fs::read(dir.join(ADMISSION_FILE))
         .ok()
         .and_then(|b| serde_json::from_slice::<AdmissionRecord>(&b).ok())
-        .is_some_and(|r| r.nonce == nonce)
+        .is_some_and(|r| r.nonce == nonce && stray_state(&StrayStart { pid: r.starter, created: r.starter_created }) == StrayState::Alive)
 }
 
 /// tmp + rename: a reader sees the old file or the new one, never a torn one.

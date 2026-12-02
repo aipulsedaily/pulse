@@ -183,6 +183,21 @@ fn a_starter_admits_its_child_only_while_its_ack_runs() {
     assert_eq!(line_starting(&mut out, "admitted"), "admitted UnderGate", "a stale nonce admits nothing by itself");
     assert!(reap.wait_exit(Duration::from_secs(20)), "the loser exits");
     let _ = late.wait();
+    // A starter that crashed mid-ack left its record (and released its
+    // gate by dying): its nonce admits nothing either.
+    let mut dead = idle();
+    let dead_pid = dead.id();
+    drop(dead.stdin.take());
+    let _ = dead.wait();
+    drop(dead);
+    let rec = daemon_gate::AdmissionRecord { nonce: "left-by-a-crash".into(), starter: dead_pid, starter_created: 1 };
+    std::fs::write(dir.join("start-admission.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+    let mut orphan = fake_daemon_now(&dir).env(daemon_gate::ADMISSION_ENV, "left-by-a-crash").stdout(Stdio::piped()).spawn().unwrap();
+    let reap = Reap::of(orphan.id());
+    let mut out = std::io::BufReader::new(orphan.stdout.take().unwrap());
+    assert_eq!(line_starting(&mut out, "admitted"), "admitted UnderGate", "a dead starter's admission admits nothing by itself");
+    assert!(reap.wait_exit(Duration::from_secs(20)));
+    let _ = orphan.wait();
     stop_fake(&dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
