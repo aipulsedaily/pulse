@@ -122,7 +122,9 @@ fn a_daemon_nobody_admitted_takes_the_same_decision_under_the_gate() {
     }
     assert_eq!(marker(&dir).unwrap().gen, "g1", "the hold is untouched");
     // The update's target is deployed: the next start is admitted under
-    // the gate (the inert marker is removed by that decision).
+    // the gate (the inert marker is removed by that decision). R15-E: the
+    // update's whole file set, its controller included.
+    std::fs::write(dir.join("bin").join("pulse-ctl.exe"), b"c2").unwrap();
     std::fs::write(dir.join("bin").join(".version"), "2.0.0").unwrap();
     let mut child = fake_daemon(&dir).stdout(Stdio::piped()).spawn().unwrap();
     let reap = Reap::of(child.id());

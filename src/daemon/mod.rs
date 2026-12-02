@@ -5794,7 +5794,7 @@ impl Core {
                 log::info!("terminal {id}: a persistence answer without its question's nonce (an older app) — refused");
             }
             C2D::RemoteSessions { id } => self.remote_list_for(client, id, None),
-            C2D::RemoteEnd { id, session } => self.remote_list_for(client, id, Some((true, session))),
+            C2D::RemoteEnd { id, session, .. } => self.remote_list_for(client, id, Some((true, session))),
             C2D::RemoteAdopt { id, session } => self.remote_list_for(client, id, Some((false, session))),
             C2D::PersistHostAnswer { id, allow, host, nonce } => {
                 if let Err((_, msg)) = self.persist_set_host_consent(id, allow, Some(&host), Some(nonce)) {

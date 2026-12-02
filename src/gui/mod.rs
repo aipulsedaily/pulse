@@ -31,6 +31,8 @@ mod r12_e_tests;
 mod r13_e_tests;
 #[cfg(test)]
 mod r14_e_tests;
+#[cfg(test)]
+mod r15_e_tests;
 /// Public within the crate: the launcher_claude_cwd probe composes its
 /// Claude-kind create through the REAL `claude_dir_spec` path.
 pub mod launcher;
@@ -98,6 +100,66 @@ pub(crate) fn discard_news(seen: &mut Option<DiscardsSeen>, pid: u32, terms: &[c
         }
     }
     news
+}
+
+/// R15-E (Astra 11, with B2 item 5): what one discard reason says in the
+/// toast: each reason its own text, and only `unowned` claims the shell
+/// was not confirmed (R14 said so for every reason, `write-failed`
+/// included). A reason this GUI does not know (a newer daemon) gets a line
+/// that claims nothing about the shell.
+pub(crate) fn discard_reason_text(reason: &str) -> &'static str {
+    match reason {
+        "unowned" => "its shell was not confirmed",
+        "reattach-unowned" => "the reconnected shell was not confirmed",
+        "owner-left" => "the shell it was typed for had exited",
+        "overflow" => "more was typed than Pulse holds",
+        "quarantined" => "an earlier write may still be pending",
+        "write-failed" => "writing it to the terminal failed",
+        "no-writer" => "the terminal's session was not running",
+        _ => "it could not be delivered safely",
+    }
+}
+
+/// R15-E: the reasons an event carries, each once, in order. ASSUMED wire
+/// shape (B2 item 5 keeps every reason): `DiscardEvent.reason` holds one
+/// reason, or several joined by ',' (also '+' or ';'); whitespace around
+/// each is ignored. If B2 carries them as a list instead, each element is
+/// one entry here.
+pub(crate) fn discard_reasons(reason: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for r in reason.split([',', '+', ';']).map(str::trim).filter(|r| !r.is_empty()) {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// R15-E: the toast for `n` keystrokes of terminal `name` discarded for
+/// `reason` (one or several, `discard_reasons`): one line per distinct
+/// text, then where the lasting account is.
+pub(crate) fn undelivered_toast(n: u64, name: &str, reason: &str) -> toast::Toast {
+    let mut why: Vec<&'static str> = Vec::new();
+    for r in discard_reasons(reason) {
+        let t = discard_reason_text(r);
+        if !why.contains(&t) {
+            why.push(t);
+        }
+    }
+    if why.is_empty() {
+        why.push(discard_reason_text(""));
+    }
+    let mut detail = vec![format!("typed in {name} during setup")];
+    detail.extend(why.iter().map(|w| (*w).to_string()));
+    detail.push("hover the tab for details".into());
+    toast::Toast {
+        kind: toast::ToastKind::Info,
+        // Short lines: the toast ellipsizes each one.
+        title: if n == 1 { "1 keystroke was not delivered".into() } else { format!("{n} keystrokes were not delivered") },
+        detail,
+        ttl: Some(Duration::from_secs(6)),
+        action: None,
+    }
 }
 
 // Zero-behavior splits of this file (round-3 cleanup): same `gui` scope,
@@ -1669,6 +1731,9 @@ pub struct App {
     /// daemon run it came from. None until the first snapshot (seeded
     /// silently: a count from before this GUI is not news).
     undelivered_seen: Option<DiscardsSeen>,
+    /// R15-E (Astra 13): terminals this window asked the daemon to delete,
+    /// until a snapshot without them arrives (`wants_attached`).
+    deleting: HashSet<Uuid>,
     /// The launcher palette (selector §4) — overlay when opened from the +
     /// chevron, or the §6.1 empty-state embed (`embedded` flag). None ⇒ zero
     /// cost, no candidate index.
@@ -2007,19 +2072,44 @@ impl App {
         // N8: not even a brief wait here — the first frame polls it (the
         // GUI thread never waits on a connect).
         let connecting = Some(ipc::connect_async(cc.egui_ctx.clone(), None));
+        if perf3.is_some() {
+            log::info!("[perf] gui connected ok=false ms={}", gui_ms());
+        }
+        let updates: Box<dyn UpdateProvider> = Box::new(VelopackUpdateProvider::new(cc.egui_ctx.clone()));
+        let mut app = Self::assemble(&cc.egui_ctx, prefs, connecting, perf3, updates);
+        if version_changed {
+            // Persist immediately: a crash-loop must not re-toast every boot.
+            app.save_prefs();
+            if let Some(from) = updated_from {
+                log::info!("post-update boot: v{from} -> v{current_version}");
+                app.toasts.push(toast::Toast {
+                    kind: toast::ToastKind::Info,
+                    title: format!("Updated to v{current_version}"),
+                    detail: Vec::new(),
+                    ttl: Some(Duration::from_secs(6)),
+                    action: None,
+                });
+                app.update_health_due = Some(Instant::now() + Duration::from_secs(15));
+            }
+        }
+        app
+    }
+
+    /// The window's state, with everything that reaches outside it (the
+    /// prefs read, the connect, the update engine) supplied by the caller:
+    /// `new` in production; R15-E tests drive the real reducers on it.
+    fn assemble(
+        ctx: &egui::Context,
+        prefs: Prefs,
+        connecting: Option<std::sync::mpsc::Receiver<anyhow::Result<ipc::IpcClient>>>,
+        perf3: Option<GuiPerf>,
+        updates: Box<dyn UpdateProvider>,
+    ) -> Self {
         let (ipc, startup_notice): (Option<ipc::IpcClient>, Option<(String, Instant)>) = (None, None);
         let last_daemon_pid = ipc.as_ref().map(|c| c.pid);
-        if perf3.is_some() {
-            log::info!(
-                "[perf] gui connected ok={} ms={}",
-                ipc.is_some(),
-                gui_ms()
-            );
-        }
         let (claude_hook_tx, claude_hook_rx) = std::sync::mpsc::channel();
         let (codex_hook_tx, codex_hook_rx) = std::sync::mpsc::channel();
-
-        let mut app = Self {
+        Self {
             ipc,
             last_connect: Instant::now(),
             last_ping: Instant::now(),
@@ -2041,7 +2131,7 @@ impl App {
             history_btn_rect: None,
             blocks_stamp: 0,
             settings: None,
-            updates: Box::new(VelopackUpdateProvider::new(cc.egui_ctx.clone())),
+            updates,
             update_popover: None,
             update_health_due: None,
             welcome_card: crate::FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed),
@@ -2067,6 +2157,7 @@ impl App {
             modal: None,
             sandbox_sessions_opened: false,
             undelivered_seen: None,
+            deleting: HashSet::new(),
             launcher: None,
             launcher_btn_rect: None,
             pending_create: None,
@@ -2100,7 +2191,7 @@ impl App {
             prefs_save_due: None,
             font_last_write: None,
             toasts: toast::Toasts::default(),
-            uploads: ssh_drop::Uploads::new(cc.egui_ctx.clone()),
+            uploads: ssh_drop::Uploads::new(ctx.clone()),
             pending_ssh_drop: None,
             pending_claude_hook: None,
             claude_hook_dismissed: HashSet::new(),
@@ -2114,23 +2205,7 @@ impl App {
             codex_consent_settled: HashSet::new(),
             codex_hook_rx,
             codex_hook_tx,
-        };
-        if version_changed {
-            // Persist immediately: a crash-loop must not re-toast every boot.
-            app.save_prefs();
-            if let Some(from) = updated_from {
-                log::info!("post-update boot: v{from} -> v{current_version}");
-                app.toasts.push(toast::Toast {
-                    kind: toast::ToastKind::Info,
-                    title: format!("Updated to v{current_version}"),
-                    detail: Vec::new(),
-                    ttl: Some(Duration::from_secs(6)),
-                    action: None,
-                });
-                app.update_health_due = Some(Instant::now() + Duration::from_secs(15));
-            }
         }
-        app
     }
 
     /// One explicit font-size step (footer stepper / Ctrl+wheel zoom /
@@ -3106,6 +3181,18 @@ impl App {
                     }
                 }
                 D2C::Reset { id, sub } => {
+                    // R15-E (Astra 13): a Reset of a terminal this GUI no
+                    // longer wants (its last snapshot no longer has it, it
+                    // holds no grid for it, or this GUI asked to delete it)
+                    // changes NOTHING here and re-attaches nothing: R14
+                    // cleared the grid, the search and the composer and
+                    // created a fresh backend BEFORE the daemon could refuse
+                    // the `Reattach`, which then left a blank (or a ghost)
+                    // terminal behind. Checked before every effect below.
+                    if !self.wants_attached(id) {
+                        log::info!("reset of {id} ignored: this window no longer shows it (deleted, or never attached)");
+                        continue;
+                    }
                     // remote-completion: the world this terminal's listings
                     // describe is being rewritten. Drop them.
                     self.comp_cache.remove(&id);
@@ -3468,21 +3555,25 @@ impl App {
         };
         for (id, n, reason) in discard_news(&mut self.undelivered_seen, pid, &self.state.terminals) {
             let name = self.state.terminal(id).map(|t| t.name.clone()).unwrap_or_default();
-            self.toasts.push(toast::Toast {
-                kind: toast::ToastKind::Info,
-                // Short lines: the toast ellipsizes each one.
-                title: if n == 1 { "1 keystroke was not delivered".into() } else { format!("{n} keystrokes were not delivered") },
-                detail: vec![format!("typed in {name} during setup"), "its shell was not confirmed \u{b7} hover the tab".into()],
-                ttl: Some(Duration::from_secs(6)),
-                action: None,
-            });
+            self.toasts.push(undelivered_toast(n, &name, &reason));
             log::info!("undelivered keystrokes on {id}: {n} more ({reason})");
         }
+    }
+
+    /// R15-E (Astra 13): does this window still want terminal `id`'s
+    /// stream? Only a terminal of its last snapshot that it holds a grid for
+    /// and has not itself asked to delete.
+    fn wants_attached(&self, id: Uuid) -> bool {
+        self.terms.contains_key(&id) && self.state.terminal(id).is_some() && !self.deleting.contains(&id)
     }
 
     fn apply_snapshot(&mut self, state: SharedState) {
         self.state = state;
         self.state_gen += 1;
+        // R15-E: a delete this window asked for is over once the terminal
+        // has left the snapshot (its id is never reused).
+        let present: HashSet<Uuid> = self.state.terminals.iter().map(|t| t.id).collect();
+        self.deleting.retain(|id| present.contains(id));
         // Sandbox verification only (an isolated TC_DATA_DIR): open the
         // session list of terminal TC_GUI_OPEN_SESSIONS once, so the dialog
         // can be screenshot-checked without driving the mouse.

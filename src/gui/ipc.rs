@@ -94,6 +94,64 @@ impl IpcClient {
     pub fn note_drained(&self, msg: &D2C) {
         self.queued.fetch_sub(frame_cost(msg), Ordering::Relaxed);
     }
+
+    /// R15-E tests: a client over a loopback socket pair, as the GUI's
+    /// reducers see one: what the test `deliver`s arrives on `rx` as the
+    /// reader thread would put it there, and what the GUI sends is read off
+    /// the peer's end of the socket.
+    #[cfg(test)]
+    pub(crate) fn for_test(pid: u32, proto: u32) -> (IpcClient, TestPeer) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let client = IpcClient {
+            writer: Mutex::new(writer),
+            rx,
+            connected: Arc::new(AtomicBool::new(true)),
+            pid,
+            proto,
+            typed_lane: false,
+            last_rx_ms: Arc::new(AtomicU64::new(0)),
+            epoch: Instant::now(),
+            selected: Arc::new(Mutex::new(None)),
+            queued: queued.clone(),
+        };
+        (client, TestPeer { tx, queued, peer })
+    }
+}
+
+/// R15-E tests: the daemon's side of `IpcClient::for_test`.
+#[cfg(test)]
+pub(crate) struct TestPeer {
+    tx: std::sync::mpsc::Sender<(Instant, D2C)>,
+    queued: Arc<AtomicUsize>,
+    peer: TcpStream,
+}
+
+#[cfg(test)]
+impl TestPeer {
+    /// A frame arrives (accounted as the reader thread accounts it).
+    pub(crate) fn deliver(&self, msg: D2C) {
+        self.queued.fetch_add(frame_cost(&msg), Ordering::Relaxed);
+        self.tx.send((Instant::now(), msg)).unwrap();
+    }
+
+    /// Every frame the GUI sent before its next `C2D::Ping` (the test's
+    /// marker: what precedes it was sent earlier, so the absence of a frame
+    /// before the marker is witnessed, not waited for).
+    pub(crate) fn sent_before_ping(&mut self) -> Vec<C2D> {
+        self.peer.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut out = Vec::new();
+        loop {
+            let m: C2D = crate::protocol::read_frame(&mut self.peer).expect("a frame before the marker");
+            if matches!(m, C2D::Ping) {
+                return out;
+            }
+            out.push(m);
+        }
+    }
 }
 
 /// What the IPC reader should do about a repaint for one incoming frame.
@@ -850,6 +908,10 @@ fn connect_once(
             },
         }
     }
+    #[cfg(test)]
+    if let Some(s) = &under_way {
+        poll_hook(info_path, s);
+    }
     for _ in 0..50 {
         std::thread::sleep(Duration::from_millis(100));
         match try_connect(ctx.clone(), info_path, judge) {
@@ -861,9 +923,36 @@ fn connect_once(
         }
     }
     if let Some(s) = under_way {
-        return Err(s.into());
+        // R15-E (Astra 15): the start found before the poll is named (and,
+        // past its patience, the user is told to end it by pid) only if it
+        // is STILL that start, alive and unpublished, now: by pid AND
+        // creation time. One that exited (or published) during the poll is
+        // not said, so no instruction ever names a gone or reused pid.
+        if still_under_way(info_path, &s) {
+            return Err(s.into());
+        }
+        log::info!("the service start (pid {}) this connect waited for is no longer under way", s.pid);
+        anyhow::bail!("the service start this connect waited for is over, and the service did not answer");
     }
     anyhow::bail!("could not reach the daemon after launching it")
+}
+
+/// R15-E tests: run once by a connect that found a start under way, after
+/// it released the gate and before its poll, for the daemon.json it names.
+#[cfg(test)]
+pub(crate) static POLL_HOOK: std::sync::Mutex<Option<(std::path::PathBuf, PollHook)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) type PollHook = Box<dyn FnMut(&StartUnderWay) + Send>;
+
+#[cfg(test)]
+fn poll_hook(info_path: &std::path::Path, s: &StartUnderWay) {
+    let mut g = POLL_HOOK.lock().unwrap();
+    if let Some((p, h)) = g.as_mut() {
+        if p == info_path {
+            h(s);
+        }
+    }
 }
 
 /// L: while its count is > 0, no connect of THIS process starts a service

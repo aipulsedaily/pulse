@@ -282,7 +282,13 @@ pub enum C2D {
     RemoteSessions { id: Uuid },
     /// End one of them (orphans included); answered with the fresh list.
     /// APPENDED.
-    RemoteEnd { id: Uuid, session: String },
+    ///
+    /// R15 (Astra 5, B x E): `inst` is the holder instance of the row the
+    /// user clicked (its `ls` record's `inst`), so the daemon ends exactly
+    /// that instance and never another holder listed later under the same
+    /// session id. None: the row named no instance (the daemon then settles
+    /// or fails closed; it never sends an unqualified kill).
+    RemoteEnd { id: Uuid, session: String, inst: Option<String> },
     /// Attach an ORPHAN this PC made (its checkpoint was lost, its secret
     /// was kept) in a new terminal; answered with the fresh list. APPENDED.
     RemoteAdopt { id: Uuid, session: String },
