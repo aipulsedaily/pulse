@@ -208,7 +208,7 @@ fn input_held_in_the_reads_waits_for_the_injected_shells_acknowledgement() {
         // Typed after the payload, while the bytes wait: queued behind them.
         assert_eq!(core.write_user_input(id, b"ls\r", "test").expect("input"), nesthook::Delivery::Held, "acked={acked}: later input never overtakes");
         if acked {
-            core.nesthook_on_init(id, 1);
+            core.test_ack_init(id);
             core.test_release_acknowledged(id);
             let out = text(&written);
             let mark = out.find("echo MARK\rls\r").expect("delivered, in order, once acknowledged");

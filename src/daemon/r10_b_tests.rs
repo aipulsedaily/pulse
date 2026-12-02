@@ -408,7 +408,7 @@ fn held_input_needs_positive_evidence_of_its_transport() {
         core.test_send_payload(id);
         // R12 (Astra 4): the spawn vouches for the nested shell only once
         // that shell acknowledged its payload (its `init`).
-        core.nesthook_on_init(id, 1);
+        core.test_ack_init(id);
         core.test_release_acknowledged(id);
         assert_eq!(text(&written).contains("rm -rf build"), !typed, "typed={typed}: released only on positive transport evidence");
     }
