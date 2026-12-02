@@ -177,9 +177,9 @@ fn broadcast_discards(rx: &Receiver<Arc<[u8]>>, id: Uuid) -> Vec<Option<crate::s
 }
 
 /// `ssh_tab`'s injection: the payload is out and the injected shell's
-/// acknowledgement is awaited with input waiting for it; then INIT_TIMEOUT
-/// passes with none (aged) and the pump runs.
-fn timed_out_guard(core: &Arc<Core>, id: Uuid, held: &[u8]) -> Arc<parking_lot::Mutex<Vec<u8>>> {
+/// acknowledgement is awaited with input waiting for it (`held` typed in
+/// the reads, `early` after the payload).
+fn awaiting_ack(core: &Arc<Core>, id: Uuid, held: &[u8], early: &[u8]) -> Arc<parking_lot::Mutex<Vec<u8>>> {
     core.test_enter_reads(id);
     let out = capture_writes(core, id);
     if !held.is_empty() {
@@ -188,8 +188,9 @@ fn timed_out_guard(core: &Arc<Core>, id: Uuid, held: &[u8]) -> Arc<parking_lot::
     core.test_send_payload(id);
     assert!(text(&out).contains("#pe:"), "premise: the payload went out");
     assert_eq!(entry(core, id, |e| (matches!(e.phase, Phase::AwaitInit { .. }), e.waiting)), Some((true, AckWait::Hold)), "premise: the acknowledgement is awaited, input waits");
-    core.test_age_payload(id, INIT_TIMEOUT);
-    core.pump_nesthook();
+    if !early.is_empty() {
+        assert_eq!(core.write_user_input(id, early, "test").expect("input"), Delivery::Held, "premise: typed before the acknowledgement: waits");
+    }
     out
 }
 
@@ -306,53 +307,109 @@ fn a_win32_submission_is_cut_after_its_key_pair() {
     assert_eq!(submission_end(b"a\rb"), Some(2), "a literal CR still submits");
 }
 
-// ─────────────── item 2: INIT_TIMEOUT never opens input ───────────────
+// ─────────────── item 2: INIT_TIMEOUT discards what waited, then reopens ───────────────
 
-/// B2-2 (Astra 1b HIGH): INIT_TIMEOUT WITH NO ACKNOWLEDGEMENT. The payload
-/// is out, input waits for the injected shell's acknowledgement, and none
-/// comes (the entry aged past INIT_TIMEOUT). R15 removed the entry — one
-/// holding nothing went under the map alone — and the next chunk took the
-/// caller's RAW write, to whatever shell had taken the no-op lines. Now the
-/// entry stays as a DISCARD guard (witness: still there, discarding, its
-/// stand-down run once): the next chunk is discarded and said, and later
-/// ticks change nothing. It ends only on an approved condition:
-///   * `ack`: a late, exact, live `init` — input then flows (verdict held);
-///   * `parent`: the parent's prompt closes the nested world.
+/// B2-2 (Astra 1b HIGH; LEAD DECISION R16 — never brick the terminal):
+/// INIT_TIMEOUT WITH NO ACKNOWLEDGEMENT. Input waited for the injected
+/// shell's acknowledgement (typed in the reads and/or after the payload)
+/// and none came (the entry aged past INIT_TIMEOUT, the ack withheld):
+///   * everything that waited is DISCARDED and said (`unowned`, counted) —
+///     never written, not even on a late exact `init` afterwards (no
+///     retro-release: the late ack finds no entry);
+///   * the injection ENDS: a keystroke typed after the notice is delivered
+///     as in any terminal — `exit\r`, and Ctrl+D.
 ///
-/// Legs: nothing held when the clock ran out (Astra's exact case), and
-/// input held in the reads (discarded at the timeout, said).
+/// Legs: nothing held in the reads (Astra's exact case: a chunk typed after
+/// the payload) and bytes held in the reads too.
 #[test]
-fn init_timeout_never_reopens_input() {
-    for (held, end) in [(&b""[..], "ack"), (&b"echo HELD\r"[..], "parent")] {
+fn init_timeout_discards_what_waited_and_reopens() {
+    for held in [&b""[..], &b"echo HELD\r"[..]] {
         let core = test_core();
         let id = Uuid::new_v4();
         ssh_tab(&core, id);
-        let out = timed_out_guard(&core, id, held);
-        let tok = core.test_ack_token(id).expect("witness: the entry outlived INIT_TIMEOUT");
-        assert_eq!(entry(&core, id, |e| (e.timed_out, e.waiting, e.ack)), Some((true, AckWait::Discard, None)), "{end}: a discard guard, unacknowledged");
-        assert_eq!(core.write_user_input(id, b"echo LATE\r", "test").expect("input"), Delivery::Held, "{end}: the next chunk is not written raw");
-        for _ in 0..3 {
-            core.pump_nesthook();
-        }
-        let o = text(&out);
-        assert!(!o.contains("echo LATE") && !o.contains("echo HELD"), "{end}: nothing typed with no acknowledgement: {o:?}");
+        let tok = core.test_ack_token(id).expect("premise: an injection");
+        let out = awaiting_ack(&core, id, held, b"echo EARLY\r");
+        core.test_age_payload(id, INIT_TIMEOUT);
+        core.pump_nesthook();
+        assert!(core.nesthooks.lock().get(&id).is_none(), "the injection ended at INIT_TIMEOUT");
         let d = discard(&core, id).expect("said");
-        assert_eq!((d.total as usize, d.reason.as_str()), (keystrokes(held) + keystrokes(b"echo LATE\r"), "unowned"), "{end}: every discarded keystroke said");
-        assert!(entry(&core, id, |e| e.timed_out).unwrap_or(false), "{end}: later ticks keep the guard");
-        match end {
-            "ack" => {
-                hook(&core, id, &tok, init());
-                core.pump_nesthook();
-                assert_eq!(entry(&core, id, |e| e.waiting), Some(AckWait::No), "ack: the late, exact acknowledgement ends the wait");
-            }
-            _ => {
-                hook(&core, id, "OUT", pre());
-                assert!(core.nesthooks.lock().get(&id).is_none(), "parent: the parent's prompt ends the guard");
-            }
-        }
-        assert_eq!(core.write_user_input(id, b"echo AFTER\r", "test").expect("input"), Delivery::Written, "{end}: input flows after an approved end");
-        assert!(text(&out).contains("echo AFTER\r"), "{end}: written");
+        assert_eq!((d.total as usize, d.reason.as_str()), (keystrokes(held) + keystrokes(b"echo EARLY\r"), "unowned"), "what waited is discarded and counted");
+        assert_eq!(core.write_user_input(id, b"exit\r", "test").expect("input"), Delivery::Written, "a keystroke after the notice is delivered");
+        assert_eq!(core.write_user_input(id, b"\x04", "test").expect("input"), Delivery::Written, "Ctrl+D too");
+        hook(&core, id, &tok, init());
+        core.pump_nesthook();
+        let o = bytes(&out);
+        assert!(has(&o, b"exit\r") && o.ends_with(b"exit\r\x04"), "exit and Ctrl+D reached the PTY, last: {:?}", String::from_utf8_lossy(&o));
+        assert!(!has(&o, b"echo EARLY") && !has(&o, b"echo HELD"), "what waited is never written, a late exact ack included: {:?}", String::from_utf8_lossy(&o));
     }
+}
+
+/// B2-2 (LEAD DECISION R16): a REAL shell that never acknowledges (a
+/// csh-like shell: `cmd.exe` cannot run the reader, so no `init` and no
+/// "no hooks here" note ever comes) behind an injection whose payload is
+/// out. Its `exit` typed while the acknowledgement was awaited is held (and
+/// then discarded); after INIT_TIMEOUT the user's `exit` reaches it and the
+/// shell exits (witness: its exit is reported). The R16 draft's guard kept
+/// discarding — the shell could never be left.
+#[test]
+fn a_shell_that_never_acknowledges_can_still_be_exited() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    if let Some(t) = core.state.lock().terminal_mut(id) {
+        t.kind = crate::state::TermKind::Custom;
+        t.program = "cmd.exe".into();
+        t.args = vec!["/d".into(), "/k".into(), "echo R16CSH".into()];
+        t.cwd = std::env::temp_dir();
+    }
+    let meta = core.state.lock().terminal(id).cloned().expect("meta");
+    let s = crate::daemon::session::spawn(core.clone(), &meta, 80, 24, crate::daemon::serialize::Preface::default(), None, None).expect("spawn");
+    let gen = s.gen;
+    core.sessions.lock().insert(id, s);
+    core.nested_open.lock().insert(id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens_all("OUT".into(), vec!["T1".into()], true);
+    core.test_unacked_injection(id, gen, "T1");
+    assert_eq!(core.write_user_input(id, b"exit\r", "test").expect("input"), Delivery::Held, "premise: typed while the acknowledgement is awaited — held");
+    core.test_age_payload(id, INIT_TIMEOUT);
+    core.pump_nesthook();
+    assert!(core.nesthooks.lock().get(&id).is_none(), "premise: the injection ended at INIT_TIMEOUT");
+    assert_eq!(discard(&core, id).map(|d| (d.delta, d.reason)), Some((5, "unowned".to_string())), "the held `exit` was discarded and said");
+    let exited = testpoint::arm_any(&["exit-reported", "exit-deferred"], id);
+    assert_eq!(core.write_user_input(id, b"exit\r", "test").expect("input"), Delivery::Written, "the user's exit is written");
+    exited.recv_timeout(WAIT).expect("the shell exited");
+    let s = core.sessions.lock().remove(&id);
+    if let Some(mut s) = s {
+        let _ = s.killer.kill();
+    }
+}
+
+/// B2-2 (LEAD DECISION R16, the reader-parked case): a reader whose write
+/// failed part-way is QUARANTINED — nothing more is written to it, input is
+/// discarded and said — and it stays so while its endpoint is open (later
+/// ticks: still quarantined, witnessed). R13-R15 kept it until the endpoint
+/// was known closed, which a shell that stays never is. Now the quarantine
+/// is bounded (`QUARANTINE_MAX`): past it the entry ends and the user's
+/// `exit` is delivered; what was typed during it never is.
+#[test]
+fn a_quarantined_reader_keeps_input_out_for_a_bounded_time() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    ssh_tab(&core, id);
+    let _failed = prefix_writer(&core, id, b"__pulse_b", 10);
+    core.test_send_reader(id);
+    assert_eq!(entry(&core, id, |e| matches!(e.phase, Phase::Quarantined)), Some(true), "premise: the reader's write failed part-way");
+    let out = capture_writes(&core, id);
+    assert_eq!(core.write_user_input(id, b"echo IN\r", "test").expect("input"), Delivery::Held, "quarantined: discarded");
+    core.pump_nesthook();
+    core.pump_nesthook();
+    assert_eq!(entry(&core, id, |e| matches!(e.phase, Phase::Quarantined)), Some(true), "witness: its endpoint is open — the quarantine holds within its bound");
+    core.test_age_quarantine(id, QUARANTINE_MAX);
+    core.pump_nesthook();
+    assert!(core.nesthooks.lock().get(&id).is_none(), "past the bound the quarantine ends");
+    assert_eq!(core.write_user_input(id, b"exit\r", "test").expect("input"), Delivery::Written, "the user's exit is delivered");
+    let o = bytes(&out);
+    assert!(o.ends_with(b"exit\r") && !has(&o, b"echo IN"), "{:?}", String::from_utf8_lossy(&o));
+    assert_eq!(discard(&core, id).map(|d| d.reason), Some("quarantined".to_string()), "what was typed during it is said");
 }
 
 // ─────────────── item 3: the closing contract, everywhere ───────────────
@@ -624,7 +681,7 @@ fn an_install_never_inherits_a_paused_publication() {
 }
 
 /// B2-5 (Astra 13): keystrokes, counted on the production paths:
-///   * a DISCARDING wait (the timed-out guard): `QZ` + the GUI's Enter
+///   * a DISCARDING wait (an overflowed hold): `QZ` + the GUI's Enter
 ///     pair is 3 keystrokes (R15: 4 — the key-up counted); a line whose
 ///     Enter-down record is CUT between two chunks is counted once
 ///     (R15 read the cut record's tail as a dozen characters);
@@ -641,15 +698,17 @@ fn a_win32_key_pair_is_one_keystroke() {
         let core = test_core();
         let id = Uuid::new_v4();
         ssh_tab(&core, id);
-        let _out = timed_out_guard(&core, id, b"");
+        let _out = awaiting_ack(&core, id, b"", b"");
+        assert_eq!(core.write_user_input(id, &vec![b'a'; HOLD_CAP + 1], "test").expect("input"), Delivery::Held, "premise: the hold overflowed");
         assert_eq!(entry(&core, id, |e| e.waiting), Some(AckWait::Discard), "premise: discarding");
+        let t0 = discard(&core, id).map_or(0, |d| d.total);
         assert_eq!(core.write_user_input(id, &qz, "test").expect("input"), Delivery::Held);
-        assert_eq!(discard(&core, id).map(|d| d.total), Some(3), "a down/up pair is one keystroke");
+        assert_eq!(discard(&core, id).map(|d| d.total - t0), Some(3), "a down/up pair is one keystroke");
         let mut cut = b"ab".to_vec();
         cut.extend_from_slice(&e[..5]);
         assert_eq!(core.write_user_input(id, &cut, "test").expect("input"), Delivery::Held);
         assert_eq!(core.write_user_input(id, &e[5..], "test").expect("input"), Delivery::Held);
-        assert_eq!(discard(&core, id).map(|d| d.total), Some(6), "a record cut between chunks is one keystroke");
+        assert_eq!(discard(&core, id).map(|d| d.total - t0), Some(6), "a record cut between chunks is one keystroke");
     }
     {
         let core = test_core();

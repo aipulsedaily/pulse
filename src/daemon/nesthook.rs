@@ -456,11 +456,9 @@ pub(super) struct NestHook {
     /// injection's held input is released on (that spawn still running),
     /// line by line (`Core::held_owner`).
     acked_gen: Option<u64>,
-    /// R16 (Astra 1b HIGH): INIT_TIMEOUT passed with no acknowledgement
-    /// while input waited for one: the entry stays as a DISCARD guard
-    /// (`Core::settle_unacknowledged`) — its stand-down effects (the
-    /// upload's end, a late payload's stand-down) already ran.
-    timed_out: bool,
+    /// R16 (LEAD DECISION): when this entry's reader was quarantined — the
+    /// quarantine is bounded (`QUARANTINE_MAX`, `Core::lift_quarantine`).
+    quarantined_at: Option<Instant>,
     /// R16 (Astra 13): the keystroke decoder across the chunks this
     /// entry's discarding wait discards (one contiguous input stream).
     discard_dec: KeyDec,
@@ -472,6 +470,11 @@ pub(super) struct NestHook {
 /// from the watermark the piece waits for (the ingest's lag), not from the
 /// acknowledgement — a long release under sustained output is not stalled.
 const RELEASE_DRAIN_MAX: Duration = Duration::from_secs(2);
+
+/// R16 (LEAD DECISION — never brick the terminal): the longest a reader
+/// whose write failed part-way keeps input out (discarded and said) while
+/// its endpoint stays open; then input flows as in any terminal.
+const QUARANTINE_MAX: Duration = Duration::from_secs(5);
 
 /// R13 (Astra 8): input waiting for an injection's acknowledgement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1060,7 +1063,7 @@ impl NestHook {
             drain_mark: None,
             discard_why: reason::OVERFLOW,
             acked_gen: None,
-            timed_out: false,
+            quarantined_at: None,
             discard_dec: KeyDec::Ground,
         }
     }
@@ -2772,10 +2775,7 @@ impl Core {
         if !matches!(e.phase, Phase::Hooked) {
             ninfo!("terminal {id}: nested hook injection stopped at depth {} — {why}", e.depth);
         }
-        // (R16: a timed-out guard's stand-down already ran at its timeout —
-        // `settle_unacknowledged` — never twice: a successor's promotion
-        // armed since is not this one's to stop.)
-        if e.guard.is_some() && !e.timed_out {
+        if e.guard.is_some() {
             self.persist_payload_stopped(id);
         }
     }
@@ -2845,6 +2845,8 @@ impl Core {
                 Some(e) => {
                     e.phase = Phase::Quarantined;
                     e.waiting = AckWait::No;
+                    // R16: the bound starts at the FIRST failure.
+                    e.quarantined_at.get_or_insert_with(Instant::now);
                     Some(std::mem::take(&mut e.held))
                 }
                 None => None,
@@ -3557,8 +3559,9 @@ impl Core {
         // acknowledge (a stale step's empty body). Anywhere else it stays
         // until the injected shell's exact, live acknowledgement (or its
         // "no hooks here" note) and the delivery decision that follows, or
-        // until the entry's removal (a stand-down; R16: INIT_TIMEOUT keeps it
-        // as a discard guard, `settle_unacknowledged`): held when that
+        // until the entry's removal (a stand-down; R16: at INIT_TIMEOUT what
+        // waited is discarded and the entry ends, `settle_unacknowledged`
+        // — input typed AFTER the notice flows): held when that
         // acknowledgement can release it, DISCARDING when nothing ever could.
         // R14 tested whether the evidence COULD release and, when it could
         // not, ended the wait: `AwaitInit` is `Open`, and the first chunk
@@ -3573,7 +3576,8 @@ impl Core {
         // DISCARDING is left to evidence no acknowledgement can ever vouch
         // for (`ack_could_release`): a hop's own ssh positively gone, a
         // guarded payload whose episode is unproven, a shell already known
-        // to have left (and INIT_TIMEOUT, `settle_unacknowledged`).
+        // to have left (and, at INIT_TIMEOUT, whatever still waits —
+        // `settle_unacknowledged`).
         let own_hop = owner.evidence_for_release().own_hop(owner.depth) && super::persist::typed_lane_on(id);
         let can_ack = !owned && !stale_step && !own_hop && self.ack_could_release(id, &owner);
         let wait = if owned || stale_step {
@@ -3926,38 +3930,38 @@ impl Core {
         self.flush_undelivered_notice(id);
     }
 
-    /// R16 (Astra 1b HIGH): injection `serial`, whose payload is out (its
-    /// payload written at `sent`) and whose shell has NOT acknowledged it
-    /// (`AwaitInit`, no `ack`):
+    /// R16 (Astra 1b HIGH; LEAD DECISION R16 — never brick the terminal):
+    /// injection `serial`, whose payload is out (written at `sent`) and
+    /// whose shell has NOT acknowledged it (`AwaitInit`, no `ack`):
     ///   * nothing waits for an acknowledgement (`AckWait::No`: the bytes
     ///     went out on a hop's own ssh, typed lane on — input was already
     ///     open on that evidence): INIT_TIMEOUT stands it down, as before;
     ///   * input waits, and the shell it was for is KNOWN gone (its
     ///     endpoint closed: its token no longer in front — the shell before
     ///     it printed its prompt —, the nested world closed, the spawn
-    ///     replaced, its watched ssh ended): the entry ends, what it held is
-    ///     discarded (`owner-left`), and input flows to the shell that took
-    ///     the tty back;
-    ///   * input waits and INIT_TIMEOUT passed: the entry STAYS, as a
-    ///     DISCARD guard — what it held and everything typed from now on is
-    ///     discarded and said (`unowned`) until an approved end: the exact,
-    ///     live acknowledgement (its `init`: input then flows on the
-    ///     per-line verdict; its "no hooks here" note: the stand-down), a
-    ///     known endpoint close (above), the parent's prompt closing the
-    ///     nested world (`clear_nested_chain`), a newly witnessed opener
-    ///     superseding it, the session's exit, the terminal's deletion. Its
-    ///     stand-down effects (an upload step's end, a late payload's
-    ///     stand-down) run once, here.
+    ///     replaced, its watched ssh ended): the entry ends now, what it
+    ///     held is DISCARDED (`owner-left`), and input flows to the shell
+    ///     that took the tty back;
+    ///   * input waits and INIT_TIMEOUT passed: everything held up to this
+    ///     moment is DISCARDED and said (`unowned`) — it was typed while
+    ///     nothing vouched for its reader, so it is never released raw (R15
+    ///     handed it to the removal's ownership verdict) — the stand-down
+    ///     effects (an upload step's end, a late payload's stand-down) run
+    ///     once, and the entry ENDS: input typed after the timeout notice
+    ///     goes to the PTY as in any terminal (the user sees what is in
+    ///     front). Every payload line was written (`AwaitInit`), so no
+    ///     reader of ours is parked in its reads; a quarantined one is
+    ///     bounded on its own (`lift_quarantine`). A late exact
+    ///     acknowledgement finds no entry: ignored, nothing retro-released.
     ///
-    /// R15 removed the entry at INIT_TIMEOUT: one holding nothing (and not
-    /// parked) went under the map alone, and the next chunk took the
-    /// caller's RAW write — ten seconds with no acknowledgement, no "no
-    /// hooks here" note, no endpoint close and no parent prompt reopened
-    /// input to whatever shell had taken the no-op lines.
+    /// The lead's decision on the first R16 draft (a discard guard kept
+    /// until an approved end): a nested shell that never acknowledges
+    /// (csh/tcsh — a FreeBSD root shell —, a broken rc) must never leave the
+    /// user unable to type `exit` or Ctrl+D; that guard bricked the tab.
     fn settle_unacknowledged(&self, id: Uuid, serial: u64, sent: Instant, now: Instant) {
         let unacked = |e: &NestHook| e.serial == serial && e.ack.is_none() && matches!(e.phase, Phase::AwaitInit { .. });
-        let snap = self.nesthooks.lock().get(&id).filter(|e| unacked(e)).map(|e| (HeldOwner::of(e), e.waiting, e.timed_out));
-        let Some((owner, waiting, timed_out)) = snap else { return };
+        let snap = self.nesthooks.lock().get(&id).filter(|e| unacked(e)).map(|e| (HeldOwner::of(e), e.waiting));
+        let Some((owner, waiting)) = snap else { return };
         let expired = now.duration_since(sent) >= INIT_TIMEOUT;
         if waiting == AckWait::No {
             if expired {
@@ -3972,24 +3976,16 @@ impl Core {
         // token, a closed world, a replaced spawn, an ended process stay so
         // — so it is judged before the hold that acts on it.)
         let closed = !self.endpoint_open(id, &owner);
-        if !closed && (timed_out || !expired) {
+        if !closed && !expired {
             return;
         }
-        let (held, first, upload, guarded) = {
+        let (held, upload, guarded) = {
             let mut map = self.nesthooks.lock();
             let Some(e) = map.get_mut(&id).filter(|e| unacked(e)) else { return };
             let held = std::mem::take(&mut e.held);
-            let first = !e.timed_out;
-            let (upload, guarded) = if first { (e.upload.take(), e.guard.is_some()) } else { (None, false) };
-            if closed {
-                map.remove(&id);
-            } else {
-                e.timed_out = true;
-                e.waiting = AckWait::Discard;
-                e.discard_why = reason::UNOWNED;
-                e.discard_dec = KeyDec::Ground;
-            }
-            (held, first, upload, guarded)
+            let out = (held, e.upload.take(), e.guard.is_some());
+            map.remove(&id);
+            out
         };
         if !held.is_empty() {
             #[cfg(test)]
@@ -4004,20 +4000,18 @@ impl Core {
             );
         } else {
             ninfo!(
-                "terminal {id}: nested hook injection stopped at depth {} — the nested shell never reported its hooks (unknown shell family, or no base64); it stays unhooked, and input typed for it is DISCARDED ({} held byte(s)) until it answers or is known gone (never typed into a shell nothing vouches for)",
+                "terminal {id}: nested hook injection stopped at depth {} — the nested shell never reported its hooks (unknown shell family, or no base64); it stays unhooked. {} byte(s) typed while nothing vouched for its reader were DISCARDED; input typed from now on goes to the terminal as usual",
                 owner.depth,
                 held.len()
             );
         }
-        if first {
-            // An upload step's injection stood down: THAT upload ends (its
-            // own hold on its own proof); a late payload stood down.
-            if let Some((tok, _)) = upload {
-                self.inband_injection_stopped_for(id, &tok);
-            }
-            if guarded {
-                self.persist_payload_stopped(id);
-            }
+        // An upload step's injection stood down: THAT upload ends (its own
+        // hold on its own proof); a late payload stood down.
+        if let Some((tok, _)) = upload {
+            self.inband_injection_stopped_for(id, &tok);
+        }
+        if guarded {
+            self.persist_payload_stopped(id);
         }
         self.flush_undelivered_notice(id);
     }
@@ -4035,14 +4029,62 @@ impl Core {
         }
     }
 
-    /// R13 (Astra 9): a quarantined entry ends only once its endpoint is
-    /// known closed (judged under the writer: its token no longer in front,
-    /// the nested world closed, the spawn replaced or gone, its transport
+    /// R13 (Astra 9): a quarantined entry ends once its endpoint is known
+    /// closed (judged under the writer: its token no longer in front, the
+    /// nested world closed, the spawn replaced or gone, its transport
     /// ended) — then nothing is left parked to protect.
+    ///
+    /// R16 (LEAD DECISION — never brick the terminal): or once it has been
+    /// quarantined for `QUARANTINE_MAX`. A reader whose write failed
+    /// part-way cannot be given its neutral completion (nothing more is
+    /// written to it), and nothing proves its reads were satisfied: input is
+    /// discarded (and said) for a bounded period, then the entry ends and
+    /// input flows as in any terminal (its reads take at most what they
+    /// still wait for, and evaluate nothing untagged). R13-R15 held it
+    /// until the endpoint was known closed — never, for a shell that stays.
     fn lift_quarantine(&self, id: Uuid, serial: u64) {
         self.remove_nesthook_as(id, Some(serial), None);
-        if self.nesthooks.lock().get(&id).is_none_or(|e| e.serial != serial) {
+        let expired = {
+            let mut map = self.nesthooks.lock();
+            let due = map.get(&id).is_some_and(|e| {
+                e.serial == serial && matches!(e.phase, Phase::Quarantined) && e.quarantined_at.is_some_and(|t| t.elapsed() >= QUARANTINE_MAX)
+            });
+            if due {
+                map.remove(&id);
+            }
+            due
+        };
+        if expired {
+            ninfo!(
+                "terminal {id}: the reader whose write failed was not confirmed finished within {}s — input for this terminal flows again",
+                QUARANTINE_MAX.as_secs()
+            );
+        } else if self.nesthooks.lock().get(&id).is_none_or(|e| e.serial != serial) {
             ninfo!("terminal {id}: the reader whose write failed is gone — input for this terminal flows again");
+        }
+    }
+
+    /// TEST ONLY (R16): an injection for the depth-1 shell carrying `token`
+    /// of spawn `gen` whose payload is out (just now) and whose
+    /// acknowledgement is awaited, input waiting for it — as the payload
+    /// writer leaves a `sudo su`'s.
+    #[cfg(test)]
+    pub(super) fn test_unacked_injection(&self, id: Uuid, gen: u64, token: &str) {
+        let now = Instant::now();
+        let mut e = NestHook::new(1, bootstrap::nested_injection(token), "sudo su", 0, now);
+        e.token = token.into();
+        e.evidence = Evidence::Spawn(gen);
+        e.phase = Phase::AwaitInit { sent: now };
+        e.waiting = AckWait::Hold;
+        self.nesthooks.lock().insert(id, e);
+    }
+
+    /// TEST ONLY (R16): terminal `id`'s quarantined reader was quarantined
+    /// `by` earlier.
+    #[cfg(test)]
+    pub(super) fn test_age_quarantine(&self, id: Uuid, by: Duration) {
+        if let Some(e) = self.nesthooks.lock().get_mut(&id) {
+            e.quarantined_at = e.quarantined_at.and_then(|t| t.checked_sub(by));
         }
     }
 
