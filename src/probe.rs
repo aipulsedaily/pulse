@@ -14768,10 +14768,13 @@ fn deploy_and_start(exe: &std::path::Path, version: &str) -> anyhow::Result<Conn
 ///    reattached ("REATTACHED", never "new held session"), the screen
 ///    restored by the holder (the line printed while Pulse was down shows);
 ///  - NO kill: none queued, the holder never asked to end;
-///  - the reattach went through the skew path: the new build's attach client
-///    re-exec'd the OLD build's binary with NO `--create` (its argv), and the
-///    new build's gc keeps the old build ("a session runs it");
-///  - a second reattach (the link cut) does the same, creating nothing.
+///  - the first reattach runs the old build's own attach (the daemon
+///    reattaches through the live holder's build at once and delivers N+1
+///    in the background); once N+1 is delivered, a reattach (the link cut)
+///    goes through the SKEW path: N+1's attach client re-exec'd the OLD
+///    build's binary with NO `--create` (its argv) — same instance, nothing
+///    created, no kill; and N+1's gc keeps the old build ("a session runs
+///    it").
 fn case_update_keeps_sessions() -> anyhow::Result<()> {
     ensure_isolated_daemon("update_keeps_sessions")?;
     let Some(rig) = persist_rig() else {
@@ -14872,10 +14875,14 @@ fn case_update_keeps_sessions() -> anyhow::Result<()> {
             .collect::<Vec<_>>()
             .join("\n"))
     };
+    // The first reattach after the update runs the live holder's OWN build
+    // (the daemon reattaches through it at once and delivers N+1 in the
+    // background — `persist_plan`): the old build's attach to its own live
+    // holder (a plain reattach: it never creates beside a live holder).
     let attach = skew_attach(&rig)?;
     anyhow::ensure!(
-        attach.lines().count() >= 1 && attach.lines().all(|l| l.contains(&format!("/rt/{n12}/pulse-hold attach"))) && !attach.contains("--create"),
-        "the reattach did not go through the old build, attach-only: {attach:?}"
+        attach.lines().count() >= 1 && attach.lines().all(|l| l.contains(&format!("/rt/{n12}/pulse-hold attach"))),
+        "the first reattach did not run the old build's attach: {attach:?}"
     );
     let n1 = {
         use std::os::windows::process::CommandExt;
@@ -14884,15 +14891,42 @@ fn case_update_keeps_sessions() -> anyhow::Result<()> {
         v.as_array().and_then(|a| a.iter().find(|b| b["arch"] == "x86_64")).and_then(|b| b["sha"].as_str()).map(|s| s.chars().take(12).collect::<String>()).unwrap_or_default()
     };
     anyhow::ensure!(n1.len() == 12 && n1 != n12, "premise: N+1 embeds a DIFFERENT holder build ({n1:?} vs {n12})");
+    // N+1 delivered (recorded for the host, after the background upload):
+    // from now on a reattach goes through N+1's attach client — the SKEW
+    // path (`maybe_reexec`) into the old build, attach-only.
+    let n1_full = {
+        let hosts = || std::fs::read_to_string(crate::state::data_dir().join("holder-hosts.json")).unwrap_or_default();
+        let t0 = Instant::now();
+        while !hosts().contains(&format!("\"{n1}")) {
+            anyhow::ensure!(t0.elapsed() < Duration::from_secs(180), "N+1's holder was never delivered for the host: {}", hosts());
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        hosts()
+    };
+    anyhow::ensure!(rig_run(&rig, &format!("test -x \"$HOME/.pulse/rt/{n1}/pulse-hold\" && echo N1-THERE"), b"")?.contains("N1-THERE"), "premise: N+1's holder is on the host ({n1_full})");
+    // N+1's gc keeps the old build while its holder runs.
     let (_, gc, _) = rig_exec(&rig, &format!("\"$HOME/.pulse/rt/{n1}/pulse-hold\" gc; test -x \"$HOME/.pulse/rt/{n12}/pulse-hold\" && echo OLD-BUILD-KEPT"), b"")?;
     anyhow::ensure!(gc.contains(&format!("kept {n12}: a session runs it")) && gc.contains("OLD-BUILD-KEPT"), "the new build's gc did not keep the running old build:\n{gc}");
-    // A second reattach (the link cut): the same, creating nothing.
+    // A second reattach (the link cut): through the skew path, creating nothing.
     let log_2 = daemon_log_len();
     anyhow::ensure!(kill_daemon_ssh_children()? >= 1, "no ssh.exe to kill");
     let again = await_log(log_2, 90, "REATTACHED to the held session")?;
     anyhow::ensure!(!again.contains("new held session"), "the second reattach created a session:\n{again}");
-    let attach = skew_attach(&rig)?;
-    anyhow::ensure!(attach.contains(&format!("/rt/{n12}/pulse-hold attach")) && !attach.contains("--create"), "the second reattach: {attach:?}");
+    // (The killed link's attach may still be ending: wait for the skewed one.)
+    let t0 = Instant::now();
+    let attach = loop {
+        let a = skew_attach(&rig)?;
+        if a.lines().count() == 1 || t0.elapsed() > Duration::from_secs(30) {
+            break a;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    anyhow::ensure!(
+        attach.lines().count() == 1 && attach.contains(&format!("/rt/{n12}/pulse-hold attach")) && !attach.contains("--create"),
+        "the reattach after N+1's delivery did not go through the skew path (re-exec of the old build, attach-only): {attach:?}"
+    );
+    let (_, hlog, _) = rig_exec(&rig, &format!("cat \"$HOME\"/.pulse/run/*/{sid}.log"), b"")?;
+    anyhow::ensure!(!hlog.contains("kill requested") && !hlog.contains("kill REFUSED"), "a kill reached the holder:\n{hlog}");
     anyhow::ensure!(ls_line(&rig)?.as_ref().and_then(|v| v["inst"].as_str()) == Some(inst0.as_str()), "the second reattach changed the instance");
     anyhow::ensure!(rig_run(&rig, &format!("kill -0 {mark} && echo MARK-ALIVE"), b"")?.contains("MARK-ALIVE"), "the marker died");
     println!("[probe]   update N ({n12}) -> N+1 ({n1}): same instance {inst0}, marker {mark} alive, reattached through the old build (attach-only), no kill");
