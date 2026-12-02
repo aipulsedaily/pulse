@@ -536,13 +536,16 @@ fn a_refused_bridge_to_an_existing_holder_runs_no_shell() {
 
 // ---------------------------------------------------------------- A5
 
-/// A fake installed build under `home`'s `~/.pulse/rt`: a script whose
-/// `version` line advertises `caps` (when given) and that records every
-/// invocation; anything but `version` exits 42. Its full sha.
+/// A fake installed build under `~/.pulse/rt`: a script whose `version`
+/// line advertises `caps` (when given) and that records every invocation.
+/// Anything but `version` exits 42 — the build WITHOUT the check: being
+/// handed the kill fails the child test — or 0 for the capable one (the
+/// control: handed the kill, it ends the child test cleanly). Its full sha.
 fn fake_build(dir: &Path, caps: Option<&str>) -> String {
+    let rc = if caps.is_some() { 0 } else { 42 };
     let caps = caps.map(|c| format!(" caps {c}")).unwrap_or_default();
     let body = format!(
-        "#!/bin/sh\necho \"$*\" >> \"{log}\"\ncase \"$1\" in version) echo \"pulse-hold 0.0.1 proto 1 build 000000000000{caps}\";; *) exit 42;; esac\n",
+        "#!/bin/sh\necho \"$*\" >> \"{log}\"\ncase \"$1\" in version) echo \"pulse-hold 0.0.1 proto 1 build 000000000000{caps}\";; *) exit {rc};; esac\n",
         log = dir.join("other-build.argv").display()
     );
     let sha = pulse_hold::sha256_hex(body.as_bytes());

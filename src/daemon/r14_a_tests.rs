@@ -93,12 +93,12 @@ fn fish_runs_its_own_reader_and_posix_quotes_it() {
     assert_eq!(opens, fish.matches("end").count(), "balanced blocks");
     let reads = fish.find("head -n 4").expect("reads the four lines");
     assert!(fish[..reads].contains("stty -echo") && fish[reads..].find("stty echo").is_some(), "with echo off, restored");
-    // R15 (A9): the four tags in order, in one glob over the first nine
-    // bytes of each line (` : ' #pX:` — `?` for the quote fish's code may
-    // not spell); the trailing "" keeps `string sub` off stdin when fewer
-    // lines came.
+    // R15 (A9): the four tags in order, in one anchored match over the
+    // first nine bytes of each line (` : ' #pX:` — `.` for the quote fish's
+    // code may not spell; a regex: fish 4's globs have no `?`); the
+    // trailing "" keeps `string sub` off stdin when fewer lines came.
     assert!(
-        fish.contains("string match -q -- \" : ? #pb: : ? #pc: : ? #pz: : ? #pe:\" (string join \"\" (string sub -l 9 -- $__pulse_b \"\"))"),
+        fish.contains("string match -qr -- \"^ : . #pb: : . #pc: : . #pz: : . #pe:\\$\" (string join \"\" (string sub -l 9 -- $__pulse_b \"\"))"),
         "the four tags checked, in order"
     );
     let note = fish.find("hnote").expect("the note");

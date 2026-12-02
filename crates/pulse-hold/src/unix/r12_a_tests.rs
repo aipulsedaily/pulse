@@ -214,13 +214,14 @@ fn fake_holder(run: &std::path::Path, reply: Option<H2C>) -> std::thread::JoinHa
 }
 
 /// The holder refuses an attach-only client, or closes the connection
-/// after its request: the client ends, runs nothing. Controls: a creating
-/// client (which did not start that holder) falls back.
+/// after its request: the client ends, runs nothing. R15 (A4, Astra 6): a
+/// CREATING client that did not start that holder runs nothing either (R12's
+/// control fell back: the session token's rc a second time) — attach-only.
 #[test]
 fn an_attach_only_client_the_holder_turns_away_runs_no_shell() {
     let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
     for (tag, reply) in [("hrefused", Some(H2C::Refused("wrong session secret".into()))), ("hclosed", None)] {
-        for (create, want) in [(false, NO_SHELL_RC), (true, 127)] {
+        for (create, want) in [(false, NO_SHELL_RC), (true, NO_SHELL_RC)] {
             let run = run_dir(&format!("{tag}-{create}"));
             let holder = fake_holder(&run, reply.clone());
             let (rd, _wr) = typed(&credential());
@@ -235,12 +236,13 @@ fn an_attach_only_client_the_holder_turns_away_runs_no_shell() {
 
 /// A holder THIS attach created already runs the command: when the link to
 /// it fails, the client ends instead of running it a second time (the same
-/// rc, the same token). Control: a holder it did not create.
+/// rc, the same token). R15 (A4): so does one facing a holder it did NOT
+/// create (R12's control fell back): it may run the session's rc already.
 #[test]
 fn a_client_whose_own_holder_runs_the_command_never_runs_it_again() {
     let tty = RawTty::enter(-1);
     assert_eq!(fallback_after_spawn(&tty, &args(true), true, "holder closed the connection"), NO_SHELL_RC);
-    assert_eq!(fallback_after_spawn(&tty, &args(true), false, "holder closed the connection"), 127, "control");
+    assert_eq!(fallback_after_spawn(&tty, &args(true), false, "holder closed the connection"), NO_SHELL_RC, "an existing holder: attach-only");
 }
 
 // ---------------------------------------------------------------- A3

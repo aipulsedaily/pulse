@@ -1383,7 +1383,8 @@ mod listing_tests {
     /// M6 (reproduced by Opus B): a boot id that could not be read HERE is
     /// not "another boot" — the socket decides. A live session whose sidecar
     /// recorded a real boot keeps its files, and kill never says "absent".
-    /// Premise: a KNOWN other boot is stale. Control: unreadable boot, no
+    /// Premise: a KNOWN other boot is stale when its socket cannot answer
+    /// (R15: a socket that answers is live). Control: unreadable boot, no
     /// socket — proven dead, collected.
     #[test]
     fn an_unreadable_boot_id_is_not_another_boot() {
@@ -1397,8 +1398,17 @@ mod listing_tests {
         let l = hang_up_listener(&d, id);
         let sc = sidecar_read(&d, id).unwrap().unwrap();
         sys::TEST_BOOT.with(|t| *t.borrow_mut() = Some(Some("this-boot".into())));
-        assert_eq!(liveness(&d, id, &sc), Liveness::Stale, "premise: a KNOWN other boot is stale");
+        // R15 (A2, Astra 3): the socket first — one that answers is live,
+        // whatever boot its sidecar names (R14: stale, and gc unlinked it).
+        assert_eq!(liveness(&d, id, &sc), Liveness::Live, "a live socket outvotes an old boot's sidecar");
+        // Premise: a KNOWN other boot settles a socket that cannot be
+        // checked (here ELOOP) — stale.
+        let o = "e0000000-0000-0000-0000-0000000000ef";
+        std::fs::write(d.join(format!("{o}.json")), format!(r#"{{"boot":"an-earlier-boot","pid":1,"proto":{PROTO}}}"#)).unwrap();
+        std::os::unix::fs::symlink(format!("{o}.sock"), d.join(format!("{o}.sock"))).unwrap();
+        assert_eq!(liveness(&d, o, &sidecar_read(&d, o).unwrap().unwrap()), Liveness::Stale, "premise: a KNOWN other boot, its socket unanswerable, is stale");
         sys::TEST_BOOT.with(|t| *t.borrow_mut() = Some(None));
+        assert!(matches!(liveness(&d, o, &sidecar_read(&d, o).unwrap().unwrap()), Liveness::Unknown(_)), "an unreadable boot id: unknown");
         assert_eq!(liveness(&d, id, &sc), Liveness::Live, "an unreadable boot id: the socket decides");
         gc_session_if_dead(&d, id);
         assert!(d.join(format!("{id}.json")).exists() && d.join(format!("{id}.sock")).exists(), "gc keeps a live session's files");
