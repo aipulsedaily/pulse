@@ -1466,15 +1466,17 @@ pub(crate) const SH_CAP_FN: &str = "__phcap";
 /// compatibility boundary — exactly the holder's `ctl::version_caps`: the
 /// FIRST line of `version`'s output, split on whitespace, every whole word
 /// after the first `caps` word is a capability. `__phcap "$out" word`
-/// succeeds only when `word` is one of them. A subshell function (its IFS
-/// and `set -f` never leak; no word is glob-expanded); no external command
-/// (the newline is made by `printf`, never a literal in the body). R15
-/// matched `*"kill-inst"*` anywhere in the output: a near-name
-/// (`kill-inst2`), a word before `caps` or a diagnostic carrying the text
-/// passed.
-pub(crate) const SH_HAS_CAP: &str = "__phcap() ( __n=$(printf '\\n.'); __n=${__n%.}; __l=${1%%\"$__n\"*}; \
-IFS=$(printf ' \\t\\r\\v\\f.'); IFS=${IFS%.}; set -f; __c=; \
-for __w in $__l; do if [ -n \"$__c\" ]; then [ \"$__w\" = \"$2\" ] && exit 0; elif [ \"$__w\" = caps ]; then __c=1; fi; done; exit 1 )";
+/// succeeds only when `word` is one of them. Pure pattern matching — the
+/// first line cut at the first newline (made by `echo`, never a literal),
+/// everything up to the first whitespace-delimited `caps` removed, the
+/// word matched QUOTED between `[[:space:]]` (space, tab, CR, VT, FF): no
+/// word splitting, no IFS, no glob expansion, no external command — and
+/// no `'`, `!` or `\` (the side lane's `sh_c` quoting). R15 matched
+/// `*"kill-inst"*` anywhere in the output: a near-name (`kill-inst2`), a
+/// word before `caps` or a diagnostic carrying the text passed.
+pub(crate) const SH_HAS_CAP: &str = "__phcap() { __pcn=$(echo; echo .); __pcn=${__pcn%.}; __pcl=${1%%\"$__pcn\"*}; __pcl=\" $__pcl \"; \
+case $__pcl in *[[:space:]]caps[[:space:]]*) ;; *) return 1;; esac; __pcl=\" ${__pcl#*[[:space:]]caps[[:space:]]} \"; \
+case $__pcl in *[[:space:]]\"$2\"[[:space:]]*) return 0;; esac; return 1; }";
 
 /// R16 (B5, Astra 7b), pure: the same grammar in Rust (`pulse_hold`'s
 /// `ctl::version_caps`, which is unix-only): does `version` output `out`

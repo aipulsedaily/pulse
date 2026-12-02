@@ -696,8 +696,8 @@ fn posix_path(p: &std::path::Path) -> String {
 /// named `kill-inst` lies in the shell's directory) and other whitespace.
 /// Otherwise nothing reaches the holder: `noqual`, exit 9. The Rust mirror
 /// of the grammar agrees on every case. (Only the trust helpers are
-/// stubbed: the body's own text runs.) R15 matched `*"kill-inst"*`
-/// anywhere in the output.
+/// stubbed: the body's own text runs, quoted by `sh_c` exactly as the side
+/// lane sends it.) R15 matched `*"kill-inst"*` anywhere in the output.
 #[test]
 fn the_kill_bodys_capability_gate_is_the_holders_grammar() {
     use std::os::windows::process::CommandExt;
@@ -709,9 +709,10 @@ fn the_kill_bodys_capability_gate_is_the_holders_grammar() {
     std::fs::write(dir.join("pulse-hold"), "#!/bin/sh\nif [ \"$1\" = version ]; then cat \"${0%/*}/version.txt\"; exit 0; fi\necho \"KILLED $*\"\n").expect("holder");
     std::fs::write(home.join(KILL_INST_CAP), b"").expect("a file named like the capability");
     let body = kill_body_for(id, &[h.into()], inst).expect("a body");
+    assert!(!body.contains('\'') && !body.contains('!') && !body.contains('\\'), "the body survives the side lane's quoting (sh_c)");
     let rest = body.strip_prefix(bootstrap::SH_TRUST).expect("the body starts with the trust helpers");
-    let script = format!("__PH='{}'; __phok() {{ return 0; }}; {rest}", posix_path(&home));
-    let cases: [(&str, bool); 10] = [
+    let script = format!("__PH={}; __phok() {{ return 0; }}; {rest}", posix_path(&home));
+    let cases: [(&str, bool); 11] = [
         ("pulse-hold 0.1.22 proto 3 build 0123456789ab caps kill-inst\n", true),
         ("pulse-hold 0.1.22 proto 3 build 0123456789ab caps other kill-inst\n", true),
         ("pulse-hold 0.1.22 proto 3 build 0123456789ab caps\tkill-inst\r\n", true),
@@ -719,6 +720,7 @@ fn the_kill_bodys_capability_gate_is_the_holders_grammar() {
         ("pulse-hold 0.1.22 proto 3 build 0123456789ab caps kill-inst2\n", false),
         ("pulse-hold 0.1.22 proto 3 build 0123456789ab caps xkill-inst\n", false),
         ("pulse-hold 0.1.22 proto 3 build kill-inst caps other\n", false),
+        ("pulse-hold 0.1.22 proto 3 build xcapsx kill-inst caps other\n", false),
         ("pulse-hold 0.1.22 proto 3 build 0123456789ab caps other\nkill-inst\n", false),
         ("pulse-hold 0.1.22 proto 3 build 0123456789ab caps *\n", false),
         ("error: kill-inst is not available\n", false),
@@ -726,9 +728,10 @@ fn the_kill_bodys_capability_gate_is_the_holders_grammar() {
     for (out, want) in cases {
         assert_eq!(version_has_cap(out, KILL_INST_CAP), want, "the holder's grammar: {out:?}");
         std::fs::write(dir.join("version.txt"), out).expect("version");
+        // Exactly as the side lane sends it: `sh -c '<body>'` (sh_c).
         let o = std::process::Command::new(posix_sh())
             .arg("-c")
-            .arg(&script)
+            .arg(sh_c(&script))
             .current_dir(&home)
             .creation_flags(crate::NO_WINDOW)
             .output()
