@@ -329,6 +329,10 @@ pub const BUILD_LOCK: &str = ".lock";
 #[derive(Debug)]
 pub struct BuildUse {
     _lock: std::fs::File,
+    /// R14 (A1, Neon 1 R13-4): the installed binary this use holds — the
+    /// path a holder started from this build must be exec'd as (after a
+    /// reinstall it is NOT `current_exe()`, which names the deleted image).
+    pub bin: PathBuf,
 }
 
 /// This process's use of its own build: marked used and held. None when
@@ -389,7 +393,7 @@ pub fn hold_build_at(exe: &Path, rt: &Path) -> Option<BuildUse> {
         // Marked under the lock: a collection deciding under its exclusive
         // lock either sees this mark or finished before this use began.
         mark_used_at(exe);
-        return Some(BuildUse { _lock: f });
+        return Some(BuildUse { _lock: f, bin: exe.to_path_buf() });
     }
     None
 }
@@ -399,20 +403,58 @@ pub fn hold_build_at(exe: &Path, rt: &Path) -> Option<BuildUse> {
 pub enum OwnBuild {
     /// The installed build that is this image, held (see `BUILD_LOCK`).
     Held(BuildUse),
-    /// This image is not an installed build (not under `~/.pulse/rt`).
+    /// R14 (A3, Astra 3b): this image is POSITIVELY not an installed build
+    /// — its path was resolved and lies outside `~/.pulse` (a standalone
+    /// binary: the harness's, a test's). The only exemption from a hold.
     NotABuild,
-    /// This image WAS an installed build, collected before its use was
-    /// held, and it could not be installed again: nothing holds it — no
-    /// holder may be started from it (a session would run a deleted binary
-    /// no later Pulse can find or re-exec).
+    /// This image is (or may be) an installed build and nothing holds it:
+    /// collected before its use was held and not installed again, or its
+    /// path or the build root could not be resolved (R14: R13 took that for
+    /// "not a build"). No holder may be started from it — a session would
+    /// run a binary no later Pulse can find, re-exec or keep from gc.
     Unheld(String),
 }
 
 /// `hold_own_build_at` for this process: its executable path and its
 /// running image (`/proc/self/exe`, readable even once unlinked).
 pub fn hold_own_build() -> OwnBuild {
-    let (Ok(exe), Ok(rt)) = (std::env::current_exe(), rt_dir()) else { return OwnBuild::NotABuild };
-    hold_own_build_at(&exe, Path::new("/proc/self/exe"), &rt)
+    #[cfg(test)]
+    if let Some(f) = TEST_OWN_BUILD.with(|t| t.borrow_mut().take()) {
+        return f();
+    }
+    own_build_from(std::env::current_exe(), rt_dir(), home(), Path::new("/proc/self/exe"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: what the next `hold_own_build` of this thread (a forked
+    /// holder inherits it) comes to.
+    pub static TEST_OWN_BUILD: std::cell::RefCell<Option<Box<dyn FnOnce() -> OwnBuild>>> = std::cell::RefCell::new(None);
+}
+
+/// R14 (A3, Astra 3b): the classification behind `hold_own_build` — `exe`
+/// the executable path (`current_exe`), `rt` the validated build root,
+/// `home` the runtime root it lives under. Only an executable whose path
+/// was resolved AND lies outside `<home>/.pulse` is `NotABuild`; every
+/// failure to tell is `Unheld` (fail closed).
+pub fn own_build_from(exe: io::Result<PathBuf>, rt: io::Result<PathBuf>, home: io::Result<PathBuf>, image: &Path) -> OwnBuild {
+    let exe = match exe {
+        Ok(e) => e,
+        Err(e) => return OwnBuild::Unheld(format!("its executable could not be resolved ({e})")),
+    };
+    match rt {
+        Ok(rt) => hold_own_build_at(&exe, image, &rt),
+        Err(e) => {
+            // No usable build root: a standalone binary needs none; one that
+            // may live under it cannot be held.
+            let pulse = home.ok().map(|h| h.join(".pulse"));
+            let canon = pulse.as_ref().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+            match (pulse, canon) {
+                (Some(p), Some(c)) if !exe.starts_with(&p) && !exe.starts_with(&c) => OwnBuild::NotABuild,
+                _ => OwnBuild::Unheld(format!("its build directory could not be used ({e})")),
+            }
+        }
+    }
 }
 
 /// R13 (A3, Opus B R12-1): hold the installed build this process RUNS.
@@ -430,8 +472,13 @@ pub fn hold_own_build() -> OwnBuild {
 /// upload) and that copy is held, after its bytes are checked to be the
 /// image's. When even that fails: `Unheld`.
 pub fn hold_own_build_at(exe: &Path, image: &Path, rt: &Path) -> OwnBuild {
-    let Ok(rt_c) = std::fs::canonicalize(rt) else { return OwnBuild::NotABuild };
-    if !exe.starts_with(&rt_c) {
+    let rt_c = match std::fs::canonicalize(rt) {
+        Ok(c) => c,
+        // R14 (A3): an unresolvable build root proves nothing about `exe`.
+        Err(e) if exe.starts_with(rt) => return OwnBuild::Unheld(format!("its build directory could not be resolved ({e})")),
+        Err(_) => return OwnBuild::NotABuild,
+    };
+    if !exe.starts_with(&rt_c) && !exe.starts_with(rt) {
         return OwnBuild::NotABuild;
     }
     let ino = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));

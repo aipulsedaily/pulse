@@ -76,8 +76,11 @@ pub enum C2H {
     /// The mirror's visible screen as text (debug/harness; needs the secret).
     Screen { secret: Vec<u8> },
     /// End the session: the holder closes the PTY master, which hangs up
-    /// every process on it (root-owned ones included).
-    Kill,
+    /// every process on it (root-owned ones included). R14 (A5): `expect` —
+    /// only while it runs THAT instance (`engine.inst()`); a mismatch is
+    /// refused (`Refused("inst <running>")`) and nothing ends. The reply
+    /// names the instance ended (`Reply("ok <inst>")`).
+    Kill { expect: Option<String> },
     /// The client is leaving on purpose (the session keeps running).
     Detach,
     /// Live-upgrade handoff request (Phase 5): pass the master fd to the

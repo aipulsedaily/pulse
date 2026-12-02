@@ -31,6 +31,13 @@ pub struct AttachArgs {
     /// R13 (A3): set by `cmd_attach` when this process's own build could
     /// not be held (`sys::OwnBuild::Unheld`): no holder is started from it.
     pub build_unheld: Option<String>,
+    /// R14 (A1, Neon 1 R13-4 / Neon 2 F2): the installed binary of the build
+    /// this attach holds (`sys::BuildUse::bin`) — what a holder started under
+    /// systemd-run is exec'd as. After `hold_own_build` installed a collected
+    /// image again, `current_exe()` names the DELETED image (`… (deleted)`):
+    /// R13 exec'd that, and the scope never started. None: not an installed
+    /// build (standalone) — `current_exe()`.
+    pub bin: Option<PathBuf>,
 }
 
 pub fn parse(args: &[String]) -> Result<AttachArgs, String> {
@@ -44,6 +51,7 @@ pub fn parse(args: &[String]) -> Result<AttachArgs, String> {
         pipe: false,
         cmd: Vec::new(),
         build_unheld: None,
+        bin: None,
     };
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -598,18 +606,126 @@ pub(super) const READY_WAIT: Duration = Duration::from_secs(10);
 /// starting before systemd-run is taken for hung (a dead user bus).
 const SCOPE_WAIT: Duration = Duration::from_secs(4);
 
-/// A pipe: (read end, write end), both close-on-exec unless `inherit_wr`.
-fn status_pipe(inherit_wr: bool) -> io::Result<(i32, i32)> {
+/// A pipe: (read end, write end). R14 (A1, Astra 1 / Neon 1 R13-1): each
+/// end's inheritance across an exec is stated SEPARATELY — `cloexec_rd`,
+/// `cloexec_wr` — never implied. R13's `status_pipe(inherit_wr)` always
+/// closed the read end on exec; `start_in_scope` passed exactly that end to
+/// systemd-run as `--secret-fd`, so every scoped holder found no secret,
+/// ended, and the session fell back unscoped (killed at logout on
+/// `KillUserProcesses=yes` hosts) with a false "no user bus" note.
+pub(super) fn pipe_fds(cloexec_rd: bool, cloexec_wr: bool) -> io::Result<(i32, i32)> {
     let mut p = [0i32; 2];
     // SAFETY: two fds for a fresh pipe.
     if unsafe { libc::pipe(p.as_mut_ptr()) } != 0 {
         return Err(sys::errno());
     }
-    sys::set_cloexec(p[0]);
-    if !inherit_wr {
-        sys::set_cloexec(p[1]);
-    }
+    set_inherit(p[0], !cloexec_rd);
+    set_inherit(p[1], !cloexec_wr);
     Ok((p[0], p[1]))
+}
+
+/// `fd` survives an exec (`inherit`) or is closed by it.
+pub(super) fn set_inherit(fd: i32, inherit: bool) {
+    // SAFETY: fcntl on an fd the caller owns.
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFD);
+        if fl >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, if inherit { fl & !libc::FD_CLOEXEC } else { fl | libc::FD_CLOEXEC });
+        }
+    }
+}
+
+/// A status pipe: the read end is the waiter's alone (closed on exec); the
+/// write end goes to the holder across an exec when `inherit_wr`.
+fn status_pipe(inherit_wr: bool) -> io::Result<(i32, i32)> {
+    pipe_fds(true, !inherit_wr)
+}
+
+/// R14 (A2, Astra 2): why a creation reservation (`reserve_creation`) was
+/// not taken.
+pub(super) enum Reserve {
+    /// Another starter holds it — a creating attach, or a holder it started
+    /// that has neither bound its socket nor ended: it may still start the
+    /// session's shell.
+    Busy,
+    /// The lock itself failed (open, flock): nothing was started.
+    Failed(io::Error),
+}
+
+/// R14 (A2, Astra 2): take session `id`'s creation reservation — `<id>.lock`
+/// in `run`, `flock`ed EXCLUSIVE, CHECKED (R13 ignored the result), and the
+/// path re-checked to name the locked file (a lock removed and re-created
+/// meanwhile guards nothing). Waits at most `wait` for a starter that holds
+/// it. The descriptor is close-on-exec; the reservation is TRANSFERRED to
+/// the holder that is started (it inherits the open file and keeps it until
+/// its socket is bound, or it ends) — never released with `LOCK_UN`, which
+/// releases it for every process sharing it.
+pub(super) fn reserve_creation(run: &Path, id: &str, wait: Duration) -> Result<i32, Reserve> {
+    use std::os::unix::fs::MetadataExt;
+    let path = run.join(format!("{id}.lock"));
+    let lockp = sys::cstr(&path.to_string_lossy());
+    let until = Instant::now() + wait;
+    let mut said_busy = false;
+    loop {
+        // SAFETY: a NUL-terminated path; a fresh fd owned from here on.
+        let fd = unsafe { libc::open(lockp.as_ptr(), libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0o600) };
+        if fd < 0 {
+            return Err(Reserve::Failed(sys::errno()));
+        }
+        let got = loop {
+            // SAFETY: a valid fd.
+            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break Ok(());
+            }
+            let e = sys::errno();
+            match e.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EWOULDBLOCK) => {
+                    if !said_busy {
+                        said_busy = true;
+                        #[cfg(test)]
+                        TEST_RESERVATION_BUSY.with(|h| {
+                            if let Some(f) = h.borrow_mut().take() {
+                                f();
+                            }
+                        });
+                    }
+                    if Instant::now() >= until {
+                        break Err(Reserve::Busy);
+                    }
+                    // A bounded wait for the holder's own release (its bind
+                    // or its end), polled.
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break Err(Reserve::Failed(e)),
+            }
+        };
+        if let Err(e) = got {
+            close_fd(fd);
+            return Err(e);
+        }
+        // The path must still name the file locked.
+        // SAFETY: a stat out-parameter of the right type.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid fd.
+        let same = unsafe { libc::fstat(fd, &mut st) } == 0
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.dev() == st.st_dev && m.ino() == st.st_ino);
+        if same {
+            return Ok(fd);
+        }
+        close_fd(fd);
+        if Instant::now() >= until {
+            return Err(Reserve::Busy);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: run once when `reserve_creation` first finds the
+    /// reservation held by another starter (the witness that a second
+    /// creator reached the contested lock).
+    pub(super) static TEST_RESERVATION_BUSY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
 
 fn close_fd(fd: i32) {
@@ -641,12 +757,17 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
             "this build was removed and could not be installed again ({why}); Pulse uploads it again on the next connection"
         )));
     }
-    let lockp = sys::cstr(&run.join(format!("{}.lock", a.id)).to_string_lossy());
-    let lock = unsafe { libc::open(lockp.as_ptr(), libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC, 0o600) };
-    if lock < 0 {
-        return Err(not_started(sys::errno()));
-    }
-    unsafe { libc::flock(lock, libc::LOCK_EX) };
+    // R14 (A2, Astra 2): the creation reservation — checked, and handed to
+    // the holder this call starts (see `reserve_creation`).
+    let lock = match reserve_creation(run, &a.id, ready_wait) {
+        Ok(fd) => fd,
+        Err(Reserve::Failed(e)) => return Err(SpawnError::NotStarted(format!("the session's creation lock could not be taken: {e}"))),
+        Err(Reserve::Busy) => {
+            return Err(SpawnError::Uncertain(
+                "another connection is creating this session (its holder may still start the session's shell)".into(),
+            ))
+        }
+    };
     let sock = run.join(format!("{}.sock", a.id));
     let result = (|| {
         // K10: only a PROVEN absence starts a holder under this id — one
@@ -684,7 +805,8 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
             // consuming a pipe must not leave the fallback without it.
             let secret = read_secret_fd(rd);
             if lg.use_scope {
-                if start_in_scope(a, cols, rows, &lg.verdict, &secret, swr, ready_wait) {
+                let fds = ScopeFds { status: swr, lock };
+                if start_in_scope(a, (cols, rows), &lg.verdict, &secret, fds, ready_wait) {
                     unsafe { libc::_exit(0) };
                 }
                 // No systemd-run after all (and PROVEN: no holder under it
@@ -698,7 +820,9 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
                 // proven, nothing started.)
                 unsafe { libc::_exit(0) };
             }
-            detach_stdio(&[swr]);
+            // R14 (A2): the reservation goes with the holder (kept open
+            // across the detach) until its socket is bound or it ends.
+            detach_stdio(&[swr, lock]);
             holder::holder_main(HoldArgs {
                 id: a.id.clone(),
                 cols,
@@ -710,6 +834,7 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
                 persist,
                 status_fd: swr,
                 run: Some(run.to_path_buf()),
+                lock_fd: lock,
             });
         }
         close_fd(rd);
@@ -733,11 +858,27 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
         }
         verdict.map(|()| true)
     })();
-    unsafe {
-        libc::flock(lock, libc::LOCK_UN);
-        libc::close(lock);
+    // R14 (A2, Astra 2): only OUR descriptor is closed — the reservation
+    // stays with a holder that still has it (released when that holder's
+    // socket is bound, or it ends). R13 `flock(LOCK_UN)`ed here, which
+    // releases the lock for every process sharing it: a second creating
+    // attach then started a second shell beside a holder that had only
+    // timed out.
+    close_fd(lock);
+    // A holder that ended before starting anything because the session
+    // came up meanwhile (`holder_main`'s staleness proof): it is up.
+    match result {
+        Err(SpawnError::NotStarted(_)) if super::ctl::connect_verdict(&UnixStream::connect(&sock).map(|_| ())) == super::ctl::Liveness::Live => Ok(false),
+        r => r,
     }
-    result
+}
+
+/// The descriptors `start_in_scope` hands across systemd-run: the attach's
+/// status pipe (relayed to) and the creation reservation (inherited by the
+/// holder, see `reserve_creation`).
+pub(super) struct ScopeFds {
+    pub status: i32,
+    pub lock: i32,
 }
 
 /// R13 (A2): wait at most `wait` for what a holder's status pipe `fd`
@@ -802,19 +943,27 @@ pub(super) fn await_ready(fd: i32, wait: Duration) -> Result<(), SpawnError> {
 /// is PROVEN that no holder under systemd-run said it is starting a shell
 /// (systemd-run could not register the scope, or hung and was stopped
 /// first): the caller then starts the holder itself.
-fn start_in_scope(a: &AttachArgs, cols: u16, rows: u16, verdict: &str, secret: &[u8; 32], status: i32, ready_wait: Duration) -> bool {
-    let Ok((qr, qw)) = status_pipe(true) else { return false };
-    let Ok((srd, swr)) = status_pipe(true) else {
+pub(super) fn start_in_scope(a: &AttachArgs, (cols, rows): (u16, u16), verdict: &str, secret: &[u8; 32], fds: ScopeFds, ready_wait: Duration) -> bool {
+    let ScopeFds { status, lock } = fds;
+    // The holder's status words: their write end crosses the exec.
+    let Ok((qr, qw)) = pipe_fds(true, false) else { return false };
+    // R14 (A1): the secret — its READ end crosses the exec (`--secret-fd`),
+    // its write end is ours only.
+    let Ok((srd, swr)) = pipe_fds(false, true) else {
         close_fd(qr);
         close_fd(qw);
         return false;
     };
-    // (The secret's write end is ours only.)
-    sys::set_cloexec(swr);
     // The scope makes the holder a unit of the user's systemd manager (kept
     // alive by linger) instead of a member of this login session's scope,
-    // which logind tears down at logout.
-    let me = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    // which logind tears down at logout. R14 (A1): exec'd as the HELD
+    // build's binary (`a.bin`), never a deleted image.
+    let me = a
+        .bin
+        .clone()
+        .or_else(|| std::env::current_exe().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let unit = format!("--unit=pulse-hold-{}", &a.id[..a.id.len().min(36)]);
     let mut argv: Vec<String> = vec![
         "systemd-run".into(),
@@ -840,6 +989,10 @@ fn start_in_scope(a: &AttachArgs, cols: u16, rows: u16, verdict: &str, secret: &
         srd.to_string(),
         "--status-fd".into(),
         qw.to_string(),
+        // R14 (A2): the creation reservation, held by the holder until its
+        // socket is bound (an older holder build ignores the flag).
+        "--lock-fd".into(),
+        lock.to_string(),
         "--".into(),
     ];
     argv.extend(a.cmd.iter().cloned());
@@ -854,6 +1007,8 @@ fn start_in_scope(a: &AttachArgs, cols: u16, rows: u16, verdict: &str, secret: &
     if g == 0 {
         // Its holder speaks on `qw` only: the attach's pipe is relayed.
         close_fd(status);
+        // R14 (A2): the reservation crosses the exec to the holder.
+        set_inherit(lock, true);
         unsafe {
             libc::execvp(cp[0], cp.as_ptr());
             libc::_exit(127);
@@ -908,14 +1063,29 @@ pub(super) fn relay_scope(qr: i32, status: i32, g: i32, ready_wait: Duration) ->
             loop {
                 // SAFETY: reads into a buffer of the given length.
                 let n = unsafe { libc::read(qr, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
-                if n <= 0 {
-                    break;
+                if n > 0 {
+                    if relay(&b[..n as usize], &mut started) {
+                        return true;
+                    }
+                    continue;
                 }
-                if relay(&b[..n as usize], &mut started) {
-                    return true;
+                if n < 0 && sys::errno().kind() == io::ErrorKind::Interrupted {
+                    continue;
                 }
+                if n == 0 || started {
+                    // EOF: every writer is gone — what they said is all
+                    // there is (R14: only EOF proves it).
+                    return started;
+                }
+                // R14 (A2, Astra 2): `EAGAIN` (or an error) after stopping
+                // systemd-run proves nothing — another process still holds
+                // the holder's status pipe (a starter systemd-run forked
+                // before it died) and may yet start the session's shell. Not
+                // proven silent: the attach is told a holder may be starting
+                // (its verdict is `Uncertain`, no second holder).
+                let _ = sys::write_all_fd(status, &[holder::STATUS_STARTING]);
+                return true;
             }
-            return started;
         }
         let mut pfd = libc::pollfd { fd: qr, events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd.
@@ -926,6 +1096,11 @@ pub(super) fn relay_scope(qr: i32, status: i32, g: i32, ready_wait: Duration) ->
         let n = unsafe { libc::read(qr, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
         if n < 0 && sys::errno().kind() == io::ErrorKind::Interrupted {
             continue;
+        }
+        if n < 0 && !started {
+            // R14 (A2): a failed read proves no writer gone: not silent.
+            let _ = sys::write_all_fd(status, &[holder::STATUS_STARTING]);
+            return true;
         }
         if n <= 0 {
             // Every writer is gone: systemd-run exited (it could not
@@ -997,14 +1172,7 @@ pub fn cmd_attach(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let _use = match own {
-        sys::OwnBuild::Held(u) => Some(u),
-        sys::OwnBuild::NotABuild => None,
-        sys::OwnBuild::Unheld(why) => {
-            a.build_unheld = Some(why);
-            None
-        }
-    };
+    let _use = own_build_into(&mut a, own);
     let run = sys::run_dir();
     if let Ok(run) = &run {
         maybe_reexec(run, &a.id);
@@ -1020,6 +1188,24 @@ pub fn cmd_attach(args: &[String]) -> i32 {
     // must not be able to read it out (or core-dump it).
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     attach_tty(&a, run, 0, &mut io::stdout(), &nonce, AUTH_WAITS)
+}
+
+/// What this attach's own build came to, applied to its arguments: a held
+/// build's binary is what a scoped holder is exec'd as (R14, A1: after a
+/// reinstall it is not `current_exe()`); an unheld one starts no holder
+/// (R13, A3). The held use is returned (kept for the process's life).
+pub(super) fn own_build_into(a: &mut AttachArgs, own: sys::OwnBuild) -> Option<sys::BuildUse> {
+    match own {
+        sys::OwnBuild::Held(u) => {
+            a.bin = Some(u.bin.clone());
+            Some(u)
+        }
+        sys::OwnBuild::NotABuild => None,
+        sys::OwnBuild::Unheld(why) => {
+            a.build_unheld = Some(why);
+            None
+        }
+    }
 }
 
 /// The tty lane of `cmd_attach` from raw mode on: `fd` is the terminal

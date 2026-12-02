@@ -14395,6 +14395,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("wsl_inband_upload", case_wsl_inband_upload),
         ("typed_lane_off", case_typed_lane_off),
         ("nohook_after_sudo_su", case_nohook_after_sudo_su),
+        ("nohook_fish", case_nohook_fish),
     ];
 
     let selected: Vec<_> = match case {
@@ -14540,6 +14541,12 @@ fn case_typed_lane_off() -> anyhow::Result<()> {
     };
     anyhow::ensure!(std::env::var_os(TYPED_LANE_ENV).is_none(), "premise: the probe runs this case with {TYPED_LANE_ENV} unset");
     let opener = format!("ssh {}", rig.join(" "));
+    // R14 (A4, Astra 15): what the typed lane would leave on the HOST — a
+    // holder session (a socket) or an uploaded build — read before and
+    // after the episode: nothing may appear.
+    let host_state = || rig_run(&rig, "ls -1 $HOME/.pulse/run/*/ $HOME/.pulse/rt/ 2>/dev/null | sort; echo HOST-STATE-END", b"");
+    let before = host_state()?;
+    anyhow::ensure!(before.contains("HOST-STATE-END"), "premise: the host's Pulse state is readable: {before:?}");
     let log0 = daemon_log_len();
     let mut c = Conn::open()?;
     let _ = c.first_snapshot()?;
@@ -14547,11 +14554,12 @@ fn case_typed_lane_off() -> anyhow::Result<()> {
     c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
     let mut ctl = Conn::open_ctl(&master_token()?, None)?;
     let mut rid = 13500u64;
+    // Barrier: the local shell is at a hooked prompt (R14: no settle sleep —
+    // what is typed now is read by that prompt).
     await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
-    std::thread::sleep(Duration::from_millis(500));
     c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
-    // v0.1.22: the remote shell is hooked.
-    await_log(log0, 60, "nested shell hooked (depth 1")?;
+    // v0.1.22: the remote shell is hooked — THIS terminal's (R14: scoped).
+    await_log(log0, 60, &format!("terminal {id}: nested shell hooked (depth 1"))?;
     // The daemon's own word that the lane is off (once per depth-1 init).
     await_log(log0, 30, &format!("terminal {id}: typed ssh — the typed-ssh persistence lane is off"))?;
     // A consent given anyway is refused.
@@ -14560,9 +14568,10 @@ fn case_typed_lane_off() -> anyhow::Result<()> {
         CtlBody::Err { code, .. } if code == "typed_lane_off" => {}
         other => anyhow::bail!("PersistHost with the typed lane off returned {other:?} (expected the typed_lane_off refusal)"),
     }
-    // The remote shell runs what is typed — and is not under a holder.
+    // The remote shell runs what is typed — and is not under a holder. (The
+    // injection is acknowledged — hooked, above — so input is the shell's:
+    // no settle sleep.)
     await_screen(&mut ctl, &mut rid, id, 30, "the remote prompt", |l| last_nonblank(l).ends_with('$'))?;
-    std::thread::sleep(Duration::from_millis(400));
     c.send(&C2D::Input { id, bytes: b"echo LANEOFF=$((6*7)) HOLD=${PULSE_HOLD_ID-none}\r".to_vec() })?;
     let shot = await_screen(&mut ctl, &mut rid, id, 20, "LANEOFF", |l| l.iter().any(|x| x.starts_with("LANEOFF=42")))?;
     let line = shot.iter().find(|x| x.starts_with("LANEOFF=42")).cloned().unwrap_or_default();
@@ -14582,9 +14591,15 @@ fn case_typed_lane_off() -> anyhow::Result<()> {
     ] {
         anyhow::ensure!(!mine.contains(forbidden), "with the typed lane off the daemon logged {forbidden:?} for the tab:\n{mine}");
     }
-    let snap = c.snapshot_until(10, |s| s.terminals.iter().any(|t| t.id == id))?;
-    let t = snap.terminals.iter().find(|t| t.id == id).expect("the tab");
+    // R14: the tab's state AFTER every action above — a request answered
+    // now (R13 accepted any snapshot, possibly one queued before the
+    // episode).
+    let t = ctl_term(&mut ctl, &mut rid, id)?;
     anyhow::ensure!(t.persist.is_none(), "the tab carries a persist status with the lane off: {:?}", t.persist);
+    // R14: and on the host, nothing of the lane: no holder session, no
+    // upload.
+    let after = host_state()?;
+    anyhow::ensure!(after == before, "with the typed lane off the host's Pulse state changed:\nbefore {before:?}\nafter  {after:?}");
     ensure_no_new_panics(log0)?;
     c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
     delete_terminal(&mut c, id);
@@ -14596,45 +14611,127 @@ fn case_typed_lane_off() -> anyhow::Result<()> {
 /// hook bodies do not fit (dash is neither bash nor zsh). Its injection's
 /// REAL reader runs in that dash and says "no hooks here" (`hnote`
 /// `{"kind":"nohook"}` under the injection's own token); the daemon takes it
-/// as the injection's acknowledgement and releases at once what the user
-/// typed while the injection was in flight — the dash runs it — instead of
-/// holding it for INIT_TIMEOUT (10 s) and discarding it (R12). The line is
-/// typed only after the injection is ARMED (the barrier), so it is held,
-/// never passed straight through.
+/// as the injection's acknowledgement and releases what the user typed while
+/// the injection was in flight — the dash runs it — instead of holding it
+/// for INIT_TIMEOUT (10 s) and discarding it (R12).
+///
+/// R14 (A4, Astra 15): the line is PROVEN held. R13 typed it at "armed",
+/// where a submitted line still goes straight to the shell (`BeforeReader`).
+/// Now a gate on the host holds the reader between its reads and its note:
+/// the `stty echo` it runs right after its last read (a wrapper first on
+/// root's PATH, armed for this case only) says "in the reads" and waits. The
+/// line is typed only then — its payload read, its acknowledgement not yet
+/// sent — and must not be in the shell's tty (`FIONREAD` 0: the daemon holds
+/// it). The gate opens; the note comes; the daemon reports the held bytes
+/// DELIVERED on that acknowledgement — exactly the line's bytes — and only
+/// then does the shell's output show it.
 fn case_nohook_after_sudo_su() -> anyhow::Result<()> {
+    nohook_held_case("dash", "__probe_nohook__", 13700)
+}
+
+/// R14 (A4, Astra 15): the same, in FISH — its own reader (the polyglot
+/// head of the reader line) says "no hooks here"; R13's fish never
+/// answered (the line was held for the 10 s backstop and dropped).
+fn case_nohook_fish() -> anyhow::Result<()> {
+    nohook_held_case("fish", "__probe_nohook_fish__", 13900)
+}
+
+/// The host-side gate of `nohook_held_case` (installed as root): a `stty`
+/// first on root's PATH that, while armed, marks the reader's `-echo`
+/// ("entered") and holds its `echo` ("in the reads" → wait for "open").
+const NOHOOK_GATE: &str = "/tmp/pulse-nohook-gate";
+fn nohook_gate_script() -> String {
+    format!(
+        "#!/bin/sh\nif [ -e {g}/armed ]; then\n  case \"$1\" in\n    -echo) : > {g}/entered;;\n    echo) : > {g}/in-reads; while [ ! -e {g}/open ]; do sleep 0.1; done;;\n  esac\nfi\nexec /bin/stty \"$@\"\n",
+        g = NOHOOK_GATE
+    )
+}
+
+fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
     let Some(rig) = persist_rig() else {
-        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with sudo and dash)".into()));
+        return Err(skip(format!("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with sudo and {shell})")));
     };
-    let probe = rig_run(&rig, "command -v dash; sudo -n true && echo SUDO-OK", b"")?;
+    let probe = rig_run(&rig, &format!("command -v {shell}; sudo -n true && echo SUDO-OK"), b"")?;
     anyhow::ensure!(probe.contains("SUDO-OK"), "premise: the rig has passwordless sudo: {probe:?}");
-    // (Alpine installs it as /usr/bin/dash — no /bin/dash.)
-    let dash = probe.lines().map(str::trim).find(|l| l.starts_with('/') && l.ends_with("/dash")).map(str::to_string);
-    let Some(dash) = dash else { anyhow::bail!("premise: the rig has dash: {probe:?}") };
-    let opener = format!("sudo su -s {dash}");
+    // (Alpine installs dash as /usr/bin/dash — no /bin/dash.)
+    let suffix = format!("/{shell}");
+    let path = probe.lines().map(str::trim).find(|l| l.starts_with('/') && l.ends_with(&suffix)).map(str::to_string);
+    let Some(path) = path else { anyhow::bail!("premise: the rig has {shell}: {probe:?}") };
+    // The gate, first on root's PATH (sudo's secure_path), DISARMED.
+    let install = format!(
+        "rm -rf {g}; mkdir -p {g}; chmod 777 {g}; printf %s {b64} | base64 -d > /usr/local/bin/stty; chmod 755 /usr/local/bin/stty",
+        g = NOHOOK_GATE,
+        b64 = crate::daemon::bootstrap::base64_encode(nohook_gate_script().as_bytes())
+    );
+    rig_script(&rig, &install, true)?;
+    struct Ungate<'a>(&'a [String]);
+    impl Drop for Ungate<'_> {
+        fn drop(&mut self) {
+            let _ = rig_script(self.0, &format!("touch {NOHOOK_GATE}/open; rm -f /usr/local/bin/stty; rm -rf {NOHOOK_GATE}"), true);
+        }
+    }
+    let _ungate = Ungate(&rig);
+    let which = rig_run(&rig, &format!("sudo su -s {path} -c 'command -v stty'"), b"")?;
+    anyhow::ensure!(which.trim() == "/usr/local/bin/stty", "premise: the gate is the stty the nested {shell} runs: {which:?}");
+    let opener = format!("sudo su -s {path}");
     let log0 = daemon_log_len();
     let mut c = Conn::open()?;
     let _ = c.first_snapshot()?;
     let args: Vec<&str> = rig.iter().map(String::as_str).collect();
-    let id = create_ssh_terminal(&mut c, "__probe_nohook__", &args)?;
+    let id = create_ssh_terminal(&mut c, name, &args)?;
     c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
     let mut ctl = Conn::open_ctl(&master_token()?, None)?;
-    let mut rid = 13700u64;
+    let mut rid = rid0;
     await_hooked_prompt(&mut ctl, &mut rid, id, 120)?;
-    std::thread::sleep(Duration::from_millis(500));
+    rig_run(&rig, &format!("touch {NOHOOK_GATE}/armed"), b"")?;
     c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
     await_log(log0, 30, &format!("terminal {id}: nested hook injection armed (depth 1"))?;
-    let armed = Instant::now();
-    c.send(&C2D::Input { id, bytes: b"echo NOHOOK$((6*7))\r".to_vec() })?;
-    await_log(log0, 30, &format!("terminal {id}: the nested shell at depth 1 (opener {opener}) has no Pulse hooks"))?;
-    let acked = armed.elapsed();
-    anyhow::ensure!(acked < Duration::from_secs(8), "the no-hooks note came {acked:?} after the arm — not before INIT_TIMEOUT's backstop");
+    // Barrier: the reader entered its reads, read the payload, and is held
+    // before its note (host-side; bounded).
+    let gate_at = |what: &str| -> anyhow::Result<()> {
+        let t0 = Instant::now();
+        loop {
+            if rig_run(&rig, &format!("test -e {NOHOOK_GATE}/{what} && echo GATE-YES"), b"")?.contains("GATE-YES") {
+                return Ok(());
+            }
+            anyhow::ensure!(t0.elapsed() < Duration::from_secs(40), "the nested {shell}'s reader never reached {what:?}");
+        }
+    };
+    gate_at("entered")?;
+    gate_at("in-reads")?;
+    anyhow::ensure!(log_since(log0).contains(&format!("terminal {id}: nested hook payload written")), "premise: the payload was written before the reader's last read");
+    // (fish has no `$((…))`: its own arithmetic.)
+    let line: &[u8] = if shell == "fish" { b"echo NOHOOK(math 40 + 2)\r" } else { b"echo NOHOOK$((6*7))\r" };
+    c.send(&C2D::Input { id, bytes: line.to_vec() })?;
+    // The line is not in the nested shell's tty while the note is withheld
+    // (the daemon holds it). Read as root from the shell's own stdin.
+    let pending = rig_run(
+        &rig,
+        &format!(
+            "sudo python3 -c 'import fcntl,termios,struct,subprocess; p=subprocess.check_output([\"pgrep\",\"-nx\",\"{shell}\"]).split()[0].decode(); f=open(\"/proc/%s/fd/0\"%p,\"rb\",buffering=0); b=fcntl.ioctl(f,termios.FIONREAD,struct.pack(\"i\",0)); print(\"PENDING=%d\"%struct.unpack(\"i\",b)[0])'"
+        ),
+        b"",
+    )?;
+    anyhow::ensure!(pending.contains("PENDING=0"), "the line reached the nested {shell}'s tty before its acknowledgement (not held): {pending:?}");
+    let screen = screen_lines(&mut ctl, &mut rid, id)?;
+    anyhow::ensure!(!screen.iter().any(|x| x.trim_start().starts_with("NOHOOK42")), "it ran before the acknowledgement");
+    // The acknowledgement may come now.
+    rig_run(&rig, &format!("touch {NOHOOK_GATE}/open"), b"")?;
+    let acked = Instant::now();
+    let noted = await_log(log0, 30, &format!("terminal {id}: the nested shell at depth 1 (opener {opener}) has no Pulse hooks"))?;
+    let delivered = format!("terminal {id}: {} byte(s) of input held during the hook injection delivered — the injected shell acknowledged its payload", line.len());
+    let log = await_log(log0, 15, &delivered)?;
+    let (at_note, at_release) = (log.find("has no Pulse hooks").unwrap_or(usize::MAX), log.find(&delivered).unwrap_or(0));
+    anyhow::ensure!(at_note < at_release, "released on the note, after it:\n{noted}");
+    anyhow::ensure!(acked.elapsed() < Duration::from_secs(8), "the release came {:?} after the gate opened — not the note's doing", acked.elapsed());
     await_screen(&mut ctl, &mut rid, id, 15, "NOHOOK42", |l| l.iter().any(|x| x.trim_start().starts_with("NOHOOK42")))?;
     let mine: String = log_since(log0).lines().filter(|l| l.contains(&id.to_string())).collect::<Vec<_>>().join("\n");
-    for forbidden in ["were not delivered", "could not be delivered", "nested shell hooked (depth 1"] {
-        anyhow::ensure!(!mine.contains(forbidden), "the no-hooks dash: the daemon logged {forbidden:?}:\n{mine}");
+    for forbidden in ["were not delivered", "could not be delivered", "DISCARDED", "nested shell hooked (depth 1"] {
+        anyhow::ensure!(!mine.contains(forbidden), "the no-hooks {shell}: the daemon logged {forbidden:?}:\n{mine}");
     }
-    println!("[probe]   no-hooks note acknowledged {acked:?} after the arm; the held line ran in the dash");
+    println!("[probe]   {shell}: the line was held through the reads (not in the tty), released on the note, then ran");
     ensure_no_new_panics(log0)?;
+    rig_run(&rig, &format!("rm -f {NOHOOK_GATE}/armed"), b"")?;
     c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
     delete_terminal(&mut c, id);
     Ok(())
@@ -14713,7 +14810,7 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     // plain-shell fallback — would: the rc the promotion WRITES is executed.
     let fixture = format!(
         "#!/bin/sh\ncase \"$1\" in version) echo pulse-hold-fixture;; ls) echo '{{\"id\":\"{sid}\",\"attached\":false}}';; \
-         kill) echo \"killed $3\";; self-check) echo ok fixture;; publish) mv -f \"$0\" \"$2/pulse-hold\";; \
+         kill) echo \"ended $3 ab12\"; echo \"killed $3\";; self-check) echo ok fixture;; publish) mv -f \"$0\" \"$2/pulse-hold\";; \
          attach) echo ATTACHED-OK ENVP=$(env | grep -c -e ^__p -e ^__P -e ^__h=); while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done; [ $# -gt 0 ] && shift; [ $# -gt 0 ] && exec \"$@\";; \
          *) exit 3;; esac\n"
     );
@@ -14857,6 +14954,29 @@ fn case_generated_scripts() -> anyhow::Result<()> {
         stray.insert(0, "echo USERLINE".into());
         let (_, out, _) = run_lines(shell, "", &hooks.reader, &stray, "echo END", None)?;
         check(!any_note(&out), format!("{shell}: lines that are not ours: nothing said ({:?})", out.trim()));
+    }
+    // R14 (A4, Astra 15): FISH runs its own reader — the polyglot head of
+    // the reader line — and says "no hooks here" (family) once, after taking
+    // the four lines (never shown, never run); never in a fish carrying a
+    // token, never for a payload with no note token, never for lines that
+    // are not ours.
+    let (_, have_fish, _) = rig_exec(&rig, "command -v fish || echo NO-FISH", b"")?;
+    check(!have_fish.contains("NO-FISH"), "premise: the rig has fish".into());
+    if !have_fish.contains("NO-FISH") {
+        let body = &hooks.bash_b64[..32];
+        let (_, out, err) = reader_run("fish", "", &hooks, "echo END")?;
+        check(
+            out.matches(&note("family")).count() == 1 && !inited(&out) && out.contains("END") && !out.contains(body),
+            format!("fish: no hooks here — said once, the payload taken unseen, and fish runs on ({:?} {:?})", out.trim(), err.trim()),
+        );
+        let (_, out, _) = reader_run("fish", "set -gx __TC_TOK OLD", &hooks, "echo END")?;
+        check(!any_note(&out) && out.contains("END"), format!("fish: a shell with a token never says it ({:?})", out.trim()));
+        let (_, out, _) = reader_run("fish", "", &bs::nested_injection_with("echo BODY-RAN"), "echo END")?;
+        check(!any_note(&out) && !out.contains("BODY-RAN") && out.contains("END"), format!("fish: a payload with no note token says nothing, runs nothing ({:?})", out.trim()));
+        let mut stray = hooks.payload_lines().to_vec();
+        stray.insert(0, "echo USERLINE".into());
+        let (_, out, _) = run_lines("fish", "", &hooks.reader, &stray, "echo END", None)?;
+        check(!any_note(&out) && out.contains("END"), format!("fish: lines that are not ours: nothing said ({:?})", out.trim()));
     }
     // A body that is evaluated (and here sets no token and says no init):
     // the eval path never says it — whatever the body does.
@@ -15015,6 +15135,21 @@ fn case_generated_scripts() -> anyhow::Result<()> {
             r.reader_ran && r.out.contains(&format!("TOK=42{tok}")) && r.out.contains("AFTER2") && !r.out.contains("unbound") && !r.out.contains("parameter not set"),
             format!("{label} (interactive, set -u): the hooks install and every later command runs clean ({})", r.tail()),
         );
+    }
+    // R14 (A4, Astra 15): an interactive FISH accepts the typed reader line
+    // (its line editor), takes the four lines in its reads, says "no hooks
+    // here" once, and reads commands again; with a token it says nothing.
+    if !have_fish.contains("NO-FISH") {
+        let body = &hooks.bash_b64[..32];
+        let r = pty_session(&rig, "fish -N -i", &[], Some(&hooks.reader), &hooks.payload_lines(), &["echo AFTER(math 1+1)".to_string()])?;
+        check(
+            r.reader_ran && r.answered && r.out.matches(&note("family")).count() == 1 && r.out.contains("AFTER2") && !r.out.contains(body),
+            format!("fish (interactive): its reader takes the lines unseen and says no hooks here once (reader ran {}, {})", r.reader_ran, r.tail()),
+        );
+        let r = pty_session(&rig, "fish -N -i", &["set -gx __TC_TOK feedfeed".to_string()], Some(&hooks.reader), &hooks.payload_lines(), &[])?;
+        // (The echoed reader line spells `hnote` itself: the note is the
+        // OSC, under the injection's token.)
+        check(r.reader_ran && r.answered && !r.out.contains(&format!("]7717;{tok};hnote;")), format!("fish (interactive): with a token, nothing said ({})", r.tail()));
     }
     // A desync's stray payload lines at an interactive prompt — R11 (A2,
     // Astra 10): each is the `:` no-op with one quoted argument. Typed at
@@ -15216,7 +15351,7 @@ def cooked_silent():
     a = termios.tcgetattr(fd)
     return bool(a[3] & termios.ICANON) and not (a[3] & termios.ECHO)
 res = {}
-typed("echo RDY$((40+2))")
+typed(spec.get("ready_cmd") or "echo RDY$((40+2))")
 res["ready"] = until(lambda: b"RDY42" in out, 20)
 for l in spec["pre"]:
     typed(l)
@@ -15230,7 +15365,7 @@ for l in spec["lines"]:
     typed(l)
 for l in spec["post"]:
     typed(l)
-typed("echo TOK=$((40+2))${__TC_TOK-none}")
+typed(spec.get("tok_cmd") or "echo TOK=$((40+2))${__TC_TOK-none}")
 res["answered"] = until(lambda: re.search(rb"TOK=42[0-9a-z]", out) is not None, 20)
 if not eof[0]:
     typed("exit")
@@ -15258,6 +15393,10 @@ fn pty_session_raw(rig: &[String], shell: &str, pre: &[String], raw: &[String], 
         "reader": reader,
         "lines": lines,
         "post": post,
+        // R14: fish has no `$((…))` or `${…-…}`: its own spelling of the
+        // same two answers.
+        "ready_cmd": shell.contains("fish").then_some("echo RDY(math 40+2)"),
+        "tok_cmd": shell.contains("fish").then_some("echo TOK=(math 40+2)(set -q __TC_TOK; and echo $__TC_TOK; or echo none)"),
     });
     let (rc, out, err) = rig_exec(rig, &format!("printf %s {b64} | base64 -d > /tmp/gs-pty.py && python3 /tmp/gs-pty.py"), spec.to_string().as_bytes())?;
     let v: serde_json::Value = serde_json::from_str(out.trim())

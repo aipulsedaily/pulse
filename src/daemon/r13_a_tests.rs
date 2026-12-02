@@ -30,7 +30,9 @@ fn the_reader_says_no_hooks_here_only_where_nothing_was_evaluated() {
         assert_eq!((v["v"].as_u64(), v["why"].as_str()), (Some(1), Some(why)));
     }
     let inj = bootstrap::nested_injection("cafebabe12345678");
-    let r = &inj.reader;
+    // (R14, A4: the POSIX reader follows fish's head — inert in POSIX.)
+    let full = &inj.reader;
+    let r = &full[full.find(";#';").expect("the fish head") + 4..];
     let fam = pulse_hold::hex(NOHOOK_NOTE_FAMILY_JSON.as_bytes());
     let dec = pulse_hold::hex(NOHOOK_NOTE_DECODE_JSON.as_bytes());
     let note = r.find(r#"printf '\033]7717;%s;hnote;%s\007' "$__pulse_t" "$__pulse_x""#).expect("the note is printed");
@@ -55,8 +57,8 @@ fn the_reader_says_no_hooks_here_only_where_nothing_was_evaluated() {
         assert!(r.starts_with(" unset ") && r[..r.find(';').unwrap()].contains(n), "{n} reset first");
         assert!(r.rsplit("unset ").nth(1).is_some_and(|last| last.contains(n)), "{n} unset at the end");
     }
-    assert!(inj.within_line_limit() && !r.contains('!'), "fits, and no history expansion");
-    assert!(bootstrap::is_nested_reader(r), "the line is Pulse's own noise");
+    assert!(inj.within_line_limit() && !full.contains('!'), "fits, and no history expansion");
+    assert!(bootstrap::is_nested_reader(full), "the line is Pulse's own noise");
 }
 
 /// Only a hook injection carries a token for the note; a payload for a

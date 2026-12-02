@@ -199,6 +199,17 @@ impl<T> Pending<T> {
         false
     }
 
+    /// R14: forget (unanswered) the oldest entries while `old(tag)` holds;
+    /// how many were retired.
+    pub fn retire_front_while(&mut self, old: impl Fn(&T) -> bool) -> usize {
+        let mut n = 0;
+        while self.items.front().is_some_and(|x| old(&x.0)) {
+            self.items.pop_front();
+            n += 1;
+        }
+        n
+    }
+
     /// Every unsettled answer, in order, and forget them.
     pub fn drain_answers(&mut self) -> (usize, Vec<u8>) {
         let n = self.items.len();

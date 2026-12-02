@@ -71,6 +71,11 @@ pub struct HoldArgs {
     pub status_fd: i32,
     /// The run directory the creating attach validated (None: resolved here).
     pub run: Option<PathBuf>,
+    /// R14 (A2, Astra 2): the session's creation reservation
+    /// (`attach::reserve_creation`, -1: none) — inherited from the starter,
+    /// held until the socket is bound (or the holder ends), so no second
+    /// creator can start a shell under this id meanwhile.
+    pub lock_fd: i32,
 }
 
 /// R13 (A2): "about to start the session's shell" — written BEFORE the fork:
@@ -302,6 +307,10 @@ struct Holder {
     /// Queries the attached client has not answered yet, oldest first:
     /// (when, the reply that settles it, the answer the mirror would give).
     unanswered: Pending<Instant>,
+    /// R14: when the active client last sent input (None: nothing yet). A
+    /// client that sent something AFTER a query it left unanswered is a
+    /// live link whose terminal declined that query — never a dead one.
+    client_input_at: Option<Instant>,
     /// The active client's input, scanned for the replies that settle them
     /// (across frames; reset with every new client).
     rscan: ReplyScan,
@@ -589,10 +598,26 @@ impl Holder {
         // must not hang on its DSR. Answer from the mirror and hand that
         // client off — closing it is what guarantees its terminal's late
         // answer can never arrive as a second one.
+        //
+        // R14: a client that DID send something back after the query (a
+        // reply to another query, a key) is no dead link: its terminal
+        // declined this query — a Windows console swallows some (OSC 11, the
+        // background colour fish 4 and others ask for at every start) — and
+        // the attached terminal stays the one responder: the query is
+        // retired unanswered, as by any terminal that does not support it.
+        // R13 handed such a live client off three seconds into every fish
+        // start (the ssh link closed, the terminal reconnected).
         if self.unanswered.oldest().is_some_and(|t| t.elapsed() >= QUERY_WAIT) {
-            self.log("terminal query unanswered by the client — holder answers, client handed off");
-            // drop_active answers every unsettled query, once.
-            self.drop_active();
+            let input_at = self.client_input_at;
+            let declined = self.unanswered.retire_front_while(|t| t.elapsed() >= QUERY_WAIT && input_at.is_some_and(|at| at > *t));
+            if declined > 0 {
+                self.log(&format!("{declined} terminal query(ies) declined by a live client — left unanswered"));
+            }
+            if self.unanswered.oldest().is_some_and(|t| t.elapsed() >= QUERY_WAIT) {
+                self.log("terminal query unanswered by the client — holder answers, client handed off");
+                // drop_active answers every unsettled query, once.
+                self.drop_active();
+            }
         }
     }
 
@@ -689,9 +714,22 @@ impl Holder {
                 let _ = conn.queue(&r);
                 self.retire(conn);
             }
-            C2H::Kill => {
+            C2H::Kill { expect } => {
+                // R14 (A5, Astra 5; agreed with r14-b): an end is for ONE
+                // instance. Compared here, under the holder's own loop, in
+                // the step that would end it: a successor that replaced the
+                // expected instance under this id before the request arrived
+                // is refused — never ended — and the reply names the
+                // instance this holder runs (or ended).
+                let inst = self.engine.inst().to_string();
+                if let Some(want) = expect.as_deref().filter(|w| *w != inst) {
+                    self.log(&format!("kill REFUSED: it was for instance {want}, this holder runs {inst}"));
+                    let _ = conn.queue(&H2C::Refused(format!("inst {inst}")));
+                    self.retire(conn);
+                    return;
+                }
                 self.log("kill requested: closing the PTY (hangs up every process on it)");
-                let _ = conn.queue(&H2C::Reply("ok".into()));
+                let _ = conn.queue(&H2C::Reply(format!("ok {inst}")));
                 // The acknowledgement must reach the killer before we go.
                 conn.flush_for(Duration::from_millis(200));
                 self.begin_kill();
@@ -812,6 +850,7 @@ impl Holder {
         self.rscan = ReplyScan::default();
         self.engine.set_direct_client(req.pipe);
         self.active = Some(Active { conn, htok: req.htok });
+        self.client_input_at = None;
         self.detached_since = None;
         // A fresh mark right after the image, even when nothing new arrived
         // since the last one (an idle session): it ends Pulse's re-delivery
@@ -1034,11 +1073,13 @@ impl Holder {
                             // THAT query (an arrow key, Esc or a paste
                             // settles nothing; replies may span frames).
                             self.note_client_input(&b);
+                            self.client_input_at = Some(Instant::now());
                             self.inq.extend(b);
                         }
                         C2H::Resize { cols, rows } => self.resize(cols, rows),
                         C2H::Detach => gone = true,
-                        C2H::Kill => self.begin_kill(),
+                        // (R14: an attached client's end, for this instance only.)
+                        C2H::Kill { expect } if expect.as_deref().is_none_or(|w| w == self.engine.inst()) => self.begin_kill(),
                         _ => {}
                     }
                 }
@@ -1071,9 +1112,29 @@ impl Holder {
     }
 }
 
-/// Remove every runtime artifact of session `id`.
+/// Remove every runtime artifact of session `id`. R14 (A2): its creation
+/// reservation's file only while it is held HERE (`reserve_creation`, no
+/// wait): a lock file unlinked under a starter that holds it would let the
+/// next creator lock a fresh file beside it — two starters, one id.
 pub fn cleanup(run: &Path, id: &str) {
-    for ext in ["sock", "json", "agent", "lock"] {
+    match super::attach::reserve_creation(run, id, Duration::ZERO) {
+        Ok(fd) => {
+            cleanup_held(run, id);
+            unsafe { libc::close(fd) };
+        }
+        Err(_) => cleanup_files(run, id),
+    }
+}
+
+/// `cleanup` by a caller that holds `id`'s reservation: the lock file too.
+pub fn cleanup_held(run: &Path, id: &str) {
+    cleanup_files(run, id);
+    let _ = std::fs::remove_file(run.join(format!("{id}.lock")));
+}
+
+/// The session's files other than its reservation.
+fn cleanup_files(run: &Path, id: &str) {
+    for ext in ["sock", "json", "agent"] {
         let _ = std::fs::remove_file(run.join(format!("{id}.{ext}")));
     }
 }
@@ -1086,8 +1147,11 @@ pub fn cleanup(run: &Path, id: &str) {
 /// inherits the pipe (close-on-exec, and closed in the child).
 pub fn holder_main(args: HoldArgs) -> ! {
     let status = args.status_fd;
-    if status >= 0 {
-        sys::set_cloexec(status);
+    let lock = args.lock_fd;
+    for fd in [status, lock] {
+        if fd >= 0 {
+            sys::set_cloexec(fd);
+        }
     }
     #[cfg(test)]
     holder_point("begin");
@@ -1100,10 +1164,23 @@ pub fn holder_main(args: HoldArgs) -> ! {
     // names it. (Opened here: the fds it inherited are closed by now.)
     // R13 (A3): its RUNNING image's build — installed again from the image
     // if a collection took it meanwhile (see `sys::hold_own_build`).
+    // R14 (A3, Astra 3b): and REQUIRED: an image that may be an installed
+    // build and is not held starts nothing (R13 went on unheld). It ends
+    // before saying a word: proven, no shell — its starter may fall back.
+    // Only a positively standalone binary runs without a hold.
     let _use = match sys::hold_own_build() {
         sys::OwnBuild::Held(u) => Some(u),
-        sys::OwnBuild::NotABuild | sys::OwnBuild::Unheld(_) => None,
+        sys::OwnBuild::NotABuild => None,
+        sys::OwnBuild::Unheld(_) => unsafe { libc::_exit(4) },
     };
+    // R14 (A2, Astra 2): an endpoint is replaced only on PROOF that nothing
+    // answers it (`ctl::connect_verdict`: no socket, or nobody listening).
+    // A live (or unverifiable) one is another holder's: this one ends
+    // before its first word (its starter then finds that session up).
+    let sock_path = run.join(format!("{}.sock", args.id));
+    if super::ctl::connect_verdict(&UnixStream::connect(&sock_path).map(|_| ())) != super::ctl::Liveness::Stale {
+        unsafe { libc::_exit(4) };
+    }
     // Same-uid processes must not ptrace the holder to lift the PTY master
     // or the session secret, and a crash must not leave a core with them.
     unsafe {
@@ -1207,8 +1284,13 @@ pub fn holder_main(args: HoldArgs) -> ! {
     #[cfg(test)]
     holder_point("forked");
 
-    let sock_path = run.join(format!("{}.sock", args.id));
-    let _ = std::fs::remove_file(&sock_path);
+    // R14 (A2): the staleness proof again, at the unlink itself (the
+    // reservation keeps every Pulse creator out meanwhile; this keeps a
+    // live endpoint of anything else from ever being unlinked).
+    let stale = super::ctl::connect_verdict(&UnixStream::connect(&sock_path).map(|_| ())) == super::ctl::Liveness::Stale;
+    if stale {
+        let _ = std::fs::remove_file(&sock_path);
+    }
     let old = unsafe { libc::umask(0o077) };
     let listener = UnixListener::bind(&sock_path);
     unsafe { libc::umask(old) };
@@ -1226,8 +1308,12 @@ pub fn holder_main(args: HoldArgs) -> ! {
     sys::set_cloexec(listener.as_raw_fd());
     // R13 (A2): up — the last word; the pipe is closed.
     status_word(status, STATUS_READY);
-    if status >= 0 {
-        unsafe { libc::close(status) };
+    // R14 (A2): up — the reservation is released (the socket answers from
+    // here on: the next creator finds the session live).
+    for fd in [status, lock] {
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+        }
     }
     // Only now (the socket answers): a gc that finds this session's log
     // finds a live session behind it, never a half-started one.
@@ -1262,6 +1348,7 @@ pub fn holder_main(args: HoldArgs) -> ! {
         killing: None,
         queries_answered: 0,
         unanswered: Pending::default(),
+        client_input_at: None,
         rscan: ReplyScan::default(),
         idle_owed: false,
         started: Instant::now(),
@@ -1315,7 +1402,7 @@ mod poll_set_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let listener = UnixListener::bind(dir.join("t.sock")).unwrap();
-        let args = HoldArgs { id: "a0000000-0000-0000-0000-0000000000aa".into(), cols: 80, rows: 24, cmd: Vec::new(), secret: [0; 32], reap_days: 0, ring_mb: 1, persist: String::new(), status_fd: -1, run: None };
+        let args = HoldArgs { id: "a0000000-0000-0000-0000-0000000000aa".into(), cols: 80, rows: 24, cmd: Vec::new(), secret: [0; 32], reap_days: 0, ring_mb: 1, persist: String::new(), status_fd: -1, run: None, lock_fd: -1 };
         let mut h = Holder {
             run: dir.clone(),
             engine: Engine::new(80, 24, "i".into(), Config::default()),
@@ -1337,6 +1424,7 @@ mod poll_set_tests {
             killing: None,
             queries_answered: 0,
             unanswered: Pending::default(),
+        client_input_at: None,
             rscan: ReplyScan::default(),
             idle_owed: false,
             started: Instant::now(),
@@ -1358,6 +1446,90 @@ mod poll_set_tests {
         let ev = |fd: i32| set.fds.iter().find(|p| p.fd == fd).map(|p| p.events);
         assert_eq!(ev(busy_fd), Some(libc::POLLOUT), "a draining peer with bytes pending wakes the loop");
         assert_eq!(ev(idle_fd), None, "nothing pending: not polled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod r14_query_tests {
+    use super::*;
+
+    /// A holder (no PTY, no child) with an attached client: (holder, the
+    /// client's end of its connection, its scratch dir).
+    fn attached(tag: &str) -> (Holder, UnixStream, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pulse-r14q-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = UnixListener::bind(dir.join("t.sock")).unwrap();
+        let args = HoldArgs { id: "a0000000-0000-0000-0000-0000000000bb".into(), cols: 80, rows: 24, cmd: Vec::new(), secret: [0; 32], reap_days: 0, ring_mb: 1, persist: String::new(), status_fd: -1, run: None, lock_fd: -1 };
+        let (mine, peer) = UnixStream::pair().unwrap();
+        let h = Holder {
+            run: dir.clone(),
+            engine: Engine::new(80, 24, "i".into(), Config::default()),
+            master: -1,
+            child: -1,
+            listener,
+            pending: Vec::new(),
+            draining: Vec::new(),
+            master_hup: None,
+            sigkilled: None,
+            waiting: None,
+            active: Some(Active { conn: Conn::new(mine), htok: "t".into() }),
+            inq: Vec::new(),
+            attaches: 1,
+            last_out: Instant::now(),
+            last_mark: Instant::now(),
+            detached_since: None,
+            leader_exit: None,
+            killing: None,
+            queries_answered: 0,
+            unanswered: Pending::default(),
+            client_input_at: None,
+            rscan: ReplyScan::default(),
+            idle_owed: false,
+            started: Instant::now(),
+            log: None,
+            log_bytes: 0,
+            build: String::new(),
+            last_reap_check: Instant::now(),
+            args,
+        };
+        (h, peer, dir)
+    }
+
+    /// R14: a client that sent something back after a query it left
+    /// unanswered (here: an OSC 11 its Windows console swallowed) is a live
+    /// link — it stays attached, and the query is retired UNANSWERED (the
+    /// attached terminal remains the one responder). R13 handed it off
+    /// (`QUERY_WAIT` into every fish start). Control: a client silent since
+    /// the query is the dead link Phase 4 is for — handed off, answered
+    /// once by the mirror.
+    #[test]
+    fn a_live_client_that_declines_a_query_stays_attached() {
+        let answer = b"\x1b]11;rgb:0000/0000/0000\x1b\\".to_vec();
+        let Some(asked) = Instant::now().checked_sub(QUERY_WAIT + Duration::from_millis(200)) else { return };
+        let (mut h, _peer, dir) = attached("live");
+        h.unanswered.push(asked, answer.clone());
+        h.client_input_at = Some(asked + Duration::from_millis(50));
+        h.answer_queries();
+        assert!(h.active.is_some(), "a live client is never handed off");
+        assert!(h.unanswered.is_empty() && h.inq.is_empty(), "the declined query is retired, never answered by the mirror");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut h, _peer, dir) = attached("dead");
+        h.unanswered.push(asked, answer.clone());
+        h.client_input_at = asked.checked_sub(Duration::from_millis(50));
+        h.answer_queries();
+        assert!(h.active.is_none(), "control: silent since the query — handed off");
+        assert_eq!(h.inq, answer, "and answered once, by the mirror");
+        let _ = std::fs::remove_dir_all(&dir);
+        // A newer query the live client sent nothing after is still the
+        // dead-link case.
+        let (mut h, _peer, dir) = attached("newer");
+        h.unanswered.push(asked, answer.clone());
+        h.unanswered.push(asked + Duration::from_millis(100), answer.clone());
+        h.client_input_at = Some(asked + Duration::from_millis(50));
+        h.answer_queries();
+        assert!(h.active.is_none() && h.inq == answer, "the newer, unanswered query hands it off (answered once)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
