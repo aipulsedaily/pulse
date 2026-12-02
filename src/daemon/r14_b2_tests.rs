@@ -104,11 +104,6 @@ fn paused_writer(core: &Core, id: Uuid, pat: &'static [u8], at: &'static str, fa
     buf
 }
 
-fn set_in_flight(core: &Core, id: Uuid, n: u64) {
-    if let Some(s) = core.sessions.lock().get(&id) {
-        s.in_flight.store(n, std::sync::atomic::Ordering::SeqCst);
-    }
-}
 
 // ─────────────── item 1(c): a payload-writing reader stays protected ───────────────
 
@@ -289,9 +284,12 @@ fn a_shell_that_exits_while_its_held_write_blocks_never_gets_the_next_line() {
 ///   * `caught-up`: then still in front — delivered;
 ///   * `exit-queued`: the queued bytes were the outer prompt — discarded;
 ///   * `never`: the ingest never catches up within `RELEASE_DRAIN_MAX` of
-///     the acknowledgement — discarded.
+///     the watermark it waits for (R15; R14: of the acknowledgement) —
+///     discarded.
 ///
 /// R13 judged on whatever had been ingested a pump tick after the ack.
+/// R15: the lag is the spawn's ingest watermark (`IngestMarks`, as the
+/// reader and ingest threads advance it), no longer `in_flight`.
 #[test]
 fn delayed_input_waits_for_the_ingest_to_catch_up() {
     for leg in ["caught-up", "exit-queued", "never"] {
@@ -304,20 +302,21 @@ fn delayed_input_waits_for_the_ingest_to_catch_up() {
         assert_eq!(core.write_user_input(id, b"echo MARK\r", "test").expect("input"), Delivery::Held);
         core.test_send_payload(id);
         hook(&core, id, &tok, init());
-        set_in_flight(&core, id, 5);
+        let marks = ingest_marks(id, 3);
+        marks.note_read(5);
         core.pump_nesthook();
         assert!(!text(&out).contains("echo MARK"), "{leg}: nothing released while the ingest is behind");
         assert_eq!(held(&core, id), b"echo MARK\r", "{leg}: still held, in order");
         assert_eq!(waiting(&core, id), Some(AckWait::Hold), "{leg}: still waiting");
         match leg {
-            "caught-up" => set_in_flight(&core, id, 0),
+            "caught-up" => marks.note_done(5),
             "exit-queued" => {
                 hook(&core, id, "OUT", pre());
-                set_in_flight(&core, id, 0);
+                marks.note_done(5);
             }
             _ => {
                 if let Some(e) = core.nesthooks.lock().get_mut(&id) {
-                    e.acked_at = e.acked_at.and_then(|t| t.checked_sub(RELEASE_DRAIN_MAX));
+                    e.drain_mark = e.drain_mark.and_then(|(m, t)| t.checked_sub(RELEASE_DRAIN_MAX).map(|t| (m, t)));
                 }
             }
         }

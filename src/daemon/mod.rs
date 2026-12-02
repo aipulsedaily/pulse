@@ -4961,6 +4961,13 @@ impl Core {
     /// which keeps draining buffered ConPTY output for a while — can no
     /// longer resurrect the journal). Shared legacy/controller.
     fn delete_terminal_inner(&self, id: Uuid) {
+        // R15 (Astra 2b): the terminal is marked CLOSING before any of its
+        // input protection goes (the reattach hold with `persist_retire`,
+        // the nested injection below): a producer that already captured its
+        // writer — queued behind a blocked payload, say — writes nothing
+        // once it gets it (R14 removed the injection first, and that input
+        // went straight into a reader still parked in its reads).
+        self.nesthook_mark_closing(id);
         // remote-persistence: a deleted terminal's held session ends too
         // (background side lane; queued when the host is unreachable).
         // Read BEFORE the state mutate below removes the meta.
@@ -4968,7 +4975,10 @@ impl Core {
         self.persist_retire(id);
         self.reconnects.lock().remove(&id);
         self.reestablish.lock().remove(&id);
+        // (After the closing mark: whoever finds the entry gone finds it.)
         self.nesthooks.lock().remove(&id);
+        #[cfg(test)]
+        testpoint::hit_for("delete-unprotected", id);
         self.inband_on_teardown(id, None);
         self.mutate(|s| s.terminals.retain(|t| t.id != id));
         // R14 (CD-3): after the state mutate (no launch judges it present

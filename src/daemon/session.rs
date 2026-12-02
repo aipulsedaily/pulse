@@ -866,6 +866,11 @@ pub fn spawn_with(
     let in_flight = Arc::new(AtomicU64::new(0));
     let reader_in_flight = in_flight.clone();
     let ingest_in_flight = in_flight.clone();
+    // R15 (B2, Opus A L2): this spawn's ingest watermark (cumulative read /
+    // processed counts) — what a delayed held-input release waits for
+    // (`nesthook::IngestMarks`), owned by the reader and ingest threads.
+    let reader_marks = super::nesthook::ingest_marks(id, gen);
+    let ingest_marks = reader_marks.clone();
     let mute_fanout = Arc::new(AtomicBool::new(false));
     let ingest_mute = mute_fanout.clone();
     let spawned_at = Instant::now();
@@ -930,6 +935,7 @@ pub fn spawn_with(
                             // even if either thread stalls >300ms — bytes in
                             // this channel are read but NOT yet journaled.
                             reader_in_flight.fetch_add(n as u64, Ordering::Relaxed);
+                            reader_marks.note_read(n as u64);
                             if chunk_tx.send(buf[..n].to_vec()).is_err() {
                                 break; // ingest thread died; its handler surfaced it
                             }
@@ -993,7 +999,8 @@ pub fn spawn_with(
                     // drain would never see the end of the output.
                     let mut tail: Vec<u8> = Vec::new();
                     while let Ok(chunk) = chunk_rx.recv() {
-                        ingest_in_flight.fetch_sub(chunk.len() as u64, Ordering::Relaxed);
+                        ingest_in_flight.fetch_sub(chunk.len() as u64, Ordering::Release);
+                        ingest_marks.note_done(chunk.len() as u64);
                         tail.extend_from_slice(&chunk);
                         if tail.windows(4).any(|w| w == b"\x1b[6n") {
                             let mut w = ingest_writer.lock();
@@ -1226,7 +1233,13 @@ pub fn spawn_with(
                     // counter released only now, so "quiet" proves the bytes
                     // are journaled, not merely read (L-7).
                     ingest_last_output.store(super::now_ms(), Ordering::Relaxed);
-                    ingest_in_flight.fetch_sub(batch.len() as u64, Ordering::Relaxed);
+                    // R15 (B2): Release — the batch's effects (blocks,
+                    // the nested world) happen-before a reader of either
+                    // count that sees it; the watermark advances after them.
+                    ingest_in_flight.fetch_sub(batch.len() as u64, Ordering::Release);
+                    ingest_marks.note_done(batch.len() as u64);
+                    #[cfg(test)]
+                    super::testpoint::hit_for("ingest-batch-done", id);
                     super::perf::time(&super::perf::RESPOND_NS, || {
                         respond_to_queries(&event_rx, &ingest_term, &ingest_writer);
                     });

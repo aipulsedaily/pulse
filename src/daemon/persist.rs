@@ -2427,6 +2427,10 @@ impl Core {
             } else {
                 reason
             };
+            // R15 (Neon 1 F6): and the structured event goes with the
+            // note's segment (R14 left it up to `DISCARD_TTL`: a status
+            // that no longer said it still carried it).
+            s.discard = None;
         });
     }
 
@@ -4348,18 +4352,19 @@ impl Core {
             } else {
                 // R11 (Astra 4): the write's outcome, not an assumption — a
                 // failed write or flush is said, never logged as delivered.
-                let delivered = w.write_all(&held).and_then(|_| w.flush());
+                // R15 (Astra 11): and only what is KNOWN unsent is counted
+                // (a prefix the writer took may have run).
+                let wrote = super::nesthook::write_counted(&mut **w, &held);
                 #[cfg(test)]
-                TEST_RELEASE_WRITTEN.lock().get_or_insert_with(HashMap::new).insert(id, delivered.is_ok());
-                match delivered {
-                    Ok(()) => super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: {} byte(s) of input typed while (re)attaching delivered ({why})", held.len())),
-                    Err(e) => {
-                        super::nesthook::note_discard(id, &held, ep, super::nesthook::reason::WRITE_FAILED);
-                        super::nesthook::emit_log(log::Level::Warn, format!(
-                            "terminal {id}: {} byte(s) of input typed while (re)attaching could NOT be delivered ({why}): {e}",
-                            held.len()
-                        ))
-                    }
+                TEST_RELEASE_WRITTEN.lock().get_or_insert_with(HashMap::new).insert(id, wrote.ok());
+                if wrote.ok() {
+                    super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: {} byte(s) of input typed while (re)attaching delivered ({why})", held.len()));
+                } else {
+                    super::nesthook::note_discard(id, wrote.unsent(&held), ep, super::nesthook::reason::WRITE_FAILED);
+                    super::nesthook::emit_log(log::Level::Warn, format!(
+                        "terminal {id}: {} byte(s) of input typed while (re)attaching could NOT be delivered ({why}): {wrote:?}",
+                        held.len()
+                    ));
                 }
             }
         }
