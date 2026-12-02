@@ -107,7 +107,7 @@ fn a_typed_creation_cut_off_before_its_attach_is_recognized_after_a_reload() {
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, _) = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     promote(&core, id);
     let created = created_token(&core, id);
     assert!(!created.is_empty() && created != "L1", "premise: a creation token of its own");
@@ -131,7 +131,7 @@ fn a_typed_creation_cut_off_before_its_attach_is_recognized_after_a_reload() {
     hook(&core, id, &created, pre_verb(0, 3, "/home/u"));
     assert_eq!(accepted_at(&core, id, &created), Some(1), "the live shell's hooks are accepted at its depth");
     assert!(core.blocks.lock().get(&id).is_some_and(|s| s.subtree_verified(1)), "its own hook verified it (not dropped as a spoof)");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 /// B1: a LIVE typed record whose session was gone — the promotion's attach
@@ -183,7 +183,7 @@ fn a_live_typed_session_replaced_unseen_is_recognized_after_a_reload() {
             hook(&core, id, "T0", pre_verb(0, 2, "/home/u"));
             assert_eq!(accepted_at(&core, id, "T0"), Some(1), "control: the recorded instance's shell keeps its token");
         }
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
     }
 }
 
@@ -202,7 +202,7 @@ fn a_typed_promotion_that_fell_back_hooks_its_plain_shell() {
         let id = Uuid::new_v4();
         let core = test_core();
         let (sid, _) = typed_tab(&core, id, "L1");
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
         promote(&core, id);
         let created = created_token(&core, id);
         if let Some(rt) = core.persist.lock().get_mut(&id) {
@@ -217,7 +217,7 @@ fn a_typed_promotion_that_fell_back_hooks_its_plain_shell() {
         assert!(core.persist.lock().get(&id).is_none(), "(evidence {evidence}) the runtime ended (and nothing promoted the fallback again)");
         assert!(!typed_promotion_is_pending(id), "the promotion flag is released");
         assert_eq!(text(&written).contains("make"), evidence, "held input goes to the fallback shell only with transport evidence");
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
     }
 }
 
@@ -229,7 +229,7 @@ fn auth_rig(transport: nesthook::Evidence) -> (Arc<Core>, Uuid, Uuid, Arc<Mutex<
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, _) = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     promote(&core, id);
     if let Some(rt) = core.persist.lock().get_mut(&id) {
         rt.typed_transport = transport;
@@ -287,7 +287,7 @@ fn the_auth_secret_goes_only_to_the_read_waiting_for_it() {
                 assert!(!test_auth_answered(&core, id), "{case}");
             }
         }
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
     }
 }
 /// B3: a runtime not bound to its spawn yet (generation 0) answers nothing
@@ -309,7 +309,7 @@ fn an_unbound_runtime_answers_no_auth() {
             offset_in_chunk: 0,
         });
         assert_eq!(!written.lock().is_empty(), gen != 0, "gen {gen}");
-        PersistFile::delete(id);
+        PersistFile::test_reset(id);
     }
 }
 
@@ -368,7 +368,7 @@ fn typed_held_input_goes_only_to_the_settled_shell() {
         core.persist_end_replay(id, epoch, "complete");
         let ok = matches!(case, "settled" | "inside it");
         assert_eq!(text(&written).contains("ls"), ok, "{case}: released only to the settled shell's world");
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
     }
 }
 
@@ -583,7 +583,7 @@ fn a_holder_verb_never_mutates_the_runtime_that_replaced_its_own() {
         assert!(!rt.file.session_live, "{verb}: B's checkpoint untouched");
         drop(map);
         assert!(!core.expected_exits.lock().contains(&id), "{verb}: no exit stamped for B");
-        PersistFile::delete(id);
+        PersistFile::test_reset(id);
     }
 }
 
@@ -627,7 +627,7 @@ fn a_fallback_settlement_never_removes_its_successor() {
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, _) = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     promote(&core, id);
     let created = created_token(&core, id);
     if let Some(rt) = core.persist.lock().get_mut(&id) {
@@ -643,7 +643,7 @@ fn a_fallback_settlement_never_removes_its_successor() {
     go.send(()).expect("go");
     join_within(job, 10, "fallback");
     assert_eq!(test_epoch(&core, id), b, "the successor runtime stays");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 /// B5: a connect-hold timeout selected for runtime A's CONNECT window,
@@ -677,7 +677,7 @@ fn a_connect_timeout_never_closes_the_replay_window_that_followed() {
     join_within(job, 10, "pump");
     assert!(test_holding(&core, id), "the replay window still holds input");
     assert_eq!(test_held(&core, id), b"typed\r".to_vec(), "what it holds is kept");
-    PersistFile::delete(id);
+    PersistFile::test_reset(id);
 }
 
 /// B5: a reattach's history is adopted only into the store of the spawn
@@ -714,7 +714,7 @@ fn a_reattach_history_joins_only_its_own_spawns_store() {
         core.persist_end_replay(id, epoch, "complete");
         let n = core.blocks.lock().get(&id).map_or(0, |s| s.recs.len());
         assert_eq!(n > 0, !rotated, "rotated={rotated}: adopted only into its own spawn's store");
-        PersistFile::delete(id);
+        PersistFile::test_reset(id);
     }
 }
 
@@ -898,5 +898,5 @@ fn a_typed_retirement_keeps_the_verification_it_retires() {
     let disk = PersistFile::load(sid);
     assert_eq!(disk.verified_tokens, vec!["T0".to_string()], "the retired shell's verification is kept");
     assert!(disk.hooks_verified);
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }

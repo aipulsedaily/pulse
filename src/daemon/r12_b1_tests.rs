@@ -141,7 +141,7 @@ fn an_attach_only_fallback_never_runs_or_retires_the_live_token() {
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, key) = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     live_record(id, sid, &key, "");
     let path = test_checkpoint_path(sid);
     crate::daemon::privfile::test_fail_writes(&path, true);
@@ -157,7 +157,7 @@ fn an_attach_only_fallback_never_runs_or_retires_the_live_token() {
     assert_eq!(disk.typed_token, "T0", "the live session keeps its own token: {disk:?}");
     assert!(!disk.retired_tokens.contains(&"T0".to_string()), "the live token is never retired: {:?}", disk.retired_tokens);
     assert!(disk.session_live, "the live session is still the record's");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 /// B1-1 (Astra 1): the fallback settlement's retirement could not be
@@ -171,7 +171,7 @@ fn a_retirement_that_failed_to_save_is_still_honoured_by_the_next_promotion() {
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, _) = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     promote(&core, id);
     let c = created_token(&core, id);
     let hold1 = PersistFile::load(sid).hold_id;
@@ -191,7 +191,7 @@ fn a_retirement_that_failed_to_save_is_still_honoured_by_the_next_promotion() {
     let disk = PersistFile::load(sid);
     assert_ne!(disk.hold_id, hold1, "the abandoned unsettled incarnation is not reused");
     assert!(disk.retired_tokens.contains(&c), "the owed retirement reached the disk with this save: {:?}", disk.retired_tokens);
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 // ───────────────────── B1-2: instance-dependent evidence ─────────────────────
@@ -211,7 +211,7 @@ fn a_second_reload_before_any_hook_restores_nothing_of_the_old_instance() {
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, key) = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     live_record(id, sid, &key, "");
     promote(&core, id);
     hattach(&core, id, false, "new");
@@ -232,7 +232,7 @@ fn a_second_reload_before_any_hook_restores_nothing_of_the_old_instance() {
     assert!(!core.blocks.lock().get(&id).is_some_and(|s| s.subtree_verified(1)), "no verification the found shells never earned");
     assert!(core.comp_snapshot(id).is_empty(), "no completion state of the old instance");
     assert!(!core.cli_blocks.lock().contains_key(&id), "no CLI key of the old instance");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 /// B1-2, the Pulse ssh lane: the same transition. A reattach that finds
@@ -287,7 +287,7 @@ fn a_pulse_lane_instance_change_drops_the_old_instances_evidence_durably() {
     assert_eq!(tokens.map(|t| t.0), Some("AOUT".to_string()), "control: the token is restored");
     assert!(!core.blocks.lock().get(&id).is_some_and(|s| s.subtree_verified(0)), "but not credited as verified");
     assert!(core.comp_snapshot(id).is_empty() && !core.nested_open.lock().contains(&id) && !core.cli_blocks.lock().contains_key(&id), "nothing of the old instance");
-    PersistFile::delete(id);
+    PersistFile::test_reset(id);
 }
 
 // ───────────────────── B1-3: credentials fail closed ─────────────────────
@@ -298,7 +298,7 @@ fn auth_rig(transport: nesthook::Evidence) -> (Arc<Core>, Uuid, Uuid, Arc<Mutex<
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, _) = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     promote(&core, id);
     if let Some(rt) = core.persist.lock().get_mut(&id) {
         rt.typed_transport = transport;
@@ -332,7 +332,7 @@ fn an_unproven_transport_withholds_the_credential_and_refuses_cleanly() {
     hook(&core, id, &c, init_verb());
     assert!(core.persist.lock().get(&id).is_none(), "premise: fell back");
     assert_eq!(note(&core, id), AUTH_WITHHELD_NOTE, "the fallback's status keeps the reason");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 /// Every PTY write call, separately; each call accepts at most `cap` bytes.
@@ -378,7 +378,7 @@ fn a_short_credential_write_is_a_failed_delivery_never_continued() {
     assert_eq!((auth, connecting), (AuthState::Answered, false), "a failed delivery: never reopened, no hold");
     holder_at(&core, id, 4, 0, "hauth", r#"{"closed":1,"ack":1}"#);
     assert_eq!(calls.lock().len(), 1, "nor turned into a refusal");
-    PersistFile::delete(id);
+    PersistFile::test_reset(id);
 }
 
 // ───────────────────── B1-4: retired continuations ─────────────────────
@@ -394,7 +394,7 @@ fn a_retired_typed_runtime_never_leaves_a_successors_full_screen() {
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, _) = typed_tab(&core, id, "L1");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     promote(&core, id);
     let (at, go) = testpoint::pause_for("outer-pre-certified", id);
     let c2 = core.clone();
@@ -413,7 +413,7 @@ fn a_retired_typed_runtime_never_leaves_a_successors_full_screen() {
     assert_eq!(test_epoch(&core, id), successor, "premise: B's runtime stays");
     assert_eq!(j.lock().tail(), before, "nothing of A's appended to B's stream");
     assert!(serialize::is_alt_screen(&term.lock()), "B's program keeps its screen");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 /// B1-4 (Astra 6, the splice tail): A's reattach spliced its journal and
@@ -461,7 +461,7 @@ fn a_late_splice_never_publishes_into_a_successors_preface_or_clients() {
         } else {
             assert!(!client_attached(&core, id) && reset, "control: A's own publication resets the client");
         }
-        PersistFile::delete(id);
+        PersistFile::test_reset(id);
     }
 }
 
@@ -523,7 +523,7 @@ fn a_late_history_merge_never_clears_a_successors_cli_key_or_publishes_into_it()
             assert!(!core.cli_blocks.lock().contains_key(&id), "control: the closed CLI's key is cleared");
             assert!(frames > 0, "control: A's own merge is published");
         }
-        PersistFile::delete(id);
+        PersistFile::test_reset(id);
         blocks::BlockStore::delete_sidecar(id);
     }
 }
@@ -588,7 +588,7 @@ fn a_remote_end_never_overwrites_a_successors_checkpoint() {
         } else {
             assert_eq!((disk.hold_id, disk.session_live, disk.inst.as_str()), (Some(s2), true, "i2"), "({leg}) the successor's checkpoint survives: {disk:?}");
         }
-        PersistFile::delete(id);
+        PersistFile::test_reset(id);
     }
 }
 
@@ -605,7 +605,7 @@ fn a_slow_promotion_never_swallows_another_episodes_promotion() {
     let id = Uuid::new_v4();
     let core = test_core();
     let (sid, _) = typed_tab(&core, id, "LA");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
     let ep_a = core.typed_episode(id, 1).expect("premise: episode A");
     let res = core.typed_reserve(&ep_a).expect("premise: A reserves (its delivery is slow)");
     // Episode B: a new login shell in front.
@@ -617,7 +617,7 @@ fn a_slow_promotion_never_swallows_another_episodes_promotion() {
     core.typed_delivered(ep_a, res, true, false);
     let login = core.persist.lock().get(&id).map(|r| r.typed_login_token.clone());
     assert_eq!(login.as_deref(), Some("LB"), "B's promotion ran once A's reservation was released");
-    PersistFile::delete(sid);
+    PersistFile::test_reset(sid);
 }
 
 // ───────────────────── B1-6: a failed promotion payload ─────────────────────
@@ -635,7 +635,7 @@ fn a_promotion_that_reports_it_did_not_start_retires_its_runtime() {
         let id = Uuid::new_v4();
         let core = test_core();
         let (sid, _) = typed_tab(&core, id, "L1");
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
         let epoch = promote(&core, id);
         let nonce = core.persist.lock().get(&id).map(|r| r.nonce.clone()).expect("runtime");
         if leg == "after hauth" {
@@ -653,7 +653,7 @@ fn a_promotion_that_reports_it_did_not_start_retires_its_runtime() {
         } else {
             assert_eq!(now, epoch, "({leg}) the runtime stays");
         }
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
     }
 }
 
@@ -667,7 +667,7 @@ fn a_promotion_payload_that_stops_unanswered_retires_only_its_runtime() {
         let id = Uuid::new_v4();
         let core = test_core();
         let (sid, _) = typed_tab(&core, id, "L1");
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
         let epoch = promote(&core, id);
         assert!(core.nesthooks.lock().contains_key(&id), "premise: the promotion payload is armed");
         if ran {
@@ -675,7 +675,7 @@ fn a_promotion_payload_that_stops_unanswered_retires_only_its_runtime() {
         }
         core.remove_nesthook_as(id, None, Some("the nested shell never reported its hooks"));
         assert_eq!(test_epoch(&core, id) == epoch, ran, "ran={ran}: retired exactly when the client never ran");
-        PersistFile::delete(sid);
+        PersistFile::test_reset(sid);
     }
 }
 
@@ -743,12 +743,12 @@ fn a_staged_chain_is_logged_after_its_locks_are_released() {
     test_install_held(&core, id, 4);
     let epoch = test_epoch(&core, id);
     install_probe(&core);
-    core.persist_commit_staged(id, epoch, Staged { rotation: None, alts: Vec::new(), f2: Some((vec!["ssh inner".into()], None)), notices: Vec::new() });
+    core.persist_commit_staged(id, epoch, Staged { rotation: None, f2: Some((vec!["ssh inner".into()], None)), notices: Vec::new() });
     LOCK_PROBE.with(|p| *p.borrow_mut() = None);
     let logged = LOGGED.with(|l| l.borrow().clone());
     let armed: Vec<_> = logged.iter().filter(|(m, _)| m.contains("nested chain re-establish armed")).collect();
     assert_eq!(armed.len(), 1, "premise: the chain was armed and said so: {logged:?}");
     assert!(armed[0].1.is_empty(), "logged with no global lock held (held: {:?})", armed[0].1);
     assert!(core.reestablish.lock().contains_key(&id), "the chain is armed");
-    PersistFile::delete(id);
+    PersistFile::test_reset(id);
 }

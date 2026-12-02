@@ -244,6 +244,15 @@ pub struct ProbeSidecar {
     /// candidates (§4.5).
     #[serde(default)]
     pub overflow: bool,
+    /// R16 (B6, Astra 8): the HOLDER INCARNATION the CLI ran in when its M0
+    /// snapshot was dispatched (`Core::persist_holder_incarnation`: the
+    /// remote session id and holder instance; empty for a terminal with no
+    /// held session). A sidecar is a restore basis only for that same
+    /// incarnation (`sidecar_valid`): another instance's shells never ran
+    /// this CLI, even with the same adapter, cwd and block key. A sidecar
+    /// from before R16 names none.
+    #[serde(default)]
+    pub holder: String,
 }
 
 fn sidecar_path_in(dir: &Path, id: Uuid) -> PathBuf {
@@ -332,6 +341,17 @@ pub fn reserve_sidecar_owner(id: Uuid, key: (u32, u64)) -> bool {
     }
     g.owner = Some(key);
     true
+}
+
+/// R16 (B6, Astra 8): the holder incarnation terminal `id` runs CHANGED
+/// (another instance was found, or a new session created): whatever CLI
+/// block reserved its sidecar ran in the old one — the reservation ends, so
+/// no M0 listing still in flight saves a basis for it. (Its sidecar file is
+/// left: it names the old incarnation and is no basis for the new one,
+/// `sidecar_valid`; the block's own end deletes it.) A leaf hold.
+pub fn end_reservation(id: Uuid) {
+    let slot = sidecar_slot(id);
+    slot.lock().owner = None;
 }
 
 /// R15 (B4): does CLI block `key` still own terminal `id`'s sidecar (its
@@ -445,6 +465,17 @@ pub fn block_key_confirms(rec_cmd: Option<&str>, cli: &InnerCli) -> bool {
 /// loaded it under the map: file I/O under a global lock).
 fn sidecar_valid(core: &super::Core, id: Uuid, s: &ProbeSidecar, cli: &InnerCli) -> bool {
     if !sidecar_matches(s, cli) {
+        return false;
+    }
+    // R16 (B6, Astra 8): only the holder incarnation the CLI ran in. R15
+    // rejected a different PRESENT CLI key only: after an identity change
+    // removed the live key, the old instance's sidecar passed (an absent
+    // key) and became the basis for correlating or re-pinning a CLI the new
+    // instance never ran.
+    let now = core.persist_holder_incarnation(id);
+    #[cfg(test)]
+    super::testpoint::note_gen("probe-sidecar-holder", id, u64::from(s.holder == now));
+    if s.holder != now {
         return false;
     }
     if core.cli_blocks.lock().get(&id).is_some_and(|k| *k != s.block_key) {
@@ -881,6 +912,9 @@ pub(super) fn spawn_snapshot_leg(
     let rt = core.probe_rt.clone();
     let adapter = inner.adapter.clone();
     let cwd = inner.cwd.clone();
+    // R16 (B6, Astra 8): the incarnation this CLI runs in, at its dispatch
+    // (right after the accept): the sidecar is bound to it.
+    let holder = core.persist_holder_incarnation(id);
     // R15 (B4, Astra 8): this block reserved the sidecar when it was
     // accepted (`reserve_sidecar_owner`); a reservation ended since — its
     // CLI ended, a successor reserved, the terminal was deleted — dispatches
@@ -898,7 +932,7 @@ pub(super) fn spawn_snapshot_leg(
         .name(format!("probe-snap-{id}"))
         .spawn(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                snapshot_leg(&rt, id, &adapter, &cwd, block_key, &program, &args);
+                snapshot_leg(&rt, id, (&adapter, &cwd), block_key, &holder, &program, &args);
             }));
         })
     {
@@ -911,9 +945,9 @@ pub(super) fn spawn_snapshot_leg(
 fn snapshot_leg(
     rt: &Runtime,
     id: Uuid,
-    adapter: &str,
-    cwd: &Path,
+    (adapter, cwd): (&str, &Path),
     block_key: (u32, u64),
+    holder: &str,
     program: &str,
     args: &[String],
 ) {
@@ -940,6 +974,7 @@ fn snapshot_leg(
                     })
                     .collect(),
                 overflow,
+                holder: holder.to_string(),
             };
             match save_sidecar_owned(id, &sidecar) {
                 Ok(true) => log::info!("[probe] {id}: M0 snapshot saved ({adapter})"),
@@ -1426,6 +1461,7 @@ mod tests {
             taken_ms: 0,
             listings: snap(DIR, v),
             overflow: false,
+            holder: String::new(),
         };
         // |C| == 1 ⇒ Correlated.
         let s = sc(&[]);
@@ -1463,6 +1499,7 @@ mod tests {
             taken_ms: 0,
             listings: snap(DIR, &[]),
             overflow: true,
+            holder: String::new(),
         };
         let cur = listing(DIR, &[(&jl(A), 1)]);
         assert_eq!(
@@ -1507,6 +1544,7 @@ mod tests {
             taken_ms: 0,
             listings: snap(DIR, &[]),
             overflow: false,
+            holder: String::new(),
         };
         assert_eq!(
             correlate(claude(), Some(&s), &cur, false, false),
@@ -1523,6 +1561,7 @@ mod tests {
             taken_ms: 0,
             listings: snap(DIR, &[]),
             overflow: false,
+            holder: String::new(),
         };
         let cur = listing(DIR, &[(&jl(C), 5), (&jl(B), 10)]);
         assert_eq!(
@@ -1545,6 +1584,7 @@ mod tests {
             taken_ms: 0,
             listings: snap(dir, &[]),
             overflow: false,
+            holder: String::new(),
         };
         let cur = listing(dir, &[(&r2, 5), (&r1, 5)]);
         assert_eq!(
@@ -1636,6 +1676,7 @@ mod tests {
             taken_ms: 42,
             listings: snap(DIR, &[(&jl(A), 100)]),
             overflow: false,
+            holder: String::new(),
         };
         assert!(load_sidecar_in(&dir, id).is_none());
         save_sidecar_in(&dir, id, &s).unwrap();

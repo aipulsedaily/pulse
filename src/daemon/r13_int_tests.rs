@@ -16,7 +16,7 @@ fn cli(adapter: &str) -> crate::state::InnerCli {
 }
 
 fn sidecar(key: (u32, u64)) -> remote_probe::ProbeSidecar {
-    remote_probe::ProbeSidecar { adapter: "claude".into(), cwd: "/".into(), block_key: key, taken_ms: 0, listings: Vec::new(), overflow: false }
+    remote_probe::ProbeSidecar { adapter: "claude".into(), cwd: "/".into(), block_key: key, taken_ms: 0, listings: Vec::new(), overflow: false, holder: String::new() }
 }
 
 /// R13 (integration: CD-2's marked restore × B3's owner-versioned CLI
