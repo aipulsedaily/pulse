@@ -474,7 +474,7 @@ fn a_reattach_window_closed_with_no_writer_is_said() {
     assert!(core.persist_release_window(id, epoch, "test", true, None), "premise: the window closed");
     let d = discard(&core, id).expect("said");
     assert_eq!((d.delta, d.reason.as_str()), (3, "no-writer"));
-    assert_eq!(status(&core, id).note, undelivered_note(3));
+    assert_eq!(status(&core, id).note, undelivered_note_for(3, reason::NO_WRITER), "R16 (Astra 13): the hover note says why");
     core.persist.lock().remove(&id);
     persist::PersistFile::delete(id);
 }

@@ -428,7 +428,7 @@ fn input_written_after_a_payload_is_reported_by_its_real_outcome() {
         core.test_send_payload(id);
         assert_eq!(nesthook::TEST_PAYLOAD_HELD_WRITTEN.lock().get(&id).copied(), Some(!fail), "fail={fail}: premise: the held bytes were written after the payload");
         if fail {
-            assert_eq!(note(&core, id), nesthook::undelivered_note(5), "a failed write is said, never counted as delivered");
+            assert_eq!(note(&core, id), nesthook::undelivered_note_for(5, nesthook::reason::WRITE_FAILED), "a failed write is said, never counted as delivered (R16: as a failed write)");
         } else {
             assert!(out.is_some_and(|o| text(&o).contains("MARK\r")), "control: delivered");
             assert!(note(&core, id).is_empty(), "control: nothing to say");
