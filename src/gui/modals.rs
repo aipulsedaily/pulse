@@ -206,16 +206,14 @@ impl App {
                                                 *confirm_end = Some(confirm_key(s));
                                             }
                                         }
+                                        // (The button is drawn by the guard, after the
+                                        // condition that shows it: exactly when it is.)
                                         match s.owner {
-                                            Some(o) if o != tab => {
-                                                if ghost_button_auto(&mut actions_ui, "Open", TEXT_SECONDARY).clicked() {
-                                                    select = Some(o);
-                                                }
+                                            Some(o) if o != tab && ghost_button_auto(&mut actions_ui, "Open", TEXT_SECONDARY).clicked() => {
+                                                select = Some(o);
                                             }
-                                            None if s.adoptable => {
-                                                if ghost_button_auto(&mut actions_ui, "Attach", ACCENT).clicked() {
-                                                    actions.push(C2D::RemoteAdopt { id: tab, session: s.session.clone() });
-                                                }
+                                            None if s.adoptable && ghost_button_auto(&mut actions_ui, "Attach", ACCENT).clicked() => {
+                                                actions.push(C2D::RemoteAdopt { id: tab, session: s.session.clone() });
                                             }
                                             _ => {}
                                         }

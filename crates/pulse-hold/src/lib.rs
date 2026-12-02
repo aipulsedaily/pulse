@@ -23,6 +23,14 @@ pub mod wire;
 /// their daemon-relative paths (`super::session::EventProxy`,
 /// `super::ImmediateProcessor`), so the same module tree is reproduced here
 /// with shims of identical shape.
+///
+/// The inline module names Pulse's own `src/daemon` directory as its path:
+/// a `#[path]` inside an inline module resolves relative to the module's
+/// directory, which without this would be `crates/pulse-hold/src/daemon/` —
+/// a directory that does not exist, so `../..` from it resolves on Windows
+/// (lexically) but not on Linux (the kernel walks every component). Every
+/// path here therefore traverses existing directories only.
+#[path = "../../../src/daemon"]
 pub mod daemon {
     pub mod session {
         use alacritty_terminal::event::{Event, EventListener};
@@ -63,7 +71,7 @@ pub mod daemon {
     pub type ImmediateProcessor = Processor<NoSync>;
 
     /// Pulse's `src/daemon/serialize.rs`, byte-for-byte the daemon's file.
-    #[path = "../../../../src/daemon/serialize.rs"]
+    #[path = "serialize.rs"]
     pub mod serialize;
 
     /// serialize.rs exposes this one to its daemon siblings only; surfacing

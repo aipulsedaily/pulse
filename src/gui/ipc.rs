@@ -897,13 +897,11 @@ fn connect_once(
         // nothing.
         match held.admit() {
             Ok(()) => spawn(&held)?,
-            Err(e) => match e.downcast::<StartUnderWay>() {
-                Ok(s) => {
-                    log::info!("{s}: connecting once it is up");
-                    under_way = Some(s);
-                }
-                Err(e) => return Err(e),
-            },
+            Err(e) => {
+                let s = e.downcast::<StartUnderWay>()?;
+                log::info!("{s}: connecting once it is up");
+                under_way = Some(s);
+            }
         }
     }
     #[cfg(test)]

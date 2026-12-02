@@ -15858,15 +15858,49 @@ impl PtyRun {
 /// tty raw, a rejected line leaves it there); the closing `echo` answered;
 /// the shell exited. A barrier that never comes is reported, and Pulse's own
 /// deadline behaviour follows (the payload is typed anyway).
-const PTY_DRIVER: &str = r#"import json, os, pty, re, select, sys, termios, time
+const PTY_DRIVER: &str = r#"import fcntl, json, os, pty, re, select, struct, sys, termios, time
 spec = json.load(sys.stdin)
-pid, fd = pty.fork()
+# The slave end is kept here too: its input queue (FIONREAD) says what the
+# shell has not read yet.
+fd, sfd = pty.openpty()
+pid = os.fork()
 if pid == 0:
+    os.close(fd)
+    os.setsid()
+    fcntl.ioctl(sfd, termios.TIOCSCTTY, 0)
+    for i in (0, 1, 2):
+        os.dup2(sfd, i)
+    if sfd > 2:
+        os.close(sfd)
     env = dict(os.environ)
     env.update(spec["env"])
     os.execvpe("sh", ["sh", "-c", "exec " + spec["shell"]], env)
 out = bytearray()
 eof = [False]
+# A pty master may take only PART of a write: every byte is written, in as
+# many writes as it takes, the shell's output drained in between (its echo
+# must never wait on us while we wait on it). Non-blocking, so neither side
+# can park the other. `wstat` says how the writes went.
+#
+# WSL1's pty (kernel release "-Microsoft") also CORRUPTS input written while
+# earlier input is still unread: lines arrive split or cut, every byte
+# written (measured on the CI rig: 20 x 1000 bytes typed ahead gave 4 intact
+# lines; waiting for the slave's queue to empty before each line, every line
+# intact, 3800-byte ones too). There each typed line waits until the shell
+# has read everything typed before it. A real Linux pty (the hosts Pulse
+# types into) holds type-ahead (n_tty backpressure): there the lines are
+# typed ahead as before, nothing paced.
+os.set_blocking(fd, False)
+wstat = {"writes": 0, "partial": 0, "unwritten": 0, "paced": 0}
+try:
+    PACE = "-Microsoft" in open("/proc/sys/kernel/osrelease").read()
+except OSError:
+    PACE = False
+def inq():
+    try:
+        return struct.unpack("i", fcntl.ioctl(sfd, termios.FIONREAD, b"\0\0\0\0"))[0]
+    except OSError:
+        return 0
 def pump(t):
     if eof[0]:
         return
@@ -15874,6 +15908,8 @@ def pump(t):
     if r:
         try:
             b = os.read(fd, 65536)
+        except BlockingIOError:
+            return
         except OSError:
             b = b""
         if not b:
@@ -15884,8 +15920,26 @@ def until(pred, secs):
     while time.time() < end and not pred() and not eof[0]:
         pump(0.05)
     return pred()
+def write_all(data):
+    if PACE:
+        wstat["paced"] += 1
+        until(lambda: inq() == 0, 20)
+    end = time.time() + 30
+    while data and not eof[0] and time.time() < end:
+        _, w, _ = select.select([], [fd], [], 0.05)
+        if w:
+            try:
+                n = os.write(fd, data)
+            except (BlockingIOError, InterruptedError):
+                n = 0
+            wstat["writes"] += 1
+            if 0 < n < len(data):
+                wstat["partial"] += 1
+            data = data[n:]
+        pump(0)
+    wstat["unwritten"] += len(data)
 def typed(s):
-    os.write(fd, s.encode() + b"\r")
+    write_all(s.encode() + b"\r")
 def cooked_silent():
     a = termios.tcgetattr(fd)
     return bool(a[3] & termios.ICANON) and not (a[3] & termios.ECHO)
@@ -15895,7 +15949,7 @@ res["ready"] = until(lambda: b"RDY42" in out, 20)
 for l in spec["pre"]:
     typed(l)
 for r in spec["raw"]:
-    os.write(fd, r.encode())
+    write_all(r.encode())
 res["reader_ran"] = False
 if spec["reader"] is not None:
     typed(spec["reader"])
@@ -15908,8 +15962,11 @@ typed(spec.get("tok_cmd") or "echo TOK=$((40+2))${__TC_TOK-none}")
 res["answered"] = until(lambda: re.search(rb"TOK=42[0-9a-z]", out) is not None, 20)
 if not eof[0]:
     typed("exit")
+# (The shell's exit closes the pty only once this end of the slave is gone.)
+os.close(sfd)
 until(lambda: False, 15)
 res["eof"] = eof[0]
+res["wstat"] = wstat
 res["out"] = out.decode("utf-8", "replace")
 print(json.dumps(res))
 "#;
