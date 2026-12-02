@@ -145,8 +145,7 @@ fn a_detach_withdraws_the_splice_resets_reattach() {
         assert!(stay.attached.lock().contains(&id) && gone.attached.lock().contains(&id), "leg {leg}: premise: both GUIs are subscribed");
         let _ = drain_of(&srx, id);
         let _ = drain_of(&grx, id);
-        let after_detach: Vec<D2C>;
-        if leg == "before" {
+        let after_detach: Vec<D2C> = if leg == "before" {
             let (at, go) = testpoint::pause_for("splice-reset", id);
             let c2 = core.clone();
             let splice = std::thread::spawn(move || hattach(&c2, id));
@@ -155,7 +154,7 @@ fn a_detach_withdraws_the_splice_resets_reattach() {
             go.send(()).expect("go");
             join_within(splice, 20, "the splice");
             let (read, brought) = act_as_gui(&core, &gone, &grx, id);
-            after_detach = read.into_iter().chain(brought).collect();
+            read.into_iter().chain(brought).collect()
         } else {
             hattach(&core, id);
             let read = drain_of(&grx, id);
@@ -170,8 +169,8 @@ fn a_detach_withdraws_the_splice_resets_reattach() {
             // on the Reset follows.
             core.handle_message(&gone, C2D::Detach { id });
             core.handle_message(&gone, C2D::Reattach { id, cols: 80, rows: 24, sub });
-            after_detach = drain_of(&grx, id);
-        }
+            drain_of(&grx, id)
+        };
         assert_eq!(persist::test_attached(&core, id), Some(false), "leg {leg}: premise: the reattach was processed");
         // The witness: the GUI that stayed was reset by this splice and
         // its re-attach on that Reset is served.
@@ -274,6 +273,14 @@ fn a_resync_never_publishes_an_older_block_state_than_an_open_it_missed() {
         t.cwd = std::env::temp_dir();
     }
     add_journal(&core, id);
+    // The terminal's block history (one finished command) — the restore's
+    // full sync publishes it.
+    let mut st = blocks::BlockStore::empty();
+    st.rotate("TOKR14".into());
+    let sh = blocks::shell_id("TOKR14");
+    st.open_block_from(sh, "one".into(), 2, 1);
+    let _ = st.on_pre_from(sh, Some(0), 2, "/".into(), 5, 1);
+    core.blocks.lock().insert(id, st);
     let (legacy, rx) = gui(&core, 11);
     legacy.attached.lock().insert(id);
     let (at, go) = testpoint::pause_for("resync-sync", id);
@@ -285,8 +292,7 @@ fn a_resync_never_publishes_an_older_block_state_than_an_open_it_missed() {
     // published (incremental) — in the restore's gap.
     let rec = {
         let mut map = core.blocks.lock();
-        let s = map.entry(id).or_insert_with(blocks::BlockStore::empty);
-        s.rotate("TOKR14".into());
+        let s = map.get_mut(&id).expect("premise: the terminal's store survived the restore's rewrite");
         let at = s.recs.len();
         s.open_block_from(blocks::shell_id("TOKR14"), "two".into(), 1_000_000, 1);
         s.recs.get(at).cloned().expect("opened")
@@ -297,6 +303,10 @@ fn a_resync_never_publishes_an_older_block_state_than_an_open_it_missed() {
     let frames = drain_of(&rx, id);
     let k = kinds(&frames);
     assert!(k.contains(&"Replay"), "premise: the legacy GUI was resynced (got {k:?})");
+    assert!(
+        frames.iter().any(|m| matches!(m, D2C::Blocks { full: true, .. })),
+        "premise: the restore published a full block sync (got {k:?})"
+    );
     assert!(
         gui_blocks(&frames).iter().any(|(cmd, end)| cmd == "two" && end.is_none()),
         "the GUI's blocks end with the command that opened in the gap (frames {k:?}, blocks {:?})",
