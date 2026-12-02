@@ -62,7 +62,10 @@ fn main() -> anyhow::Result<()> {
 
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("--daemon") => daemon::run(),
+        Some("--daemon") => {
+            admit_daemon_start()?;
+            daemon::run()
+        }
         Some("--install") => install(),
         Some("--probe") => probe::run(args.get(2).map(String::as_str)),
         // Release check: the session holders this exe carries, one JSON
@@ -88,6 +91,34 @@ fn main() -> anyhow::Result<()> {
         // `pulse-ctl.exe` — a real console binary — is the documented interface).
         Some("ctl") => std::process::exit(ctl::run(args[2..].to_vec())),
         _ => gui::run(),
+    }
+}
+
+/// R12-E (Astra 8): every `--daemon` process is ADMITTED before the daemon
+/// takes its instance lock. A child its starter admitted (a GUI connect,
+/// `--install`: `spawn_acked` under the gate) carries the starter's current
+/// nonce; anything else (the HKCU Run key at logon, a hand start, a probe)
+/// takes the service gate itself and is admitted by the SAME decision
+/// (`GateHeld::admit`: no update handoff holds starts, no unended start is
+/// alive or unverifiable), keeping the gate until its record is published.
+/// The nonce is removed from this process's environment, so nothing the
+/// daemon starts inherits it.
+fn admit_daemon_start() -> anyhow::Result<()> {
+    use gui::daemon_gate::{admit_daemon, ADMISSION_ENV, START_GATE_WAIT};
+    let nonce = std::env::var(ADMISSION_ENV).ok();
+    std::env::remove_var(ADMISSION_ENV);
+    let dir = state::data_dir();
+    match admit_daemon(&dir, nonce.as_deref(), START_GATE_WAIT) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // The daemon's logger is not up yet (it starts once the lock is
+            // held): one appended line says why this start did nothing.
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("daemon.log")) {
+                let _ = writeln!(f, "service start (pid {}) not admitted: {e:#}", std::process::id());
+            }
+            Err(e)
+        }
     }
 }
 
@@ -146,44 +177,44 @@ fn deploy_copies(copies: &[DeployCopy]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// R11-E (N10-5): `--install`'s deploy of `dir`, under the service gate
-/// from its quiesce through the copies AND the start: no Pulse process
-/// starts the old `bin\pulse.exe` between the quiesce and the copy, and the
-/// installed service is started through `spawn_acked` (ready-or-exit) before
-/// the gate is released. `mid` runs with the gate held, after the quiesce,
+/// R11-E/R12-E: `--install`'s deploy of `version` into `dir`, under the
+/// service gate from its quiesce through the copies AND the start: no Pulse
+/// process starts the old `bin\pulse.exe` between the quiesce and the copy,
+/// and the installed service is started through `spawn_acked` (the one
+/// admission decision, then ready-or-exit) before the gate is released.
+/// R12-E (Astra 8/9): a quiesce that did not stop the service (it still
+/// holds its lock, or an unended start is alive or unverifiable) replaces
+/// NOTHING; an update handed off to ANOTHER version holds this deploy too
+/// (nothing copied, nothing started); only a deploy of the update's exact
+/// target ends its hold. `mid` runs with the gate held, after the quiesce,
 /// before the copies (tests).
 pub(crate) fn install_in(
     dir: &std::path::Path,
+    version: &str,
     copies: &[DeployCopy],
     daemon: &mut std::process::Command,
     mid: &dyn Fn(),
 ) -> anyhow::Result<gui::daemon_gate::Ack> {
-    use gui::daemon_gate::{quiesce_held, spawn_acked, ACK_WAIT, QUIESCE_GATE_WAIT};
-    let (gate, stopped) = quiesce_held(dir, QUIESCE_GATE_WAIT, &|| {})?;
-    if let Err(why) = stopped {
-        // The copy below is the honest failure point.
-        println!("warning: {why}; copy may fail");
-    }
+    use gui::daemon_gate::{quiesce_with, spawn_acked, ACK_WAIT, QUIESCE_GATE_WAIT};
+    let gate = quiesce_with(dir, QUIESCE_GATE_WAIT, &|| {})
+        .map_err(|e| anyhow::anyhow!("the running service could not be stopped ({e:#}): nothing was replaced"))?;
+    gate.may_deploy(version)?;
     mid();
     deploy_copies(copies)?;
-    gate.deployed(env!("CARGO_PKG_VERSION"));
+    gate.deployed(version);
     spawn_acked(&gate, daemon, ACK_WAIT)
 }
 
-/// R11-E (N10-5): the uninstall hook's removal of `dir\bin`, under the
+/// R11-E/R12-E: the uninstall hook's removal of `dir\bin`, under the
 /// service gate from its quiesce through the delete. Without the gate (it
-/// stayed busy past the hook's bound) bin\ is left in place: deleting it
-/// under a start in progress would strand a half-deleted dir anyway. `mid`
-/// as in `install_in`. True when bin\ is gone.
+/// stayed busy past the hook's bound), or when the quiesce did not stop the
+/// service (R12-E: a live image would fail the delete half-way, after other
+/// files had gone; an unended start could still take the lock), bin\ is
+/// left in place. `mid` as in `install_in`. True when bin\ is gone.
 pub(crate) fn uninstall_bin_in(dir: &std::path::Path, mid: &dyn Fn()) -> bool {
-    use gui::daemon_gate::{quiesce_held, UNINSTALL_GATE_WAIT};
-    let gate = match quiesce_held(dir, UNINSTALL_GATE_WAIT, &|| {}) {
-        Ok((gate, stopped)) => {
-            if let Err(why) = stopped {
-                log::warn!("uninstall: {why}; removing bin\\ may fail");
-            }
-            gate
-        }
+    use gui::daemon_gate::{quiesce_with, UNINSTALL_GATE_WAIT};
+    let gate = match quiesce_with(dir, UNINSTALL_GATE_WAIT, &|| {}) {
+        Ok(gate) => gate,
         Err(e) => {
             log::error!("uninstall: {e:#}: bin\\ left in place");
             return false;
@@ -207,13 +238,26 @@ pub(crate) fn uninstall_bin_in(dir: &std::path::Path, mid: &dyn Fn()) -> bool {
     gone
 }
 
-/// R11-E: bin-sync's deploy of `version` (from `current`, plus its sibling
-/// pulse-ctl.exe) into `dir\bin`, under the service gate from the quiesce
-/// through the copies and the sidecar; a successful deploy ends an update's
-/// hold on starts (`GateHeld::deployed`). Without the gate nothing is
-/// copied (the next boot retries). Ok(true): deployed now; Ok(false):
+/// R11-E/R12-E: bin-sync's deploy of `version` (from `current`, plus its
+/// sibling pulse-ctl.exe) into `dir\bin`, under the service gate from the
+/// quiesce through the copies and the sidecar; a successful deploy of an
+/// update's exact target ends its hold on starts (`GateHeld::deployed`).
+/// Without the gate, or when the quiesce did not stop the service, or while
+/// an update to ANOTHER version holds, nothing is copied (the next boot
+/// retries). The sidecar is read again UNDER the gate (another deployer may
+/// have finished while this one waited). Ok(true): deployed now; Ok(false):
 /// already deployed.
 pub(crate) fn bin_sync_in(dir: &std::path::Path, current: &std::path::Path, version: &str) -> Result<bool, String> {
+    bin_sync_in_with(dir, current, version, &|| {})
+}
+
+/// `bin_sync_in` with the gate's `on_blocked` (tests).
+pub(crate) fn bin_sync_in_with(
+    dir: &std::path::Path,
+    current: &std::path::Path,
+    version: &str,
+    on_blocked: &dyn Fn(),
+) -> Result<bool, String> {
     let target = dir.join("bin").join("pulse.exe");
     let sidecar = target.with_file_name(".version");
     let deployed = std::fs::read_to_string(&sidecar).unwrap_or_default();
@@ -221,13 +265,15 @@ pub(crate) fn bin_sync_in(dir: &std::path::Path, current: &std::path::Path, vers
         return Ok(false);
     }
     log::info!("bin-sync: deployed '{}' != packaged '{version}' — deploying into {}", deployed.trim(), target.display());
-    let (gate, stopped) = gui::daemon_gate::quiesce_held(dir, gui::daemon_gate::QUIESCE_GATE_WAIT, &|| {})
+    let gate = gui::daemon_gate::quiesce_with(dir, gui::daemon_gate::QUIESCE_GATE_WAIT, on_blocked)
         .map_err(|e| format!("bin-sync: {e:#}; nothing copied, will retry next boot"))?;
-    if let Err(why) = stopped {
-        // The copy below fails on a locked file; the next boot retries
-        // (the sidecar is not written).
-        log::warn!("bin-sync: {why}; copy may fail");
+    // Under the gate: the decision above was made without it.
+    if std::fs::read_to_string(&sidecar).unwrap_or_default().trim() == version {
+        log::info!("bin-sync: v{version} was deployed while this one waited for the gate");
+        gate.deployed(version);
+        return Ok(false);
     }
+    gate.may_deploy(version).map_err(|e| format!("bin-sync: {e:#}; nothing copied, will retry next boot"))?;
     let ctl_source = current.with_file_name("pulse-ctl.exe");
     if !ctl_source.exists() {
         log::warn!("bin-sync: no sibling pulse-ctl.exe; controller CLI not deployed");
@@ -575,12 +621,12 @@ fn install() -> anyhow::Result<()> {
             .creation_flags(DETACHED_PROCESS);
     }
 
-    // R11-E (N10-5): ask a running daemon to exit, replace the binaries and
-    // start the installed daemon (acked: ready-or-exit) all under the
-    // service gate — no Pulse GUI's reconnect starts the old bin\pulse.exe in
-    // between. Warn-and-continue on a service that did not stop: the copy is
-    // the honest failure point.
-    let ack = install_in(&state::data_dir(), &copies, &mut daemon, &|| {})?;
+    // R11-E/R12-E: ask a running daemon to exit, replace the binaries and
+    // start the installed daemon (admitted, then acked: ready-or-exit) all
+    // under the service gate — no Pulse GUI's reconnect starts the old
+    // bin\pulse.exe in between. A service that did not stop, or an update to
+    // another version in progress, replaces nothing (an error).
+    let ack = install_in(&state::data_dir(), env!("CARGO_PKG_VERSION"), &copies, &mut daemon, &|| {})?;
     if ctl_target.exists() {
         println!("Installed controller CLI to {}", ctl_target.display());
     }

@@ -240,10 +240,24 @@ impl std::error::Error for StuckService {}
 /// The notice a failed connect shows: an older running service, or one
 /// that is not responding (anything else is retried in silence by the
 /// reconnect loop).
+///
+/// R12-E: an update's handoff holding starts (`UpdateHeld`: "an update is
+/// being applied (vA to vB)…") and an unended start that blocks new ones
+/// (`UnendedStart`) are said too: the GUI shows them instead of the generic
+/// "Daemon unreachable" banner.
 pub fn skew_notice(e: &anyhow::Error) -> Option<String> {
+    use crate::gui::daemon_gate::{UnendedStart, UpdateHeld};
     e.downcast_ref::<ProtoSkew>()
         .map(|s| s.0.clone())
         .or_else(|| e.downcast_ref::<StuckService>().map(|s| s.0.clone()))
+        .or_else(|| e.downcast_ref::<UpdateHeld>().map(|s| s.0.clone()))
+        .or_else(|| e.downcast_ref::<UnendedStart>().map(|s| s.0.clone()))
+}
+
+/// A connect failure that is said and never retried into a start (an
+/// older or wedged service, an update holding starts, an unended start).
+fn is_said(e: &anyhow::Error) -> bool {
+    skew_notice(e).is_some()
 }
 
 /// M4: what the pid a daemon.json records is now.
@@ -452,8 +466,9 @@ fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Judg
         // it owns the port; another accepting process makes the record
         // stale; anything else is unproven.
         let owns_port = match conn.as_ref().map(|s| judge.served_by(&info, s)) {
-            Ok(PortOwner::Pid(p)) if p == info.pid => true,
-            Ok(PortOwner::Pid(p)) => anyhow::bail!(
+            // (pid 0 is the kernel's: never an accepting process, R12-E.)
+            Ok(PortOwner::Pid(p)) if p == info.pid && p != 0 => true,
+            Ok(PortOwner::Pid(p)) if p != 0 => anyhow::bail!(
                 "daemon.json names protocol {} and pid {}, but pid {p} accepted the connection to port {}: a stale record",
                 info.proto,
                 info.pid,
@@ -696,7 +711,7 @@ pub(crate) fn connect_or_spawn_gated(
         Ok(client) => return Ok(client),
         // An older service answered, or a live older Pulse is wedged:
         // spawning another would not help (it holds the instance lock).
-        Err(e) if e.is::<ProtoSkew>() || e.is::<StuckService>() => return Err(e),
+        Err(e) if is_said(&e) => return Err(e),
         Err(_) => {}
     }
     // L / R10-E (update race): a start runs under the CROSS-PROCESS gate of
@@ -706,28 +721,29 @@ pub(crate) fn connect_or_spawn_gated(
     // start is attempted (checked before the gate, for a prompt refusal,
     // and again under it, where it is decisive).
     let updating = || gate.0.load(Ordering::SeqCst) > 0;
+    let in_process = || crate::gui::daemon_gate::UpdateHeld("an update is being applied — the service starts once it is done".into());
     if updating() {
-        anyhow::bail!("an update is being applied — the service starts once it is done");
+        return Err(in_process().into());
     }
     {
         let dir = info_path.parent().unwrap_or(std::path::Path::new("."));
         let held = crate::gui::daemon_gate::acquire_with(dir, crate::gui::daemon_gate::START_GATE_WAIT, &|| gate.on_gate_busy())?;
         if updating() {
-            anyhow::bail!("an update is being applied — the service starts once it is done");
+            return Err(in_process().into());
         }
         // Another process may have started the service while this one
         // waited for the gate: connect to it rather than start a loser.
         match try_connect(ctx.clone(), info_path, judge) {
             Ok(client) => return Ok(client),
-            Err(e) if e.is::<ProtoSkew>() || e.is::<StuckService>() => return Err(e),
+            Err(e) if is_said(&e) => return Err(e),
             Err(_) => {}
         }
-        // R11-E (Astra 12): an update in ANOTHER (or an exited) process
-        // holds starts until its replacement binary is deployed: its marker
-        // was written under this same gate, and is read under it here.
-        if let Some(why) = held.start_refusal() {
-            anyhow::bail!("{why}");
-        }
+        // R11-E/R12-E: THE admission decision (`GateHeld::admit`), under this
+        // same gate, as every starter makes it: an update handed off in
+        // ANOTHER (or an exited) process holds starts until its target is
+        // deployed (typed `UpdateHeld`, said by the GUI); a recorded unended
+        // start that is alive or unverifiable holds them too.
+        held.admit()?;
         spawn(&held)?;
     }
     for _ in 0..50 {
@@ -736,7 +752,7 @@ pub(crate) fn connect_or_spawn_gated(
             Ok(client) => return Ok(client),
             // N8: a typed refusal (an older service answered, or one is
             // wedged) is said at once, not polled away into a generic error.
-            Err(e) if e.is::<ProtoSkew>() || e.is::<StuckService>() => return Err(e),
+            Err(e) if is_said(&e) => return Err(e),
             Err(_) => {}
         }
     }

@@ -25,6 +25,8 @@ pub mod daemon_gate;
 pub mod portowner;
 #[cfg(test)]
 mod r11_e_tests;
+#[cfg(test)]
+mod r12_e_tests;
 /// Public within the crate: the launcher_claude_cwd probe composes its
 /// Claude-kind create through the REAL `claude_dir_spec` path.
 pub mod launcher;
@@ -1517,7 +1519,8 @@ pub struct App {
     connecting: Option<std::sync::mpsc::Receiver<anyhow::Result<ipc::IpcClient>>>,
     /// N8: the startup connect has answered (until then no "unreachable").
     first_connect_done: bool,
-    /// K1: the last connect found an OLDER running service. Its notice is
+    /// K1: the last connect found an OLDER running service (R12-E: or an
+    /// update's handoff holding starts, or an unended start). Its notice is
     /// the explanation; the generic "unreachable — reconnecting" banner
     /// would contradict it, so it stays down while this holds.
     skew_refused: bool,
@@ -1779,6 +1782,16 @@ struct GuiPerf {
 }
 
 /// Milliseconds since `gui::run` began (0 if it never marked — tests).
+/// Is the generic "Daemon unreachable — reconnecting…" banner kept down?
+/// While connected; while a connect refusal is being SAID instead (an older
+/// or wedged service, and R12-E: an update's handoff holding starts, "an
+/// update is being applied (vA to vB)…", or an unended start: the
+/// `ipc::skew_notice` of the last connect); and while the very first
+/// connect is still under way.
+pub(crate) fn disconnected_banner_hidden(connected: bool, refusal_said: bool, first_connect_pending: bool) -> bool {
+    connected || refusal_said || first_connect_pending
+}
+
 fn gui_ms() -> u64 {
     GUI_T0
         .get()
@@ -5868,7 +5881,8 @@ impl App {
     fn disconnected_banner(&mut self, root: &mut egui::Ui) {
         let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
         // N8: the very first connect, still under way, is not "unreachable".
-        if connected || self.skew_refused || (self.ipc.is_none() && self.connecting.is_some() && self.last_daemon_pid.is_none() && !self.first_connect_done) {
+        let first_pending = self.ipc.is_none() && self.connecting.is_some() && self.last_daemon_pid.is_none() && !self.first_connect_done;
+        if disconnected_banner_hidden(connected, self.skew_refused, first_pending) {
             return;
         }
         egui::Panel::top("disconnected")

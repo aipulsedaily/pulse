@@ -20,7 +20,7 @@ use crate::gui::portowner::{self, PortOwner};
 use crate::protocol::DaemonInfo;
 
 /// The fake service, released at once (no stdin pause).
-fn fake_daemon_now(dir: &Path) -> Command {
+pub(crate) fn fake_daemon_now(dir: &Path) -> Command {
     let mut c = fake_daemon(dir);
     c.env("PULSE_R10E_FAKE_NOPAUSE", "1").stdin(Stdio::null());
     c
@@ -28,7 +28,7 @@ fn fake_daemon_now(dir: &Path) -> Command {
 
 /// Stop a fake service of `dir` (by its own Shutdown) and reap it by the
 /// pid its record names (opened while alive: never another process).
-fn stop_fake(dir: &Path) {
+pub(crate) fn stop_fake(dir: &Path) {
     let info: Option<DaemonInfo> = std::fs::read(dir.join("daemon.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(info) = info {
         let reap = Reap::of(info.pid);
@@ -37,7 +37,7 @@ fn stop_fake(dir: &Path) {
     }
 }
 
-fn this_test_as_child(name: &str) -> Command {
+pub(crate) fn this_test_as_child(name: &str) -> Command {
     let mut c = Command::new(std::env::current_exe().unwrap());
     c.args([name, "--exact", "--ignored", "--nocapture", "--test-threads=1"]);
     c
@@ -154,7 +154,7 @@ fn an_update_marker_holds_only_until_deployed_or_expired_and_an_abort_removes_it
     drop(h);
     assert!(!dir.join(daemon_gate::UPDATE_MARKER).exists(), "an aborted apply holds nothing");
     let g = acquire(&dir, Duration::from_secs(5)).expect("and released the gate");
-    assert!(g.start_refusal().is_none());
+    assert!(g.admit().is_ok());
     drop(g);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -221,7 +221,10 @@ fn a_start_that_cannot_be_ended_is_bounded_and_keeps_quiesces_honest() {
     drop(stdin); // its pause ends without "go": it exits
     assert!(reap.wait_exit(Duration::from_secs(10)));
     assert!(daemon_gate::quiesce_with(&dir, Duration::from_secs(5), &|| {}).is_ok(), "quiesced once it is gone");
-    assert!(!dir.join(daemon_gate::STRAY_START).exists(), "the record went with it");
+    assert!(
+        std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(daemon_gate::STRAY_PREFIX)),
+        "the record went with it"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -235,10 +238,22 @@ fn the_shutdown_exchange_has_one_overall_deadline() {
     std::fs::write(dir.join("daemon.json"), serde_json::to_vec(&info).unwrap()).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let sent2 = sent.clone();
+    let (got_tx, got_rx) = mpsc::channel();
     let peer = std::thread::spawn(move || {
         let (mut s, _) = l.accept().unwrap();
-        // The scenario's traffic (a chatty peer), not a synchronization.
+        // R12-E (Astra): the barrier is the peer's RECEIPT of the request
+        // (Hello, then Shutdown), not the connect.
+        let hello = crate::protocol::read_frame::<_, crate::protocol::C2D>(&mut s).unwrap();
+        assert!(matches!(hello, crate::protocol::C2D::Hello { .. }));
+        let shutdown = crate::protocol::read_frame::<_, crate::protocol::C2D>(&mut s).unwrap();
+        assert!(matches!(shutdown, crate::protocol::C2D::Shutdown));
+        got_tx.send(Instant::now()).unwrap();
+        // The scenario's traffic (a chatty peer that never closes), not a
+        // synchronization.
         while !s2.load(Ordering::SeqCst) && s.write_all(b"x").is_ok() {
+            sent2.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(50));
         }
     });
@@ -246,11 +261,18 @@ fn the_shutdown_exchange_has_one_overall_deadline() {
     let p = dir.join("daemon.json");
     std::thread::spawn(move || {
         let t0 = Instant::now();
-        let _ = ipc::request_shutdown_within(&p, Duration::from_millis(800));
-        let _ = tx.send(t0.elapsed());
+        let r = ipc::request_shutdown_within(&p, Duration::from_millis(800));
+        let _ = tx.send((r.map_err(|e| e.to_string()), t0, Instant::now()));
     });
-    let took = rx.recv_timeout(Duration::from_secs(15)).expect("the shutdown exchange returned while the peer kept answering");
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    let got = got_rx.recv_timeout(Duration::from_secs(15)).expect("the peer received the shutdown request");
+    let (r, t0, returned) = rx.recv_timeout(Duration::from_secs(15)).expect("the shutdown exchange returned while the peer kept answering");
+    let sent_by_return = sent.load(Ordering::SeqCst);
+    r.expect("the request was delivered: Ok");
+    assert!(got <= returned, "returned before the peer had the request");
+    let took = returned - t0;
+    assert!(took >= Duration::from_millis(750), "it waited for the close, up to its one deadline (an immediate return proves nothing): {took:?}");
+    assert!(took < Duration::from_secs(3), "and no longer: {took:?}");
+    assert!(sent_by_return >= 5, "the peer kept sending throughout ({sent_by_return} writes by the return)");
     stop.store(true, Ordering::SeqCst);
     peer.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -310,6 +332,7 @@ fn install_holds_the_gate_across_its_copy_and_acks_its_start() {
     let comp = std::sync::Mutex::new(None);
     let ack = crate::install_in(
         &dir,
+        "1.0.0",
         &[crate::DeployCopy { src, dst: dir.join("bin").join("pulse.exe"), required: true }],
         &mut fake_daemon_now(&dir),
         &|| {
