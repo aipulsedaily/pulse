@@ -4713,7 +4713,21 @@ impl Core {
             }
             return;
         };
+        // R15 (B4, Astra 8): the resume sidecar's ownership is reserved AS
+        // PART OF accepting the CLI block — before its key is installed, the
+        // blocks sidecar is saved and the M0 leg is dispatched below. A
+        // terminal deleted since its state was read above refuses it (and
+        // takes no key): nothing is left that could recreate the sidecar
+        // the deletion removed. R14 reserved at the dispatch, after the
+        // save: a Delete finishing in between was undone.
+        let m0_owner = is_ssh && scope.is_outer();
+        if m0_owner && !remote_probe::reserve_sidecar_owner(id, (epoch, start_off)) {
+            log::info!("terminal {id}: a CLI launch of a deleted terminal is not tracked");
+            return;
+        }
         self.cli_blocks.lock().insert(id, (epoch, start_off));
+        #[cfg(test)]
+        testpoint::hit_for("cli-accepted", id);
         // Ssh only (remote-resume): persist the blocks sidecar NOW for this
         // OPEN record (opens ordinarily persist on close). The remote-resume
         // sidecar-validity gate re-joins probes\<id>.json to THIS record
@@ -4919,18 +4933,18 @@ impl Core {
     /// E2: the host's session list for one GUI client, after an optional
     /// action (end / adopt) — off the connection thread (ssh side lane; no
     /// lock is held across it).
-    fn remote_list_for(self: &Arc<Self>, client: &Arc<ClientConn>, id: Uuid, act: Option<(bool, String)>) {
+    fn remote_list_for(self: &Arc<Self>, client: &Arc<ClientConn>, id: Uuid, act: Option<(bool, String, Option<String>)>) {
         let core = self.clone();
         let client = client.clone();
         let _ = std::thread::Builder::new().name(format!("remote-list-{id}")).spawn(move || {
             let mut error = String::new();
             match act {
-                Some((true, session)) => {
-                    if let Err((_, msg)) = core.persist_remote_end(id, &session) {
+                Some((true, session, inst)) => {
+                    if let Err((_, msg)) = core.persist_remote_end(id, &session, inst.as_deref()) {
                         error = format!("could not end it: {msg}");
                     }
                 }
-                Some((false, session)) => {
+                Some((false, session, _)) => {
                     if let Err((_, msg)) = core.persist_remote_adopt(id, &session) {
                         error = format!("could not attach it: {msg}");
                     }
@@ -5794,8 +5808,8 @@ impl Core {
                 log::info!("terminal {id}: a persistence answer without its question's nonce (an older app) — refused");
             }
             C2D::RemoteSessions { id } => self.remote_list_for(client, id, None),
-            C2D::RemoteEnd { id, session } => self.remote_list_for(client, id, Some((true, session))),
-            C2D::RemoteAdopt { id, session } => self.remote_list_for(client, id, Some((false, session))),
+            C2D::RemoteEnd { id, session, inst } => self.remote_list_for(client, id, Some((true, session, inst))),
+            C2D::RemoteAdopt { id, session } => self.remote_list_for(client, id, Some((false, session, None))),
             C2D::PersistHostAnswer { id, allow, host, nonce } => {
                 if let Err((_, msg)) = self.persist_set_host_consent(id, allow, Some(&host), Some(nonce)) {
                     log::debug!("terminal {id}: persistence answer ignored ({msg})");

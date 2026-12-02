@@ -98,7 +98,8 @@ fn a_fallback_shells_creation_token_is_never_handed_to_the_next_launch() {
         assert!(test_host_ok("ssh", &args), "premise: the host is verified again");
         let p2 = core.persist_plan(id, &meta).expect("held");
         if leg == "control" {
-            assert_eq!((p2.spawn.id, p2.rc_token.as_str()), (hold1, tok1.as_str()), "control: the unsettled incarnation is reused with its token");
+            assert_eq!((p2.spawn.id, p2.attach_tokens.clone()), (hold1, vec![tok1.clone()]), "control: the unsettled incarnation is reused, its token an attach candidate");
+            assert_ne!(p2.rc_token, tok1, "control: R15 (B2) — the next launch runs its own token");
         } else {
             assert_ne!(p2.rc_token, tok1, "({leg}) the fallback shell's token is never another shell's");
             assert_ne!(p2.spawn.id, hold1, "({leg}) a creation of its own: a new incarnation");
@@ -186,7 +187,7 @@ fn a_remote_end_never_ends_a_replacement_that_took_the_id_before_receipt() {
         }
         let (at, go) = testpoint::pause_for("remote-end-sent", s1);
         let c2 = core.clone();
-        let job = std::thread::spawn(move || c2.persist_remote_end(id, &s1.to_string()).map_err(|(c, m)| format!("{c}: {m}")));
+        let job = std::thread::spawn(move || c2.persist_remote_end(id, &s1.to_string(), None).map_err(|(c, m)| format!("{c}: {m}")));
         at.recv_timeout(T).expect("premise: the end was decided and is on its way");
         let replaced = matches!(leg, "record" | "orphan");
         let mut successor = None;
@@ -238,8 +239,8 @@ fn a_qualified_kill_succeeds_only_on_the_expected_instance_ended() {
     assert!(kill_verdict_for(Some(0), &format!("ended {id} b2\nkilled {id}\n"), id, Some("a1")).is_err(), "another instance ended");
     assert_eq!(kill_verdict_for(Some(0), &format!("absent {id}\n"), id, Some("a1")).ok(), Some(KillAck::Absent));
     assert!(kill_verdict(Some(0), &format!("ended {id} ab12\nkilled {id}\n"), id).is_ok(), "unqualified: today's answer and the new one");
-    assert!(kill_body_for(id, &["abcdef012345".into()], Some("a1")).is_some_and(|b| b.contains(&format!("kill --id {id} --inst a1"))));
-    assert!(kill_body_for(id, &["abcdef012345".into()], Some("a1; rm -rf /")).is_none(), "never a non-holder instance on a command line");
+    assert!(kill_body_for(id, &["abcdef012345".into()], "a1").is_some_and(|b| b.contains(&format!("kill --id {id} --inst a1"))));
+    assert!(kill_body_for(id, &["abcdef012345".into()], "a1; rm -rf /").is_none(), "never a non-holder instance on a command line");
 }
 
 // ───────────────── B3: versioned checkpoint commits ─────────────────
@@ -510,6 +511,8 @@ fn a_late_m0_listing_never_saves_after_its_cli_ended_or_a_successor_dispatched()
         remote_probe::test_prime_listing(&core.probe_rt, id, "claude", std::path::Path::new(cwd));
         let (a, b) = ((1u32, 21u64), (1u32, 77u64));
         let (at, go) = testpoint::pause_for("m0-listed", id);
+        // (R15: the accept reserves; the dispatch only checks it.)
+        assert!(remote_probe::reserve_sidecar_owner(id, a), "premise: A reserves at its accept");
         remote_probe::spawn_snapshot_leg(&core, id, &claude_cli(cwd, None), "ssh".into(), vec!["u@h".into()], a);
         at.recv_timeout(T).expect("premise: A's listing is done, its save pending");
         match leg {
@@ -519,6 +522,7 @@ fn a_late_m0_listing_never_saves_after_its_cli_ended_or_a_successor_dispatched()
             }
             "successor" => {
                 let saved = testpoint::arm_for("m0-saved", id);
+                assert!(remote_probe::reserve_sidecar_owner(id, b), "premise: B reserves at its accept");
                 remote_probe::spawn_snapshot_leg(&core, id, &claude_cli(cwd, None), "ssh".into(), vec!["u@h".into()], b);
                 saved.recv_timeout(T).expect("premise: B's snapshot leg finished");
                 assert_eq!(remote_probe::load_sidecar(id).map(|s| s.block_key), Some(b), "premise: B's sidecar");
@@ -594,7 +598,7 @@ fn one_terminals_sidecar_write_never_waits_for_anothers() {
     let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
     let key = (1u32, 21u64);
     let side = |k| remote_probe::ProbeSidecar { adapter: "claude".into(), cwd: "/".into(), block_key: k, taken_ms: 0, listings: Vec::new(), overflow: false };
-    remote_probe::reserve_sidecar_owner(x, key);
+    assert!(remote_probe::reserve_sidecar_owner(x, key));
     let (at, go) = testpoint::pause_for("sidecar-save-judging", x);
     let sx = side(key);
     let jx = std::thread::spawn(move || remote_probe::save_sidecar_owned(x, &sx).is_ok_and(|w| w));
@@ -658,7 +662,7 @@ fn a_splice_never_takes_sessions_under_the_runtime_owner() {
 /// terminal's runtime ownership; the runtime's retirement — its spawn's
 /// exit, a launch giving its spawn up, the terminal's deletion — is a
 /// competing writer of the same map. WITNESS: the retirement reached the
-/// ownership acquisition (`rt-owner-wait`) and the owner is observed held;
+/// ownership and FOUND IT HELD (`rt-owner-contended`: its failed `try_lock`, R15) and the owner is observed held;
 /// it has not removed the runtime. Released, the splice publishes, then the
 /// runtime goes. R13 retired with the global `persist` alone: in that
 /// window the splice published into a terminal whose runtime was gone.
@@ -672,7 +676,7 @@ fn a_runtime_is_never_retired_between_a_splices_judgement_and_publication() {
         let c2 = core.clone();
         let job = std::thread::spawn(move || holder_at(&c2, id, 3, abs, "hattach", &attach_json(false, "i1", false)));
         at.recv_timeout(T).expect("premise: the publication is judged A's own");
-        let reached = testpoint::arm_for("rt-owner-wait", id);
+        let reached = testpoint::arm_for("rt-owner-contended", id);
         let c3 = core.clone();
         let retire = std::thread::spawn(move || match leg {
             "exit" => {

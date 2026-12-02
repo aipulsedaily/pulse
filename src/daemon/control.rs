@@ -250,7 +250,7 @@ impl Core {
                 Ok(()) => self.ctl_reply(client, req_id, CtlBody::Done),
                 Err((code, msg)) => self.ctl_err(client, req_id, code, msg),
             },
-            CtlRequest::RemoteEnd { id, session } => match self.persist_remote_end(id, &session) {
+            CtlRequest::RemoteEnd { id, session } => match self.persist_remote_end(id, &session, None) {
                 Ok(()) => self.ctl_reply(client, req_id, CtlBody::Done),
                 Err((code, msg)) => self.ctl_err(client, req_id, code, msg),
             },

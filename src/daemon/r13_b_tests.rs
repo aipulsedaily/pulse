@@ -551,7 +551,7 @@ fn a_successor_is_never_installed_between_a_splices_judgement_and_publication() 
     let c3 = core.clone();
     // R14: a WITNESS that B's installation reached the ownership
     // acquisition and that the owner is held (see the sidecar test).
-    let reached = testpoint::arm_for("rt-owner-wait", id);
+    let reached = testpoint::arm_for("rt-owner-contended", id);
     let successor = std::thread::spawn(move || {
         test_install_held(&c3, id, 3);
         if let Some(s) = c3.sessions.lock().get(&id) {
@@ -590,7 +590,7 @@ fn a_successor_is_never_installed_between_an_appends_judgement_and_the_append() 
     at.recv_timeout(Duration::from_secs(10)).expect("premise: A's append is judged A's own");
     let (tx, rx) = std::sync::mpsc::channel();
     let c3 = core.clone();
-    let reached = testpoint::arm_for("rt-owner-wait", id);
+    let reached = testpoint::arm_for("rt-owner-contended", id);
     let successor = std::thread::spawn(move || {
         test_install_held(&c3, id, 5);
         let _ = tx.send(());
@@ -749,7 +749,7 @@ fn a_later_status_never_overwrites_a_specific_reason_or_the_undelivered_notice()
         rt.attached = None;
         // A host of its own (the fallback forgets the host's delivery).
         rt.args = vec![format!("u@{id}")];
-        rt.staged = Some(Staged { rotation: Some(("ROT1".into(), 0)), f2: None, notices: Vec::new() });
+        rt.staged = Some(Staged { rotation: Some(("ROT1".into(), 0)), alts: Vec::new(), f2: None, notices: Vec::new() });
     }
     let und = super::super::nesthook::with_undelivered("", 2);
     holder_at(&core, id, 4, 0, "hnote", r#"{"kind":"note","text":"maintenance at 5"}"#);

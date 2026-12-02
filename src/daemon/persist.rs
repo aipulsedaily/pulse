@@ -205,6 +205,14 @@ pub(crate) struct PersistFile {
     /// shell incarnation has its own token (history identity, D6).
     #[serde(default)]
     pub retired_tokens: Vec<String>,
+    /// R15 (B2, Astra 6): the creation tokens EARLIER launches of this
+    /// unsettled incarnation recorded (each launch runs its own,
+    /// `pending_token`): if one of them created the holder, its shell
+    /// carries that token — an ATTACH candidate only, never run again by a
+    /// creation or a fallback. Cleared with a new incarnation and at the
+    /// settle.
+    #[serde(default)]
+    pub pending_alts: Vec<String>,
     /// J3: a hook of THIS incarnation's shells was authenticated with the
     /// tokens recorded here (they are the shells' own): a reattach to this
     /// same instance restores them LIVE. Cleared with a new incarnation;
@@ -275,6 +283,7 @@ impl PersistFile {
         self.hold_id = Some(fresh);
         self.pending = true;
         self.pending_token.clear();
+        self.pending_alts.clear();
         self.pending_inst.clear();
         // Its own secret (minted by the caller).
         self.secret.clear();
@@ -349,6 +358,59 @@ struct Saved {
 /// it (`PersistFile::load_versioned`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileVer(u64);
+
+/// R15 (B3, Astra 7): each checkpoint file's LAUNCH REVOCATIONS (file id →
+/// count). A Remote End, a Kill or a Delete that ends (or removes) the
+/// record bumps it — in the same commit-guard hold as its write (the live
+/// branches under the persist lock that marks the runtime ended). A launch
+/// plan reads it with the record (`load_versioned`, the same guard hold):
+/// its `LaunchAuth` stays valid only while nothing revoked since. A leaf:
+/// map operations only, nothing acquired under it.
+static LAUNCH_REV: Mutex<Option<HashMap<Uuid, u64>>> = Mutex::new(None);
+
+fn launch_rev(fid: Uuid) -> u64 {
+    LAUNCH_REV.lock().as_ref().and_then(|m| m.get(&fid).copied()).unwrap_or(0)
+}
+
+/// R15 (B3, Astra 7): every launch authorized on checkpoint `fid` so far is
+/// revoked — its holder's credential read is refused (it can neither attach
+/// nor create), its pipe-lane HELLO is never sent.
+pub(super) fn revoke_launches(fid: Uuid) {
+    *LAUNCH_REV.lock().get_or_insert_with(HashMap::new).entry(fid).or_default() += 1;
+}
+
+/// R15 (B3, Astra 7): what a launch plan was authorized on — checkpoint
+/// `fid` as it was read (its revocation count then). Carried through
+/// `persist_install` into the runtime and checked where the launch could
+/// still reach the remote session: the credential read (`hauth`) and the
+/// pipe lane's HELLO. R14's versioned commit protected the plan's WRITE
+/// only: an End that committed after it, before the spawn, left the plan
+/// free to `attach --create` the ended session again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LaunchAuth {
+    fid: Uuid,
+    rev: u64,
+}
+
+impl LaunchAuth {
+    /// Nothing revoked it since it was read.
+    pub(super) fn valid(&self) -> bool {
+        launch_rev(self.fid) == self.rev
+    }
+}
+
+/// R15 (B3, Astra 7): why a checkpoint could not be read as a decision's
+/// basis. Genuine absence (no file, never deleted here) is NOT an error —
+/// a first creation.
+#[derive(Debug)]
+pub(crate) enum LoadErr {
+    /// This daemon deleted it (the terminal was deleted): nothing is
+    /// decided for it any more.
+    Deleted,
+    /// It exists but could not be read, or does not parse: never taken
+    /// for a first creation (that would replace a live holder's identity).
+    Unreadable(String),
+}
 
 /// R14 (B3): why a versioned commit did not happen.
 #[derive(Debug)]
@@ -536,6 +598,9 @@ impl PersistFile {
         let decided = next_save_seq();
         #[cfg(test)]
         super::testpoint::hit_for("save-checked-decided", id);
+        // R15 (Astra lock audit): a failed write's line is written after
+        // the file's commit guard is released (`write_file` defers it).
+        let _log = super::nesthook::LogDefer::new();
         let entry = saved_entry(id);
         let mut s = entry.lock();
         #[cfg(test)]
@@ -557,10 +622,38 @@ impl PersistFile {
     /// since (R13's `save_checked` wrote a plan's state loaded long before:
     /// a remote end committed meanwhile was overwritten, the ended session
     /// named live again with the newest sequence).
-    pub fn load_versioned(id: Uuid) -> (Self, FileVer) {
+    ///
+    /// R15 (B3, Astra 7): it tells apart a file this daemon DELETED, one it
+    /// could not read (or parse), and genuine absence (Ok, the default — a
+    /// first creation). R14 read `.ok()…unwrap_or_default()`: a transient
+    /// read failure or a malformed file looked like a first creation and a
+    /// new identity replaced a live holder's. With the launch authorization
+    /// read in the same hold (`LaunchAuth`): a revocation is committed in
+    /// the same guard hold as its write, so the record and the
+    /// authorization are one state.
+    pub(super) fn load_versioned(id: Uuid) -> Result<(Self, FileVer, LaunchAuth), LoadErr> {
         let entry = saved_entry(id);
         let s = entry.lock();
-        (PersistFile::load(id), FileVer(s.writes))
+        #[cfg(test)]
+        super::testpoint::hit_for("checkpoint-load", id);
+        let auth = LaunchAuth { fid: id, rev: launch_rev(id) };
+        let file = match std::fs::read(file_path(id)) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| LoadErr::Unreadable(format!("it does not parse: {e}")))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if s.deleted > 0 {
+                    return Err(LoadErr::Deleted);
+                }
+                PersistFile::default()
+            }
+            Err(e) => return Err(LoadErr::Unreadable(e.to_string())),
+        };
+        Ok((file, FileVer(s.writes), auth))
+    }
+
+    /// R15 (B3): was checkpoint `id` deleted by this daemon (its commit
+    /// guard's tombstone)?
+    fn deleted_here(id: Uuid) -> bool {
+        saved_entry(id).lock().deleted > 0
     }
 
     /// R14 (B3, Astra 6): commit a decision taken on the state read at
@@ -571,6 +664,9 @@ impl PersistFile {
     /// nothing is written. The write's sequence is minted inside the guard
     /// (newer than every write committed before it).
     pub(super) fn commit_if_current(&self, id: Uuid, ver: FileVer, write: bool) -> Result<(), CommitErr> {
+        // R15 (Astra lock audit): a failed write's line is written after
+        // the file's commit guard is released (`write_file` defers it).
+        let _log = super::nesthook::LogDefer::new();
         let entry = saved_entry(id);
         let mut s = entry.lock();
         #[cfg(test)]
@@ -596,10 +692,18 @@ impl PersistFile {
     /// the file holds when it commits, compared on identity (the Kill
     /// path's end of the incarnation it loaded: R13 saved its loaded copy
     /// whole, over whatever a successor wrote meanwhile). Ok(true): written.
+    ///
+    /// R15 (B2/B3): a record that is not on disk is not changed (never
+    /// created by a change meant for it — a deleted terminal's checkpoint is
+    /// not written back), and one that cannot be read is an error, never a
+    /// default record overwritten with the change.
     pub(super) fn update_now(id: Uuid, change: impl FnOnce(&mut PersistFile) -> bool) -> std::io::Result<bool> {
+        // R15 (Astra lock audit): a failed write's line is written after
+        // the file's commit guard is released (`write_file` defers it).
+        let _log = super::nesthook::LogDefer::new();
         let entry = saved_entry(id);
         let mut s = entry.lock();
-        let mut f = PersistFile::load(id);
+        let Some(mut f) = PersistFile::read_disk(id)? else { return Ok(false) };
         if !change(&mut f) {
             return Ok(false);
         }
@@ -610,6 +714,16 @@ impl PersistFile {
         Ok(true)
     }
 
+    /// R15 (B3): the record on disk — None: there is none (genuinely
+    /// absent); an unreadable or malformed file is an error.
+    fn read_disk(id: Uuid) -> std::io::Result<Option<PersistFile>> {
+        match std::fs::read(file_path(id)) {
+            Ok(b) => serde_json::from_slice(&b).map(Some).map_err(std::io::Error::other),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Write this state unless a NEWER one (`seq`) is already on disk. The
     /// per-file sequence check and the write share the SAVED_SEQ leaf.
     ///
@@ -618,6 +732,9 @@ impl PersistFile {
     /// an older save still writes (and says so). A save decided before the
     /// file was deleted writes nothing and is not a success.
     pub fn save_ordered(&self, id: Uuid, seq: u64) -> std::io::Result<()> {
+        // R15 (Astra lock audit): a failed write's line is written after
+        // the file's commit guard is released (`write_file` defers it).
+        let _log = super::nesthook::LogDefer::new();
         let entry = saved_entry(id);
         let mut s = entry.lock();
         #[cfg(test)]
@@ -651,12 +768,17 @@ impl PersistFile {
     /// session named live. The file's sequence never moves backwards
     /// (`max`): an in-flight save minted after `seq` still lands.
     pub(super) fn update_ordered(id: Uuid, seq: u64, change: impl FnOnce(&mut PersistFile) -> bool) -> std::io::Result<()> {
+        // R15 (Astra lock audit): a failed write's line is written after
+        // the file's commit guard is released (`write_file` defers it).
+        let _log = super::nesthook::LogDefer::new();
         let entry = saved_entry(id);
         let mut s = entry.lock();
         if seq < s.deleted {
             return Ok(());
         }
-        let mut f = PersistFile::load(id);
+        // R15 (B3): never a default record for an unreadable one; none on
+        // disk: nothing to change.
+        let Some(mut f) = PersistFile::read_disk(id)? else { return Ok(()) };
         if !change(&mut f) {
             return Ok(());
         }
@@ -676,7 +798,10 @@ impl PersistFile {
         };
         let res = write();
         if let Err(e) = &res {
-            log::error!("remote checkpoint save failed for {id}: {e}");
+            // R15 (Astra lock audit): through the thread's deferral — every
+            // caller holds the file's commit guard here and opened a scope
+            // that writes the line after releasing it.
+            super::nesthook::emit_log(log::Level::Error, format!("remote checkpoint save failed for {id}: {e}"));
         }
         res
     }
@@ -689,6 +814,9 @@ impl PersistFile {
         let mut s = entry.lock();
         s.deleted = next_save_seq();
         s.writes += 1;
+        // R15 (B3, Astra 7): a plan that read the record before this holds
+        // an authorization that ends here.
+        revoke_launches(id);
         let _ = std::fs::remove_file(file_path(id));
     }
 
@@ -1040,6 +1168,10 @@ pub(crate) enum KillErr {
     /// instance under the id (a replacement): nothing was ended — proof the
     /// expected one no longer runs there; the successor was left alone.
     Replaced(String),
+    /// R15 (B1, Astra 5): no holder build on the host advertises the
+    /// instance-qualified kill (`KILL_INST_CAP`): nothing was sent to any
+    /// holder — an older build would have ignored `--inst`.
+    OldBuild,
 }
 
 impl KillErr {
@@ -1047,6 +1179,7 @@ impl KillErr {
         match self {
             KillErr::NoKeyAuth => "the host needs a password".into(),
             KillErr::NoHolder => "no holder build known for the host".into(),
+            KillErr::OldBuild => "the host's session holder is an older build that cannot end one specific session — nothing was ended (it is updated on the next connection)".into(),
             KillErr::Failed(s) => s.clone(),
             KillErr::Replaced(inst) => format!("a newer session (instance {inst}) runs under that id now — nothing was ended"),
         }
@@ -1114,41 +1247,72 @@ pub(crate) fn kill_verdict_for(code: Option<i32>, stdout: &str, id: Uuid, expect
     }
 }
 
-/// End a session over the side lane (closes its PTY: everything on it is
-/// hung up, root processes included). Ok = the holder acknowledged, or its
-/// absence was verified on the host — nothing less.
-/// The side lane's kill body for session `id` (None: no usable build).
+/// R15 (B1, Astra 5; the contract with section A): the capability word a
+/// holder build's `version` line carries when its `kill` honours `--inst`
+/// (compares the expected instance in the step that ends the session, and
+/// never hands a qualified kill to a build that would not). A qualified kill
+/// is executed only by a build that ADVERTISES it — checked in the same
+/// shell command, right before the exec. An older build, which would ignore
+/// `--inst` and end whatever runs under the id, is never handed the kill:
+/// nothing is ended, the side lane says `noqual`.
+pub(crate) const KILL_INST_CAP: &str = "kill-inst";
+
+/// What the side lane prints (exit `KILL_NOQUAL_RC`) when a known holder
+/// build is there but none advertises `KILL_INST_CAP`: nothing was sent to
+/// any holder.
+pub(crate) const KILL_NOQUAL: &str = "noqual";
+const KILL_NOQUAL_RC: i32 = 9;
+
+/// The side lane's UNQUALIFIED kill body (None: no usable build) — kept
+/// for the probes' own fixtures only: no daemon path sends it (R15, B1:
+/// every kill Pulse sends names the instance it is for).
 pub(crate) fn kill_body(id: Uuid, hashes: &[String]) -> Option<String> {
-    kill_body_for(id, hashes, None)
+    let tries: Vec<String> = usable_builds(hashes)
+        .map(|h| format!("h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && \"$h\" version >/dev/null 2>&1 && exec \"$h\" kill --id {id}"))
+        .collect();
+    (!tries.is_empty()).then(|| format!("{}{}; echo nohold; exit 7", bootstrap::SH_TRUST, tries.join("; ")))
+}
+
+fn usable_builds(hashes: &[String]) -> impl Iterator<Item = &String> {
+    hashes.iter().filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// R14 (B2, Astra 5): the kill body, qualified with the holder instance it
 /// is FOR (`--inst`, compared by the receiving holder in the step that
 /// would end it). An instance that is not a holder's (`kill_inst_ok`) is
 /// never sent: None (no usable body).
-pub(crate) fn kill_body_for(id: Uuid, hashes: &[String], inst: Option<&str>) -> Option<String> {
-    let qual = match inst {
-        Some(i) if kill_inst_ok(i) => format!(" --inst {i}"),
-        Some(_) => return None,
-        None => String::new(),
-    };
-    let tries: Vec<String> = hashes
-        .iter()
-        .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(|h| format!("h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && \"$h\" version >/dev/null 2>&1 && exec \"$h\" kill --id {id}{qual}"))
+///
+/// R15 (B1, Astra 5): and only a build whose `version` advertises
+/// `KILL_INST_CAP` is handed it (checked right before its exec). R14 checked
+/// only that `version` ran: an older build ignored `--inst` and ended
+/// whatever ran under the id before Pulse could reject its bare `killed`.
+pub(crate) fn kill_body_for(id: Uuid, hashes: &[String], inst: &str) -> Option<String> {
+    if !kill_inst_ok(inst) {
+        return None;
+    }
+    let tries: Vec<String> = usable_builds(hashes)
+        .map(|h| {
+            format!(
+                "h=\"$__PH/.pulse/rt/{h}/pulse-hold\"; [ -x \"$h\" ] && __phok \"$h\" && __pv=$(\"$h\" version 2>/dev/null) && case \"$__pv\" in *\"{KILL_INST_CAP}\"*) exec \"$h\" kill --id {id} --inst {inst};; *) __pnq=1;; esac"
+            )
+        })
         .collect();
-    (!tries.is_empty()).then(|| format!("{}{}; echo nohold; exit 7", bootstrap::SH_TRUST, tries.join("; ")))
+    (!tries.is_empty()).then(|| {
+        format!(
+            "{}__pnq=; {}; [ -n \"$__pnq\" ] && {{ echo {KILL_NOQUAL}; exit {KILL_NOQUAL_RC}; }}; echo nohold; exit 7",
+            bootstrap::SH_TRUST,
+            tries.join("; ")
+        )
+    })
 }
 
-pub(crate) fn remote_kill(program: &str, meta_args: &[String], id: Uuid, hashes: &[String]) -> Result<(), KillErr> {
-    remote_kill_for(program, meta_args, id, hashes, None).map(|_| ())
-}
-
-/// R14 (B2): `remote_kill` FOR holder instance `expect` (see
-/// `kill_verdict_for`).
-pub(crate) fn remote_kill_for(program: &str, meta_args: &[String], id: Uuid, hashes: &[String], expect: Option<&str>) -> Result<KillAck, KillErr> {
+/// End a session over the side lane (closes its PTY: everything on it is
+/// hung up, root processes included) — EXACTLY holder instance `expect`
+/// (see `kill_verdict_for`). Ok = the holder ended that instance, or its
+/// absence was verified on the host — nothing less.
+pub(crate) fn remote_kill_for(program: &str, meta_args: &[String], id: Uuid, hashes: &[String], expect: &str) -> Result<KillAck, KillErr> {
     let Some(body) = kill_body_for(id, hashes, expect) else {
-        return Err(KillErr::NoHolder);
+        return Err(if kill_inst_ok(expect) { KillErr::NoHolder } else { KillErr::Failed(format!("{expect:?} is no holder instance")) });
     };
     let out = side_run(program, meta_args, &body).map_err(|e| KillErr::Failed(e.to_string()))?;
     if out.status.code() == Some(255) {
@@ -1157,7 +1321,72 @@ pub(crate) fn remote_kill_for(program: &str, meta_args: &[String], id: Uuid, has
             e => KillErr::Failed(e.text().to_string()),
         });
     }
-    kill_verdict_for(out.status.code(), &String::from_utf8_lossy(&out.stdout), id, expect)
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if out.status.code() == Some(KILL_NOQUAL_RC) && stdout.lines().any(|l| l.trim() == KILL_NOQUAL) {
+        return Err(KillErr::OldBuild);
+    }
+    kill_verdict_for(out.status.code(), &stdout, id, Some(expect))
+}
+
+/// R15 (B1, Astra 5, Neon 2 R14-2): what a fresh `pulse-hold ls` says runs
+/// under one session id — the ONLY ground for a kill whose instance no
+/// selection and no record names.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Listed {
+    /// Listed, running this holder instance.
+    Inst(String),
+    /// A COMPLETE listing does not list it (or lists it stale): nothing
+    /// runs under the id — settled without sending any kill.
+    Absent,
+    /// The listing is incomplete or could not be read, or it lists the id
+    /// without a usable instance (unknown liveness): fail closed.
+    Unknown(String),
+}
+
+/// R15 (B1), pure: `sid` in the holder's listing `lines`.
+pub(crate) fn listed_sid(lines: &[String], sid: Uuid) -> Listed {
+    for l in lines {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
+        if v["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) != Some(sid) || v["stale"].as_bool() == Some(true) {
+            continue;
+        }
+        return match v["inst"].as_str().filter(|i| kill_inst_ok(i)) {
+            Some(i) if v["unknown"].as_bool() != Some(true) => Listed::Inst(i.to_string()),
+            _ => Listed::Unknown("the host lists that session without saying which holder instance runs it".into()),
+        };
+    }
+    match listing_incomplete(lines) {
+        None => Listed::Absent,
+        Some(why) => Listed::Unknown(format!("the host's session list is incomplete ({why})")),
+    }
+}
+
+/// R15 (B1): `sid`'s holder instance as the host lists it NOW.
+fn listed_now(program: &str, args: &[String], hashes: &[String], sid: Uuid) -> Listed {
+    match remote_ls(program, args, hashes) {
+        Ok(lines) => listed_sid(&lines, sid),
+        Err(e) => Listed::Unknown(e),
+    }
+}
+
+/// R15 (B1, Astra 5): end remote session `sid` as one of this PC's records
+/// knew it (`inst`; empty: never learned — an unsettled creation). With an
+/// instance: exactly that one. Without: the host is listed NOW — listed
+/// with an instance, that one (only this PC creates under the id, and every
+/// launch that could has lost its authorization to the end first); a
+/// complete listing without it: absent, NO kill is sent; anything else: not
+/// ended (the caller keeps it queued). Never an unqualified kill.
+pub(crate) fn end_incarnation(program: &str, args: &[String], sid: Uuid, hashes: &[String], inst: &str) -> Result<KillAck, KillErr> {
+    let expect = if inst.is_empty() {
+        match listed_now(program, args, hashes, sid) {
+            Listed::Inst(i) => i,
+            Listed::Absent => return Ok(KillAck::Absent),
+            Listed::Unknown(why) => return Err(KillErr::Failed(why)),
+        }
+    } else {
+        inst.to_string()
+    };
+    remote_kill_for(program, args, sid, hashes, &expect)
 }
 
 /// One side-lane command (`body`, run by `sh -c` on the host) — the kill
@@ -1395,13 +1624,30 @@ pub(super) struct PersistPlan {
     pub rc_token: String,
     /// This launch reuses an unsettled incarnation (its shell may exist).
     pub reused_pending: bool,
+    /// R15 (B2): the creation tokens of the reused unsettled incarnation's
+    /// EARLIER launches (`PersistFile::pending_alts`) — the token a found
+    /// holder's shell may carry. Accepted only from a reattach that finds
+    /// that holder; never run by this launch's rc.
+    pub attach_tokens: Vec<String>,
+    /// R15 (B3, Astra 7): what this launch was authorized on (None: a
+    /// plan that reads no checkpoint — a test's). Invalidated by an End,
+    /// a Kill or a Delete of the record; checked at the credential read.
+    pub auth: Option<LaunchAuth>,
 }
+
+/// R15 (B2): how many earlier creation tokens of one unsettled incarnation
+/// stay attach candidates (each a crash/link loss before its settle).
+const ATTACH_ALTS_KEEP: usize = 4;
 
 #[derive(Default)]
 pub(super) struct Staged {
     /// launch()'s hook-token rotation: (new token, journal offset for the
     /// dangling close).
     pub rotation: Option<(String, u64)>,
+    /// R15 (B2): on a reattach of a reused unsettled incarnation, the
+    /// OTHER attach candidates beside `rotation`'s token: the found shell's
+    /// first hook with one of them makes it the rotation's token.
+    pub alts: Vec<String>,
     /// launch()'s F2 chain re-establish arming (steps, nested resume).
     pub f2: Option<F2Arm>,
     /// launch()'s preface notices (re-establish line, ambiguous CLI, …).
@@ -1441,6 +1687,10 @@ pub(super) struct PersistRt {
     expect_reattach: bool,
     /// See `PersistPlan::reused_pending`.
     reused_pending: bool,
+    /// R15 (B2): see `PersistPlan::attach_tokens`.
+    attach_tokens: Vec<String>,
+    /// R15 (B3, Astra 7): see `PersistPlan::auth`.
+    launch_auth: Option<LaunchAuth>,
     /// Bumped every time the held shells' identity in `file` CHANGES — by
     /// any writer: `persist_sync_held`, a certification, the local-
     /// retirement capture, the attach settle (K4). Every snapshot of the
@@ -1751,8 +2001,10 @@ pub(crate) fn kill_ack_target(text: &str, ids: &[Uuid]) -> Option<Uuid> {
 
 impl PersistRt {
     fn from_plan(id: Uuid, gen: u64, plan: PersistPlan, launch_off: u64) -> Self {
-        let PersistPlan { spawn, secret, file, program, args, expect_reattach, staged, reused_pending, .. } = plan;
+        let PersistPlan { spawn, secret, file, program, args, expect_reattach, staged, reused_pending, attach_tokens, auth, .. } = plan;
         PersistRt {
+            attach_tokens,
+            launch_auth: auth,
             typed_new_token: String::new(),
             typed_new_recorded: false,
             typed_attach_only: false,
@@ -1847,6 +2099,24 @@ fn rt_owner(id: Uuid) -> Arc<Mutex<()>> {
     RT_OWNERS.lock().get_or_insert_with(HashMap::new).entry(id).or_default().clone()
 }
 
+/// Take terminal `id`'s runtime ownership (`rt_owner`'s lock).
+///
+/// R15 (Astra lock audit, the `rt-owner-wait` witness): TEST ONLY, a
+/// contender that finds it HELD records that (`rt-owner-contended`, after a
+/// failed `try_lock`) before it blocks — the witness a contention test
+/// waits for. (`rt-owner-wait` fires before the table lookup: a contender
+/// descheduled right after it proved nothing about the acquisition.)
+fn own(owner: &Arc<Mutex<()>>, _id: Uuid) -> parking_lot::MutexGuard<'_, ()> {
+    #[cfg(test)]
+    {
+        if let Some(g) = owner.try_lock() {
+            return g;
+        }
+        super::testpoint::hit_for("rt-owner-contended", _id);
+    }
+    owner.lock()
+}
+
 /// R14 (Neon 2 F3): a deleted terminal's ownership entry goes — only while
 /// nobody holds it (the table's own reference is the only one, judged under
 /// the table lock every `rt_owner` takes): a holder keeps excluding with
@@ -1928,27 +2198,6 @@ fn end_instance(ended: &[EndedInc]) -> Result<Option<String>, String> {
     }
 }
 
-/// R14 (B2): the holder instance each session of a host ran when its list
-/// was last read (host key → session id → instance): what the user saw
-/// when picking a session from it. Replaced per listing. A leaf.
-static LISTED_INST: Mutex<Option<HashMap<String, HashMap<Uuid, String>>>> = Mutex::new(None);
-
-/// Record a host listing's instances (see `LISTED_INST`).
-fn listed_note(key: &str, lines: &[String]) {
-    let mut m = HashMap::new();
-    for l in lines {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
-        let (Some(sid), Some(inst)) = (v["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()), v["inst"].as_str()) else { continue };
-        if kill_inst_ok(inst) {
-            m.insert(sid, inst.to_string());
-        }
-    }
-    LISTED_INST.lock().get_or_insert_with(HashMap::new).insert(key.to_string(), m);
-}
-
-fn listed_inst(key: &str, sid: Uuid) -> Option<String> {
-    LISTED_INST.lock().as_ref()?.get(key)?.get(&sid).cloned()
-}
 /// R11 (B1-5): does a failed drain of spawn `gen` leave runtime `r`'s end
 /// unconfirmed (pure)? A Pulse-lane runtime with no verdict of its own,
 /// bound to exactly that spawn (attached or not), or unbound but attached.
@@ -2061,6 +2310,7 @@ impl RetireDue {
         if f.pending_token == self.token {
             f.pending_token.clear();
         }
+        f.pending_alts.retain(|t| *t != self.token);
         if self.abandon.is_some() && f.hold_id == self.abandon && !f.session_live {
             f.pending = false;
             if f.typed_token == self.token {
@@ -2085,6 +2335,23 @@ fn retire_due_add(fid: Uuid, due: RetireDue) {
 
 fn retire_due_get(fid: Uuid) -> Vec<RetireDue> {
     RETIRE_DUE.lock().as_ref().and_then(|m| m.get(&fid).cloned()).unwrap_or_default()
+}
+
+/// R15 (B2, Neon 1 F2): write an owed retirement (registered under the
+/// persist lock by its settlement) into checkpoint `fid` as it is ON DISK
+/// now — a read-modify-write under the file's commit guard, never an
+/// ordered save a newer sequence could skip — and settle it only once that
+/// succeeded (a failure keeps it owed: the next plan applies it first).
+fn retire_due_write(tid: Uuid, fid: Uuid, due: RetireDue) {
+    let res = PersistFile::update_now(fid, |f| {
+        let before = f.clone();
+        due.apply(f);
+        *f != before
+    });
+    match res {
+        Ok(_) => retire_due_settle(fid, std::slice::from_ref(&due)),
+        Err(e) => log::warn!("terminal {tid}: the fallback shell's token could not be retired on disk ({e}) — kept retired in memory until the record is written"),
+    }
 }
 
 /// The retirements in `done` reached the disk: no longer owed.
@@ -2236,9 +2503,29 @@ impl Core {
         // the top and wrote the loaded state with the newest sequence: a
         // live session ended meanwhile was named live again, and this
         // launch's `--create` re-created the id the user had just ended.
+        //
+        // R15 (B3, Astra 7): the record is read with its launch
+        // authorization (`LaunchAuth`, carried to the spawn); a deleted or
+        // unreadable record decides nothing (never a first creation), and a
+        // stale commit whose cause was a delete aborts instead of deciding
+        // again on a default record.
         let mut attempt = 0;
-        let (file, hold_id, expect_reattach, reused_pending, secret, rc_token) = loop {
-            let (mut file, ver) = PersistFile::load_versioned(id);
+        let (file, hold_id, expect_reattach, reused_pending, secret, rc_token, attach_tokens, auth) = loop {
+            let (mut file, ver, auth) = match PersistFile::load_versioned(id) {
+                Ok(v) => v,
+                Err(LoadErr::Deleted) => {
+                    log::info!("terminal {id}: its checkpoint was deleted — no held launch");
+                    return None;
+                }
+                Err(LoadErr::Unreadable(why)) => {
+                    log::warn!("terminal {id}: the remote checkpoint could not be read ({why}) — not made persistent this time (it is never taken for a new session)");
+                    self.persist_status(id, |s| {
+                        s.held = false;
+                        set_note(s, format!("not persistent this time: the session record could not be read ({why})"));
+                    });
+                    return None;
+                }
+            };
             // R14 (B1, Astra 3a): a fallback shell's consumed creation token
             // whose retirement did not reach the disk yet is applied first
             // (`RETIRE_DUE`) — the record never hands it to a creation.
@@ -2265,27 +2552,38 @@ impl Core {
                     s
                 }
             };
-            // This launch's hook token: an unsettled incarnation's own (its
-            // shell may exist and carry it); otherwise a fresh one — recorded
-            // as that incarnation's token when it is a new one.
+            // This launch's hook token: ALWAYS its own (R15, B2: Astra 6,
+            // Neon 1 F2) — recorded as the incarnation's creation token
+            // (`pending_token`) whenever this launch may create, BEFORE the
+            // spawn. An unsettled incarnation's earlier creation tokens are
+            // kept only as ATTACH candidates (`pending_alts`): if one of
+            // those creations made the holder, its shell carries that token
+            // (accepted on a reattach that finds it, `persist_on_attach`);
+            // no executable creation or fallback ever runs one again. R14
+            // handed the recorded token to the next creation: a fallback
+            // shell that ran it before a crash (or before its retirement's
+            // save) left it on disk, and a second shell ran the same
+            // identity.
             // (An unsettled incarnation with no recorded token — an older
-            // checkpoint — gets a new one recorded now: if its holder exists,
-            // its shell's token is unknown and its hooks stay unaccepted — a
-            // raw terminal, nothing typed into it; if it does not, the new
-            // shell carries this one.)
-            // R14 (B1, Astra 3a): never a token a shell already CONSUMED
-            // (`retired_tokens`: a fallback shell ran it) — every shell
-            // incarnation has its own (D6).
-            let reusable = !file.pending_token.is_empty() && !file.retired_tokens.contains(&file.pending_token);
-            let rc_token = if reused_pending && reusable {
-                file.pending_token.clone()
-            } else {
-                let t = bootstrap::mint_token();
-                if !expect_reattach {
-                    file.pending_token = t.clone();
+            // checkpoint — has no attach candidate: if its holder exists, its
+            // shell's token is unknown and its hooks stay unaccepted — a raw
+            // terminal, nothing typed into it.)
+            let rc_token = bootstrap::mint_token();
+            let mut attach_tokens = Vec::new();
+            if reused_pending {
+                let mut alts = std::mem::take(&mut file.pending_alts);
+                if !file.pending_token.is_empty() && !alts.contains(&file.pending_token) {
+                    alts.push(file.pending_token.clone());
                 }
-                t
-            };
+                alts.retain(|t| !file.retired_tokens.contains(t));
+                let over = alts.len().saturating_sub(ATTACH_ALTS_KEEP);
+                alts.drain(..over);
+                file.pending_alts = alts.clone();
+                attach_tokens = alts;
+            }
+            if !expect_reattach {
+                file.pending_token = rc_token.clone();
+            }
             file.v = 1;
             #[cfg(test)]
             super::testpoint::hit_for("plan-decided", id);
@@ -2300,22 +2598,36 @@ impl Core {
             // logged and the launch stays held — falling back to an unheld
             // shell would start a SECOND shell beside it (the chain re-typed,
             // claude resumed twice).
+            //
+            // R15 (B2): when that save fails for a reused unsettled
+            // incarnation, this launch's own creation token is on no disk: a
+            // creation it makes runs a token nobody recorded (after a crash
+            // its hooks stay unaccepted — fail closed); no token is ever run
+            // twice.
             let changed = file != loaded || !owed.is_empty();
             let why = match file.commit_if_current(id, ver, changed) {
                 Ok(()) => {
                     retire_due_settle(id, &owed);
-                    break (file, hold_id, expect_reattach, reused_pending, secret, rc_token);
+                    break (file, hold_id, expect_reattach, reused_pending, secret, rc_token, attach_tokens, auth);
+                }
+                // R15 (B3, Astra 7): the change was the record's DELETION
+                // (the terminal is gone): nothing is decided again — R14
+                // re-read it as a default record and wrote a fresh
+                // checkpoint for the deleted terminal.
+                Err(CommitErr::Stale) if PersistFile::deleted_here(id) => {
+                    log::info!("terminal {id}: its checkpoint was deleted while this launch decided — no held launch");
+                    return None;
                 }
                 Err(CommitErr::Stale) if attempt < 8 => {
                     attempt += 1;
                     log::info!("terminal {id}: the checkpoint changed while this launch decided — deciding again on the record as it is now");
                     continue;
                 }
-                // The record never held still: no decision is the disk's.
+            // The record never held still: no decision is the disk's.
                 Err(CommitErr::Stale) => "it kept changing".to_string(),
                 Err(CommitErr::Io(e)) if expect_reattach || reused_pending => {
                     log::warn!("terminal {id}: the checkpoint could not be rewritten ({e}) — attaching the recorded session anyway");
-                    break (file, hold_id, expect_reattach, reused_pending, secret, rc_token);
+                    break (file, hold_id, expect_reattach, reused_pending, secret, rc_token, attach_tokens, auth);
                 }
                 Err(CommitErr::Io(e)) => e.to_string(),
             };
@@ -2343,6 +2655,8 @@ impl Core {
             staged: Staged::default(),
             rc_token,
             reused_pending,
+            attach_tokens,
+            auth: Some(auth),
         })
     }
 
@@ -2350,10 +2664,21 @@ impl Core {
     /// generation, so a stale exit can never consume a successor's state).
     /// Returns the installed runtime's epoch (R12 CD-1: a launch that gives
     /// the spawn up removes exactly this runtime, `persist_uninstall_launch`).
+    ///
+    /// R15 (B3, Astra 7): the plan's launch authorization travels into the
+    /// runtime: a revocation (End, Kill, Delete of the record) before or
+    /// after this install makes its holder's credential read refused —
+    /// the spawn can neither attach nor create the ended session.
     pub(super) fn persist_install(&self, id: Uuid, gen: u64, plan: PersistPlan, launch_off: u64) -> u64 {
+        let auth = plan.auth;
         let rt = PersistRt::from_plan(id, gen, plan, launch_off);
         let epoch = rt.epoch;
         self.rt_install(id, rt, |_| true);
+        #[cfg(test)]
+        super::testpoint::hit_for("plan-installed", id);
+        if auth.is_some_and(|a| !a.valid()) {
+            log::info!("terminal {id}: the session this launch planned was ended (or its record removed) before the spawn — it will not be attached or created");
+        }
         self.persist_installed_status(id);
         epoch
     }
@@ -2364,7 +2689,7 @@ impl Core {
     /// Returns whether it went in.
     fn rt_install(&self, id: Uuid, rt: PersistRt, admit: impl FnOnce(&HashMap<Uuid, PersistRt>) -> bool) -> bool {
         let owner = rt_owner(id);
-        let _owned = owner.lock();
+        let _owned = own(&owner, id);
         let mut map = self.persist.lock();
         if !admit(&map) {
             return false;
@@ -2386,7 +2711,7 @@ impl Core {
     pub(super) fn persist_uninstall_launch(&self, id: Uuid, epoch: u64) {
         let removed = {
             let owner = rt_owner(id);
-            let _owned = owner.lock();
+            let _owned = own(&owner, id);
             let mut map = self.persist.lock();
             match map.get(&id) {
                 Some(rt) if rt.epoch == epoch => map.remove(&id),
@@ -2406,7 +2731,7 @@ impl Core {
     pub(super) fn persist_retire(&self, id: Uuid) {
         {
             let owner = rt_owner(id);
-            let _owned = owner.lock();
+            let _owned = own(&owner, id);
             self.persist.lock().remove(&id);
         }
         rt_owner_forget(id);
@@ -2453,7 +2778,7 @@ impl Core {
                 }
                 // The user already typed into the fresh shell: no chain
                 // may type behind (or into) that.
-                (None, Some(true)) => Some((Staged { rotation: None, f2: f2.filter(|_| !rt.typed_ahead), notices }, rt.epoch)),
+                (None, Some(true)) => Some((Staged { rotation: None, alts: Vec::new(), f2: f2.filter(|_| !rt.typed_ahead), notices }, rt.epoch)),
                 (None, _) => None,
             }
         };
@@ -2808,6 +3133,28 @@ impl Core {
         let staged = {
             let mut map = self.persist.lock();
             let Some(rt) = map.get_mut(&id) else { return };
+            // R15 (B2): a reattached unsettled incarnation's shell spoke with
+            // ANOTHER of its attach candidates (an earlier launch's creation
+            // token) than the one the settle assumed: that token is the
+            // shell's — the rotation commits with it, and the record names it
+            // as the outer token (J5).
+            if rt.attached == Some(false) && !token.is_empty() {
+                let swapped = rt.staged.as_mut().is_some_and(|st| {
+                    let hit = st.rotation.is_some() && st.alts.iter().any(|t| t == token);
+                    if hit {
+                        if let Some((t, _)) = st.rotation.as_mut() {
+                            *t = token.to_string();
+                        }
+                        st.alts.clear();
+                    }
+                    hit
+                });
+                if swapped && rt.typed.is_none() {
+                    rt.file.outer_token = token.to_string();
+                    rt.shells_gen += 1;
+                    deferred = Some(SaveJob::of(id, rt));
+                }
+            }
             let is_new = rt.staged.as_ref().is_some_and(|s| s.rotation.as_ref().is_some_and(|(t, _)| t == token));
             if !is_new {
                 return;
@@ -2828,12 +3175,23 @@ impl Core {
                 // recovery candidate, should its holder exist after all):
                 // the next launch mints its own id, secret and token, so no
                 // later creation runs this shell's identity (two real shells
-                // with one command-open identity, D6). R13 kept `pending`
-                // and `pending_token`: the relaunch from disk handed the SAME
-                // token to a new shell, its command counter restarted.
+                // with one command-open identity, D6).
+                //
+                // R15 (B2, Astra 6, Neon 1 F2): the retirement is OWED from
+                // this hold on (`RETIRE_DUE`, registered before the persist
+                // lock is released — a concurrent plan applies it), and
+                // reaches the disk by a read-modify-write of the record as
+                // it is then (`update_now`), settled only once that write
+                // succeeded. R14 owed it only after its ordered save had
+                // FAILED (a plan in between reused the token), and an ordered
+                // save skipped behind a newer sequence dropped it silently.
+                // (Every launch runs its own token anyway — R15 B2 — so
+                // even a retirement lost with the process hands the token to
+                // no other shell.)
                 let abandon = (!rt.file.session_live).then_some(rt.file.hold_id).flatten();
                 let due = RetireDue { token: token.to_string(), abandon };
                 due.apply(&mut rt.file);
+                retire_due_add(rt.file_id, due.clone());
                 owed = Some((rt.file_id, due));
                 deferred = Some(SaveJob::of(id, rt));
             }
@@ -2847,13 +3205,15 @@ impl Core {
         if let Some(key) = forget_host {
             host_put(&key, |e| e.ok_ms = 0);
         }
+        #[cfg(test)]
+        if owed.is_some() {
+            super::testpoint::hit_for("fallback-settled", id);
+        }
         if let Some(j) = deferred {
-            // A retirement that did not reach the disk is owed to the record
-            // until a save of it succeeds (`persist_plan` applies it first).
-            if let (Err(e), Some((fid, due))) = (self.persist_run(j), owed) {
-                log::warn!("terminal {id}: the fallback shell's token could not be retired on disk ({e}) — kept retired in memory until the record is written");
-                retire_due_add(fid, due);
-            }
+            let _ = self.persist_run(j);
+        }
+        if let Some((fid, due)) = owed {
+            retire_due_write(id, fid, due);
         }
         if let Some((mut st, epoch)) = staged {
             if self.persist.lock().get(&id).is_some_and(|r| r.typed_ahead) && st.f2.take().is_some() {
@@ -3013,7 +3373,7 @@ impl Core {
         let ended = {
             // R14 (B6): retired inside the ownership boundary (owner → persist).
             let owner = rt_owner(id);
-            let _owned = owner.lock();
+            let _owned = own(&owner, id);
             let mut map = self.persist.lock();
             if rt_is(&map, id, epoch) {
                 // The promotion flag in the same hold (a successor's own
@@ -3403,7 +3763,7 @@ impl Core {
         let withhold = !transport_ok;
         // The ONE decision for this read, in the same writer hold as its
         // write (and the same persist hold as the runtime's identity).
-        let decided = {
+        let (decided, revoked) = {
             let mut map = self.persist.lock();
             let Some(rt) = map.get_mut(&id).filter(|rt| rt.epoch == epoch) else { return };
             if rt.auth != AuthState::Open {
@@ -3411,7 +3771,16 @@ impl Core {
                 // on the stream) or refused.
                 return;
             }
-            if ask.closed || withhold {
+            // R15 (B3, Astra 7): the launch's authorization, judged in the
+            // same hold as the answer — an End, Kill or Delete committed
+            // since the plan read its record revoked it: refused, so the
+            // attach client neither attaches nor creates the session that
+            // was ended (it falls back to a plain shell of its own token).
+            let revoked = rt.launch_auth.is_some_and(|a| !a.valid());
+            let decided = if revoked {
+                rt.auth = AuthState::Refused;
+                Err(rt.nonce.clone())
+            } else if ask.closed || withhold {
                 rt.auth = AuthState::Refused;
                 rt.auth_withheld = withhold;
                 Err(rt.nonce.clone())
@@ -3421,7 +3790,8 @@ impl Core {
                 // reading its tty for this line.
                 rt.connecting = Some(Instant::now());
                 Ok((rt.secret, rt.htok.clone()))
-            }
+            };
+            (decided, revoked)
         };
         #[cfg(test)]
         super::testpoint::hit_for("auth-decided", id);
@@ -3454,6 +3824,13 @@ impl Core {
                 }
                 log::warn!("terminal {id}: could not answer the session holder's auth request (the write failed or was cut short) — it is not retried");
             }
+            (Err(_), true) if revoked => {
+                log::info!("terminal {id}: the session this launch planned was ended (or its record removed) since — its holder's credential read refused: nothing is attached or created");
+                self.persist_status_for(id, epoch, |s| {
+                    s.held = false;
+                    set_note(s, "not persistent this time: the session was ended".into());
+                });
+            }
             (Err(_), true) if withhold => {
                 log::info!("terminal {id}: the session credential was WITHHELD — Pulse could not confirm the typed ssh it would travel through; refused (it falls back to a plain shell)");
                 self.persist_status_for(id, epoch, |s| {
@@ -3469,6 +3846,8 @@ impl Core {
 
     fn persist_on_attach(&self, id: Uuid, epoch: u64, abs: u64, info: verbs::AttachInfo) -> i64 {
         let mut killed_on_logout = false;
+        // R15 (B4): the old instance's live CLI key, dropped in the settle.
+        let mut old_cli_key: Option<(u32, u64)> = None;
         let rev = self.journal(id).map(|j| j.lock().revision()).unwrap_or(0);
         let deferred: Option<SaveJob>;
         // R-C1: the spawn this runtime is bound to (what the attach proves).
@@ -3581,6 +3960,12 @@ impl Core {
                 rt.file.comp_shells.clear();
                 rt.file.nested_open = false;
                 rt.file.cli_block = None;
+                // R15 (B4, Astra 8, Neon 2 R14-3): and the LIVE CLI key this
+                // daemon kept for the old instance (link loss retains it) —
+                // in this same guarded transition (persist → cli_blocks, a
+                // leaf). R14 cleared only the record's: the retained key was
+                // captured later as the new instance's and saved.
+                old_cli_key = self.cli_blocks.lock().remove(&id);
                 rt.file.typed_start = None;
                 let keep = typed.as_ref().map_or(0, |(depth, _)| *depth);
                 rt.file.nested_tokens.truncate(keep);
@@ -3622,6 +4007,7 @@ impl Core {
                 rt.file.inst = info.inst.clone();
                 rt.file.pending_inst.clear();
                 rt.file.pending_token.clear();
+                rt.file.pending_alts.clear();
             }
             rt.file.session_live = true;
             rt.file.pending = false;
@@ -3644,14 +4030,22 @@ impl Core {
             // the shell ITS creation started — a reattach, see below.)
             let fresh_to_us = !same_inst && !rt.expect_reattach && !rt.reused_pending && rt.typed.is_none();
             // A reused unsettled incarnation that EXISTED: its shell carries
-            // the recorded creation token (= this launch's), so the token
-            // rotation applies; nothing a fresh shell would need is typed.
+            // the creation token of the EARLIER launch that made it — R15
+            // (B2): one of the attach candidates (`attach_tokens`), never
+            // this launch's own rc token — so the rotation applies with that
+            // token (the first; a hook of another candidate swaps it in,
+            // `persist_before_hook`); nothing a fresh shell would need is
+            // typed. No candidate (an older record): no rotation — its hooks
+            // stay unaccepted.
             let reattach_pending = !info.created && rt.reused_pending;
+            let candidates = rt.attach_tokens.clone();
             let staged = rt.staged.take().and_then(|st| {
                 if info.created || fresh_to_us {
                     Some(st)
                 } else if reattach_pending {
-                    Some(Staged { rotation: st.rotation, f2: None, notices: Vec::new() })
+                    let mut c = candidates.into_iter();
+                    let rotation = st.rotation.and_then(|(_, abs)| c.next().map(|t| (t, abs)));
+                    Some(Staged { rotation, alts: c.collect(), f2: None, notices: Vec::new() })
                 } else {
                     None
                 }
@@ -3683,6 +4077,9 @@ impl Core {
         };
         if attach_only_created {
             log::warn!("terminal {id}: an attach-only promotion reports a created session — its holder does not honour attach-only");
+        }
+        if let Some(k) = old_cli_key {
+            log::info!("terminal {id}: another holder instance was found — the CLI block {k:?} of the old one is no longer this terminal's");
         }
         if let Some(j) = deferred {
             let _ = self.persist_run(j);
@@ -3913,7 +4310,7 @@ impl Core {
             // the open records (and persists them) when its replay ends; a
             // marked one adopts no history, so its restore does.
             let markless = map.get(&id).is_some_and(|r| r.history_hooks_off);
-            let (bepoch, repaired, ended_keys) = {
+            let (bepoch, repaired, open_keys) = {
                 let mut blocks = self.blocks.lock();
                 let store = blocks.entry(id).or_insert_with(|| pre.unwrap_or_else(blocks::BlockStore::empty));
                 let (outer, nested) = store.tokens();
@@ -3945,7 +4342,11 @@ impl Core {
                     store.restore_one_open()
                 };
                 let repaired = (!closed.is_empty()).then(|| (store.snapshot(), closed));
-                (store.epoch, repaired, store.recs.iter().filter(|r| r.end_off.is_some()).map(|r| (r.epoch, r.start_off)).collect::<Vec<_>>())
+                // R15 (B4, Neon 2 R14-3, Astra 8): the records still OPEN in
+                // the repaired store — the only commands a CLI key may name
+                // (a marked restore leaves one in front, a markless one keeps
+                // every open record until its history adoption).
+                (store.epoch, repaired, store.recs.iter().filter(|r| r.end_off.is_none()).map(|r| (r.epoch, r.start_off)).collect::<Vec<_>>())
             };
             // R12 (B1-2): the recorded instance's own state only (the attach
             // cleared it from the record across an instance change).
@@ -3970,27 +4371,35 @@ impl Core {
             // naming the key: a crash after its repair, and the next restore
             // — finding the repaired single open record, closing nothing —
             // reinstated the closed command's key (its resume offered again).
-            let closed_keys: Vec<(u32, u64)> = repaired.iter().flat_map(|(_, c)| c.iter().map(|r| (r.epoch, r.start_off))).collect();
-            let ended = |k: &(u32, u64)| closed_keys.contains(k) || ended_keys.contains(k);
+            //
+            // R15 (B4, Neon 2 R14-3, Astra 8): judged POSITIVELY — a key is
+            // valid only while it names a record that is still OPEN in the
+            // repaired store (`open_keys`). A key naming no record at all (the
+            // record evicted, spliced away, or a sidecar that never had it) is
+            // stale like one naming an ended record: never reinstated, the
+            // live key removed, and the record's cleared (and saved). R14
+            // rejected only keys of ENDED records: a missing one was
+            // reinstated and never cleared.
+            let stale = |k: &(u32, u64)| !open_keys.contains(k);
             let recorded = file.cli_block.filter(|_| same_inst);
             let cli_closed = {
                 let mut cli = self.cli_blocks.lock();
-                if let Some(k) = recorded.filter(|k| !ended(k)) {
+                if let Some(k) = recorded.filter(|k| !stale(k)) {
                     cli.entry(id).or_insert(k);
                 }
                 match cli.get(&id).copied() {
-                    Some(k) if ended(&k) => {
+                    Some(k) if stale(&k) => {
                         cli.remove(&id);
                         Some(k)
                     }
                     Some(_) => None,
-                    // The record's own key named an ended command and was
-                    // not reinstated: its follow-ons are still owed (owner-
+                    // The record's own key named a stale command and was not
+                    // reinstated: its follow-ons are still owed (owner-
                     // checked: `cli_block_ended`).
-                    None => recorded.filter(|k| ended(k)),
+                    None => recorded.filter(|k| stale(k)),
                 }
             };
-            if let Some(k) = file.cli_block.filter(|k| ended(k)) {
+            if let Some(k) = file.cli_block.filter(|k| stale(k)) {
                 if let Some(rt) = map.get_mut(&id).filter(|r| r.file.cli_block == Some(k)) {
                     rt.file.cli_block = None;
                     rt.shells_gen += 1;
@@ -4075,15 +4484,29 @@ impl Core {
         #[cfg(test)]
         super::testpoint::hit_for("splice-enter", id);
         let owner = rt_owner(id);
-        let _owned = owner.lock();
+        let owned = own(&owner, id);
+        // R15 (B5, Astra 9): the runtime must be bound to EXACTLY the spawn
+        // read above (its generation, never 0 — not bound yet — and a
+        // session must exist) — judged BEFORE the first durable mutation
+        // (the journal rewrite below), and again at the publication, both
+        // inside the ownership held throughout. R14 checked only the epoch
+        // here: a mismatched spawn's journal, revision, blocks and sidecar
+        // were rewritten before the late generation check dropped the
+        // publication.
+        let sgen = arcs.as_ref().map(|(g, _, _)| *g);
+        let bound = |r: &PersistRt| r.epoch == epoch && sgen.is_some_and(|g| r.gen != 0 && r.gen == g);
         // R12: the journal revision this splice produced — the transition the
         // preface, the mirror and the client reset below belong to.
         let (new_from, pre_bytes, spliced_rev) = {
             let mut j = journal.lock();
             #[cfg(test)]
             super::testpoint::hit_for("splice-journal", id);
-            if !rt_is(&self.persist.lock(), id, epoch) {
-                log_after(j, || log::info!("terminal {id}: a replaced session runtime's journal splice dropped"));
+            if !self.persist.lock().get(&id).is_some_and(bound) {
+                // R15 (Astra lock audit): logged after the journal AND the
+                // terminal's ownership are released.
+                drop(j);
+                drop(owned);
+                super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: a replaced session runtime's journal splice dropped (not bound to the session's spawn)"));
                 return 0;
             }
             // The kept bytes themselves say whether they end inside a TUI's
@@ -4103,7 +4526,9 @@ impl Core {
                     (nf, pre, j.revision())
                 }
                 Err(e) => {
-                    log_after(j, || log::warn!("terminal {id}: journal splice refused ({e}) — keeping the journal as received"));
+                    drop(j);
+                    drop(owned);
+                    super::nesthook::emit_log(log::Level::Warn, format!("terminal {id}: journal splice refused ({e}) — keeping the journal as received"));
                     return 0;
                 }
             }
@@ -4113,7 +4538,7 @@ impl Core {
         // hooks; records before it (claude's still-open block) are kept.
         let snap = {
             let mut pmap = self.persist.lock();
-            let Some(rt) = pmap.get_mut(&id).filter(|r| r.epoch == epoch) else { return delta };
+            let Some(rt) = pmap.get_mut(&id).filter(|r| bound(r)) else { return delta };
             let (snap, scratch) = {
                 let mut map = self.blocks.lock();
                 match map.get_mut(&id) {
@@ -4158,12 +4583,11 @@ impl Core {
         #[cfg(test)]
         super::testpoint::hit_for("splice-publish", id);
         // R14 (B6): and the session read before the owner is still the one
-        // this runtime is bound to (`gen`; 0: not bound yet — the spawn
-        // this attach came through is the current one).
-        let sgen = arcs.as_ref().map(|(g, _, _)| *g);
-        let bound = |r: &PersistRt| r.epoch == epoch && sgen.is_none_or(|g| r.gen == 0 || r.gen == g);
+        // this runtime is bound to — R15 (B5): exactly (`bound`, above).
         if j.revision() != spliced_rev || !self.persist.lock().get(&id).is_some_and(bound) {
-            log_after(j, || log::info!("terminal {id}: a replaced session runtime's splice publication dropped"));
+            drop(j);
+            drop(owned);
+            super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: a replaced session runtime's splice publication dropped"));
             return delta;
         }
         // R13: past the final comparison — the regression barrier of B3.
@@ -4195,6 +4619,7 @@ impl Core {
         // left behind a Reset that re-subscribes it.
         self.reset_attached(id);
         drop(j);
+        drop(owned);
         delta
     }
 
@@ -4402,7 +4827,10 @@ impl Core {
     /// rewrite the file in between. The candidate is chosen and committed
     /// under ONE persist-lock hold, on the runtime it was chosen from.
     /// (Lock order: journal → persist / blocks / completion — never back.)
-    pub(super) fn persist_on_durable(&self, id: Uuid, upto: u64, live: HeldShells, ver: ShellsVer) -> Option<SaveJob> {
+    ///
+    /// R15 (B6): `live` None — the runtime is restoring its identity: the
+    /// mark is certified, no shell identity is committed.
+    pub(super) fn persist_on_durable(&self, id: Uuid, upto: u64, live: Option<(HeldShells, ShellsVer)>) -> Option<SaveJob> {
         // Probe hook (isolated data dirs only): no checkpoint is ever taken
         // — the premise of the no-checkpoint probes, enforced, not hoped for.
         if probe_flag("test-no-checkpoint") {
@@ -4437,7 +4865,9 @@ impl Core {
         // the identity is a writer like any other — it advances the
         // generation, so an older snapshot elsewhere (shutdown's) can never
         // commit over it.
-        if let Some(shells) = rt.held_shells.clone().or(Some(live).filter(|_| (rt.epoch, rt.shells_gen) == ver)) {
+        let current = live.and_then(|(l, ver)| ((rt.epoch, rt.shells_gen) == ver).then_some(l));
+        if let Some(shells) = rt.held_shells.clone().or(current) {
+            // (`commit_shells` itself refuses while restoring.)
             commit_shells(rt, &shells);
         }
         // The disk write happens after every lock is released (its order
@@ -4585,6 +5015,14 @@ impl Core {
     /// the checkpoint file is written after every lock is released.
     pub(super) fn certify_and_checkpoint(&self, id: Uuid, journal: &Mutex<super::journal::Journal>, now_please: bool) -> u64 {
         let live = self.persist_live_shells_gen(id);
+        // R15 (B6, Opus A L3): a runtime whose attach settled but whose live
+        // maps are not its shells yet (`identity_restoring`) still certifies
+        // its BYTE MARK — with no shell identity committed. R14 certified
+        // nothing then: a created held shell that never spoke a hook (its rc
+        // `exec`s tmux or zsh) kept the flag for its whole life, and every
+        // later reattach of it was markless.
+        let mark_only = live.is_none()
+            && self.persist.lock().get(&id).is_some_and(|r| r.identity_restoring && r.attached.is_some() && r.hexit.is_none());
         // TEST ONLY: the contested point — between the snapshot and the
         // commit (a competing identity write is injected here).
         #[cfg(test)]
@@ -4593,8 +5031,8 @@ impl Core {
         }
         let mut job = None;
         let upto = certify_journal(journal, now_please, |upto| {
-            if let Some((live, gen)) = live {
-                job = self.persist_on_durable(id, upto, live, gen);
+            if live.is_some() || mark_only {
+                job = self.persist_on_durable(id, upto, live);
             }
         });
         if let Some(job) = job {
@@ -4639,18 +5077,24 @@ impl Core {
     /// a successor's can come between the judgement and the append. Returns
     /// whether bytes were appended.
     fn persist_append_for(&self, id: Uuid, epoch: u64, bytes: impl FnOnce(bool, u16) -> Option<Vec<u8>>) -> bool {
-        let Some(term) = self.sessions.lock().get(&id).map(|s| s.term.clone()) else { return false };
+        // R15 (B5, Astra 9): the mirror AND the spawn generation it belongs
+        // to, read before the ownership (`sessions` never under it).
+        let Some((sgen, term)) = self.sessions.lock().get(&id).map(|s| (s.gen, s.term.clone())) else { return false };
         let Ok(journal) = self.journal(id) else { return false };
         // R13 (B3, Astra 5): judged and appended inside this terminal's
         // runtime ownership boundary (see `RT_OWNERS`) — no successor is
         // installed between the judgement and the append.
         let owner = rt_owner(id);
-        let owned = owner.lock();
+        let owned = own(&owner, id);
         let (new_base, new_error, b, chunk_off) = {
             let mut j = journal.lock();
             #[cfg(test)]
             super::testpoint::hit_for("append-for-journal", id);
-            if !rt_is(&self.persist.lock(), id, epoch) {
+            // R15 (B5, Astra 9): the runtime is bound to exactly that spawn
+            // (never 0: not bound yet), judged before the append — the first
+            // durable mutation. R14 compared the epoch only: a runtime bound
+            // to another spawn appended into this one's stream.
+            if !self.persist.lock().get(&id).is_some_and(|r| r.epoch == epoch && r.gen != 0 && r.gen == sgen) {
                 return false;
             }
             #[cfg(test)]
@@ -4833,7 +5277,7 @@ impl Core {
     /// splice that passed its judgement publishes first.
     pub(super) fn persist_on_exit(&self, id: Uuid, gen: u64) -> HeldExit {
         let owner = rt_owner(id);
-        let owned = owner.lock();
+        let owned = own(&owner, id);
         let mut map = self.persist.lock();
         let Some(rt) = map.get(&id) else { return HeldExit::Ordinary };
         if rt.gen != gen && rt.gen != 0 {
@@ -4869,14 +5313,24 @@ impl Core {
         let meta = self.state.lock().terminal(id).cloned();
         // The live runtime first: an on_exit checkpoint racing this must
         // not write "alive" back over the Kill.
-        if let Some(rt) = self.persist.lock().get_mut(&id) {
+        //
+        // R15 (B1, Astra 5): the holder instance the runtime runs is read in
+        // the same hold, before it is cleared — the kill below is for THAT
+        // instance (R14 sent Kill/Delete's kill unqualified). R15 (B3, Astra
+        // 7): and the launch that installed it loses its authorization here:
+        // its holder's credential read is refused from now on, so it can
+        // neither attach nor create the session this Kill ends.
+        let live: Option<(Uuid, Uuid, String)> = self.persist.lock().get_mut(&id).map(|rt| {
+            let seen = (rt.file_id, rt.file.hold_id_or(rt.file_id), rt_instance(rt).to_string());
             rt.file.session_live = false;
             rt.file.pending = false;
             rt.file.mark = None;
             rt.file.mark_off = None;
             rt.file.inst.clear();
             rt.hexit = Some(0);
-        }
+            revoke_launches(rt.file_id);
+            seen
+        });
         // This terminal's own held session, and every typed session it owns
         // (one per host it promoted) — whatever the persistence toggle says
         // NOW: a session that is live is ended with its terminal.
@@ -4894,10 +5348,21 @@ impl Core {
         }
         // Each live incarnation is ended on ITS OWN remote id — a successor
         // launched before this kill lands has another id and cannot be hit.
-        let targets: Vec<(Uuid, PersistFile, String, Vec<String>)> = owned
+        // R15 (B1, Astra 5): and as the holder INSTANCE it runs — the
+        // runtime's (read above) when it runs that very file and id, else
+        // the record's (empty: never learned — resolved by a fresh listing
+        // at kill time, `end_incarnation`).
+        let targets: Vec<KillTarget> = owned
             .iter()
             .filter(|(_, f, p, a)| end_targets(f) && !p.is_empty() && crate::state::ssh_destination(a).is_some())
-            .map(|(fid, f, p, a)| (f.hold_id_or(*fid), f.clone(), p.clone(), a.clone()))
+            .map(|(fid, f, p, a)| {
+                let sid = f.hold_id_or(*fid);
+                let inst = match &live {
+                    Some((lf, ls, li)) if lf == fid && *ls == sid && !li.is_empty() => li.clone(),
+                    _ => f.inst.clone(),
+                };
+                KillTarget { sid, inst, file: f.clone(), program: p.clone(), args: a.clone(), typed: (*fid != id).then_some(id) }
+            })
             .collect();
         #[cfg(test)]
         super::testpoint::hit_for("end-remote-loaded", id);
@@ -4923,6 +5388,11 @@ impl Core {
                     g.mark = None;
                     g.mark_off = None;
                     g.inst.clear();
+                    // R15 (B3, Astra 7): in the same commit-guard hold as the
+                    // write — a plan that read the record before it holds an
+                    // authorization this revokes; one that reads it after
+                    // decides on the ended record.
+                    revoke_launches(fid);
                     true
                 });
                 if let Err(e) = res {
@@ -4930,12 +5400,10 @@ impl Core {
                 }
             }
         }
-        for (hold, file, program, args) in targets {
-            let entry = host_get(&host_key(&program, &args));
-            let (hashes, _) = Self::usable_hashes(entry.as_ref(), &file);
-            let _ = std::thread::Builder::new()
-                .name(format!("holder-kill-{hold}"))
-                .spawn(move || end_remote_now(&program, &args, hold, &hashes));
+        for t in targets {
+            let entry = host_get(&host_key(&t.program, &t.args));
+            let (hashes, _) = Self::usable_hashes(entry.as_ref(), &t.file);
+            let _ = std::thread::Builder::new().name(format!("holder-kill-{}", t.sid)).spawn(move || end_remote_now(&t, &hashes));
         }
     }
 
@@ -5501,7 +5969,7 @@ impl Core {
         let removed = {
             // R14 (B6): retired inside the ownership boundary (owner → persist).
             let owner = rt_owner(id);
-            let _owned = owner.lock();
+            let _owned = own(&owner, id);
             let mut map = self.persist.lock();
             let unconfirmed = map
                 .get(&id)
@@ -5803,6 +6271,8 @@ impl Core {
             staged: Staged::default(),
             rc_token: String::new(),
             reused_pending: false,
+            attach_tokens: Vec::new(),
+            auth: None,
         };
         // R10: the runtime is built whole and installed in ONE hold, and
         // every later step names it by its epoch. R11: the reservation held
@@ -5833,7 +6303,7 @@ impl Core {
             let removed = {
                 // R14 (B6): retired inside the ownership boundary (owner → persist).
                 let owner = rt_owner(id);
-                let _owned = owner.lock();
+                let _owned = own(&owner, id);
                 let mut map = self.persist.lock();
                 if rt_is(&map, id, epoch) {
                     typed_promotion_done(id);
@@ -5939,7 +6409,7 @@ impl Core {
         let ended = {
             // R14 (B6): retired inside the ownership boundary (owner → persist).
             let owner = rt_owner(id);
-            let _owned = owner.lock();
+            let _owned = own(&owner, id);
             let mut map = self.persist.lock();
             if !rt_is(&map, id, epoch) {
                 log_after(map, || log::info!("terminal {id}: the typed runtime this prompt retires was replaced meanwhile — left as it is"));
@@ -5977,9 +6447,9 @@ impl Core {
         let (hashes, _) = Self::usable_hashes(entry.as_ref(), &file);
         let lines = remote_ls(&program, &args, &hashes).map_err(|e| ("remote", e))?;
         let key = host_key(&program, &args);
-        // R14 (B2): the instance each listed session runs — what an End
-        // picked from this list is for.
-        listed_note(&key, &lines);
+        // (R15, B1: the instance each listed row shows travels with an End
+        // of that row — `C2D::RemoteEnd::inst` — never through a host-wide
+        // cache another client's listing could have refreshed.)
         let queued = pending_ids();
         let listing = remote_listing(host, &key, &lines, &local, |sid| !queued.contains(&sid), now_ms());
         if !listing.incomplete.is_empty() {
@@ -6120,10 +6590,25 @@ impl Core {
     }
 
     /// Phase 3: end one held session on that host (orphans included).
-    pub(super) fn persist_remote_end(&self, id: Uuid, session: &str) -> Result<(), (&'static str, String)> {
+    ///
+    /// R15 (B1, Astra 5, Neon 2 R14-2, Neon 1 F7): `selected` is the holder
+    /// INSTANCE of the row the user clicked (`C2D::RemoteEnd::inst`) — the
+    /// kill is for exactly that one. With none (an older GUI row, `pulse-ctl`):
+    /// the instance this PC's records name; with none of those either (an
+    /// orphan, an unsettled creation), the host is listed NOW — listed with
+    /// an instance: that one; a COMPLETE listing without the id: absent,
+    /// settled locally with NO kill sent; incomplete or unknown: nothing is
+    /// ended (fail closed). Never an unqualified kill. R14 took the
+    /// instance from a host-wide cache any client's listing refreshed (a
+    /// click on A's row could end B), and sent an unqualified kill when a
+    /// fresh listing did not name the id.
+    pub(super) fn persist_remote_end(&self, id: Uuid, session: &str, selected: Option<&str>) -> Result<(), (&'static str, String)> {
         let Ok(sid) = Uuid::parse_str(session) else {
             return Err(("usage", "session must be a session id".into()));
         };
+        if selected.is_some_and(|i| !kill_inst_ok(i)) {
+            return Err(("usage", "inst must be a holder instance".into()));
+        }
         let Transport { program, args, file } = self.remote_transport(id)?;
         let key = host_key(&program, &args);
         let entry = host_get(&key);
@@ -6131,26 +6616,25 @@ impl Core {
         // R13 (B4): what this end is FOR is fixed before the kill — the
         // records naming `sid` and the instance each runs now.
         let ended = self.remote_end_identities(sid);
-        // R14 (B2, Astra 5): ...and the holder INSTANCE it is for travels
-        // with the kill: the receiving holder ends the session only while
-        // it still runs that instance, and says which one it ended. The
-        // instance is the local record's (the runtime's); for a session no
-        // record names (an orphan picked from the host's list) the one that
-        // list showed (`LISTED_INST`); with neither, the host is listed
-        // now. R13 sent an unqualified kill: a replacement holder created
-        // under the same id meanwhile was ended, and the local completion —
-        // which compared instances — kept a record claiming it lived.
-        let expect = match end_instance(&ended) {
-            Err(why) => return Err(("remote", why)),
-            Ok(Some(i)) => Some(i),
-            Ok(None) => match listed_inst(&key, sid) {
-                Some(i) => Some(i),
-                None => self.listed_now(&program, &args, &key, &hashes, sid)?,
+        let expect = match selected {
+            Some(i) => i.to_string(),
+            None => match end_instance(&ended) {
+                Err(why) => return Err(("remote", why)),
+                Ok(Some(i)) => i,
+                Ok(None) => match listed_now(&program, &args, &hashes, sid) {
+                    Listed::Inst(i) => i,
+                    Listed::Absent => {
+                        log::info!("terminal {id}: remote session {sid} is not running on the host (a complete listing) — recorded ended, no kill sent");
+                        self.persist_remote_ended(sid, &ended);
+                        return Ok(());
+                    }
+                    Listed::Unknown(why) => return Err(("remote", format!("{why} — nothing was ended"))),
+                },
             },
         };
         #[cfg(test)]
         super::testpoint::hit_for("remote-end-sent", sid);
-        let ack = remote_kill_for(&program, &args, sid, &hashes, expect.as_deref()).map_err(|e| ("remote", e.text()))?;
+        let ack = remote_kill_for(&program, &args, sid, &hashes, &expect).map_err(|e| ("remote", e.text()))?;
         // The local records it ended: the instance the holder ENDED (all of
         // them on a proven absence — nothing runs under the id). A record
         // that never learned its instance (an unsettled creation) is the
@@ -6161,15 +6645,6 @@ impl Core {
         };
         self.persist_remote_ended(sid, &done);
         Ok(())
-    }
-
-    /// R14 (B2): a session no local record names — its instance as the
-    /// host lists it NOW (Ok(None): not listed — nothing to qualify: the
-    /// holder answers `absent`, or ends what an older build runs).
-    fn listed_now(&self, program: &str, args: &[String], key: &str, hashes: &[String], sid: Uuid) -> Result<Option<String>, (&'static str, String)> {
-        let lines = remote_ls(program, args, hashes).map_err(|e| ("remote", e))?;
-        listed_note(key, &lines);
-        Ok(listed_inst(key, sid))
     }
 
     /// R13 (B4, Astra 6): every local record of remote incarnation `sid`
@@ -6243,6 +6718,9 @@ impl Core {
                         rt.file.mark_off = None;
                         rt.file.inst.clear();
                         rt.hexit = Some(0);
+                        // R15 (B3, Astra 7): no launch authorized on this
+                        // record attaches or creates it from now on.
+                        revoke_launches(fid);
                         (Some(SaveJob::of(tab, rt)), None)
                     }
                     // A successor's runtime: its record is its own.
@@ -6265,6 +6743,10 @@ impl Core {
                 f.mark = None;
                 f.mark_off = None;
                 f.inst.clear();
+                // R15 (B3, Astra 7): in the commit-guard hold of this write
+                // (see `LAUNCH_REV`) — a plan that read the record before it
+                // can no longer attach or create the ended session.
+                revoke_launches(fid);
                 true
             });
             if let Err(e) = res {
@@ -6992,7 +7474,15 @@ impl Core {
         size: portable_pty::PtySize,
     ) -> Option<super::pipelane::PipeConn> {
         held?;
-        let (secret, htok) = self.persist.lock().get(&id).map(|r| (r.secret, r.htok.clone()))?;
+        // R15 (B3, Astra 7): never a HELLO (the secret) for a launch whose
+        // authorization an End, Kill or Delete revoked — the tty lane's
+        // credential read is then refused too.
+        let (secret, htok) = self
+            .persist
+            .lock()
+            .get(&id)
+            .filter(|r| r.launch_auth.is_none_or(|a| a.valid()))
+            .map(|r| (r.secret, r.htok.clone()))?;
         let hello = pulse_hold::wire::pipe::PipeHello {
             secret: pulse_hold::hex(&secret),
             cols: size.cols,
@@ -7197,6 +7687,8 @@ pub(super) fn test_install_held(core: &super::Core, id: Uuid, gen: u64) {
         staged: Staged::default(),
         rc_token: "0123456789abcdef".into(),
         reused_pending: false,
+        attach_tokens: Vec::new(),
+        auth: None,
     };
     let mut rt = PersistRt::from_plan(id, gen, plan, 0);
     rt.attached = Some(false);
@@ -7419,6 +7911,36 @@ pub(super) fn test_hold_id(core: &super::Core, id: Uuid) -> Option<Uuid> {
     core.persist.lock().get(&id).and_then(|r| r.file.hold_id)
 }
 
+/// TEST ONLY (R15): a fresh daemon process — what this process owes
+/// checkpoint `fid` in memory (`RETIRE_DUE`) is gone; only its disk is left.
+#[cfg(test)]
+pub(super) fn test_retire_due_forget(fid: Uuid) {
+    if let Some(m) = RETIRE_DUE.lock().as_mut() {
+        m.remove(&fid);
+    }
+}
+
+/// TEST ONLY (R15): is checkpoint `fid`'s commit guard held right now?
+#[cfg(test)]
+pub(super) fn test_checkpoint_guard_held(fid: Uuid) -> bool {
+    saved_entry(fid).try_lock().is_none()
+}
+
+/// TEST ONLY (R15 B6): terminal `id`'s runtime settled a CREATED session of
+/// instance `inst` whose identity is still being restored, with the holder
+/// mark `m` at journal offset `off` seen.
+#[cfg(test)]
+pub(super) fn test_created_restoring(core: &super::Core, id: Uuid, inst: &str, m: u64, off: u64) {
+    if let Some(rt) = core.persist.lock().get_mut(&id) {
+        rt.attached = Some(true);
+        rt.identity_restoring = true;
+        rt.replaying = None;
+        rt.inst = inst.to_string();
+        rt.file.inst.clear();
+        rt.last_mark = Some(MarkRec { inst: inst.to_string(), m, off, alt: false });
+    }
+}
+
 /// TEST ONLY: a held spawn plan for terminal `id`.
 #[cfg(test)]
 pub(super) fn test_plan(id: Uuid) -> PersistPlan {
@@ -7432,6 +7954,8 @@ pub(super) fn test_plan(id: Uuid) -> PersistPlan {
         staged: Staged::default(),
         rc_token: "0123456789abcdef".into(),
         reused_pending: false,
+        attach_tokens: Vec::new(),
+        auth: None,
     }
 }
 
@@ -8854,6 +9378,28 @@ struct PendingKill {
     /// acknowledgement ("killed"/"absent") arrives.
     #[serde(default)]
     handed_ms: u64,
+    /// R15 (B1, Astra 5): the holder instance this kill is for (empty:
+    /// never learned — resolved by a fresh, complete listing when it runs,
+    /// `end_incarnation`). Every retry is qualified with it.
+    #[serde(default)]
+    inst: String,
+    /// R15 (B1, Opus A nit): a typed session's kill (the tab that owned
+    /// it) — never run while the experimental typed lane is off; it stays
+    /// queued.
+    #[serde(default)]
+    typed: Option<Uuid>,
+}
+
+/// R15 (B1): one remote incarnation a Kill/Delete ends.
+pub(super) struct KillTarget {
+    sid: Uuid,
+    /// The holder instance it runs (empty: never learned).
+    inst: String,
+    file: PersistFile,
+    program: String,
+    args: Vec<String>,
+    /// A typed session's: the tab that owned it (the experimental lane).
+    typed: Option<Uuid>,
 }
 
 /// When a failed kill is tried again (pure): 10 min, doubling, at most 6 h.
@@ -8863,7 +9409,18 @@ pub(crate) fn pending_backoff_ms(tries: u32) -> u64 {
 
 /// Run one kill now; on an ambiguous outcome queue it — never on a timer
 /// for an auth refusal.
-fn end_remote_now(program: &str, args: &[String], sid: Uuid, hashes: &[String]) {
+///
+/// R15 (B1, Astra 5): for the holder instance the target ran (or, never
+/// learned, the one a fresh complete listing shows — `end_incarnation`):
+/// never an unqualified kill. A typed session's kill is only queued while
+/// the experimental typed lane is off.
+fn end_remote_now(t: &KillTarget, hashes: &[String]) {
+    let (program, args, sid) = (t.program.as_str(), t.args.as_slice(), t.sid);
+    if t.typed.is_some_and(|tab| !typed_lane_on(tab)) {
+        log::info!("remote session {sid}: a typed session — {TYPED_LANE_OFF}; its end is queued");
+        pending_kill_add(t, hashes, false);
+        return;
+    }
     // Probe hook (isolated data dirs only): a slow kill, so a probe can
     // restart the terminal while this kill is still on its way.
     if crate::state::data_dir_overridden() {
@@ -8874,19 +9431,24 @@ fn end_remote_now(program: &str, args: &[String], sid: Uuid, hashes: &[String]) 
             std::thread::sleep(Duration::from_millis(ms.min(60_000)));
         }
     }
-    match remote_kill(program, args, sid, hashes) {
-        Ok(()) => log::info!("remote session {sid} ended"),
+    match end_incarnation(program, args, sid, hashes, &t.inst) {
+        Ok(_) => log::info!("remote session {sid} ended"),
+        // The instance it ran is gone (another runs under the id): nothing
+        // of this incarnation is left to end.
+        Err(KillErr::Replaced(other)) => log::info!("remote session {sid}: already gone (instance {other} runs under the id now — left alone)"),
         Err(KillErr::NoKeyAuth) => {
             log::info!(
                 "remote session {sid}: the host needs a password — it will be ended the next time you ssh there from Pulse (never retried in the background)"
             );
-            pending_kill_add(program, args, sid, hashes, true);
+            pending_kill_add(t, hashes, true);
         }
         Err(e) => {
             log::info!("remote session {sid}: could not end it now ({}) — queued", e.text());
-            pending_kill_add(program, args, sid, hashes, false);
+            pending_kill_add(t, hashes, false);
         }
     }
+    #[cfg(test)]
+    super::testpoint::hit_for("end-remote-done", sid);
 }
 
 static PENDING_NEXT: Mutex<Option<Instant>> = Mutex::new(None);
@@ -8922,20 +9484,22 @@ fn pending_save(v: &[PendingKill]) {
 
 static PENDING_LOCK: Mutex<()> = Mutex::new(());
 
-fn pending_kill_add(program: &str, args: &[String], id: Uuid, hashes: &[String], interactive: bool) {
+fn pending_kill_add(t: &KillTarget, hashes: &[String], interactive: bool) {
     let _g = PENDING_LOCK.lock();
     let mut v = pending_load();
-    v.retain(|p| p.id != id);
+    v.retain(|p| p.id != t.sid);
     v.push(PendingKill {
-        program: program.into(),
-        args: args.to_vec(),
-        id,
+        program: t.program.clone(),
+        args: t.args.clone(),
+        id: t.sid,
         hashes: hashes.to_vec(),
         at_ms: now_ms(),
         tries: 0,
         interactive,
         next_ms: now_ms() + pending_backoff_ms(0),
         handed_ms: 0,
+        inst: t.inst.clone(),
+        typed: t.typed,
     });
     pending_save(&v);
 }
@@ -9017,22 +9581,25 @@ fn pending_kill_pump() {
     let _ = std::thread::Builder::new()
         .name("holder-pending-kills".into())
         .spawn(|| {
-            pending_pump_run(|p| {
-                let res = remote_kill(&p.program, &p.args, p.id, &p.hashes);
-                match &res {
-                    Ok(()) => log::info!("queued remote session {} ended", p.id),
-                    Err(KillErr::NoHolder) => {
-                        log::info!("queued remote session {}: no holder build known for the host yet — kept", p.id)
-                    }
-                    Err(_) => {}
-                }
-                res
-            });
+            pending_pump_run(pending_kill_run);
             PUMP_RUNNING.store(false, std::sync::atomic::Ordering::Release);
         });
 }
 
 static PUMP_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One queued kill's try: R15 (B1, Astra 5) — for the instance it was
+/// queued for (never learned: resolved by a fresh complete listing), never
+/// unqualified.
+fn pending_kill_run(p: &PendingKill) -> Result<(), KillErr> {
+    let res = end_incarnation(&p.program, &p.args, p.id, &p.hashes, &p.inst).map(|_| ());
+    match &res {
+        Ok(()) => log::info!("queued remote session {} ended", p.id),
+        Err(KillErr::NoHolder) => log::info!("queued remote session {}: no holder build known for the host yet — kept", p.id),
+        Err(_) => {}
+    }
+    res
+}
 
 /// One run of the queue: choose the due kills UNDER `PENDING_LOCK`, run
 /// them (`kill`: blocking ssh, up to 25 s each) with NO lock held, merge
@@ -9092,8 +9659,11 @@ fn pending_merge(v: &mut Vec<PendingKill>, outcomes: Vec<(Uuid, Option<PendingKi
 
 /// May a queued kill be tried on the timer now? (pure) Never one the host
 /// refused for want of key auth: repeated failed logins get an IP banned.
+///
+/// R15 (B1, Opus A nit): never a typed session's while the experimental
+/// typed lane is off (it stays queued for a run that opts in).
 fn pending_due(p: &PendingKill, now: u64) -> bool {
-    !p.interactive && p.next_ms <= now
+    !p.interactive && p.next_ms <= now && p.typed.is_none_or(typed_lane_on)
 }
 
 /// What a queued kill becomes after one try (pure): None = done — only a
@@ -9107,9 +9677,10 @@ fn pending_after(mut p: PendingKill, res: Result<(), KillErr>, now: u64) -> Opti
             p.interactive = true; // never again on a timer
             Some(p)
         }
-        // (`Replaced` answers only an instance-qualified kill; a queued one
-        // is not: kept, like any answer that ended nothing.)
-        Err(KillErr::Failed(_) | KillErr::NoHolder | KillErr::Replaced(_)) => {
+        // R15 (B1): the instance this kill was for is gone — another runs
+        // under the id, and was left alone: nothing of it is left to end.
+        Err(KillErr::Replaced(_)) => None,
+        Err(KillErr::Failed(_) | KillErr::NoHolder | KillErr::OldBuild) => {
             p.tries += 1;
             p.next_ms = now + pending_backoff_ms(p.tries);
             Some(p)
@@ -9132,6 +9703,9 @@ mod r13_b_tests;
 #[cfg(test)]
 #[path = "r14_b_tests.rs"]
 mod r14_b_tests;
+#[cfg(test)]
+#[path = "r15_b_tests.rs"]
+mod r15_b_tests;
 
 #[cfg(test)]
 mod tests {
@@ -9236,6 +9810,8 @@ mod tests {
             staged: Staged::default(),
             rc_token: String::new(),
             reused_pending: false,
+            attach_tokens: Vec::new(),
+            auth: None,
         };
         let rt = PersistRt::from_plan(Uuid::nil(), 1, plan, 0);
         let cmd = bootstrap::ssh_remote_command_held(rc, &held);
@@ -9302,6 +9878,8 @@ mod tests {
             staged: Staged::default(),
             rc_token: String::new(),
             reused_pending: false,
+            attach_tokens: Vec::new(),
+            auth: None,
         };
         let rt = PersistRt::from_plan(a, 1, plan, 0);
         let extras = bootstrap::TypedExtras { login_root: false, ..Default::default() };
@@ -9544,6 +10122,8 @@ mod tests {
             interactive: false,
             next_ms: 0,
             handed_ms: 0,
+            inst: String::new(),
+            typed: None,
         };
         assert!(pending_due(&p, 1));
         let refused = pending_after(p.clone(), Err(KillErr::NoKeyAuth), 1).unwrap();
@@ -9775,8 +10355,9 @@ mod tests {
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
         let old = now_ms().saturating_sub(40 * 86_400_000); // 40 days queued
-        pending_kill_add("ssh", &["u@h1".to_string()], a, &[], false);
-        pending_kill_add("ssh", &["u@h2".to_string()], b, &[], false);
+        let target = |dest: &str, sid: Uuid| KillTarget { sid, inst: String::new(), file: PersistFile::default(), program: "ssh".into(), args: vec![dest.to_string()], typed: None };
+        pending_kill_add(&target("u@h1", a), &[], false);
+        pending_kill_add(&target("u@h2", b), &[], false);
         {
             let _g = PENDING_LOCK.lock();
             let mut v = pending_load();
@@ -9855,6 +10436,8 @@ mod tests {
             interactive: true,
             next_ms: 0,
             handed_ms: 0,
+            inst: String::new(),
+            typed: None,
         };
         let v = vec![mk(&["u@h1"]), mk(&["u@h2"])];
         let key = host_key("ssh", &["u@h1".to_string()]);
@@ -9912,6 +10495,8 @@ mod tests {
             interactive: true,
             next_ms: 0,
             handed_ms: 0,
+            inst: String::new(),
+            typed: None,
         };
         let key = host_key("ssh", &["u@h".to_string()]);
         let v: Vec<PendingKill> = (0..15).map(mk).collect();

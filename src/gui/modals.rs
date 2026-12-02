@@ -177,7 +177,7 @@ impl App {
                                         let end_col = if sure { DANGER_HOVER } else { TEXT_MUTED };
                                         if ghost_button_auto(&mut actions_ui, end_label, end_col).clicked() {
                                             if sure {
-                                                actions.push(C2D::RemoteEnd { id: tab, session: s.session.clone() });
+                                                actions.push(C2D::RemoteEnd { id: tab, session: s.session.clone(), inst: remote_row_inst(&s.raw) });
                                                 *confirm_end = None;
                                             } else {
                                                 *confirm_end = Some(s.session.clone());
@@ -843,4 +843,10 @@ impl App {
             self.modal = Some(modal);
         }
     }
+}
+
+/// R15 (B1): the holder instance a listed row showed (`inst` in the
+/// holder's own `ls` JSON) — what a Remote End of that row is for.
+fn remote_row_inst(raw: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(raw).ok()?.get("inst")?.as_str().map(str::to_string)
 }

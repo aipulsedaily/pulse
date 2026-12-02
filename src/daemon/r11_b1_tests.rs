@@ -149,7 +149,7 @@ fn an_unseen_replacement_survives_a_reload_before_its_first_hook_and_a_second_id
         rt.last_mark = Some(MarkRec { inst: "new".into(), m: 1, off: 7, alt: false });
     }
     let (live, ver) = core.persist_live_shells_gen(id).expect("premise: a live held runtime");
-    if let Some(j) = core.persist_on_durable(id, 7, live, ver) {
+    if let Some(j) = core.persist_on_durable(id, 7, Some((live, ver))) {
         let _ = core.persist_run(j);
     }
     let disk = PersistFile::load(sid);
@@ -527,7 +527,7 @@ fn a_paused_late_attach_leaves_its_successor_exactly_as_it_was() {
             rt.file.nested_open = true;
             rt.file.cli_block = Some((1, 2));
             if created {
-                rt.staged = Some(Staged { rotation: rotation.then(|| ("AROT".into(), 0)), f2: Some((vec!["A-step".into()], None)), notices: vec!["A-notice".into()] });
+                rt.staged = Some(Staged { alts: Vec::new(), rotation: rotation.then(|| ("AROT".into(), 0)), f2: Some((vec!["A-step".into()], None)), notices: vec!["A-notice".into()] });
             }
         }
         let abs = j.lock().absolute_len();
