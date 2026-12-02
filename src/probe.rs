@@ -7517,14 +7517,30 @@ fn case_nested_completion() -> anyhow::Result<()> {
         // the two prefix-sharing directories, and reusing it means the
         // elevated world writes nothing of its own anywhere (notably not in
         // `/root`, which on a real WSL distro is the user's own).
-        match ctl_run_retry(
-            &mut ctl,
-            &mut rid,
-            id,
-            &format!("id -un && cd {root} && echo TC_COMP_ROOT"),
-            Some(RunWait { timeout_ms: 30_000, tail_bytes: 2048 }),
-            60,
-        )? {
+        // R12 (integration): "hooked" is logged at the depth-2 shell's INIT;
+        // its first prompt — whose hook closes the `sudo su` opener's record
+        // (a foreign closer, landed at the 133;A anchor) — can still be in
+        // the ingest then, and the run gate rightly answers "busy: sudo su
+        // running" for that instant. Wait for the prompt (bounded), retrying
+        // ONLY that busy verdict; any other answer is judged below.
+        let busy_until = Instant::now() + Duration::from_secs(30);
+        let depth2 = loop {
+            let body = ctl_run_retry(
+                &mut ctl,
+                &mut rid,
+                id,
+                &format!("id -un && cd {root} && echo TC_COMP_ROOT"),
+                Some(RunWait { timeout_ms: 30_000, tail_bytes: 2048 }),
+                60,
+            )?;
+            match &body {
+                CtlBody::Err { code, msg } if code == "busy" && msg.starts_with("sudo su running") && Instant::now() < busy_until => {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                _ => break body,
+            }
+        };
+        match depth2 {
             CtlBody::RunDone { output, .. } => {
                 anyhow::ensure!(
                     output.lines().any(|l| l.trim() == "TC_COMP_ROOT"),
@@ -15297,14 +15313,26 @@ fn case_wsl_inband_upload() -> anyhow::Result<()> {
     }
     await_log(log0, 150, "streaming the session holder through the ssh session")?;
     await_log(log0, 300, "the session holder was installed through the ssh session")?;
-    await_log(log0, 120, "new held session")?;
-    await_screen(&mut ctl, &mut rid, id, 30, "the promoted prompt", |l| last_nonblank(l).ends_with('$'))?;
+    // R12 (the lead's product decision: credentials fail closed). A WSL
+    // tab's typed ssh is a process Pulse cannot observe (`Evidence::
+    // Unknown`): the session credential is WITHHELD — the attach client's
+    // read gets the refusal and falls back to a plain shell, and the
+    // episode is not persistent (said on the tab). The upload itself still
+    // ran and installed (above); no held session starts.
+    await_log(log0, 120, "the session credential was WITHHELD")?;
+    await_log(log0, 60, "the typed session holder did not attach")?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the fallback prompt", |l| last_nonblank(l).ends_with('$'))?;
     std::thread::sleep(Duration::from_millis(800));
     c.send(&C2D::Input { id, bytes: b"echo UP$((40+2))\r".to_vec() })?;
     await_screen(&mut ctl, &mut rid, id, 20, "UP42", |l| l.iter().any(|x| x.starts_with("UP42")))?;
-    // The holder runs on the host, as the password account.
-    let held = rig_script(&rig, "pgrep -u pwuser -f pulse-hold | head -3\n", true)?;
-    anyhow::ensure!(!held.trim().is_empty(), "no holder process for pwuser on the host");
+    anyhow::ensure!(!log_since(log0).contains("new held session"), "a held session started although the credential was withheld");
+    let note = c.snapshot_until(10, |s| {
+        s.terminal(id).and_then(|t| t.persist.as_ref()).is_some_and(|p| p.note.contains("not persistent this time"))
+    });
+    anyhow::ensure!(note.is_ok(), "the tab never said why this ssh is not persistent");
+    // No holder runs on the host for the password account.
+    let held = rig_script(&rig, "pgrep -u pwuser -f pulse-hold | head -3; true\n", true)?;
+    anyhow::ensure!(held.trim().is_empty(), "a holder process runs for pwuser although the credential was withheld: {held}");
     let mut c2 = Conn::open()?;
     let _ = c2.first_snapshot()?;
     let replay = strip_ansi(&String::from_utf8_lossy(&c2.replay(id)?));
@@ -15314,7 +15342,7 @@ fn case_wsl_inband_upload() -> anyhow::Result<()> {
     }
     let log = log_since(log0);
     println!(
-        "[probe]   WSL-family upload: {} log line(s) about the stream; installed + held",
+        "[probe]   WSL-family upload: {} log line(s) about the stream; installed, credential withheld (not persistent, said)",
         log.lines().filter(|l| l.contains("holder stream") || l.contains("streaming the session holder")).count()
     );
     ensure_no_new_panics(log0)?;
