@@ -750,6 +750,33 @@ pub struct PersistStatus {
     /// once, until the user opens the host's session list. 0 = none.
     #[serde(default)]
     pub orphans: u32,
+    /// R14 (B2 × E, agreed with r14-e): the LATEST discard of typed input
+    /// on this terminal, as a structured event — the toast consumes this,
+    /// never the note's text. None: none since the daemon started, or the
+    /// last one aged out (the hover note's segment goes with it).
+    /// APPENDED last (bincode wire order; same-exe rule; no proto bump).
+    #[serde(default)]
+    pub discard: Option<DiscardEvent>,
+}
+
+/// R14 (B2 × E): one discard of typed input that Pulse held and could not
+/// deliver to the shell it was typed for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscardEvent {
+    /// The hold episode it belongs to (one nested-hook injection, or one
+    /// reattach hold window) — never reused within one daemon run.
+    pub episode: u64,
+    /// Per terminal, 1, 2, 3, … across ALL episodes within one daemon run:
+    /// +1 per published event.
+    pub serial: u64,
+    /// Keystrokes (`nesthook::keystrokes`) discarded by THIS event — every
+    /// discarded chunk is counted in exactly one event.
+    pub delta: u64,
+    /// Keystrokes discarded so far in this episode, this event included.
+    pub total: u64,
+    /// Why: "unowned" | "owner-left" | "overflow" | "quarantined" |
+    /// "write-failed" | "no-writer" | "reattach-unowned".
+    pub reason: String,
 }
 
 /// Derived presentation of (status, asleep) — NEVER persisted, NEVER on the
