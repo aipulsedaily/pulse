@@ -296,7 +296,9 @@ impl Core {
         // first) fails CLOSED, aborting rather than typing blind.
         let spawn_gen = self.sessions.lock().get(&id).map(|s| s.gen).unwrap_or(0);
         if let Some(e) = reestablish_entry(id, steps, resume, spawn_gen) {
+            let line = armed_line(id, &e);
             self.reestablish.lock().insert(id, e);
+            log::info!("{line}");
         }
     }
 
@@ -896,10 +898,14 @@ impl Core {
 }
 
 /// A launch-time chain re-establish for spawn `spawn_gen` of terminal `id`
-/// (`arm_reestablish`'s entry, logged; None for no steps). R11 (B1-4,
+/// (`arm_reestablish`'s entry; None for no steps). R11 (B1-4,
 /// cross-section): also built by a held attach's continuation, which inserts
 /// it only in the hold that proves its runtime is still the terminal's.
-pub(super) fn reestablish_entry(id: Uuid, steps: Vec<String>, resume: Option<(String, String)>, spawn_gen: u64) -> Option<Reestablish> {
+///
+/// R12 (Astra lock table): it does NOT log — its callers build it under
+/// locks (`sessions → persist`), and the daemon's logger writes a file
+/// synchronously. They emit `armed_line` after releasing them.
+pub(super) fn reestablish_entry(_id: Uuid, steps: Vec<String>, resume: Option<(String, String)>, spawn_gen: u64) -> Option<Reestablish> {
     if steps.is_empty() {
         return None;
     }
@@ -907,13 +913,18 @@ pub(super) fn reestablish_entry(id: Uuid, steps: Vec<String>, resume: Option<(St
         Some((step, hint)) => (Some(step), Some(hint)),
         None => (None, None),
     };
-    log::info!(
-        "terminal {id}: nested chain re-establish armed ({} step(s): {}{}) — waiting for the hooked prompt",
-        steps.len(),
-        steps.join("; "),
-        if resume.is_some() { "; then the inner-CLI resume" } else { "" }
-    );
     Some(Reestablish { steps, idx: 0, phase: Phase::AwaitPrompt, resume, hint, spawn_gen })
+}
+
+/// The "armed" diagnostic of entry `e` (built under no lock; emitted by the
+/// caller after it released every lock).
+pub(super) fn armed_line(id: Uuid, e: &Reestablish) -> String {
+    format!(
+        "terminal {id}: nested chain re-establish armed ({} step(s): {}{}) — waiting for the hooked prompt",
+        e.steps.len(),
+        e.steps.join("; "),
+        if e.resume.is_some() { "; then the inner-CLI resume" } else { "" }
+    )
 }
 
 /// The last `n` non-blank lines of a mirror screen, oldest first. Free of

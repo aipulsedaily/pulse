@@ -252,29 +252,40 @@ fn the_auth_secret_goes_only_to_the_read_waiting_for_it() {
         c.blocks.lock().get_mut(&id).map(|s| s.push_nested_token("D2".into()));
     };
     let ack = r#"{"inert":1,"wait_ms":20000,"ack":1}"#;
-    let cases: Vec<(&str, nesthook::Evidence, Setup, &str, bool)> = vec![
-        // (case, transport, setup, hauth json, answered)
-        ("control", live(5), none, ack, true),
-        ("a deeper shell in front", live(5), deeper, ack, false),
-        ("its ssh is gone", nesthook::Evidence::Watched(5, vec![Arc::new(procinfo::dead_watch())]), none, ack, false),
-        ("no ssh found", nesthook::Evidence::Watched(5, Vec::new()), none, ack, false),
-        ("unobservable, legacy reader", nesthook::Evidence::Unknown, none, "{}", false),
-        ("unobservable, R10 inert reader", nesthook::Evidence::Unknown, none, r#"{"inert":1,"wait_ms":20000}"#, false),
-        ("observed, legacy reader", live(5), none, "{}", false),
-        ("unobservable, ack reader", nesthook::Evidence::Unknown, none, ack, true),
+    // R12 (B1-3, credentials fail closed): the answer is the credential
+    // only on POSITIVE transport evidence; an ack reader whose transport is
+    // unproven (unobservable, none found yet) gets the REFUSAL (it falls
+    // back cleanly); a transport positively gone gets nothing.
+    let cases: Vec<(&str, nesthook::Evidence, Setup, &str, &str)> = vec![
+        // (case, transport, setup, hauth json, answer)
+        ("control", live(5), none, ack, "secret"),
+        ("a deeper shell in front", live(5), deeper, ack, "nothing"),
+        ("its ssh is gone", nesthook::Evidence::Watched(5, vec![Arc::new(procinfo::dead_watch())]), none, ack, "nothing"),
+        ("no ssh found", nesthook::Evidence::Watched(5, Vec::new()), none, ack, "refused"),
+        ("unobservable, legacy reader", nesthook::Evidence::Unknown, none, "{}", "nothing"),
+        ("unobservable, R10 inert reader", nesthook::Evidence::Unknown, none, r#"{"inert":1,"wait_ms":20000}"#, "nothing"),
+        ("observed, legacy reader", live(5), none, "{}", "nothing"),
+        ("unobservable, ack reader", nesthook::Evidence::Unknown, none, ack, "refused"),
     ];
-    for (case, transport, setup, json, answered) in cases {
+    for (case, transport, setup, json, answer) in cases {
         let (core, id, sid, written) = auth_rig(transport);
         setup(&core, id);
         holder(&core, id, "hauth", json);
         let out = text(&written);
-        if answered {
-            assert!(out.starts_with(pulse_hold::verbs::SECRET_PREFIX) && out.as_bytes().ends_with(pulse_hold::verbs::SECRET_INERT_TRAILER), "{case}: answered with the inert line and its second kill: {out:?}");
-            assert!(!out.contains('\r') && !out.contains('\n'), "{case}: the inert line never submits: {out:?}");
-            assert!(test_auth_answered(&core, id), "{case}");
-        } else {
-            assert!(out.is_empty(), "{case}: nothing typed: {out:?}");
-            assert!(!test_auth_answered(&core, id), "{case}");
+        match answer {
+            "secret" => {
+                assert!(out.starts_with(pulse_hold::verbs::SECRET_PREFIX) && out.as_bytes().ends_with(pulse_hold::verbs::SECRET_INERT_TRAILER), "{case}: answered with the inert line and its second kill: {out:?}");
+                assert!(!out.contains('\r') && !out.contains('\n'), "{case}: the inert line never submits: {out:?}");
+                assert!(test_auth_answered(&core, id), "{case}");
+            }
+            "refused" => {
+                assert!(out.starts_with(pulse_hold::verbs::NOAUTH_PREFIX) && !out.contains(pulse_hold::verbs::SECRET_PREFIX), "{case}: the refusal, never the secret: {out:?}");
+                assert!(!test_auth_answered(&core, id), "{case}");
+            }
+            _ => {
+                assert!(out.is_empty(), "{case}: nothing typed: {out:?}");
+                assert!(!test_auth_answered(&core, id), "{case}");
+            }
         }
         PersistFile::delete(sid);
     }
