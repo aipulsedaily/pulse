@@ -125,6 +125,8 @@ fn an_update_holds_starts_in_every_process_until_its_replacement_is_deployed() {
     // The new GUI's bin-sync deploys v2.0.0 (production path, under the gate).
     let src = dir.join("pulse-v2.exe");
     std::fs::write(&src, b"v2").unwrap();
+    // R16-E (Astra 14b): the package carries its controller.
+    std::fs::write(dir.join("pulse-ctl.exe"), b"c2").unwrap();
     assert_eq!(crate::bin_sync_in(&dir, &src, "2.0.0"), Ok(true));
     assert_eq!(std::fs::read(dir.join("bin").join("pulse.exe")).unwrap(), b"v2");
     assert!(!dir.join(daemon_gate::UPDATE_MARKER).exists(), "the deploy ended the hold");

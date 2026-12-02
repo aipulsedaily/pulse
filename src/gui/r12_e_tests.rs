@@ -254,6 +254,9 @@ fn an_install_during_an_update_needs_the_exact_target() {
         assert!(!dir.join("daemon.json").exists(), "v{other}: no service started");
         assert_eq!(marker(&dir).unwrap().gen, "g1", "v{other}: the hold stays");
     }
+    // R16-E (Astra 14b): the hold ends only over both executables (the
+    // controller is installed already).
+    std::fs::write(dir.join("bin").join("pulse-ctl.exe"), b"c").unwrap();
     let ack = crate::install_in(&dir, "2.0.0", &copies(&dir, b"v2"), &mut fake_daemon_now(&dir), &|| {}).unwrap();
     assert_eq!(ack, crate::Installed::Deployed(Ack::Ready));
     assert_eq!(bin_bytes(&dir), b"v2");
@@ -283,6 +286,8 @@ fn a_deploy_ends_only_its_own_targets_hold_by_generation() {
     assert_eq!(std::fs::read_to_string(dir.join("bin").join(".version")).unwrap(), "1.0.0");
     let src = dir.join("pulse-v2.exe");
     std::fs::write(&src, b"v2").unwrap();
+    // R16-E (Astra 14b): the target's package carries its controller.
+    std::fs::write(dir.join("pulse-ctl.exe"), b"c2").unwrap();
     assert_eq!(crate::bin_sync_in(&dir, &src, "2.0.0"), Ok(true));
     assert!(marker(&dir).is_none(), "the target's deploy ends it");
     // An aborted handoff removes its own generation only.

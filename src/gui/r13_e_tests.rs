@@ -508,6 +508,13 @@ fn a_deploy_ends_only_the_generation_it_was_permitted_under() {
     d.deployed();
     assert_eq!(marker(&dir).unwrap().gen, "g3", "a permission given with no hold ends none");
     let d = g.may_deploy("2.0.0").unwrap();
+    // R16-E (Astra 14b): ended only over the target's whole file set (the
+    // deploy this permission is for puts it in place).
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join(".version"), "2.0.0").unwrap();
+    std::fs::write(bin.join("pulse.exe"), b"v2").unwrap();
+    std::fs::write(bin.join("pulse-ctl.exe"), b"c2").unwrap();
     d.deployed();
     assert!(marker(&dir).is_none(), "its own generation is ended");
     drop(g);
