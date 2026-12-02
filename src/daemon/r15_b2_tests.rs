@@ -158,8 +158,8 @@ fn broadcast_discards(rx: &Receiver<Arc<[u8]>>, id: Uuid) -> Vec<crate::state::D
 /// acknowledged. R14 asked whether the evidence COULD release input, and
 /// when it could not ended the wait: `AwaitInit` is `Open`, so the chunk
 /// went raw — to whatever shell had taken the no-op lines. Now the wait
-/// stays (discarding: nothing could ever release it to that shell) until
-/// the acknowledgement and the delivery decision that follows it.
+/// stays until the acknowledgement and the delivery decision that follows
+/// it (R16, Opus A R15-1: HELD for it and then delivered — R15 discarded).
 /// Control: the spawn's evidence (`sudo su`) — held, delivered after the ack.
 #[test]
 fn unknown_evidence_never_opens_input_before_the_acknowledgement() {
@@ -184,14 +184,12 @@ fn unknown_evidence_never_opens_input_before_the_acknowledgement() {
         hook(&core, id, &tok, init());
         core.pump_nesthook();
         let o = text(&out);
-        if leg == "unknown" {
-            assert!(!o.contains("rm -rf X"), "unknown: never released on evidence that cannot vouch: {o:?}");
-            let d = discard(&core, id).expect("unknown: said");
-            assert_eq!((d.delta, d.reason.as_str()), (9, "unowned"), "unknown: said once, as unowned");
-            assert_eq!(waiting(&core, id), Some(AckWait::No), "unknown: the wait ends with the acknowledgement's delivery decision");
-        } else {
-            assert!(o.find("rm -rf X\r").expect("spawn: delivered once acknowledged") > o.find("#pe:").expect("the payload"));
-        }
+        // R16 (Opus A R15-1): unknown evidence HOLDS for the exact, live
+        // acknowledgement and is then released on the per-line verdict,
+        // like the spawn's (R15 discarded it here: `unowned`, 9) — see
+        // r16_b2 `a_second_hop_holds_its_type_ahead_until_the_acknowledgement`.
+        assert!(o.find("rm -rf X\r").expect("delivered once acknowledged") > o.find("#pe:").expect("the payload"), "{leg}");
+        assert_eq!(waiting(&core, id), Some(AckWait::No), "{leg}: the wait ends with the acknowledgement's delivery decision");
     }
 }
 

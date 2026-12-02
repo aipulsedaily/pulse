@@ -1010,7 +1010,11 @@ pub fn spawn_with(
                     // The ONE thing still answered: ConPTY's startup cursor
                     // query (PSEUDOCONSOLE_INHERIT_CURSOR) — unanswered, the
                     // console never lets its client run or end, and this
-                    // drain would never see the end of the output.
+                    // drain would never see the end of the output. (R16,
+                    // B2: the ONE write exempt from the closing contract —
+                    // `respond_to_queries` asks `nesthook::closing`, this
+                    // does not: a deleted terminal's cancelled spawn must
+                    // still drain.)
                     let mut tail: Vec<u8> = Vec::new();
                     while let Ok(chunk) = chunk_rx.recv() {
                         ingest_in_flight.fetch_sub(chunk.len() as u64, Ordering::Release);
@@ -1255,7 +1259,7 @@ pub fn spawn_with(
                     #[cfg(test)]
                     super::testpoint::hit_for("ingest-batch-done", id);
                     super::perf::time(&super::perf::RESPOND_NS, || {
-                        respond_to_queries(&event_rx, &ingest_term, &ingest_writer);
+                        respond_to_queries(id, &event_rx, &ingest_term, &ingest_writer);
                     });
                 }
             }));
@@ -1323,7 +1327,19 @@ pub fn spawn_with(
     })
 }
 
-fn respond_to_queries(
+/// Answer the terminal queries the parser raised (DSR/CPR, DA, colours,
+/// sizes) with ONE write under the PTY writer.
+///
+/// R16 (B2, Astra 1c, Neon 1 F4): the closing contract — a terminal being
+/// deleted (`nesthook::closing`, marked first thing in the deletion) gets no
+/// reply: asked AFTER the writer is taken, like every producer that writes
+/// to its PTY (a reply queued behind a blocked write must not land in a
+/// reader still parked in its reads once the deletion has begun). The ONE
+/// write exempt is the cancelled drain's startup cursor answer in the
+/// ingest (`PSEUDOCONSOLE_INHERIT_CURSOR`): that spawn was given up, and
+/// unanswered its console never lets the drain end.
+pub(super) fn respond_to_queries(
+    id: uuid::Uuid,
     events: &mpsc::Receiver<Event>,
     term: &Arc<FairMutex<Term<EventProxy>>>,
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
@@ -1357,6 +1373,9 @@ fn respond_to_queries(
     }
     if !reply.is_empty() {
         let mut w = writer.lock();
+        if super::nesthook::closing(id) {
+            return;
+        }
         let _ = w.write_all(&reply);
         let _ = w.flush();
     }

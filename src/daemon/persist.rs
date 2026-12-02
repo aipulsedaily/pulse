@@ -2926,8 +2926,14 @@ impl Core {
     }
 
     /// The GUI status of a newly installed held runtime.
+    ///
+    /// R16 (Astra 13): applied in the terminal's discard-publication slot
+    /// (`discard_reset_status`): a flush paused between its allocation and
+    /// its publication finishes first, and its event is cleared with the
+    /// old runtime — R15 cleared it here while that flush could still
+    /// publish the old event into the new runtime's status.
     fn persist_installed_status(&self, id: Uuid) {
-        self.persist_status(id, |s| {
+        self.discard_reset_status(id, |s| {
             s.held = false;
             s.elsewhere = false;
             s.retry = false;
@@ -2942,8 +2948,8 @@ impl Core {
             };
             // R15 (Neon 1 F6): and the structured event goes with the
             // note's segment (R14 left it up to `DISCARD_TTL`: a status
-            // that no longer said it still carried it).
-            s.discard = None;
+            // that no longer said it still carried it) — R16: cleared by
+            // `discard_reset_status`, in the slot.
         });
     }
 
@@ -5170,7 +5176,7 @@ impl Core {
                 if wrote.ok() {
                     super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: {} byte(s) of input typed while (re)attaching delivered ({why})", held.len()));
                 } else {
-                    super::nesthook::note_discard(id, wrote.unsent(&held), ep, super::nesthook::reason::WRITE_FAILED);
+                    super::nesthook::note_discard_keys(id, wrote.unsent_keys(&held), ep, super::nesthook::reason::WRITE_FAILED);
                     super::nesthook::emit_log(log::Level::Warn, format!(
                         "terminal {id}: {} byte(s) of input typed while (re)attaching could NOT be delivered ({why}): {wrote:?}",
                         held.len()
