@@ -50,7 +50,7 @@ fn bin_bytes(dir: &Path) -> Vec<u8> {
 fn copies(dir: &Path, bytes: &[u8]) -> Vec<crate::DeployCopy> {
     let src = dir.join(format!("src-{}.exe", uuid::Uuid::new_v4()));
     std::fs::write(&src, bytes).unwrap();
-    vec![crate::DeployCopy { src, dst: dir.join("bin").join("pulse.exe"), required: true }]
+    vec![crate::DeployCopy { src, dst: dir.join("bin").join("pulse.exe") }]
 }
 
 fn strays(dir: &Path) -> usize {
@@ -253,7 +253,7 @@ fn an_install_during_an_update_needs_the_exact_target() {
         assert_eq!(marker(&dir).unwrap().gen, "g1", "v{other}: the hold stays");
     }
     let ack = crate::install_in(&dir, "2.0.0", &copies(&dir, b"v2"), &mut fake_daemon_now(&dir), &|| {}).unwrap();
-    assert_eq!(ack, Ack::Ready);
+    assert_eq!(ack, crate::Installed::Deployed(Ack::Ready));
     assert_eq!(bin_bytes(&dir), b"v2");
     assert!(marker(&dir).is_none(), "the target's deploy ended the hold");
     stop_fake(&dir);
@@ -329,7 +329,10 @@ fn bin_sync_reads_the_deployed_version_again_under_the_gate() {
     let dir = temp_dir("resync");
     bin_with(&dir, b"v1", "1.0.0");
     let src = dir.join("pulse-v2.exe");
-    std::fs::write(&src, b"v2-mine").unwrap();
+    // R14-E: the same build as the other deployer's (the deployed
+    // predicate compares the bytes supplied: another build of the same
+    // version is repaired).
+    std::fs::write(&src, b"v2-theirs").unwrap();
     let g = acquire(&dir, Duration::from_secs(5)).unwrap();
     let (blocked_tx, blocked_rx) = mpsc::channel();
     let (d, s) = (dir.clone(), src.clone());
@@ -337,9 +340,11 @@ fn bin_sync_reads_the_deployed_version_again_under_the_gate() {
     blocked_rx.recv_timeout(Duration::from_secs(20)).expect("bin-sync waits for the gate");
     // Meanwhile (under this gate) another deployer put v2 in place.
     bin_with(&dir, b"v2-theirs", "2.0.0");
+    let theirs_at = std::fs::metadata(dir.join("bin").join("pulse.exe")).unwrap().modified().unwrap();
     drop(g);
     assert_eq!(sync.join().unwrap(), Ok(false), "already deployed");
     assert_eq!(bin_bytes(&dir), b"v2-theirs", "nothing copied over the other deploy");
+    assert_eq!(std::fs::metadata(dir.join("bin").join("pulse.exe")).unwrap().modified().unwrap(), theirs_at, "not rewritten");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

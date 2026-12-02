@@ -120,17 +120,44 @@ pub const ADMISSION_ENV: &str = "PULSE_START_ADMISSION";
 pub(crate) const RESERVE_PREFIX: &str = "start-reserved";
 
 /// R13-E: an admitted start has not yet published its record (it holds no
-/// instance lock yet, or has not said so). Not said to the user: it is a
-/// start, and the reconnect loop finds the service once it is up. Other
-/// callers wait for it, bounded by their OWN deadline; it is never ended for
-/// being slow.
-#[derive(Debug)]
-pub struct StartUnderWay(pub String);
+/// instance lock yet, or has not said so). Other callers wait for it,
+/// bounded by their OWN deadline; it is never ended for being slow.
+///
+/// R14-E: it names the start (pid and creation time), so the GUI says "the
+/// Pulse service is starting (pid N, Xs)…" and, past `START_PATIENCE`, that
+/// it is not responding (`ipc::skew_notice`). The oldest pending start is
+/// the one named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartUnderWay {
+    pub pid: u32,
+    /// The start's process creation time (FILETIME as u64).
+    pub created: u64,
+    pub text: String,
+}
 
 impl std::fmt::Display for StartUnderWay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
+}
+
+/// R14-E: how long a start may go unpublished before the GUI calls it not
+/// responding (a healthy start publishes in well under a second; a cold
+/// first start under an antivirus scan in a few).
+pub const START_PATIENCE: Duration = Duration::from_secs(30);
+
+/// R14-E (pure): how long before `now` a process created at `created` was
+/// created (both FILETIME u64, 100 ns units); zero if `now` is earlier.
+pub fn age_of(created: u64, now: u64) -> Duration {
+    Duration::from_nanos(now.saturating_sub(created).saturating_mul(100))
+}
+
+/// The current time as a FILETIME u64 (100 ns since 1601), the unit of
+/// `GetProcessTimes`' creation time.
+pub fn filetime_now() -> u64 {
+    const UNIX_TO_1601_100NS: u64 = 116_444_736_000_000_000;
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    UNIX_TO_1601_100NS.saturating_add(u64::try_from(since.as_nanos() / 100).unwrap_or(u64::MAX))
 }
 
 impl std::error::Error for StartUnderWay {}
@@ -301,8 +328,18 @@ impl GateHeld {
         let m = match read_marker(&self.dir) {
             MarkerRead::Absent => return Holding::Nothing,
             MarkerRead::Present(m) => m,
+            // R14-E (Astra 12): a marker that does not parse is
+            // UNVERIFIABLE, not settled (R13 removed it as if the handoff
+            // were over): it holds for as long as ANY handoff could have
+            // held, judged by when it was written (its own `until` cannot be
+            // read), and only then is removed.
             MarkerRead::Corrupt => {
-                log::warn!("{} does not parse: ignored and removed", path.display());
+                let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                if corrupt_marker_holds(modified, SystemTime::now()) {
+                    log::warn!("{} does not parse: it holds (unverifiable) until a handoff's bound has passed", path.display());
+                    return Holding::Unverifiable("it does not parse".into());
+                }
+                log::warn!("{} does not parse and is older than any handoff's bound: removed", path.display());
                 let _ = std::fs::remove_file(&path);
                 return Holding::Nothing;
             }
@@ -311,8 +348,12 @@ impl GateHeld {
                 return Holding::Unverifiable(why);
             }
         };
-        let deployed = std::fs::read_to_string(self.dir.join("bin").join(".version")).ok();
-        match hold_verdict(&m, deployed.as_deref().map(str::trim), unix_now()) {
+        // R14-E (Astra 12): the target is deployed by THE deployed predicate
+        // (its `.version` committed AND its executable there), never by the
+        // version string alone.
+        let bin = self.dir.join("bin");
+        let deployed = is_deployed(&bin, &m.to, &[(&bin.join("pulse.exe"), None)]);
+        match hold_verdict(&m, deployed.then_some(m.to.as_str()), unix_now()) {
             UpdateHold::Holds => Holding::Update(m),
             other => {
                 log::info!("update marker for v{} (gen {}) no longer holds starts ({other:?}): removed", m.to, m.gen);
@@ -342,6 +383,58 @@ impl GateHeld {
 
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// R14-E (pure): does an update marker that does not parse still hold? For
+/// as long as any handoff could hold (`UPDATE_HANDOFF_MAX`) after it was
+/// written; a write time that cannot be read holds; one further in the
+/// future than that bound (a clock that went back) does not.
+pub(crate) fn corrupt_marker_holds(modified: Option<SystemTime>, now: SystemTime) -> bool {
+    match modified {
+        None => true,
+        Some(m) => match now.duration_since(m) {
+            Ok(age) => age < UPDATE_HANDOFF_MAX,
+            Err(ahead) => ahead.duration() <= UPDATE_HANDOFF_MAX,
+        },
+    }
+}
+
+/// R14-E (Astra 12): THE deployed predicate, for every caller that decides
+/// whether bin\ already holds `version` (install and bin-sync, both under
+/// the gate and BEFORE anything is stopped; the update hold's "its target
+/// is deployed"). True only when `bin\.version` names `version` (committed
+/// last by every deploy, after every file it supplied succeeded) AND every
+/// file in `files` is there: `(target, intended source)`, where a source
+/// means the target must hold exactly its bytes (same-version repair), and
+/// None that it must exist. Anything that cannot be read is NOT deployed
+/// (the deploy runs; the hold keeps holding).
+pub(crate) fn is_deployed(bin: &Path, version: &str, files: &[(&Path, Option<&Path>)]) -> bool {
+    std::fs::read_to_string(bin.join(".version")).is_ok_and(|v| v.trim() == version)
+        && files.iter().all(|(dst, src)| dst.is_file() && src.is_none_or(|s| s == *dst || same_bytes(s, dst)))
+}
+
+/// Do two files hold the same bytes (lengths first, then streamed)?
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read as _;
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
+        return false;
+    };
+    let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let Ok(n) = fa.read(&mut ba) else { return false };
+        if n == 0 {
+            return true;
+        }
+        if fb.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
+            return false;
+        }
+    }
 }
 
 /// One NON-BLOCKING attempt at the gate: Ok(true) taken, Ok(false) held
@@ -457,21 +550,62 @@ fn admission_is(dir: &Path, nonce: &str) -> bool {
 /// (then the instance lock is its ownership) or is gone, every admission
 /// and every quiesce sees it: a starter that dies after admitting it no
 /// longer leaves the gate open behind a child that can still start.
+///
+/// R14-E (Astra 11): its pid AND creation time are the START'S IDENTITY,
+/// and the start has published only once `daemon.json` names that same
+/// identity (`publish_record` stamps the publisher's own). R13 compared a
+/// token read at reservation time, and an UNREADABLE old record read as "no
+/// baseline": an old record of a previous holder of the same pid, readable
+/// later, then settled a live start that had published nothing.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub(crate) struct StartReservation {
     pub pid: u32,
     pub created: u64,
-    /// `daemon.json`'s token when the reservation was written: the start
-    /// has published once `daemon.json` names its pid with another token.
-    pub prior_token: Option<String>,
 }
 
 pub(crate) fn reservation_path(dir: &Path, pid: u32, created: u64) -> PathBuf {
     dir.join(format!("{RESERVE_PREFIX}.{pid}.{created}.json"))
 }
 
-fn read_info(dir: &Path) -> Option<DaemonInfo> {
-    std::fs::read(dir.join("daemon.json")).ok().and_then(|b| serde_json::from_slice(&b).ok())
+/// R14-E: the published service record (`daemon.json`): `DaemonInfo`, plus
+/// what its publisher stamps (`publish_record`): the publishing process's
+/// creation time (with its pid, the START IDENTITY a reservation and a
+/// starter's ack are settled by) and its effective typed-ssh persistence
+/// lane (the GUI offers the typed lane's session list only when it is on).
+/// A record of an older Pulse has neither: it settles no start, and its
+/// lane reads off.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ServiceRecord {
+    #[serde(flatten)]
+    pub info: DaemonInfo,
+    #[serde(default)]
+    pub created: Option<u64>,
+    #[serde(default)]
+    pub typed_lane: bool,
+}
+
+impl ServiceRecord {
+    /// Is this the record of the process `pid` created at `created`?
+    pub(crate) fn is_of(&self, pid: u32, created: u64) -> bool {
+        self.info.pid == pid && self.created == Some(created)
+    }
+}
+
+/// R14-E: what reading `daemon.json` found.
+pub(crate) enum RecordRead {
+    Absent,
+    Present(ServiceRecord),
+    /// It cannot be read, or does not parse: it proves no identity (never
+    /// taken for absent, never for anyone's publication).
+    Unverifiable(String),
+}
+
+pub(crate) fn read_record(path: &Path) -> RecordRead {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice::<ServiceRecord>(&b).map_or_else(|e| RecordRead::Unverifiable(format!("it does not parse ({e})")), RecordRead::Present),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RecordRead::Absent,
+        Err(e) => RecordRead::Unverifiable(e.to_string()),
+    }
 }
 
 /// This process's creation time (its own pseudo handle: never denied).
@@ -483,10 +617,10 @@ pub(crate) fn self_created() -> Option<u64> {
 /// Write this process's start reservation DURABLY (written, flushed,
 /// renamed into place). Any failure is a failure: the start is not
 /// admitted.
-fn reserve_self(dir: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn reserve_self(dir: &Path) -> anyhow::Result<PathBuf> {
     let pid = std::process::id();
     let created = self_created().context("this start's creation time cannot be read: not reserved")?;
-    let r = StartReservation { pid, created, prior_token: read_info(dir).map(|i| i.token) };
+    let r = StartReservation { pid, created };
     let path = reservation_path(dir, pid, created);
     crate::daemon::privfile::write_durable(&path, &serde_json::to_vec(&r)?, false)
         .with_context(|| format!("this start's reservation ({}) could not be written: not admitted", path.display()))?;
@@ -497,7 +631,25 @@ fn reserve_self(dir: &Path) -> anyhow::Result<PathBuf> {
 /// flushed and renamed over the old one, so a reader sees the old record or
 /// the new one, never a torn one. A rename refused for a moment (a reader
 /// that did not share delete) is retried, bounded.
-pub fn publish_record(path: &Path, body: &[u8]) -> std::io::Result<()> {
+///
+/// R14-E: the record is STAMPED with the publishing process's own identity
+/// (its creation time, beside the pid `info` carries) and its effective
+/// typed-ssh lane (`ServiceRecord`). Called by the process that holds the
+/// instance lock, for itself.
+pub fn publish_record(path: &Path, info: &DaemonInfo) -> std::io::Result<()> {
+    let rec = ServiceRecord { info: info.clone(), created: self_created(), typed_lane: typed_lane_advertised() };
+    write_record(path, &serde_json::to_vec(&rec).map_err(std::io::Error::other)?)
+}
+
+/// R14-E: the typed-ssh persistence lane of this process (the daemon): its
+/// own opt-in, `PULSE_TYPED_LANE` exactly `1`, the verdict every typed entry
+/// point applies (`persist::typed_lane_flag`).
+fn typed_lane_advertised() -> bool {
+    crate::daemon::persist::typed_lane_flag(std::env::var(crate::daemon::persist::TYPED_LANE_ENV).ok().as_deref())
+}
+
+/// `publish_record`'s atomic write (tests also write foreign bodies with it).
+pub(crate) fn write_record(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let mut last = None;
     for _ in 0..50 {
         match crate::daemon::privfile::write_durable(path, body, false) {
@@ -543,10 +695,17 @@ pub(crate) fn spawn_acked_with(
     let admitted = Admitted::write(dir)?;
     cmd.env(ADMISSION_ENV, &admitted.nonce);
     let info_path = dir.join("daemon.json");
-    let before = std::fs::read(&info_path).ok();
     let mut child = cmd.spawn()?;
     on_spawned(&mut child);
     let pid = child.id();
+    // R14-E (Astra 11): the child's identity, from its own handle (full
+    // access). Ready only once daemon.json names THIS process, pid AND
+    // creation time: R13 compared against a baseline read before the spawn,
+    // and an unreadable baseline let an old record of the same pid pass.
+    let created = handle_created(HANDLE(child.as_raw_handle()));
+    if created.is_none() {
+        log::warn!("service start (pid {pid}): its creation time cannot be read, so its publication cannot be proven");
+    }
     let deadline = Instant::now() + wait;
     let stuck = loop {
         match child.try_wait() {
@@ -554,16 +713,14 @@ pub(crate) fn spawn_acked_with(
             Ok(None) => {}
             Err(e) => break format!("its state could not be read: {e}"),
         }
-        let now = std::fs::read(&info_path).ok();
-        if let Some(now) = &now {
-            let published = before.as_deref() != Some(now.as_slice())
-                && serde_json::from_slice::<DaemonInfo>(now).is_ok_and(|i| i.pid == pid);
-            if published {
+        let now = read_record(&info_path);
+        if let (RecordRead::Present(r), Some(c)) = (&now, created) {
+            if r.is_of(pid, c) {
                 return Ok(Ack::Ready);
             }
         }
         if Instant::now() >= deadline {
-            break observed_record(before.as_deref(), now.as_deref());
+            break observed_record(&now, pid);
         }
         // A start is a few hundred ms; this poll is not a synchronization
         // point (the child's own lock and record are).
@@ -594,14 +751,12 @@ pub(crate) fn spawn_acked_with(
 }
 
 /// What a start's record showed when its ack ran out (the kill reason).
-fn observed_record(before: Option<&[u8]>, now: Option<&[u8]>) -> String {
+fn observed_record(now: &RecordRead, pid: u32) -> String {
     match now {
-        None => "no daemon.json was written".into(),
-        Some(b) if Some(b) == before => "daemon.json still holds the previous record".into(),
-        Some(b) => match serde_json::from_slice::<DaemonInfo>(b) {
-            Ok(i) => format!("daemon.json names pid {}, not this start", i.pid),
-            Err(_) => "daemon.json is unreadable".into(),
-        },
+        RecordRead::Absent => "no daemon.json was written".into(),
+        RecordRead::Present(r) if r.info.pid == pid => "daemon.json names its pid but not this start's process (an older record)".into(),
+        RecordRead::Present(r) => format!("daemon.json names pid {}, not this start", r.info.pid),
+        RecordRead::Unverifiable(why) => format!("daemon.json cannot be read ({why})"),
     }
 }
 
@@ -748,7 +903,7 @@ pub(crate) struct Starts {
     pub blocked: Vec<String>,
     /// Admitted starts that have not published yet: waited for (bounded by
     /// the waiter) or retried, never ended for being slow.
-    pub pending: Vec<String>,
+    pub pending: Vec<StartUnderWay>,
 }
 
 impl Starts {
@@ -761,8 +916,12 @@ impl Starts {
         if !self.blocked.is_empty() {
             return Err(UnendedStart(self.blocked_text()).into());
         }
-        if !self.pending.is_empty() {
-            return Err(StartUnderWay(self.pending.join("; ")).into());
+        // R14-E: the OLDEST start is the one named (the one to end if it
+        // never publishes); every pending one is in the text.
+        if let Some(oldest) = self.pending.iter().min_by_key(|p| p.created) {
+            let mut s = oldest.clone();
+            s.text = self.pending.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("; ");
+            return Err(s.into());
         }
         Ok(())
     }
@@ -782,7 +941,7 @@ pub(crate) fn live_starts(dir: &Path) -> Starts {
             return s;
         }
     };
-    let info = read_info(dir);
+    let record = read_record(&dir.join("daemon.json"));
     for entry in entries {
         let path = match entry {
             Ok(e) => e.path(),
@@ -818,17 +977,22 @@ pub(crate) fn live_starts(dir: &Path) -> Starts {
                 }
                 Ok(r) => r,
             };
-            // Published: its daemon.json is newly its own, written once it
-            // held the instance lock (no other process has its pid while it
-            // lives; a later holder of the pid means it is gone).
-            let published = info.as_ref().is_some_and(|i| i.pid == r.pid && Some(&i.token) != r.prior_token.as_ref());
+            // Published: daemon.json names this very start, pid AND creation
+            // time, stamped by its publisher once it held the instance lock.
+            // R14-E: nothing else settles it as published; a record that
+            // cannot be read proves nothing (the process is judged below).
+            let published = matches!(&record, RecordRead::Present(i) if i.is_of(r.pid, r.created));
             if published {
                 remove_record(&path, r.pid);
                 continue;
             }
             match stray_state(&StrayStart { pid: r.pid, created: r.created }) {
                 StrayState::Gone => remove_record(&path, r.pid),
-                StrayState::Alive => s.pending.push(format!("a service start (pid {}) is under way: it has not published its record yet", r.pid)),
+                StrayState::Alive => s.pending.push(StartUnderWay {
+                    pid: r.pid,
+                    created: r.created,
+                    text: format!("a service start (pid {}) is under way: it has not published its record yet", r.pid),
+                }),
                 StrayState::Unverifiable(why) => s.blocked.push(format!("a service start (pid {}) is reserved, and {why}", r.pid)),
             }
         }
@@ -1086,7 +1250,7 @@ pub(crate) mod tests {
             pid: std::process::id(),
             proto: crate::protocol::PROTO,
         };
-        publish_record(&dir.join("daemon.json"), &serde_json::to_vec(&info).unwrap()).unwrap();
+        publish_record(&dir.join("daemon.json"), &info).unwrap();
         for conn in l.incoming() {
             let Ok(mut s) = conn else { continue };
             let dir = dir.clone();

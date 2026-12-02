@@ -29,6 +29,8 @@ mod r11_e_tests;
 mod r12_e_tests;
 #[cfg(test)]
 mod r13_e_tests;
+#[cfg(test)]
+mod r14_e_tests;
 /// Public within the crate: the launcher_claude_cwd probe composes its
 /// Claude-kind create through the REAL `claude_dir_spec` path.
 pub mod launcher;
@@ -43,33 +45,59 @@ mod theme;
 /// The app's first toast surface (#26; the #25 attention toast reuses it).
 pub mod toast;
 
-/// R13-E (pure): the undelivered-keystrokes count a status note says (B/B2's
-/// " · "-separated segment, `nesthook::undelivered_note`), if any.
-pub(crate) fn undelivered_in(note: &str) -> Option<usize> {
-    note.split(" · ")
-        .find(|p| p.contains("typed during setup w"))
-        .and_then(|p| p.split_whitespace().next())
-        .and_then(|n| n.parse().ok())
+/// R14-E: the discard events this GUI has seen, for ONE daemon run (its
+/// pid: serials restart with each run). Per terminal, the latest event.
+pub(crate) type DiscardsSeen = (u32, HashMap<Uuid, crate::state::DiscardEvent>);
+
+/// R14-E (pure): how many keystrokes event `ev` newly reports, given the
+/// latest event this GUI saw on that terminal in the same daemon run
+/// (Astra 14, Neon 1 R13-2, Neon 2 F1). Every amount is one of the event's
+/// own counts (no subtraction that can underflow; R13 computed
+/// `n - before` eagerly, which panicked on `3, 3, 1` in a checked build and
+/// reported `3, 5` as two). An event no newer than the seen one is not news.
+pub(crate) fn discard_amount(seen: Option<&crate::state::DiscardEvent>, ev: &crate::state::DiscardEvent) -> Option<u64> {
+    let n = match seen {
+        Some(s) if ev.serial <= s.serial => return None,
+        // The next event of the same episode: exactly its own discard.
+        Some(s) if ev.episode == s.episode && ev.serial == s.serial + 1 => ev.delta,
+        // Events were missed in between (published between two snapshots):
+        // everything the episode discarded since the seen one.
+        Some(s) if ev.episode == s.episode => ev.total.checked_sub(s.total).filter(|&d| d > 0).unwrap_or(ev.delta),
+        // A new episode (or a first event): all of this episode's discards.
+        _ => ev.total.max(ev.delta),
+    };
+    (n > 0).then_some(n)
 }
 
-/// R13-E (pure): every terminal's undelivered count, from its status note.
-pub(crate) fn undelivered_counts(terms: &[crate::state::TerminalMeta]) -> HashMap<Uuid, usize> {
-    terms.iter().filter_map(|t| Some((t.id, undelivered_in(&t.persist.as_ref()?.note)?))).collect()
-}
-
-/// R13-E (pure): the terminals whose count GREW since `seen` (a first count
-/// is growth from zero), with how many more. A note that merely persists,
-/// or is rewritten around the same count, says nothing new.
-pub(crate) fn newly_undelivered(seen: &HashMap<Uuid, usize>, now: &HashMap<Uuid, usize>) -> Vec<(Uuid, usize)> {
-    let mut grew: Vec<(Uuid, usize)> = now
-        .iter()
-        .filter_map(|(id, &n)| {
-            let before = seen.get(id).copied().unwrap_or(0);
-            (n > before).then_some((*id, n - before))
-        })
-        .collect();
-    grew.sort();
-    grew
+/// R14-E (pure): the discards to toast for the snapshot `terms` of the
+/// daemon run `pid`, as (terminal, keystrokes, reason), updating `seen`.
+/// The FIRST snapshot of this GUI is seeded silently (a discard from before
+/// this GUI is not news); a new daemon run starts from nothing seen (its
+/// discards happened while this GUI ran). An event that disappears (expired
+/// with its hover note) is not news, and forgets nothing.
+pub(crate) fn discard_news(seen: &mut Option<DiscardsSeen>, pid: u32, terms: &[crate::state::TerminalMeta]) -> Vec<(Uuid, u64, String)> {
+    let first = seen.is_none();
+    let (seen_pid, map) = seen.get_or_insert_with(|| (pid, HashMap::new()));
+    if *seen_pid != pid {
+        *seen_pid = pid;
+        map.clear();
+    }
+    let mut news = Vec::new();
+    for t in terms {
+        let Some(ev) = t.persist.as_ref().and_then(|p| p.discard.as_ref()) else {
+            continue;
+        };
+        let before = map.get(&t.id);
+        if !first {
+            if let Some(n) = discard_amount(before, ev) {
+                news.push((t.id, n, ev.reason.clone()));
+            }
+        }
+        if before.is_none_or(|s| ev.serial > s.serial) {
+            map.insert(t.id, ev.clone());
+        }
+    }
+    news
 }
 
 // Zero-behavior splits of this file (round-3 cleanup): same `gui` scope,
@@ -1555,6 +1583,11 @@ pub struct App {
     /// the explanation; the generic "unreachable — reconnecting" banner
     /// would contradict it, so it stays down while this holds.
     skew_refused: bool,
+    /// R14-E: the start under way (not yet published) the last connect
+    /// reported, said in place of the "unreachable" banner by its pid and
+    /// age, and watched by the next connect (`ipc::connect_async`) so its
+    /// cause survives retries and timeouts.
+    starting: Option<daemon_gate::StartUnderWay>,
     last_error: Option<(String, Instant)>,
     state: SharedState,
     terms: HashMap<Uuid, TermBackend>,
@@ -1632,10 +1665,10 @@ pub struct App {
     modal: Option<Modal>,
     /// Sandbox verification: the session list was opened (see `apply_snapshot`).
     sandbox_sessions_opened: bool,
-    /// R13-E (Opus A): per terminal, the undelivered-keystrokes count its
-    /// status note last said. None until the first snapshot (seeded
+    /// R14-E: per terminal, the latest discard event (`discard_news`) of the
+    /// daemon run it came from. None until the first snapshot (seeded
     /// silently: a count from before this GUI is not news).
-    undelivered_seen: Option<HashMap<Uuid, usize>>,
+    undelivered_seen: Option<DiscardsSeen>,
     /// The launcher palette (selector §4) — overlay when opened from the +
     /// chevron, or the §6.1 empty-state embed (`embedded` flag). None ⇒ zero
     /// cost, no candidate index.
@@ -1827,6 +1860,42 @@ pub(crate) fn disconnected_banner_hidden(connected: bool, refusal_said: bool, fi
     connected || refusal_said || first_connect_pending
 }
 
+/// R14-E (pure): the disconnected banner's line, as of `now` (FILETIME
+/// u64), and whether it is a danger: the start under way the last connect
+/// reported, by its pid and how long it has been starting (escalating past
+/// `START_PATIENCE`, `ipc::start_notice`), kept while the connects retry;
+/// otherwise the generic reconnecting line.
+pub(crate) fn disconnected_line(starting: Option<&daemon_gate::StartUnderWay>, now: u64) -> (String, bool) {
+    match starting {
+        Some(s) => ipc::start_notice(s, now),
+        None => ("Daemon unreachable \u{2014} reconnecting\u{2026}".into(), true),
+    }
+}
+
+/// R14-E (pure): what a connect's result leaves as the start under way the
+/// GUI says (and the next connect watches): the one a failed connect
+/// reported, or nothing (a connect that succeeded, or failed otherwise:
+/// the connect thread already kept a watched start that is still under
+/// way).
+pub(crate) fn starting_after<T>(res: &anyhow::Result<T>) -> Option<daemon_gate::StartUnderWay> {
+    res.as_ref().err().and_then(|e| e.downcast_ref::<daemon_gate::StartUnderWay>()).cloned()
+}
+
+/// R14-E (pure; Astra 15, Neon 1 R13-6): does terminal `t` reach an ssh
+/// host the GUI may list the sessions of? A Pulse ssh terminal always; a
+/// tab whose TYPED ssh is in front only when the service's typed-ssh lane
+/// is on (`typed_lane`, advertised in its record): with it off, the typed
+/// lane's session list is never offered.
+pub(crate) fn reaches_ssh_host(t: &crate::state::TerminalMeta, typed_lane: bool) -> bool {
+    matches!(crate::state::shell_family(&t.kind, &t.program, &t.args), crate::state::ShellFamily::Ssh { .. })
+        || (typed_lane
+            && t
+                .nested_chain
+                .as_ref()
+                .and_then(|c| c.cmds.first())
+                .is_some_and(|o| crate::daemon::tracker::typed_ssh_argv(o).is_some()))
+}
+
 fn gui_ms() -> u64 {
     GUI_T0
         .get()
@@ -1937,7 +2006,7 @@ impl App {
         // anything slower lands on a later frame (`reconnect_if_needed`).
         // N8: not even a brief wait here — the first frame polls it (the
         // GUI thread never waits on a connect).
-        let connecting = Some(ipc::connect_async(cc.egui_ctx.clone()));
+        let connecting = Some(ipc::connect_async(cc.egui_ctx.clone(), None));
         let (ipc, startup_notice): (Option<ipc::IpcClient>, Option<(String, Instant)>) = (None, None);
         let last_daemon_pid = ipc.as_ref().map(|c| c.pid);
         if perf3.is_some() {
@@ -1956,6 +2025,7 @@ impl App {
             last_ping: Instant::now(),
             last_daemon_pid,
             skew_refused: startup_notice.is_some(),
+            starting: None,
             connecting,
             first_connect_done: false,
             notice: startup_notice,
@@ -2182,12 +2252,7 @@ impl App {
     /// The terminal reaches an ssh host: a Pulse ssh terminal, or a tab
     /// whose typed ssh is in front / was persistent.
     fn reaches_ssh_host(&self, t: &crate::state::TerminalMeta) -> bool {
-        matches!(crate::state::shell_family(&t.kind, &t.program, &t.args), crate::state::ShellFamily::Ssh { .. })
-            || t
-                .nested_chain
-                .as_ref()
-                .and_then(|c| c.cmds.first())
-                .is_some_and(|o| crate::daemon::tracker::typed_ssh_argv(o).is_some())
+        reaches_ssh_host(t, self.ipc.as_ref().is_some_and(|c| c.typed_lane))
     }
 
     /// Dead-relaunch fix b: the connected daemon understands proto-13
@@ -2791,7 +2856,7 @@ impl App {
             return;
         }
         self.last_connect = Instant::now();
-        self.connecting = Some(ipc::connect_async(ctx.clone()));
+        self.connecting = Some(ipc::connect_async(ctx.clone(), self.starting.clone()));
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 
@@ -2799,6 +2864,7 @@ impl App {
     fn apply_connect(&mut self, ctx: &egui::Context, res: anyhow::Result<ipc::IpcClient>) {
         self.last_connect = Instant::now();
         self.first_connect_done = true;
+        self.starting = starting_after(&res);
         match res {
             Ok(client) => {
                 // A refusal's notice is not left up once a service answers.
@@ -2841,6 +2907,19 @@ impl App {
                 }
             }
             Err(e) => {
+                if let Some(s) = &self.starting {
+                    // R14-E: a start under way is said in the banner itself
+                    // (its pid, how long it has been starting, and past the
+                    // patience bound that it is not responding), for as long
+                    // as the connects keep finding it.
+                    log::info!("connect: {s}");
+                    if self.skew_refused {
+                        self.notice = None;
+                    }
+                    self.skew_refused = false;
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                    return;
+                }
                 // J14: an older running service is said, not retried in
                 // silence (the notice stays up while it is the case).
                 let skew = ipc::skew_notice(&e);
@@ -3376,23 +3455,25 @@ impl App {
     /// says MORE keystrokes were discarded than it last did (the existing
     /// note plumbing: `PersistStatus.note`, B/B2's undelivered segment). The
     /// hover line still carries the lasting account.
+    ///
+    /// R14-E: from the daemon's STRUCTURED discard event
+    /// (`PersistStatus.discard`, R14-B2), never from the note's text.
     fn toast_undelivered(&mut self) {
-        let now = undelivered_counts(&self.state.terminals);
-        if let Some(seen) = &self.undelivered_seen {
-            for (id, n) in newly_undelivered(seen, &now) {
-                let name = self.state.terminal(id).map(|t| t.name.clone()).unwrap_or_default();
-                self.toasts.push(toast::Toast {
-                    kind: toast::ToastKind::Info,
-                    // Short lines: the toast ellipsizes each one.
-                    title: if n == 1 { "1 keystroke was not delivered".into() } else { format!("{n} keystrokes were not delivered") },
-                    detail: vec![format!("typed in {name} during setup"), "its shell was not confirmed \u{b7} hover the tab".into()],
-                    ttl: Some(Duration::from_secs(6)),
-                    action: None,
-                });
-                log::info!("undelivered keystrokes on {id}: {n} more");
-            }
+        let Some(pid) = self.ipc.as_ref().map(|c| c.pid) else {
+            return;
+        };
+        for (id, n, reason) in discard_news(&mut self.undelivered_seen, pid, &self.state.terminals) {
+            let name = self.state.terminal(id).map(|t| t.name.clone()).unwrap_or_default();
+            self.toasts.push(toast::Toast {
+                kind: toast::ToastKind::Info,
+                // Short lines: the toast ellipsizes each one.
+                title: if n == 1 { "1 keystroke was not delivered".into() } else { format!("{n} keystrokes were not delivered") },
+                detail: vec![format!("typed in {name} during setup"), "its shell was not confirmed \u{b7} hover the tab".into()],
+                ttl: Some(Duration::from_secs(6)),
+                action: None,
+            });
+            log::info!("undelivered keystrokes on {id}: {n} more ({reason})");
         }
-        self.undelivered_seen = Some(now);
     }
 
     fn apply_snapshot(&mut self, state: SharedState) {
@@ -5945,6 +6026,11 @@ impl App {
         if disconnected_banner_hidden(connected, self.skew_refused, first_pending) {
             return;
         }
+        let (line, danger) = disconnected_line(if connected { None } else { self.starting.as_ref() }, daemon_gate::filetime_now());
+        if self.starting.is_some() {
+            // Its seconds count up (and it escalates) while it is shown.
+            root.ctx().request_repaint_after(Duration::from_secs(1));
+        }
         egui::Panel::top("disconnected")
             .frame(
                 egui::Frame::new()
@@ -5954,12 +6040,8 @@ impl App {
             .show(root, |ui| {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, DANGER);
-                    ui.label(
-                        RichText::new("Daemon unreachable \u{2014} reconnecting\u{2026}")
-                            .size(13.0)
-                            .color(TEXT_SECONDARY),
-                    );
+                    ui.painter().circle_filled(r.center(), 4.0, if danger { DANGER } else { ACCENT });
+                    ui.label(RichText::new(line).size(13.0).color(TEXT_SECONDARY));
                 });
                 // Danger hairline under the banner.
                 let rect = ui.max_rect();
@@ -5968,7 +6050,7 @@ impl App {
                         Pos2::new(rect.min.x - 12.0, rect.max.y + 8.0),
                         Pos2::new(rect.max.x + 12.0, rect.max.y + 8.0),
                     ],
-                    Stroke::new(1.0, DANGER.gamma_multiply(0.5)),
+                    Stroke::new(1.0, if danger { DANGER } else { ACCENT }.gamma_multiply(0.5)),
                 );
             });
     }
