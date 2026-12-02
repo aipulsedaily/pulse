@@ -396,6 +396,8 @@ fn a_sync_before_the_restore_never_certifies_the_old_instances_shells() {
                 let (tokens, verified) = core.blocks.lock().get(&id).map(|s| (s.tokens(), s.verified_tokens())).expect("store");
                 assert_eq!(tokens.1, vec!["N1".to_string()], "({leg}) premise: the live store still has the old instance's N1");
                 core.persist_capture_held(id, tokens, verified, read_gen, false);
+                let frozen = core.persist.lock().get(&id).and_then(|r| r.held_shells.as_ref().map(|h| (h.nested.clone(), h.verified.clone())));
+                assert_eq!(frozen, Some((Vec::new(), Vec::new())), "({leg}) the capture freezes the record's identity, not the old live store's");
             }
         }
         let disk = PersistFile::load(id);
@@ -582,6 +584,31 @@ fn a_restore_uses_only_the_active_clis_sidecar() {
     }
 }
 
+/// B5 (Astra lock audit): the sidecar guard is PER TERMINAL. Terminal X's
+/// M0 save is paused inside its guard (`sidecar-save-judging`, the guard
+/// observed held); terminal Y's save still completes. R13's one
+/// process-wide guard made every terminal's probe-file write wait for X's.
+#[test]
+fn one_terminals_sidecar_write_never_waits_for_anothers() {
+    crate::daemon::lockorder_tests::test_data_dir();
+    let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
+    let key = (1u32, 21u64);
+    let side = |k| remote_probe::ProbeSidecar { adapter: "claude".into(), cwd: "/".into(), block_key: k, taken_ms: 0, listings: Vec::new(), overflow: false };
+    remote_probe::reserve_sidecar_owner(x, key);
+    let (at, go) = testpoint::pause_for("sidecar-save-judging", x);
+    let sx = side(key);
+    let jx = std::thread::spawn(move || remote_probe::save_sidecar_owned(x, &sx).is_ok_and(|w| w));
+    at.recv_timeout(T).expect("premise: X's save is inside its guard");
+    assert!(remote_probe::test_sidecar_guard_held(x), "premise: X's guard is held");
+    let sy = side(key);
+    let jy = std::thread::spawn(move || remote_probe::save_sidecar(y, &sy).is_ok());
+    assert!(join_within(jy, 10, "Y's save while X's guard is held"), "Y's sidecar is written");
+    go.send(()).expect("go");
+    assert!(join_within(jx, 10, "X's save"), "X's sidecar is written");
+    remote_probe::delete_sidecar(x);
+    remote_probe::delete_sidecar(y);
+}
+
 // ───────────────── B6: runtime ownership and its lock order ─────────────────
 
 /// The splice fixture: a held runtime on spawn 3 (instance i1), a markless
@@ -666,4 +693,110 @@ fn a_runtime_is_never_retired_between_a_splices_judgement_and_publication() {
         }
         PersistFile::delete(id);
     }
+}
+
+/// B6 (Astra 9, "carry the session generation through splice
+/// publication"): the session a splice publishes into is read BEFORE the
+/// runtime ownership — so the publication checks that it is the spawn the
+/// runtime is bound to. Here the runtime is bound to spawn 3 while spawn 5
+/// is the terminal's session (a successor spawn the runtime never bound):
+/// the splice must not replace spawn 5's preface. Control: the runtime's
+/// own spawn's preface is replaced (the publication happens).
+#[test]
+fn a_splice_publishes_only_into_the_spawn_its_runtime_is_bound_to() {
+    for successor in [true, false] {
+        let core = test_core();
+        let id = Uuid::new_v4();
+        let (_, abs) = splice_fixture(&core, id);
+        if successor {
+            add_session(&core, id, 5);
+        }
+        if let Some(s) = core.sessions.lock().get(&id) {
+            s.preface.lock().push_info_line("SESSION-OWN-PREFACE");
+        }
+        holder_at(&core, id, 3, abs, "hattach", &attach_json(false, "i1", false));
+        assert_eq!(test_attached(&core, id), Some(false), "premise: the reattach was processed");
+        let preface = core.sessions.lock().get(&id).map(|s| s.preface.lock().bytes.clone()).unwrap_or_default();
+        let kept = String::from_utf8_lossy(&preface).contains("SESSION-OWN-PREFACE");
+        assert_eq!(kept, successor, "successor {successor}: only the bound spawn's preface is replaced by the splice");
+        PersistFile::delete(id);
+    }
+}
+
+// ───────────────── the lock audit: no log file write under a writer ─────────────────
+
+/// Astra lock audit: the user's typing takes the terminal's PTY writer and
+/// stops an in-flight chain re-establish there (`cancel_reestablish`, which
+/// also pushes the CLI resume hint into the preface). Neither line is
+/// written to the log while the writer — or `sessions` — is held: they go
+/// through the thread's deferral and are written after. R13 logged both
+/// under the writer (and the hint under `sessions`).
+#[test]
+fn the_users_typing_never_writes_the_log_under_the_pty_writer() {
+    use crate::daemon::nesthook::{LOG_PROBE, LOG_SEEN};
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 1);
+    add_journal(&core, id);
+    let e = crate::daemon::reestablish::reestablish_entry(id, vec!["sudo su".into()], Some(("claude --resume X".into(), "HINT-R14-B".into())), 1).expect("entry");
+    core.reestablish.lock().insert(id, e);
+    let writer = core.sessions.lock().get(&id).map(|s| s.writer.clone()).expect("writer");
+    let c = core.clone();
+    LOG_PROBE.with(|p| {
+        *p.borrow_mut() = Some(Box::new(move || {
+            let mut held = Vec::new();
+            if writer.try_lock().is_none() {
+                held.push("writer");
+            }
+            if c.sessions.try_lock().is_none() {
+                held.push("sessions");
+            }
+            held
+        }))
+    });
+    LOG_SEEN.with(|s| s.borrow_mut().clear());
+    let _ = core.write_user_input(id, b"x", "the user typed");
+    LOG_PROBE.with(|p| *p.borrow_mut() = None);
+    let seen = LOG_SEEN.with(|s| s.borrow().clone());
+    assert!(!core.reestablish.lock().contains_key(&id), "premise: the chain stopped");
+    for want in ["re-establish stopped", "resume skipped"] {
+        let (_, held) = seen.iter().find(|(m, _)| m.contains(want)).unwrap_or_else(|| panic!("premise: logged {want:?}: {seen:?}"));
+        assert!(held.is_empty(), "{want:?} was written with {held:?} held");
+    }
+    // A caller with no deferral scope (the session's exit stops the chain
+    // too): the hint's line is written after `sessions` is released.
+    let e = crate::daemon::reestablish::reestablish_entry(id, vec!["sudo su".into()], Some(("claude --resume X".into(), "HINT-R14-B".into())), 1).expect("entry");
+    core.reestablish.lock().insert(id, e);
+    let c = core.clone();
+    LOG_PROBE.with(|p| *p.borrow_mut() = Some(Box::new(move || if c.sessions.try_lock().is_none() { vec!["sessions"] } else { Vec::new() })));
+    LOG_SEEN.with(|s| s.borrow_mut().clear());
+    core.cancel_reestablish(id, "session exited");
+    LOG_PROBE.with(|p| *p.borrow_mut() = None);
+    let seen = LOG_SEEN.with(|s| s.borrow().clone());
+    let (_, held) = seen.iter().find(|(m, _)| m.contains("resume skipped")).unwrap_or_else(|| panic!("premise: logged: {seen:?}"));
+    assert!(held.is_empty(), "the hint was written with {held:?} held");
+}
+
+/// Astra lock audit: a holder's credential read the daemon does not answer
+/// (its runtime is bound to another spawn than the one in front) is logged
+/// with the terminal's PTY writer released. R13 wrote the log under it.
+#[test]
+fn an_unanswered_auth_read_never_writes_the_log_under_the_pty_writer() {
+    use crate::daemon::nesthook::{LOG_PROBE, LOG_SEEN};
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 5);
+    add_journal(&core, id);
+    test_install_held(&core, id, 4);
+    let writer = core.sessions.lock().get(&id).map(|s| s.writer.clone()).expect("writer");
+    LOG_PROBE.with(|p| *p.borrow_mut() = Some(Box::new(move || if writer.try_lock().is_none() { vec!["writer"] } else { Vec::new() })));
+    LOG_SEEN.with(|s| s.borrow_mut().clear());
+    holder_at(&core, id, 4, 0, "hauth", r#"{"inert":1,"wait_ms":20000,"ack":1}"#);
+    LOG_PROBE.with(|p| *p.borrow_mut() = None);
+    let seen = LOG_SEEN.with(|s| s.borrow().clone());
+    let (_, held) = seen.iter().find(|(m, _)| m.contains("auth request is not answered")).unwrap_or_else(|| panic!("premise: logged: {seen:?}"));
+    assert!(held.is_empty(), "written with {held:?} held");
+    assert_eq!(core.persist.lock().get(&id).map(|r| r.auth), Some(AuthState::Open), "premise: nothing was decided");
 }

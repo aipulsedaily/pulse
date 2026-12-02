@@ -3364,7 +3364,7 @@ impl Core {
             // R14 (Astra lock audit): logged with the writer released (R13
             // wrote the log file under it).
             drop(w);
-            log::info!("terminal {id}: a holder's auth request for a replaced session runtime is not answered");
+            nesthook::emit_log(log::Level::Info, format!("terminal {id}: a holder's auth request for a replaced session runtime is not answered"));
             return;
         };
         let spawn_ok = selected && rt_gen != 0 && Some(rt_gen) == now_gen;
@@ -3397,7 +3397,7 @@ impl Core {
         let transport_gone = matches!(&transport, nesthook::Evidence::Watched(_, w) if !w.is_empty() && w.iter().all(|p| !p.alive()));
         if !spawn_ok || !episode_ok || transport_gone {
             drop(w);
-            log::info!("terminal {id}: the holder's auth request is not answered — its shell is not established in front");
+            nesthook::emit_log(log::Level::Info, format!("terminal {id}: the holder's auth request is not answered — its shell is not established in front"));
             return;
         }
         let withhold = !transport_ok;
