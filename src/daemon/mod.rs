@@ -6230,7 +6230,8 @@ impl Core {
         ids.extend(self.nesthooks.lock().keys().copied());
         ids.extend(self.completion.lock().keys().copied());
         ids.extend(self.persist.lock().keys().copied());
-        ids.extend(persist::upload_ids());
+        let owned = self.test_upload_scope();
+        ids.extend(persist::upload_ids().into_iter().filter(|u| owned.as_ref().is_none_or(|o| o.contains(u))));
         let mut ids: Vec<Uuid> = ids.into_iter().collect();
         ids.sort_unstable();
         ids

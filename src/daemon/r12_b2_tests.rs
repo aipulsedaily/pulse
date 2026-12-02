@@ -310,6 +310,26 @@ fn input_typed_while_an_upload_ends_lands_after_the_neutral_completion() {
     assert!(late >= end, "after the completion: {out:?}");
 }
 
+/// R14 (integration, test isolation): the upload table is process-wide and
+/// every test runs its own `Core` in parallel. Another test's core — which
+/// runs no session for this terminal — must never finish this core's
+/// backdated upload: it removed it with nothing written, so the timeout
+/// tests above timed out at their premise ("the finisher removed the
+/// upload") under parallel load. Control: this core's own timer does.
+#[test]
+fn another_cores_timer_never_finishes_this_cores_upload() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    let _fg = parked_upload(&core, id, "nnnnnnnnnnnnnnnn", UpPhase::Arch);
+    let other = test_core();
+    assert!(!other.io_candidates().contains(&id), "another core's io dispatch gives this core's upload no lane");
+    other.pump_persist();
+    assert!(test_upload_present(id), "another core left this core's overdue upload alone");
+    assert!(core.io_candidates().contains(&id), "control: this core's dispatch does");
+    core.pump_persist();
+    assert!(!test_upload_present(id), "control: this core's own timer ends it");
+}
+
 /// B2-2 (Astra 5): an installer whose upload EXPIRES between the step's
 /// check and its supersede removes nothing (the check and the removal are
 /// one map hold — R11 checked, then removed: the successor's injection went,

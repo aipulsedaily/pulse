@@ -295,8 +295,21 @@ fn a_start_under_way_is_said_by_its_pid_never_as_launched_here() {
     .expect_err("no service");
     let s = err.downcast_ref::<StartUnderWay>().unwrap_or_else(|| panic!("said as the start under way: {err:#}"));
     assert_eq!((s.pid, s.created), (pid, created));
+    // The start under way is THIS test process, whose age the test cannot
+    // choose (R14 integration: a sequential or slow run reaches the 30 s
+    // escalation — "not responding" — which the GUI rule says is right).
+    // The age is bracketed around the notice; only an age straddling the
+    // threshold may read either way.
+    let young_before = daemon_gate::age_of(created, daemon_gate::filetime_now()) < daemon_gate::START_PATIENCE;
     let notice = ipc::skew_notice(&err).expect("said, not the generic banner");
-    assert!(notice.contains(&format!("is starting (pid {pid}, ")), "{notice}");
+    let young_after = daemon_gate::age_of(created, daemon_gate::filetime_now()) < daemon_gate::START_PATIENCE;
+    let starting = notice.contains(&format!("is starting (pid {pid}, "));
+    let escalated = notice.contains(&format!("(pid {pid}) is not responding"));
+    match (young_before, young_after) {
+        (true, true) => assert!(starting, "under its patience: starting: {notice}"),
+        (false, false) => assert!(escalated, "past its patience: escalated: {notice}"),
+        _ => assert!(starting || escalated, "at the threshold, either: {notice}"),
+    }
     assert!(!format!("{err:#} {notice}").contains("launch"), "never claims this caller launched it: {err:#}");
     assert_eq!(reservations(&dir).len(), 1, "the reservation is kept");
     let _ = std::fs::remove_dir_all(&dir);
@@ -450,4 +463,52 @@ fn the_typed_lane_session_list_follows_the_services_lane() {
     // An older record (no field) reads off.
     let rec: daemon_gate::ServiceRecord = serde_json::from_str(r#"{"port":1,"token":"t","pid":1,"proto":1}"#).unwrap();
     assert!(!rec.typed_lane && rec.created.is_none());
+}
+
+/// R14 (integration, performance): `is_deployed` runs at every GUI boot
+/// (bin-sync's pre-check) over pulse.exe + pulse-ctl.exe (28.6 MB each
+/// side). A deployed copy keeps its source's write time, so the same length
+/// and write time decides it WITHOUT reading either file (measured: the
+/// streamed compare took 696 ms on a first read of fresh executables). The
+/// pin: with the deployed copy locked against every reader, the predicate
+/// still says deployed when length and write time match; with another write
+/// time it must read, cannot, and says not deployed (as an unreadable file
+/// always did). Bytes that differ under a different write time are still
+/// caught.
+#[test]
+fn a_deployed_copy_is_known_by_its_length_and_write_time_without_a_read() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let dir = temp_dir("r14-int-deployed-fast");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join(".version"), "1.0.0").unwrap();
+    let src = dir.join("src.exe");
+    std::fs::write(&src, b"the build").unwrap();
+    let dst = bin.join("pulse.exe");
+    std::fs::copy(&src, &dst).unwrap();
+    let same_time = || std::fs::metadata(&src).unwrap().modified().unwrap() == std::fs::metadata(&dst).unwrap().modified().unwrap();
+    assert!(same_time(), "premise: a copy keeps its source's write time");
+    let files = [(dst.as_path(), Some(src.as_path()))];
+    {
+        let _lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&dst).unwrap();
+        assert!(std::fs::read(&dst).is_err(), "premise: nobody else can read the deployed copy");
+        assert!(daemon_gate::is_deployed(&bin, "1.0.0", &files), "same length and write time: deployed, nothing read");
+    }
+    // Another write time: compared byte for byte.
+    std::fs::write(&dst, b"the BUILD").unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&dst).unwrap();
+    f.set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+    drop(f);
+    assert!(!same_time(), "premise: another write time");
+    assert!(!daemon_gate::is_deployed(&bin, "1.0.0", &files), "same length, other bytes: not deployed");
+    {
+        std::fs::copy(&src, &dst).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&dst).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(120)).unwrap();
+        drop(f);
+        let _lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&dst).unwrap();
+        assert!(!daemon_gate::is_deployed(&bin, "1.0.0", &files), "control: another write time must be read — unreadable is not deployed");
+    }
+    assert!(daemon_gate::is_deployed(&bin, "1.0.0", &files), "control: the same bytes, read, are deployed");
+    let _ = std::fs::remove_dir_all(&dir);
 }

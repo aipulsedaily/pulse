@@ -458,6 +458,27 @@ impl Drop for KillSlot {
     }
 }
 
+/// TEST ONLY (R14 integration): the test suite never reaches a network. A
+/// test that leads production code to its ssh / sftp / scp side lanes (the
+/// M0 resume-listing leg, the side-lane runs) gets the refusal a host that
+/// cannot be reached would give — an error, nothing spawned — and the
+/// attempt is counted (`TEST_NETWORK_REFUSED`) and reported on stderr with
+/// its arguments. (A watched full test run saw `sftp … -- h sftp` spawned
+/// against the fixtures' placeholder host `u@h`.)
+#[cfg(test)]
+pub(crate) static TEST_NETWORK_REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn test_no_network(program: &str, args: &[String]) -> std::io::Result<()> {
+    let stem = Path::new(program).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if matches!(stem.as_str(), "ssh" | "sftp" | "scp") {
+        TEST_NETWORK_REFUSED.fetch_add(1, Ordering::SeqCst);
+        eprintln!("[test] network refused: {program} {}", args.join(" "));
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "tests never reach a network (ssh/sftp/scp refused)"));
+    }
+    Ok(())
+}
+
 /// One sftp batch connection: spawn hidden (CREATE_NO_WINDOW, stdin null,
 /// stdout+stderr piped), wait for exit, return the full Output. stdout is
 /// parse-after-exit ONLY (fully buffered over pipes, ssh-drop DO-NOT 2).
@@ -478,6 +499,8 @@ pub fn run_sftp(
 ) -> std::io::Result<std::process::Output> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    #[cfg(test)]
+    test_no_network(&sftp.to_string_lossy(), args)?;
     let child = std::process::Command::new(sftp)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -544,6 +567,8 @@ pub fn run_hidden(
     use std::io::Write;
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    #[cfg(test)]
+    test_no_network(program, args)?;
     let mut child = std::process::Command::new(program)
         .args(args)
         .stdin(if stdin.is_some() {

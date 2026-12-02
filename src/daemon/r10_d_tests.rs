@@ -158,6 +158,10 @@ fn a_commands_identity_survives_a_restart_and_a_bare_enter() {
     prompt_start(&core, id, 5);
     hook(&core, id, "TOKOLD", 6, pre_n("/", 3));
     hook(&core, id, "TOKOLD", 7, pre_xn(130, 4));
+    // (R14 integration: the bare `claude` exec in an ssh terminal starts the
+    // M0 resume-listing leg — its listing is primed, so it never goes to the
+    // fixtures' placeholder host over sftp.)
+    remote_probe::test_prime_listing(&core.probe_rt, id, "claude", std::path::Path::new("/"));
     hook(&core, id, "TOKOLD", 8, exec("claude"));
     let snap = core.blocks.lock().get(&id).map(blocks::BlockStore::snapshot).expect("store");
     let epoch = snap.epoch;

@@ -392,7 +392,16 @@ fn idle_child() {
 }
 
 fn idle() -> Child {
+    use std::os::windows::process::CommandExt as _;
+    // R14 (integration): DETACHED — no console. A console child is also
+    // referenced by the console host, which lets go of an exited client
+    // asynchronously; a DENIED process object so held past this test's last
+    // handle is still "cannot be inspected", so the denied test's final
+    // quiesce failed under load. Without a console, this test's own handle
+    // is the last reference.
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
     this_test_as_child("gui::r12_e_tests::idle_child")
+        .creation_flags(DETACHED_PROCESS)
         .env("PULSE_R12E_IDLE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

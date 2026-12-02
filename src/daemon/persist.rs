@@ -6308,9 +6308,10 @@ impl Core {
         }
         // R10: each overdue upload is ended by its own token — never one
         // that replaced it meanwhile.
+        let owned = self.test_upload_scope();
         let late: Vec<(Uuid, String)> = uploads()
             .iter()
-            .filter(|(id, u)| super::io_mine(**id) && u.started.elapsed() >= INBAND_MAX)
+            .filter(|(id, u)| super::io_mine(**id) && owned.as_ref().is_none_or(|o| o.contains(*id)) && u.started.elapsed() >= INBAND_MAX)
             .map(|(id, u)| (*id, u.tok.clone()))
             .collect();
         for (id, tok) in late {
@@ -7577,6 +7578,28 @@ fn uploads() -> UploadsGuard {
 /// terminal-io dispatch gives each its own lane).
 pub(super) fn upload_ids() -> Vec<Uuid> {
     uploads().keys().copied().collect()
+}
+
+impl super::Core {
+    /// TEST ISOLATION (R14 integration): the upload table is a process-wide
+    /// static while every test builds its own `Core`, and tests run in
+    /// parallel. A core's timer (and its io dispatch) may finish only the
+    /// uploads of terminals it RUNS — another test's core, which has no
+    /// session for them, "finished" a backdated upload by removing it with
+    /// nothing written (the r12_b2 timeout tests' flake). Production has one
+    /// core, so this is `None` there: every upload is its own. The core's
+    /// session ids are read with no other lock held (`sessions` ranks before
+    /// the upload table).
+    pub(super) fn test_upload_scope(&self) -> Option<HashSet<Uuid>> {
+        #[cfg(test)]
+        {
+            Some(self.sessions.lock().keys().copied().collect())
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
 }
 
 /// The whole exchange (two injections + ~0.6 MB through the tty, measured

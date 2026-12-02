@@ -422,6 +422,18 @@ fn same_bytes(a: &Path, b: &Path) -> bool {
     if ma.len() != mb.len() {
         return false;
     }
+    // R14 (integration): a deployment's copy keeps its source's last-write
+    // time (CopyFileEx), so the same length AND the same write time is the
+    // deployed copy — decided from the metadata alone. Measured at GUI boot
+    // scale (pulse.exe + pulse-ctl.exe, 28.6 MB each side): the streamed
+    // compare took 696 ms on its first read of freshly written executables
+    // (8 ms warm); this check takes no read at all. Anything else is
+    // compared byte for byte, as before.
+    if let (Ok(ta), Ok(tb)) = (ma.modified(), mb.modified()) {
+        if ta == tb {
+            return true;
+        }
+    }
     let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
         return false;
     };
