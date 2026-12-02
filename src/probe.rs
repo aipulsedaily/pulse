@@ -2986,7 +2986,7 @@ fn case_blocks_stream_pos() -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline && !(saw_sp2 && saw_full) {
         match c.recv() {
-            Ok(D2C::Reset { id: rid }) if rid == id => saw_reset = true,
+            Ok(D2C::Reset { id: rid, .. }) if rid == id => saw_reset = true,
             Ok(D2C::Replay { id: rid, .. }) if rid == id && saw_reset => saw_replay2 = true,
             Ok(D2C::StreamPos { id: rid, .. }) if rid == id && saw_reset => {
                 anyhow::ensure!(saw_replay2, "resync StreamPos before its Replay");
@@ -4302,7 +4302,7 @@ fn case_width_mismatch_replay() -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         anyhow::ensure!(Instant::now() < deadline, "no Reset at the proto-12 client");
-        if let Ok(D2C::Reset { id: rid }) = c3.recv() {
+        if let Ok(D2C::Reset { id: rid, .. }) = c3.recv() {
             if rid == id {
                 break;
             }
@@ -4359,7 +4359,7 @@ fn case_width_mismatch_replay() -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline && !saw_sp2 {
         match c2.recv() {
-            Ok(D2C::Reset { id: rid }) if rid == id => saw_reset2 = true,
+            Ok(D2C::Reset { id: rid, .. }) if rid == id => saw_reset2 = true,
             Ok(D2C::Replay { id: rid, .. }) if rid == id && saw_reset2 => saw_replay2 = true,
             Ok(D2C::StreamPos { id: rid, .. }) if rid == id && saw_replay2 => saw_sp2 = true,
             _ => {}
