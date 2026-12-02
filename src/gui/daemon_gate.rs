@@ -32,8 +32,20 @@
 //! fresh nonce) under its gate and hands the nonce to the child; the child
 //! (`admit_daemon`, first thing in `--daemon`) is let in by that nonce for as
 //! long as its starter's ack is under way. Any other `--daemon` takes the
-//! gate itself, is admitted by the same decision, and keeps the gate until it
-//! has published its `daemon.json` (it holds `daemon.lock` by then) or exits.
+//! gate itself and is admitted by the same decision.
+//!
+//! R13-E: EVERY admitted `--daemon` writes its own durable START
+//! RESERVATION (`start-reserved.<pid>.<created>.json`) before it may go on to
+//! the instance lock; a reservation it cannot write is a refusal. A child
+//! admitted by its starter writes it while the starter's gate hold is proven
+//! (checked before and after), so a starter that dies at once no longer
+//! leaves the gate open behind a child that can still start. A self-admitted
+//! start writes it under the gate and releases the gate at once: it owns its
+//! startup through the reservation and then the instance lock, and is never
+//! ended for being slow (R12 ended itself at 10 s). Until it has published
+//! its `daemon.json` (or is gone), every admission refuses
+//! (`StartUnderWay`: a connect waits for it by connecting) and every quiesce
+//! waits for it, bounded by the QUIESCER's own deadline.
 //!
 //! Holders:
 //! - A STARTER holds it from before the spawn until the child has either
@@ -102,9 +114,26 @@ pub(crate) const STRAY_PREFIX: &str = "start-unended";
 const ADMISSION_FILE: &str = "start-admission.json";
 /// The nonce a starter hands the child it admitted (`--daemon` reads it).
 pub const ADMISSION_ENV: &str = "PULSE_START_ADMISSION";
-/// A `--daemon` that took the gate itself and did not publish its record
-/// within the ack bound ends itself with this code.
-pub const EXIT_UNACKED: i32 = 75;
+/// R13-E: the prefix of the start reservations, one per admitted `--daemon`
+/// (`start-reserved.<pid>.<created>.json`), written durably by the start
+/// itself BEFORE it may proceed to the instance lock.
+pub(crate) const RESERVE_PREFIX: &str = "start-reserved";
+
+/// R13-E: an admitted start has not yet published its record (it holds no
+/// instance lock yet, or has not said so). Not said to the user: it is a
+/// start, and the reconnect loop finds the service once it is up. Other
+/// callers wait for it, bounded by their OWN deadline; it is never ended for
+/// being slow.
+#[derive(Debug)]
+pub struct StartUnderWay(pub String);
+
+impl std::fmt::Display for StartUnderWay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StartUnderWay {}
 
 /// An update's handoff holds starts (or deploys of another version): said
 /// to the user as it is, never as "the daemon is unreachable".
@@ -168,17 +197,76 @@ fn update_text(m: &UpdatePending) -> String {
     format!("an update is being applied (v{} to v{}) — the service starts once it is deployed", m.from, m.to)
 }
 
-fn read_marker(dir: &Path) -> Option<Result<UpdatePending, ()>> {
-    let bytes = std::fs::read(dir.join(UPDATE_MARKER)).ok()?;
-    Some(serde_json::from_slice::<UpdatePending>(&bytes).map_err(drop))
+/// What reading the update marker found.
+enum MarkerRead {
+    /// There is none (NotFound: proof of absence).
+    Absent,
+    /// It exists and parses.
+    Present(UpdatePending),
+    /// It was read and does not parse (no Pulse writes one torn: tmp +
+    /// rename).
+    Corrupt,
+    /// R13-E: it could not be READ (sharing, access, I/O): it may hold
+    /// starts, and Pulse cannot tell. Never taken for absent (R12 did:
+    /// `read(..).ok()?`).
+    Unverifiable(String),
+}
+
+fn read_marker(dir: &Path) -> MarkerRead {
+    match std::fs::read(dir.join(UPDATE_MARKER)) {
+        Ok(bytes) => serde_json::from_slice::<UpdatePending>(&bytes).map_or(MarkerRead::Corrupt, MarkerRead::Present),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => MarkerRead::Absent,
+        Err(e) => MarkerRead::Unverifiable(e.to_string()),
+    }
 }
 
 /// Remove the update marker only if it is still generation `gen` (the
 /// compare and the remove in one gate hold: every writer holds the gate).
 fn remove_marker_if(dir: &Path, gen: &str) -> bool {
     match read_marker(dir) {
-        Some(Ok(m)) if m.gen == gen => std::fs::remove_file(dir.join(UPDATE_MARKER)).is_ok(),
+        MarkerRead::Present(m) if m.gen == gen => std::fs::remove_file(dir.join(UPDATE_MARKER)).is_ok(),
         _ => false,
+    }
+}
+
+/// What holds starts, as read under the gate.
+enum Holding {
+    Nothing,
+    Update(UpdatePending),
+    /// The marker exists and cannot be read: fails CLOSED.
+    Unverifiable(String),
+}
+
+fn unverifiable_text(dir: &Path, why: &str) -> String {
+    format!(
+        "an update record ({}) cannot be read ({why}): starts and deploys wait until it can be",
+        dir.join(UPDATE_MARKER).display()
+    )
+}
+
+/// R13-E: permission to deploy one version, from `GateHeld::may_deploy`,
+/// carrying the update GENERATION that check saw (if any). Only this ends a
+/// hold (`deployed`), and only that generation's: an update handed off
+/// after the check (no Pulse can, under the gate; a foreign writer could)
+/// is never ended by this deploy.
+pub struct Deploy<'a> {
+    held: &'a GateHeld,
+    version: String,
+    /// The handoff generation `may_deploy` saw targeting `version`.
+    gen: Option<String>,
+}
+
+impl Deploy<'_> {
+    /// After a successful deploy of `version` into bin\ (its `.version`
+    /// committed last): the update whose exact target this is, and whose
+    /// generation the check saw, is done.
+    pub fn deployed(self) {
+        let Some(gen) = self.gen else {
+            return;
+        };
+        if remove_marker_if(self.held.dir(), &gen) {
+            log::info!("update to v{} (gen {gen}): deployed, starts are open again", self.version);
+        }
     }
 }
 
@@ -191,60 +279,64 @@ impl GateHeld {
     /// independent starter: Err(`UpdateHeld`) while an update's handoff
     /// holds starts; Err(`UnendedStart`) while a recorded unended start is
     /// alive or cannot be verified gone.
+    ///
+    /// R13-E: and while an admitted start has not yet published its record
+    /// (`StartUnderWay`: it holds a durable reservation, whether or not its
+    /// starter is still alive).
     pub fn admit(&self) -> anyhow::Result<()> {
-        if let Some(m) = self.holding_update() {
-            return Err(UpdateHeld(update_text(&m)).into());
+        match self.holding_update() {
+            Holding::Nothing => {}
+            Holding::Update(m) => return Err(UpdateHeld(update_text(&m)).into()),
+            Holding::Unverifiable(why) => return Err(UpdateHeld(unverifiable_text(&self.dir, &why)).into()),
         }
-        if let Err(why) = live_strays(&self.dir) {
-            return Err(UnendedStart(why).into());
-        }
-        Ok(())
+        live_starts(&self.dir).refusal()
     }
 
     /// The update whose handoff holds starts now, if any. A marker that no
     /// longer holds (deployed, expired) is removed, by the generation read
-    /// here; an unreadable one (no Pulse writes one: tmp + rename) too.
-    fn holding_update(&self) -> Option<UpdatePending> {
+    /// here; a corrupt one (no Pulse writes one: tmp + rename) too. One that
+    /// cannot be READ holds (R13-E: unverifiable, not absent).
+    fn holding_update(&self) -> Holding {
         let path = self.dir.join(UPDATE_MARKER);
-        let m = match read_marker(&self.dir)? {
-            Ok(m) => m,
-            Err(()) => {
-                log::warn!("{} is unreadable: ignored and removed", path.display());
+        let m = match read_marker(&self.dir) {
+            MarkerRead::Absent => return Holding::Nothing,
+            MarkerRead::Present(m) => m,
+            MarkerRead::Corrupt => {
+                log::warn!("{} does not parse: ignored and removed", path.display());
                 let _ = std::fs::remove_file(&path);
-                return None;
+                return Holding::Nothing;
+            }
+            MarkerRead::Unverifiable(why) => {
+                log::warn!("{} cannot be read ({why}): it holds", path.display());
+                return Holding::Unverifiable(why);
             }
         };
         let deployed = std::fs::read_to_string(self.dir.join("bin").join(".version")).ok();
         match hold_verdict(&m, deployed.as_deref().map(str::trim), unix_now()) {
-            UpdateHold::Holds => Some(m),
+            UpdateHold::Holds => Holding::Update(m),
             other => {
                 log::info!("update marker for v{} (gen {}) no longer holds starts ({other:?}): removed", m.to, m.gen);
                 remove_marker_if(&self.dir, &m.gen);
-                None
+                Holding::Nothing
             }
         }
     }
 
-    /// Under the gate, before deploying `version` into bin\: refused while
-    /// an update to ANOTHER version holds starts (R12-E: a third version's
-    /// deploy neither replaces the update's bin\ nor ends its hold).
-    pub fn may_deploy(&self, version: &str) -> anyhow::Result<()> {
-        match self.holding_update() {
-            Some(m) if m.to != version => Err(UpdateHeld(format!("{}; v{version} is not deployed over it", update_text(&m))).into()),
-            _ => Ok(()),
-        }
-    }
-
-    /// Under the gate, after a successful deploy of `version` into bin\:
-    /// the update whose exact TARGET this is, is done (removed by the
-    /// generation read in this same hold). Any other update still holds.
-    pub fn deployed(&self, version: &str) {
-        let Some(Ok(m)) = read_marker(&self.dir) else {
-            return;
+    /// Under the gate, before deploying `version` into bin\ (R13-E: and
+    /// before anything is quiesced for it): refused while an update to
+    /// ANOTHER version holds starts (R12-E: a third version's deploy neither
+    /// replaces the update's bin\ nor ends its hold), or while the update
+    /// record cannot be read. The permission carries the generation seen.
+    pub fn may_deploy(&self, version: &str) -> anyhow::Result<Deploy<'_>> {
+        let gen = match self.holding_update() {
+            Holding::Nothing => None,
+            Holding::Update(m) if m.to != version => {
+                return Err(UpdateHeld(format!("{}; v{version} is not deployed over it", update_text(&m))).into())
+            }
+            Holding::Update(m) => Some(m.gen),
+            Holding::Unverifiable(why) => return Err(UpdateHeld(unverifiable_text(&self.dir, &why)).into()),
         };
-        if m.to == version && remove_marker_if(&self.dir, &m.gen) {
-            log::info!("update v{} to v{} (gen {}): deployed, starts are open again", m.from, m.to, m.gen);
-        }
+        Ok(Deploy { held: self, version: version.to_string(), gen })
     }
 }
 
@@ -359,6 +451,65 @@ fn admission_is(dir: &Path, nonce: &str) -> bool {
         .is_some_and(|r| r.nonce == nonce && stray_state(&StrayStart { pid: r.starter, created: r.starter_created }) == StrayState::Alive)
 }
 
+/// R13-E: an admitted start's durable claim, written by the `--daemon`
+/// process ITSELF (it knows its own pid and creation time) before it may go
+/// on to the instance lock. Until it has published its own `daemon.json`
+/// (then the instance lock is its ownership) or is gone, every admission
+/// and every quiesce sees it: a starter that dies after admitting it no
+/// longer leaves the gate open behind a child that can still start.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct StartReservation {
+    pub pid: u32,
+    pub created: u64,
+    /// `daemon.json`'s token when the reservation was written: the start
+    /// has published once `daemon.json` names its pid with another token.
+    pub prior_token: Option<String>,
+}
+
+pub(crate) fn reservation_path(dir: &Path, pid: u32, created: u64) -> PathBuf {
+    dir.join(format!("{RESERVE_PREFIX}.{pid}.{created}.json"))
+}
+
+fn read_info(dir: &Path) -> Option<DaemonInfo> {
+    std::fs::read(dir.join("daemon.json")).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// This process's creation time (its own pseudo handle: never denied).
+pub(crate) fn self_created() -> Option<u64> {
+    // SAFETY: the current-process pseudo handle needs no closing.
+    handle_created(unsafe { windows::Win32::System::Threading::GetCurrentProcess() })
+}
+
+/// Write this process's start reservation DURABLY (written, flushed,
+/// renamed into place). Any failure is a failure: the start is not
+/// admitted.
+fn reserve_self(dir: &Path) -> anyhow::Result<PathBuf> {
+    let pid = std::process::id();
+    let created = self_created().context("this start's creation time cannot be read: not reserved")?;
+    let r = StartReservation { pid, created, prior_token: read_info(dir).map(|i| i.token) };
+    let path = reservation_path(dir, pid, created);
+    crate::daemon::privfile::write_durable(&path, &serde_json::to_vec(&r)?, false)
+        .with_context(|| format!("this start's reservation ({}) could not be written: not admitted", path.display()))?;
+    Ok(path)
+}
+
+/// R13-E: publish a service record (`daemon.json`) ATOMICALLY: written,
+/// flushed and renamed over the old one, so a reader sees the old record or
+/// the new one, never a torn one. A rename refused for a moment (a reader
+/// that did not share delete) is retried, bounded.
+pub fn publish_record(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let mut last = None;
+    for _ in 0..50 {
+        match crate::daemon::privfile::write_durable(path, body, false) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+        // A retry of a refused rename, not a synchronization point.
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("not written")))
+}
+
 /// tmp + rename: a reader sees the old file or the new one, never a torn one.
 fn write_replace(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -428,11 +579,16 @@ pub(crate) fn spawn_acked_with(
     if exited_within(&child, KILL_WAIT) {
         return Ok(Ack::Killed(reason));
     }
-    record_stray(dir, &child);
     let why = match ended {
         Ok(()) => format!("it was told to end but was not seen exiting within {}s", KILL_WAIT.as_secs()),
         Err(e) => format!("it could not be ended ({e})"),
     };
+    // R13-E: a record that could not be written is a failure, never
+    // "recorded" (its own reservation, if it got that far, still holds).
+    if let Err(e) = record_stray(dir, &child) {
+        log::error!("service start (pid {pid}): {why}; and it could NOT be recorded ({e:#})");
+        anyhow::bail!("{reason}; {why}; and it could not be recorded ({e:#}): end it in Task Manager before starting Pulse again");
+    }
     log::error!("service start (pid {pid}): {why}; recorded, so no quiesce calls the service stopped while it runs");
     Ok(Ack::Unended(format!("{reason}; {why}")))
 }
@@ -463,55 +619,53 @@ pub enum DaemonAdmission {
     /// handed is the current admission); the starter's ack covers it.
     ByStarter,
     /// Nobody admitted it (the Run key, a hand start): it took the gate,
-    /// was admitted by the same decision, and keeps the gate (on a thread of
-    /// its own) until it has published its record, or ends itself at the
-    /// ack bound; its exit releases the gate too.
+    /// was admitted by the same decision, and reserved its start under it.
     UnderGate,
 }
 
-/// R12-E: the first thing a `--daemon` process does (main.rs, before the
-/// daemon takes its instance lock). `nonce` is what its starter handed it
-/// (`ADMISSION_ENV`), if anything.
+/// R12-E/R13-E: the first thing a `--daemon` process does (main.rs, before
+/// the daemon takes its instance lock). `nonce` is what its starter handed
+/// it (`ADMISSION_ENV`), if anything.
+///
+/// Either way it proceeds only once its DURABLE reservation is on disk
+/// (`StartReservation`), and a reservation that cannot be written is a
+/// refusal:
+/// - by its starter: the nonce is current and the starter alive (so the
+///   starter holds the gate across its ack), then the reservation is
+///   written, then the SAME check again. Passing the second check proves
+///   the reservation was on disk while the starter still held the gate:
+///   every later gate holder sees it, even if the starter dies at once. A
+///   second check that fails (the starter died, or its ack ended, while
+///   this reserved) withdraws the reservation and takes the gate instead.
+/// - under the gate: the same decision as every starter's (`admit`), the
+///   reservation written under it, and the gate released at once. The
+///   start then owns its startup through the reservation and, once it has
+///   published, through the instance lock: it is never ended for being
+///   slow (R12 ended itself at 10 s, which could lose autostart for a whole
+///   logon); OTHER callers bound how long they wait for it.
 pub fn admit_daemon(dir: &Path, nonce: Option<&str>, gate_wait: Duration) -> anyhow::Result<DaemonAdmission> {
     if let Some(n) = nonce {
         if admission_is(dir, n) {
-            return Ok(DaemonAdmission::ByStarter);
+            #[cfg(test)]
+            tests::pause_point(tests::PAUSE_ADMIT_ENV, "paused-admit");
+            let reserved = reserve_self(dir)?;
+            if admission_is(dir, n) {
+                return Ok(DaemonAdmission::ByStarter);
+            }
+            log::warn!("this start's starter ended its ack while it reserved: admitted under the gate instead");
+            // Withdrawn before the gate (it would refuse this very start).
+            // A withdrawal that fails leaves it, and the decision below
+            // refuses: fail closed.
+            let _ = std::fs::remove_file(&reserved);
+        } else {
+            log::warn!("this start's admission is not current (its starter's ack is over): admitted under the gate instead");
         }
-        log::warn!("this start's admission is not current (its starter's ack is over): admitted under the gate instead");
     }
     let held = acquire_with(dir, gate_wait, &|| {})?;
     held.admit()?;
-    hold_until_published(held, std::process::id(), ACK_WAIT)?;
+    reserve_self(dir)?;
+    drop(held);
     Ok(DaemonAdmission::UnderGate)
-}
-
-/// The self-admitted start's own ack: the gate is held (on its own thread)
-/// until `daemon.json` is newly this process's, or the process exits; past
-/// `wait` the process ends itself, as a starter would have ended it.
-fn hold_until_published(held: GateHeld, pid: u32, wait: Duration) -> anyhow::Result<()> {
-    let info_path = held.dir().join("daemon.json");
-    let before = std::fs::read(&info_path).ok();
-    let deadline = Instant::now() + wait;
-    std::thread::Builder::new()
-        .name("start-gate".into())
-        .spawn(move || loop {
-            let now = std::fs::read(&info_path).ok();
-            let published = now
-                .as_deref()
-                .is_some_and(|b| before.as_deref() != Some(b) && serde_json::from_slice::<DaemonInfo>(b).is_ok_and(|i| i.pid == pid));
-            if published {
-                drop(held);
-                return;
-            }
-            if Instant::now() >= deadline {
-                log::error!("this service start did not publish its daemon.json within {}s: it ends itself", wait.as_secs());
-                std::process::exit(EXIT_UNACKED);
-            }
-            // Not a synchronization point: the record and the exit are.
-            std::thread::sleep(Duration::from_millis(20));
-        })
-        .context("start the start's gate keeper")?;
-    Ok(())
 }
 
 /// A start whose exit could not be seen: pid and creation time (so a reused
@@ -533,14 +687,21 @@ fn handle_created(h: HANDLE) -> Option<u64> {
 /// Record an unended start: its OWN file (R12-E: R11 overwrote one record,
 /// so a second unended start erased the first's). The creation time is
 /// read from the child's own handle (full access: never denied).
-pub(crate) fn record_stray(dir: &Path, child: &Child) {
+///
+/// R13-E: written DURABLY, and a write that fails is returned as a failure
+/// (R12 logged it and its caller said "recorded").
+pub(crate) fn record_stray(dir: &Path, child: &Child) -> anyhow::Result<()> {
     let pid = child.id();
+    let path = stray_path(dir, child);
     let created = handle_created(HANDLE(child.as_raw_handle())).unwrap_or(0);
-    let path = dir.join(format!("{STRAY_PREFIX}.{pid}.{created}.json"));
-    let body = serde_json::to_vec(&StrayStart { pid, created }).unwrap_or_default();
-    if let Err(e) = write_replace(&path, &body) {
-        log::error!("could not record the unended start (pid {pid}): {e}");
-    }
+    let body = serde_json::to_vec(&StrayStart { pid, created })?;
+    crate::daemon::privfile::write_durable(&path, &body, false).with_context(|| format!("record the unended start (pid {pid}) in {}", path.display()))
+}
+
+/// Where an unended start's record goes.
+pub(crate) fn stray_path(dir: &Path, child: &Child) -> PathBuf {
+    let created = handle_created(HANDLE(child.as_raw_handle())).unwrap_or(0);
+    dir.join(format!("{STRAY_PREFIX}.{}.{created}.json", child.id()))
 }
 
 /// What a recorded unended start is now.
@@ -578,48 +739,125 @@ pub(crate) fn stray_state(s: &StrayStart) -> StrayState {
     }
 }
 
-/// Under the gate: Err (why) while any recorded unended start is alive or
-/// cannot be verified gone, or a record cannot be read (fail closed).
-/// Records of starts that are gone are removed.
-fn live_strays(dir: &Path) -> Result<(), String> {
+/// The starts that keep the service from being started or called stopped,
+/// as read under the gate.
+#[derive(Default)]
+pub(crate) struct Starts {
+    /// Unended starts alive or unverifiable, unreadable records: said, and
+    /// nothing starts or is replaced behind them (fail closed).
+    pub blocked: Vec<String>,
+    /// Admitted starts that have not published yet: waited for (bounded by
+    /// the waiter) or retried, never ended for being slow.
+    pub pending: Vec<String>,
+}
+
+impl Starts {
+    fn blocked_text(&self) -> String {
+        format!("{}: end it in Task Manager, then reopen Pulse", self.blocked.join("; "))
+    }
+
+    /// The admission's verdict on them.
+    fn refusal(&self) -> anyhow::Result<()> {
+        if !self.blocked.is_empty() {
+            return Err(UnendedStart(self.blocked_text()).into());
+        }
+        if !self.pending.is_empty() {
+            return Err(StartUnderWay(self.pending.join("; ")).into());
+        }
+        Ok(())
+    }
+}
+
+/// Under the gate: every unended-start record and every start reservation.
+/// Records of starts that are gone, and reservations of starts that have
+/// published their record (the instance lock is their ownership now), are
+/// removed.
+pub(crate) fn live_starts(dir: &Path) -> Starts {
+    let mut s = Starts::default();
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("the unended-start records in {} cannot be listed ({e})", dir.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return s,
+        Err(e) => {
+            s.blocked.push(format!("the start records in {} cannot be listed ({e})", dir.display()));
+            return s;
+        }
     };
-    let mut blocking = Vec::new();
+    let info = read_info(dir);
     for entry in entries {
         let path = match entry {
             Ok(e) => e.path(),
             Err(e) => {
-                blocking.push(format!("an unended-start record cannot be listed ({e})"));
+                s.blocked.push(format!("a start record cannot be listed ({e})"));
                 continue;
             }
         };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if !(name.starts_with(STRAY_PREFIX) && name.ends_with(".json")) {
+        if !name.ends_with(".json") {
             continue;
         }
-        let rec = std::fs::read(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|b| serde_json::from_slice::<StrayStart>(&b).map_err(|e| e.to_string()));
-        match rec {
-            Err(e) => blocking.push(format!("an unended-start record ({}) cannot be read ({e})", path.display())),
-            Ok(s) => match stray_state(&s) {
-                StrayState::Gone => {
-                    if let Err(e) = std::fs::remove_file(&path) {
-                        log::warn!("the record of an ended start (pid {}) could not be removed: {e}", s.pid);
-                    }
+        if name.starts_with(STRAY_PREFIX) {
+            let rec = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| serde_json::from_slice::<StrayStart>(&b).map_err(|e| e.to_string()));
+            match rec {
+                Err(e) => s.blocked.push(format!("an unended-start record ({}) cannot be read ({e})", path.display())),
+                Ok(r) => match stray_state(&r) {
+                    StrayState::Gone => remove_record(&path, r.pid),
+                    StrayState::Alive => s.blocked.push(format!("a service start (pid {}) could not be ended and may still take the service's lock", r.pid)),
+                    StrayState::Unverifiable(why) => s.blocked.push(format!("a service start (pid {}) could not be ended, and {why}", r.pid)),
+                },
+            }
+        } else if name.starts_with(RESERVE_PREFIX) {
+            let rec = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| serde_json::from_slice::<StartReservation>(&b).map_err(|e| e.to_string()));
+            let r = match rec {
+                Err(e) => {
+                    s.blocked.push(format!("a start reservation ({}) cannot be read ({e})", path.display()));
+                    continue;
                 }
-                StrayState::Alive => blocking.push(format!("a service start (pid {}) could not be ended and may still take the service's lock", s.pid)),
-                StrayState::Unverifiable(why) => blocking.push(format!("a service start (pid {}) could not be ended, and {why}", s.pid)),
-            },
+                Ok(r) => r,
+            };
+            // Published: its daemon.json is newly its own, written once it
+            // held the instance lock (no other process has its pid while it
+            // lives; a later holder of the pid means it is gone).
+            let published = info.as_ref().is_some_and(|i| i.pid == r.pid && Some(&i.token) != r.prior_token.as_ref());
+            if published {
+                remove_record(&path, r.pid);
+                continue;
+            }
+            match stray_state(&StrayStart { pid: r.pid, created: r.created }) {
+                StrayState::Gone => remove_record(&path, r.pid),
+                StrayState::Alive => s.pending.push(format!("a service start (pid {}) is under way: it has not published its record yet", r.pid)),
+                StrayState::Unverifiable(why) => s.blocked.push(format!("a service start (pid {}) is reserved, and {why}", r.pid)),
+            }
         }
     }
-    if blocking.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("{}: end it in Task Manager, then reopen Pulse", blocking.join("; ")))
+    s
+}
+
+fn remove_record(path: &Path, pid: u32) {
+    if let Err(e) = std::fs::remove_file(path) {
+        log::warn!("the record of a settled start (pid {pid}) could not be removed: {e}");
+    }
+}
+
+/// Under the gate: Ok once no start blocks and none is under way. A start
+/// under way is waited for until `deadline` (THIS caller's bound; the start
+/// itself is never ended for it), `on_blocked` told when the wait begins.
+fn settle_starts(dir: &Path, deadline: Instant, on_blocked: &dyn Fn()) -> anyhow::Result<()> {
+    loop {
+        let s = live_starts(dir);
+        if !s.blocked.is_empty() || s.pending.is_empty() {
+            return s.refusal();
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return s.refusal();
+        }
+        on_blocked();
+        // A poll of the start's record (the record is the signal).
+        std::thread::sleep(GATE_POLL.min(left));
     }
 }
 
@@ -642,7 +880,27 @@ pub fn quiesce(dir: &Path) -> Option<GateHeld> {
 /// stopped (R12-E: every deploy aborts then; R11 let install, uninstall and
 /// bin-sync go on). The gate is released on Err.
 pub(crate) fn quiesce_with(dir: &Path, gate_wait: Duration, on_blocked: &dyn Fn()) -> anyhow::Result<GateHeld> {
-    let held = acquire_with(dir, gate_wait, on_blocked)?;
+    let deadline = Instant::now() + gate_wait;
+    let told = std::cell::Cell::new(false);
+    let once = || {
+        if !told.replace(true) {
+            on_blocked();
+        }
+    };
+    let held = acquire_with(dir, gate_wait, &once)?;
+    quiesce_held(&held, deadline, &once)?;
+    Ok(held)
+}
+
+/// R13-E: the quiesce itself, under a gate the caller already holds (a
+/// deploy takes the gate, checks what it would deploy, and only then stops
+/// the service). First every start under way is waited for, bounded by
+/// `deadline`: an admitted start (its starter may have died) that has not
+/// published yet would otherwise take the lock after the service was called
+/// stopped. `on_blocked` is told when that wait begins.
+pub(crate) fn quiesce_held(held: &GateHeld, deadline: Instant, on_blocked: &dyn Fn()) -> anyhow::Result<()> {
+    let dir = held.dir();
+    settle_starts(dir, deadline, on_blocked)?;
     // May simply not be running.
     let _ = crate::gui::ipc::request_shutdown_within(&dir.join("daemon.json"), SHUTDOWN_WAIT);
     let lock_path = dir.join("daemon.lock");
@@ -657,10 +915,9 @@ pub(crate) fn quiesce_with(dir: &Path, gate_wait: Duration, on_blocked: &dyn Fn(
     if !free {
         anyhow::bail!("the service still holds {}", lock_path.display());
     }
-    if let Err(why) = live_strays(dir) {
-        return Err(UnendedStart(why).into());
-    }
-    Ok(held)
+    // Under the same gate nothing new was admitted; this sees what the
+    // first look could not have settled (nothing is waited for now).
+    live_starts(dir).refusal()
 }
 
 /// The persisted update-in-progress record (`update-pending.json`).
@@ -726,13 +983,17 @@ pub fn hand_off_update(dir: &Path, from: &str, to: &str) -> anyhow::Result<Updat
 }
 
 pub(crate) fn hand_off_update_with(dir: &Path, from: &str, to: &str, gate_wait: Duration) -> anyhow::Result<UpdateHandoff> {
-    let gate = quiesce_with(dir, gate_wait, &|| {})?;
+    let deadline = Instant::now() + gate_wait;
+    let gate = acquire_with(dir, gate_wait, &|| {})?;
     // R12-E: one handoff at a time. A second one would replace the first's
     // marker while the first's updater still swaps, and its abort would then
-    // remove the only hold.
-    if let Some(m) = gate.holding_update() {
-        return Err(UpdateHeld(format!("{} (handed off first; this update waits for it)", update_text(&m))).into());
+    // remove the only hold. R13-E: decided BEFORE the service is stopped.
+    match gate.holding_update() {
+        Holding::Nothing => {}
+        Holding::Update(m) => return Err(UpdateHeld(format!("{} (handed off first; this update waits for it)", update_text(&m))).into()),
+        Holding::Unverifiable(why) => return Err(UpdateHeld(unverifiable_text(dir, &why)).into()),
     }
+    quiesce_held(&gate, deadline, &|| {})?;
     let m = UpdatePending {
         gen: uuid::Uuid::new_v4().to_string(),
         from: from.into(),
@@ -792,7 +1053,17 @@ pub(crate) mod tests {
             }
             Err(_) => std::process::exit(6),
         }
-        if std::env::var_os("PULSE_R10E_FAKE_NOPAUSE").is_none() {
+        if let Ok(ev) = std::env::var(GO_EVENT_ENV) {
+            // R13-E: paused on a named event the TEST owns (it outlives the
+            // starter, whose stdin pipe would close with it).
+            use windows::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+            // SAFETY: plain open by name; the handle lives until exit.
+            let h = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &windows::core::HSTRING::from(ev)) }.unwrap_or_else(|_| std::process::exit(5));
+            // SAFETY: valid handle.
+            if unsafe { WaitForSingleObject(h, 120_000) } != WAIT_OBJECT_0 {
+                std::process::exit(4);
+            }
+        } else if std::env::var_os("PULSE_R10E_FAKE_NOPAUSE").is_none() {
             let mut line = String::new();
             let _ = std::io::stdin().read_line(&mut line);
             if line.trim() != "go" {
@@ -811,11 +1082,11 @@ pub(crate) mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let info = DaemonInfo {
             port: l.local_addr().unwrap().port(),
-            token: "fake".into(),
+            token: format!("fake-{}", uuid::Uuid::new_v4().simple()),
             pid: std::process::id(),
             proto: crate::protocol::PROTO,
         };
-        std::fs::write(dir.join("daemon.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+        publish_record(&dir.join("daemon.json"), &serde_json::to_vec(&info).unwrap()).unwrap();
         for conn in l.incoming() {
             let Ok(mut s) = conn else { continue };
             let dir = dir.clone();
@@ -839,6 +1110,58 @@ pub(crate) mod tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         c
+    }
+
+    /// R13-E: the fake service waits on this named event (instead of its
+    /// stdin) before it takes its lock.
+    pub(crate) const GO_EVENT_ENV: &str = "PULSE_R13E_GO_EVENT";
+    /// R13-E: a start admitted by its starter's nonce pauses on this named
+    /// event between its first admission check and its reservation.
+    pub(crate) const PAUSE_ADMIT_ENV: &str = "PULSE_R13E_PAUSE_ADMIT";
+
+    /// (test processes only) If `env` names an event: say `said` on stdout,
+    /// then wait for that event.
+    pub(crate) fn pause_point(env: &str, said: &str) {
+        let Ok(ev) = std::env::var(env) else {
+            return;
+        };
+        use windows::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+        // SAFETY: plain open by name; the handle lives until exit.
+        let h = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &windows::core::HSTRING::from(ev)) }.unwrap_or_else(|_| std::process::exit(5));
+        println!("{said}");
+        std::io::stdout().flush().unwrap();
+        // SAFETY: valid handle.
+        if unsafe { WaitForSingleObject(h, 120_000) } != WAIT_OBJECT_0 {
+            std::process::exit(4);
+        }
+    }
+
+    /// A named manual-reset event the test owns: a fake service started with
+    /// `name` in `GO_EVENT_ENV` is paused before its lock until `go`.
+    pub(crate) struct GoEvent {
+        pub name: String,
+        h: HANDLE,
+    }
+    impl GoEvent {
+        pub(crate) fn new() -> GoEvent {
+            use windows::Win32::System::Threading::CreateEventW;
+            let name = format!("Local\\pulse-r13e-go-{}", uuid::Uuid::new_v4().simple());
+            // SAFETY: plain creation; closed in Drop.
+            let h = unsafe { CreateEventW(None, true, false, &windows::core::HSTRING::from(name.as_str())) }.expect("create the go event");
+            GoEvent { name, h }
+        }
+        pub(crate) fn go(&self) {
+            // SAFETY: valid event handle.
+            unsafe { windows::Win32::System::Threading::SetEvent(self.h) }.expect("set the go event");
+        }
+    }
+    impl Drop for GoEvent {
+        fn drop(&mut self) {
+            // SAFETY: owned handle, closed once.
+            unsafe {
+                let _ = CloseHandle(self.h);
+            }
+        }
     }
 
     /// Ends a child by its own process handle (opened while it is known

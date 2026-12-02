@@ -6829,7 +6829,8 @@ pub fn run() -> anyhow::Result<()> {
         // 4 = Controller API (HelloCtl/Ctl), P5; 3 = PromptState.
         proto: crate::protocol::PROTO,
     };
-    std::fs::write(daemon_info_path(), serde_json::to_vec(&info)?)?;
+    // R13-E: published atomically (tmp, flush, rename): never torn.
+    crate::gui::daemon_gate::publish_record(&daemon_info_path(), &serde_json::to_vec(&info)?)?;
     install_autostart();
     if perf::on() {
         // Clients can connect from here (daemon.json is on disk and the

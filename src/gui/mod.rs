@@ -27,6 +27,8 @@ pub mod portowner;
 mod r11_e_tests;
 #[cfg(test)]
 mod r12_e_tests;
+#[cfg(test)]
+mod r13_e_tests;
 /// Public within the crate: the launcher_claude_cwd probe composes its
 /// Claude-kind create through the REAL `claude_dir_spec` path.
 pub mod launcher;
@@ -40,6 +42,35 @@ mod term_view;
 mod theme;
 /// The app's first toast surface (#26; the #25 attention toast reuses it).
 pub mod toast;
+
+/// R13-E (pure): the undelivered-keystrokes count a status note says (B/B2's
+/// " · "-separated segment, `nesthook::undelivered_note`), if any.
+pub(crate) fn undelivered_in(note: &str) -> Option<usize> {
+    note.split(" · ")
+        .find(|p| p.contains("typed during setup w"))
+        .and_then(|p| p.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+}
+
+/// R13-E (pure): every terminal's undelivered count, from its status note.
+pub(crate) fn undelivered_counts(terms: &[crate::state::TerminalMeta]) -> HashMap<Uuid, usize> {
+    terms.iter().filter_map(|t| Some((t.id, undelivered_in(&t.persist.as_ref()?.note)?))).collect()
+}
+
+/// R13-E (pure): the terminals whose count GREW since `seen` (a first count
+/// is growth from zero), with how many more. A note that merely persists,
+/// or is rewritten around the same count, says nothing new.
+pub(crate) fn newly_undelivered(seen: &HashMap<Uuid, usize>, now: &HashMap<Uuid, usize>) -> Vec<(Uuid, usize)> {
+    let mut grew: Vec<(Uuid, usize)> = now
+        .iter()
+        .filter_map(|(id, &n)| {
+            let before = seen.get(id).copied().unwrap_or(0);
+            (n > before).then_some((*id, n - before))
+        })
+        .collect();
+    grew.sort();
+    grew
+}
 
 // Zero-behavior splits of this file (round-3 cleanup): same `gui` scope,
 // `pub(super)` items, glob-reimported below so sibling modules and tests keep
@@ -1601,6 +1632,10 @@ pub struct App {
     modal: Option<Modal>,
     /// Sandbox verification: the session list was opened (see `apply_snapshot`).
     sandbox_sessions_opened: bool,
+    /// R13-E (Opus A): per terminal, the undelivered-keystrokes count its
+    /// status note last said. None until the first snapshot (seeded
+    /// silently: a count from before this GUI is not news).
+    undelivered_seen: Option<HashMap<Uuid, usize>>,
     /// The launcher palette (selector §4) — overlay when opened from the +
     /// chevron, or the §6.1 empty-state embed (`embedded` flag). None ⇒ zero
     /// cost, no candidate index.
@@ -1961,6 +1996,7 @@ impl App {
             search: None,
             modal: None,
             sandbox_sessions_opened: false,
+            undelivered_seen: None,
             launcher: None,
             launcher_btn_rect: None,
             pending_create: None,
@@ -3336,6 +3372,29 @@ impl App {
         }
     }
 
+    /// R13-E (Opus A): a short transient toast when a terminal's status note
+    /// says MORE keystrokes were discarded than it last did (the existing
+    /// note plumbing: `PersistStatus.note`, B/B2's undelivered segment). The
+    /// hover line still carries the lasting account.
+    fn toast_undelivered(&mut self) {
+        let now = undelivered_counts(&self.state.terminals);
+        if let Some(seen) = &self.undelivered_seen {
+            for (id, n) in newly_undelivered(seen, &now) {
+                let name = self.state.terminal(id).map(|t| t.name.clone()).unwrap_or_default();
+                self.toasts.push(toast::Toast {
+                    kind: toast::ToastKind::Info,
+                    // Short lines: the toast ellipsizes each one.
+                    title: if n == 1 { "1 keystroke was not delivered".into() } else { format!("{n} keystrokes were not delivered") },
+                    detail: vec![format!("typed in {name} during setup"), "its shell was not confirmed \u{b7} hover the tab".into()],
+                    ttl: Some(Duration::from_secs(6)),
+                    action: None,
+                });
+                log::info!("undelivered keystrokes on {id}: {n} more");
+            }
+        }
+        self.undelivered_seen = Some(now);
+    }
+
     fn apply_snapshot(&mut self, state: SharedState) {
         self.state = state;
         self.state_gen += 1;
@@ -3351,6 +3410,7 @@ impl App {
                 }
             }
         }
+        self.toast_undelivered();
         let ids: HashSet<Uuid> = self.state.terminals.iter().map(|t| t.id).collect();
 
         // Attach anything new, announcing our grid size so the daemon brings

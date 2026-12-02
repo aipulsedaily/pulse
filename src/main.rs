@@ -188,6 +188,17 @@ fn deploy_copies(copies: &[DeployCopy]) -> std::io::Result<()> {
 /// (nothing copied, nothing started); only a deploy of the update's exact
 /// target ends its hold. `mid` runs with the gate held, after the quiesce,
 /// before the copies (tests).
+///
+/// R13-E (Astra 14, Neon 2 N12-7), in this order under one gate hold:
+/// 1. whether this version may be deployed at all (`may_deploy`) is decided
+///    BEFORE the service is stopped: a refused install stops nothing;
+/// 2. the quiesce (`quiesce_held`);
+/// 3. `bin\.version` is withdrawn before any executable is replaced (a
+///    deploy that fails half-way never leaves the OLD version's claim over
+///    new bytes);
+/// 4. the copies;
+/// 5. `bin\.version` committed (durably), then the update's hold ended, by
+///    the generation step 1 saw: the deployment metadata LAST.
 pub(crate) fn install_in(
     dir: &std::path::Path,
     version: &str,
@@ -195,14 +206,42 @@ pub(crate) fn install_in(
     daemon: &mut std::process::Command,
     mid: &dyn Fn(),
 ) -> anyhow::Result<gui::daemon_gate::Ack> {
-    use gui::daemon_gate::{quiesce_with, spawn_acked, ACK_WAIT, QUIESCE_GATE_WAIT};
-    let gate = quiesce_with(dir, QUIESCE_GATE_WAIT, &|| {})
+    use gui::daemon_gate::{acquire_with, quiesce_held, spawn_acked, ACK_WAIT, QUIESCE_GATE_WAIT};
+    let deadline = std::time::Instant::now() + QUIESCE_GATE_WAIT;
+    let gate = acquire_with(dir, QUIESCE_GATE_WAIT, &|| {})?;
+    let deploy = gate.may_deploy(version)?;
+    quiesce_held(&gate, deadline, &|| {})
         .map_err(|e| anyhow::anyhow!("the running service could not be stopped ({e:#}): nothing was replaced"))?;
-    gate.may_deploy(version)?;
     mid();
+    let sidecar = dir.join("bin").join(".version");
+    withdraw_sidecar(&sidecar).map_err(|e| anyhow::anyhow!("{e}: nothing was replaced"))?;
     deploy_copies(copies)?;
-    gate.deployed(version);
+    commit_sidecar(&sidecar, version).map_err(|e| anyhow::anyhow!("{e}"))?;
+    deploy.deployed();
     spawn_acked(&gate, daemon, ACK_WAIT)
+}
+
+/// R13-E: before any executable in bin\ is replaced or removed, its
+/// `.version` claim goes (absent is the truthful "unknown": the next
+/// bin-sync redeploys). A claim that cannot be withdrawn stops the deploy.
+fn withdraw_sidecar(sidecar: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(sidecar) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("the deployed version ({}) could not be withdrawn: {e}", sidecar.display())),
+    }
+}
+
+/// R13-E: the deployment's commit, after every copy succeeded: written,
+/// flushed and renamed into place.
+fn commit_sidecar(sidecar: &std::path::Path, version: &str) -> Result<(), String> {
+    daemon::privfile::write_durable(sidecar, version.as_bytes(), false).map_err(|e| format!("the deployed version could not be recorded ({}): {e}", sidecar.display()))
+}
+
+/// R13-E: bin\ holds `version`: its `.version` names it AND its executable
+/// exists. A sidecar that cannot be read is not a match (the deploy runs).
+fn deployed_is(target: &std::path::Path, version: &str) -> bool {
+    target.is_file() && std::fs::read_to_string(target.with_file_name(".version")).is_ok_and(|v| v.trim() == version)
 }
 
 /// R11-E/R12-E: the uninstall hook's removal of `dir\bin`, under the
@@ -258,22 +297,27 @@ pub(crate) fn bin_sync_in_with(
     version: &str,
     on_blocked: &dyn Fn(),
 ) -> Result<bool, String> {
+    use gui::daemon_gate::{acquire_with, quiesce_held, QUIESCE_GATE_WAIT};
     let target = dir.join("bin").join("pulse.exe");
     let sidecar = target.with_file_name(".version");
+    if deployed_is(&target, version) {
+        return Ok(false);
+    }
     let deployed = std::fs::read_to_string(&sidecar).unwrap_or_default();
-    if deployed.trim() == version {
-        return Ok(false);
-    }
     log::info!("bin-sync: deployed '{}' != packaged '{version}' — deploying into {}", deployed.trim(), target.display());
-    let gate = gui::daemon_gate::quiesce_with(dir, gui::daemon_gate::QUIESCE_GATE_WAIT, on_blocked)
-        .map_err(|e| format!("bin-sync: {e:#}; nothing copied, will retry next boot"))?;
-    // Under the gate: the decision above was made without it.
-    if std::fs::read_to_string(&sidecar).unwrap_or_default().trim() == version {
+    let deadline = std::time::Instant::now() + QUIESCE_GATE_WAIT;
+    let gate = acquire_with(dir, QUIESCE_GATE_WAIT, on_blocked).map_err(|e| format!("bin-sync: {e:#}; nothing copied, will retry next boot"))?;
+    // R13-E (N12-7): under the gate, and BEFORE anything is stopped: may
+    // this version go in at all, and is it there already (another deployer
+    // finished, and maybe started its service, while this one waited)?
+    let deploy = gate.may_deploy(version).map_err(|e| format!("bin-sync: {e:#}; nothing copied, will retry next boot"))?;
+    if deployed_is(&target, version) {
         log::info!("bin-sync: v{version} was deployed while this one waited for the gate");
-        gate.deployed(version);
+        deploy.deployed();
         return Ok(false);
     }
-    gate.may_deploy(version).map_err(|e| format!("bin-sync: {e:#}; nothing copied, will retry next boot"))?;
+    quiesce_held(&gate, deadline, on_blocked).map_err(|e| format!("bin-sync: {e:#}; nothing copied, will retry next boot"))?;
+    withdraw_sidecar(&sidecar).map_err(|e| format!("bin-sync: {e}; nothing copied, will retry next boot"))?;
     let ctl_source = current.with_file_name("pulse-ctl.exe");
     if !ctl_source.exists() {
         log::warn!("bin-sync: no sibling pulse-ctl.exe; controller CLI not deployed");
@@ -285,8 +329,8 @@ pub(crate) fn bin_sync_in_with(
     deploy_copies(&copies).map_err(|e| format!("bin-sync: copy failed ({e}); will retry next boot"))?;
     // Sidecar written LAST, only after a successful copy — a failed sync
     // must retry next boot, never lie about the deployed version.
-    std::fs::write(&sidecar, version).map_err(|e| format!("bin-sync: sidecar write failed: {e}"))?;
-    gate.deployed(version);
+    commit_sidecar(&sidecar, version).map_err(|e| format!("bin-sync: {e}"))?;
+    deploy.deployed();
     log::info!("bin-sync: deployed v{version}");
     Ok(true)
 }

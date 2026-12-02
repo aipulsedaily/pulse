@@ -743,8 +743,15 @@ pub(crate) fn connect_or_spawn_gated(
         // ANOTHER (or an exited) process holds starts until its target is
         // deployed (typed `UpdateHeld`, said by the GUI); a recorded unended
         // start that is alive or unverifiable holds them too.
-        held.admit()?;
-        spawn(&held)?;
+        //
+        // R13-E: an admitted start that has not published yet (its starter
+        // may have died) is waited for below by connecting, never started
+        // over and never said as a failure.
+        match held.admit() {
+            Ok(()) => spawn(&held)?,
+            Err(e) if e.is::<crate::gui::daemon_gate::StartUnderWay>() => log::info!("{e}: connecting once it is up"),
+            Err(e) => return Err(e),
+        }
     }
     for _ in 0..50 {
         std::thread::sleep(Duration::from_millis(100));
