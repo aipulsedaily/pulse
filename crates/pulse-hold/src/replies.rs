@@ -50,6 +50,21 @@ fn osc_key(body: &[u8]) -> ReplyKey {
     ReplyKey::Osc(key)
 }
 
+impl ReplyKey {
+    /// R15 (A1, Neon 1 F1 / Astra 10 / Opus A L1): a query a terminal may
+    /// simply NOT answer — the colour queries (OSC 4 palette, OSC 10/11/12
+    /// foreground/background/cursor), which the Windows console swallows
+    /// and every program asks with a timeout of its own. Everything else
+    /// (CPR/DSR, DA, XTWINOPS, DECRQM, …) is REQUIRED: the attached
+    /// terminal always answers it, and a program may block on it.
+    pub fn optional(&self) -> bool {
+        match self {
+            ReplyKey::Osc(k) => k.starts_with("4;") || matches!(k.as_str(), "10" | "11" | "12"),
+            ReplyKey::Csi { .. } => false,
+        }
+    }
+}
+
 /// The key of one complete reply (as the mirror produced it).
 pub fn key_of(reply: &[u8]) -> Option<ReplyKey> {
     let mut s = ReplyScan::default();
@@ -199,15 +214,20 @@ impl<T> Pending<T> {
         false
     }
 
-    /// R14: forget (unanswered) the oldest entries while `old(tag)` holds;
-    /// how many were retired.
-    pub fn retire_front_while(&mut self, old: impl Fn(&T) -> bool) -> usize {
-        let mut n = 0;
-        while self.items.front().is_some_and(|x| old(&x.0)) {
-            self.items.pop_front();
-            n += 1;
-        }
-        n
+    /// R15 (A1): the oldest REQUIRED query (see `ReplyKey::optional`; a
+    /// reply without a key is required too — nothing proves it optional).
+    pub fn oldest_required(&self) -> Option<&T> {
+        self.items.iter().find(|x| !x.1.as_ref().is_some_and(ReplyKey::optional)).map(|x| &x.0)
+    }
+
+    /// R15 (A1): forget (unanswered) the OPTIONAL queries for which
+    /// `expired(tag)` holds — "declined", as by any terminal without the
+    /// feature; how many were retired. A required query is never retired
+    /// here: it stays until its own reply or the holder's handoff answers it.
+    pub fn retire_optional(&mut self, expired: impl Fn(&T) -> bool) -> usize {
+        let before = self.items.len();
+        self.items.retain(|x| !(x.1.as_ref().is_some_and(ReplyKey::optional) && expired(&x.0)));
+        before - self.items.len()
     }
 
     /// Every unsettled answer, in order, and forget them.
@@ -245,6 +265,24 @@ mod tests {
         assert_eq!(key_of(b"\x1b]11;rgb:ffff/ffff/ffff\x07"), Some(osc11.clone()));
         assert_ne!(key_of(b"\x1b[4;480;640t"), Some(size));
         assert_ne!(key_of(b"\x1b]10;rgb:1/2/3\x07"), Some(osc11));
+    }
+
+    /// R15 (A1): only the colour queries are optional.
+    #[test]
+    fn only_colour_queries_are_optional() {
+        for r in [&b"\x1b]11;rgb:0/0/0\x07"[..], b"\x1b]10;rgb:0/0/0\x07", b"\x1b]12;rgb:0/0/0\x07", b"\x1b]4;1;rgb:0/0/0\x07"] {
+            assert!(key_of(r).unwrap().optional(), "{r:?}");
+        }
+        for r in [&b"\x1b[3;7R"[..], b"\x1b[0n", b"\x1b[?62;22c", b"\x1b[>0;95;0c", b"\x1b[8;24;80t", b"\x1b[?2004;1$y", b"\x1b]52;c;x\x07"] {
+            assert!(!key_of(r).unwrap().optional(), "{r:?}");
+        }
+        let mut p: Pending<u8> = Pending::default();
+        p.push(1, b"\x1b]11;rgb:0/0/0\x07".to_vec());
+        p.push(2, b"\x1b[1;1R".to_vec());
+        p.push(3, b"\x1b]10;rgb:0/0/0\x07".to_vec());
+        assert_eq!(p.oldest_required(), Some(&2));
+        assert_eq!(p.retire_optional(|t| *t < 3), 1, "only the expired optional one");
+        assert_eq!(p.drain_answers(), (2, b"\x1b[1;1R\x1b]10;rgb:0/0/0\x07".to_vec()));
     }
 
     #[test]

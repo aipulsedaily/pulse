@@ -41,7 +41,7 @@ fn start(waits: AuthWaits) -> Reader {
     let (in_rd, in_wr) = pipe();
     let (out_rd, out_wr) = pipe();
     let tty_rd = in_rd.as_raw_fd();
-    let done = std::thread::spawn(move || {
+    let done = spawn_bounded(move || {
         let mut out_wr = out_wr;
         let r = read_secret(in_rd.as_raw_fd(), &mut out_wr, NONCE, waits);
         drop(in_rd);
@@ -53,6 +53,59 @@ fn start(waits: AuthWaits) -> Reader {
         }
     });
     Reader { tty: Some(in_wr), tty_rd, out: out_rd, seen: Vec::new(), done }
+}
+
+/// R15 (A8): the reader threads of these tests, bounded — at most
+/// `READERS_MAX` at once across the (parallel) test binary — and a thread
+/// creation refused for want of resources (`EAGAIN`: the holder tests'
+/// child processes and threads count against the user's process limit) is
+/// retried, boundedly, instead of failing the test. R14: one of 40
+/// repetitions failed `type_ahead_past_the_cap…` at exactly that spawn
+/// (it also spawned a second, feeder thread; it no longer does).
+const READERS_MAX: usize = 2;
+static READERS: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// The running reader's place among `READERS_MAX` (given back as it ends).
+struct ReaderSlot;
+impl Drop for ReaderSlot {
+    fn drop(&mut self) {
+        *READERS.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        READERS.1.notify_one();
+    }
+}
+
+fn spawn_bounded<F: FnOnce() -> String + Send + 'static>(body: F) -> std::thread::JoinHandle<String> {
+    {
+        let mut n = READERS.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= READERS_MAX {
+            n = READERS.1.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+    }
+    // The body stays here until a thread really started (a refused spawn
+    // drops only its clone of the cell).
+    let cell = std::sync::Arc::new(std::sync::Mutex::new(Some(body)));
+    let t0 = std::time::Instant::now();
+    loop {
+        let c = cell.clone();
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let _slot = ReaderSlot;
+            let f = c.lock().unwrap_or_else(|e| e.into_inner()).take();
+            f.map(|f| f()).unwrap_or_default()
+        });
+        match spawned {
+            Ok(h) => return h,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && t0.elapsed() < Duration::from_secs(60) => {
+                // Resources come back as other tests' threads end: a
+                // bounded back-off, not a synchronisation.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                drop(ReaderSlot);
+                panic!("the reader thread could not be started: {e}");
+            }
+        }
+    }
 }
 
 impl Reader {
@@ -111,7 +164,7 @@ const LONG: Duration = Duration::from_secs(60);
 /// at its deadline: a credential typed late reached that shell).
 #[test]
 fn a_read_whose_wait_ran_out_ends_without_a_shell() {
-    let mut r = start(AuthWaits { ask: SHORT, ack: SHORT, trailer: SHORT, spawn: SHORT });
+    let mut r = start(AuthWaits { ask: SHORT, ack: SHORT, trailer: SHORT, spawn: SHORT, handshake: super::attach::HANDSHAKE_WAIT });
     r.type_bytes(b"typed ahead");
     r.await_close_notice();
     assert_eq!(r.outcome(), "closed");
@@ -121,7 +174,7 @@ fn a_read_whose_wait_ran_out_ends_without_a_shell() {
 /// READ's: the reader owns the tty until Pulse said which.
 #[test]
 fn a_late_credential_is_still_the_reads() {
-    let mut r = start(AuthWaits { ask: SHORT, ack: LONG, trailer: LONG, spawn: LONG });
+    let mut r = start(AuthWaits { ask: SHORT, ack: LONG, trailer: LONG, spawn: LONG, handshake: super::attach::HANDSHAKE_WAIT });
     r.type_bytes(b"ls ");
     r.await_close_notice();
     r.type_bytes(&credential());
@@ -133,7 +186,7 @@ fn a_late_credential_is_still_the_reads() {
 /// follow (Pulse writes at most one of credential and refusal per read).
 #[test]
 fn only_this_reads_refusal_frees_the_tty() {
-    let mut r = start(AuthWaits { ask: SHORT, ack: LONG, trailer: LONG, spawn: LONG });
+    let mut r = start(AuthWaits { ask: SHORT, ack: LONG, trailer: LONG, spawn: LONG, handshake: super::attach::HANDSHAKE_WAIT });
     r.await_close_notice();
     r.type_bytes(&refusal("ffffffff"));
     r.type_bytes(format!("{}\r", verbs::noauth_line(NONCE)).as_bytes());
@@ -146,7 +199,7 @@ fn only_this_reads_refusal_frees_the_tty() {
 /// it, the read ends — no shell.
 #[test]
 fn another_reads_refusal_frees_nothing() {
-    let mut r = start(AuthWaits { ask: SHORT, ack: SHORT, trailer: SHORT, spawn: SHORT });
+    let mut r = start(AuthWaits { ask: SHORT, ack: SHORT, trailer: SHORT, spawn: SHORT, handshake: super::attach::HANDSHAKE_WAIT });
     r.await_close_notice();
     r.type_bytes(&refusal("ffffffff"));
     assert_eq!(r.outcome(), "closed");
@@ -155,7 +208,7 @@ fn another_reads_refusal_frees_nothing() {
 /// The tty gone (EOF) while waiting: the read ends — no shell.
 #[test]
 fn an_eof_ends_the_read_without_a_shell() {
-    let mut r = start(AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn: LONG });
+    let mut r = start(AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn: LONG, handshake: super::attach::HANDSHAKE_WAIT });
     r.type_bytes(b"ls");
     drop(r.tty.take());
     assert_eq!(r.outcome(), "closed");
@@ -165,15 +218,13 @@ fn an_eof_ends_the_read_without_a_shell() {
 /// (the notice) and still takes Pulse's word.
 #[test]
 fn type_ahead_past_the_cap_closes_the_read_but_keeps_it() {
-    let mut r = start(AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn: LONG });
+    let mut r = start(AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn: LONG, handshake: super::attach::HANDSHAKE_WAIT });
     let junk = vec![b'j'; (256 << 10) + 8192];
-    let mut w = r.tty.take().unwrap();
-    let feeder = std::thread::spawn(move || {
-        w.write_all(&junk).unwrap();
-        w
-    });
+    // R15 (A8): typed from THIS thread (no feeder thread to start): the
+    // read drains the pipe as it fills, and its close notice (well under a
+    // pipe's capacity) never blocks it.
+    r.type_bytes(&junk);
     r.await_close_notice();
-    r.tty = Some(feeder.join().unwrap());
     r.type_bytes(&credential());
     let got = r.outcome();
     assert!(got.starts_with("got:jjj"), "{}", &got[..got.len().min(40)]);
@@ -183,7 +234,7 @@ fn type_ahead_past_the_cap_closes_the_read_but_keeps_it() {
 /// consumed — not handed to the session as the user's first input.
 #[test]
 fn a_split_trailer_is_awaited_and_consumed() {
-    let mut r = start(AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn: LONG });
+    let mut r = start(AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn: LONG, handshake: super::attach::HANDSHAKE_WAIT });
     let c = credential();
     r.type_bytes(&c[..c.len() - 2]);
     r.await_drained();

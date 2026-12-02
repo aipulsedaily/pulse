@@ -467,9 +467,60 @@ pub(super) struct AuthWaits {
     /// R13 (A2): how long a creating attach waits for its holder's word
     /// (`READY_WAIT`; see `spawn_holder`).
     pub spawn: Duration,
+    /// R15 (A10): how long the attach waits for the holder to take the
+    /// connection and answer its request (`HANDSHAKE_WAIT`).
+    pub handshake: Duration,
 }
 
-pub(super) const AUTH_WAITS: AuthWaits = AuthWaits { ask: AUTH_WAIT, ack: ACK_WAIT, trailer: TRAILER_WAIT, spawn: READY_WAIT };
+pub(super) const AUTH_WAITS: AuthWaits = AuthWaits { ask: AUTH_WAIT, ack: ACK_WAIT, trailer: TRAILER_WAIT, spawn: READY_WAIT, handshake: HANDSHAKE_WAIT };
+
+/// R15 (A10, Opus B R14-2): the longest an attach waits for a session's
+/// holder to accept its connection (`connect_bounded`) and to answer its
+/// attach request with the first frame (as `ctl` waits for a reply). A
+/// holder that is alive but wedged (stopped, deadlocked) made every
+/// reattach hang forever; now the attach ends UNCERTAIN — `NO_SHELL_RC`,
+/// no fallback beside a holder that may be live, nothing taken for stale.
+pub(super) const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
+
+/// R15 (A10): connect to a session's socket, bounded. A listener whose
+/// backlog is full (a wedged holder no longer accepting) makes a unix
+/// `connect` WAIT for room — up to the socket's send timeout, set to
+/// `limit` here; then `WouldBlock`: unknown, never "gone".
+pub(super) fn connect_bounded(path: &Path, limit: Duration) -> io::Result<UnixStream> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: a fresh socket, owned by the stream from here on.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(sys::errno());
+    }
+    // SAFETY: `fd` is a valid socket nothing else owns.
+    let s = unsafe { UnixStream::from_raw_fd(fd) };
+    s.set_write_timeout(Some(limit.max(Duration::from_millis(1))))?;
+    // SAFETY: plain old data, zeroed.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the session's socket path is too long"));
+    }
+    for (d, b) in addr.sun_path.iter_mut().zip(bytes) {
+        *d = *b as libc::c_char;
+    }
+    let len = (std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1) as libc::socklen_t;
+    loop {
+        // SAFETY: a sockaddr_un of the given length, on our socket.
+        if unsafe { libc::connect(fd, &addr as *const libc::sockaddr_un as *const libc::sockaddr, len) } == 0 {
+            break;
+        }
+        let e = sys::errno();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    s.set_write_timeout(None)?;
+    Ok(s)
+}
 
 /// Read the secret line Pulse types after `hauth`, keeping everything else
 /// the terminal delivers meanwhile (see `Auth`).
@@ -811,7 +862,9 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
                 }
                 // No systemd-run after all (and PROVEN: no holder under it
                 // started a shell): plain double fork below — and honestly
-                // so: outside a scope, logind may end it at logout.
+                // so: outside a scope, logind may end it at logout. R15 (A3):
+                // the attach is TOLD it is proven (see `await_ready`).
+                let _ = sys::write_all_fd(swr, &[holder::STATUS_SCOPE_SILENT]);
                 persist = "scope-failed".to_string();
             }
             let pid2 = unsafe { libc::fork() };
@@ -843,7 +896,7 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
         close_fd(swr);
         let _ = sys::write_all_fd(wr, &secret);
         close_fd(wr);
-        let verdict = await_ready(srd, ready_wait);
+        let verdict = await_ready(srd, ready_wait, lg.use_scope);
         close_fd(srd);
         // The first child: gone at once on the double-fork path; on the
         // scope path it relays the holder's words — nothing it could still
@@ -890,9 +943,19 @@ pub(super) struct ScopeFds {
 /// - the pipe closed after "starting" → `Uncertain` (the shell may run);
 /// - nothing decisive within `wait` → `Uncertain`: a holder that is alive
 ///   and silent may still start the shell later.
-pub(super) fn await_ready(fd: i32, wait: Duration) -> Result<(), SpawnError> {
+///
+/// R15 (A3, Astra 4): on the systemd-scope route (`scoped`) the pipe's
+/// writer is the RELAY (the first child), not the holder: its close without
+/// a word proves nothing about a scoped holder it started — a relay that
+/// died (killed, OOM) leaves that holder running, maybe about to start the
+/// shell. There, "closed with no word" is `NotStarted` only after the relay
+/// said `holder::STATUS_SCOPE_SILENT` (it proved no scoped holder spoke, and
+/// a plain holder follows on the same pipe); otherwise `Uncertain`. R14
+/// took it for `NotStarted` and ran the fallback shell beside the scoped one.
+pub(super) fn await_ready(fd: i32, wait: Duration, scoped: bool) -> Result<(), SpawnError> {
     let until = Instant::now() + wait;
     let mut started = false;
+    let mut scope_silent = false;
     let mut b = [0u8; 64];
     loop {
         let left = until.saturating_duration_since(Instant::now());
@@ -920,6 +983,8 @@ pub(super) fn await_ready(fd: i32, wait: Duration) -> Result<(), SpawnError> {
         if n == 0 {
             return Err(if started {
                 SpawnError::Uncertain("the session holder ended after it started the session's shell".into())
+            } else if scoped && !scope_silent {
+                SpawnError::Uncertain("the systemd scope's relay ended without a word (a holder it started may still start the session's shell)".into())
             } else {
                 SpawnError::NotStarted("the session holder ended before it started the session's shell".into())
             });
@@ -929,6 +994,7 @@ pub(super) fn await_ready(fd: i32, wait: Duration) -> Result<(), SpawnError> {
                 holder::STATUS_READY => return Ok(()),
                 holder::STATUS_NO_SHELL => return Err(SpawnError::NotStarted("the session holder could not start the session's shell".into())),
                 holder::STATUS_STARTING => started = true,
+                holder::STATUS_SCOPE_SILENT => scope_silent = true,
                 _ => {}
             }
         }
@@ -1248,8 +1314,14 @@ pub(super) fn attach_tty(a: &AttachArgs, run: io::Result<PathBuf>, fd: i32, out:
     let (cols, rows) = a.size.or_else(|| sys::get_winsize(fd)).unwrap_or((80, 24));
     let sock = run.join(format!("{}.sock", a.id));
     let mut created_here = false;
-    let stream = match UnixStream::connect(&sock) {
+    let stream = match connect_bounded(&sock, waits.handshake) {
         Ok(s) => s,
+        // R15 (A10): only a PROVEN absence (no socket, nobody listening)
+        // creates; a connect that could not be judged (a wedged holder's
+        // full backlog, permissions) may face a live session — attach-only.
+        Err(e) if super::ctl::connect_verdict(&Err(io::Error::new(e.kind(), ""))) != super::ctl::Liveness::Stale => {
+            return fallback_after_spawn(&tty, a, false, &format!("the session's socket could not be checked ({e})"));
+        }
         Err(_) if a.create => {
             match spawn_holder(&run, a, cols, rows, secret, waits.spawn) {
                 Ok(c) => created_here = c,
@@ -1258,7 +1330,7 @@ pub(super) fn attach_tty(a: &AttachArgs, run: io::Result<PathBuf>, fd: i32, out:
                 // rc) is as good as one this attach created: no second shell.
                 Err(SpawnError::Uncertain(e)) => return fallback_after_spawn(&tty, a, true, &e),
             }
-            match UnixStream::connect(&sock) {
+            match connect_bounded(&sock, waits.handshake) {
                 Ok(s) => s,
                 Err(e) => return fallback_after_spawn(&tty, a, created_here, &format!("holder socket: {e}")),
             }
@@ -1270,22 +1342,32 @@ pub(super) fn attach_tty(a: &AttachArgs, run: io::Result<PathBuf>, fd: i32, out:
             return 3;
         }
     };
-    let link = Link { secret, htok, cols, rows, created_here, early: rest };
+    let link = Link { secret, htok, cols, rows, created_here, early: rest, handshake: waits.handshake };
     bridge(stream, a, &tty, link)
 }
 
-/// R12 (A1): a holder THIS attach created (`created_here`) already runs
-/// `a.cmd` — its rc, its token: when the link to it fails, no second shell
-/// may run the same rc. The connection ends instead (`NO_SHELL_RC`); the rc
-/// stays (that holder's shell sources and removes it). Otherwise: the
-/// ordinary fallback (`exec_fallback`, attach-only included).
-pub(super) fn fallback_after_spawn(tty: &RawTty, a: &AttachArgs, created_here: bool, why: &str) -> i32 {
+/// The end of an attach whose link to a holder failed AFTER that holder
+/// was found or started — it never runs a shell (`NO_SHELL_RC`):
+///  - R12 (A1): a holder THIS attach created (`created_here`) already runs
+///    `a.cmd` — its rc, its token: no second shell may run the same rc. The
+///    rc stays (that holder's shell sources and removes it).
+///  - R15 (A4, Astra 6, live leg; agreed with r15-b): a holder this attach
+///    did NOT create — an existing session it connected to (that refused
+///    it, closed, or never answered), or one a concurrent attach created —
+///    may run the session's rc and token already. The attach is then
+///    ATTACH-ONLY whatever `--create` said: no fallback shell, its own rc
+///    removed (nothing will source it). R14 `exec_fallback`ed here: a
+///    refused bridge to an existing holder ran the session token's rc a
+///    second time.
+pub(super) fn fallback_after_spawn(tty: &RawTty, _a: &AttachArgs, created_here: bool, why: &str) -> i32 {
+    tty.restore();
     if created_here {
-        tty.restore();
         eprintln!("pulse-hold: {why}; the session's shell was started by this connection — ending it (no second shell)");
-        return NO_SHELL_RC;
+    } else {
+        drop_rc();
+        eprintln!("pulse-hold: {why}; a session exists under this id — this connection only attaches to it, and ends (no shell started)");
     }
-    exec_fallback(tty, a, why)
+    NO_SHELL_RC
 }
 
 /// What one attach brings to the holder.
@@ -1297,10 +1379,12 @@ struct Link {
     created_here: bool,
     /// Keystrokes typed around the secret line (before and behind it).
     early: Vec<u8>,
+    /// R15 (A10): how long the holder may take to answer the request.
+    handshake: Duration,
 }
 
 fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
-    let Link { secret, htok, cols, rows, created_here, early } = link;
+    let Link { secret, htok, cols, rows, created_here, early, handshake } = link;
     let fail = |why: &str| -> i32 { fallback_after_spawn(tty, a, created_here, why) };
     let req = AttachReq {
         proto: PROTO,
@@ -1331,6 +1415,11 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
     if let Some(ms) = std::env::var("PULSE_HOLD_TEST_HELLO_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
         std::thread::sleep(std::time::Duration::from_millis(ms.min(10_000)));
     }
+    // R15 (A10): the handshake is bounded — a holder that is alive but
+    // wedged never answers (see `HANDSHAKE_WAIT`).
+    if stream.set_read_timeout(Some(handshake.max(Duration::from_millis(1)))).is_err() || stream.set_write_timeout(Some(handshake.max(Duration::from_millis(1)))).is_err() {
+        return fail("the holder connection's timeouts could not be set");
+    }
     if !send(&w, &C2H::Attach(req)) {
         return fail("holder went away");
     }
@@ -1341,8 +1430,15 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
     // The first frame decides: output (attached) or a refusal.
     let first = match wire::read_frame::<H2C>(&mut rd) {
         Ok(f) => f,
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            return fail(&format!("the session holder did not answer within {}s (alive but not answering: it may be stopped or busy — not known gone)", handshake.as_secs()))
+        }
         Err(_) => return fail("holder closed the connection"),
     };
+    // Attached: the stream is unbounded again (an idle session is silent).
+    if stream.set_read_timeout(None).is_err() || stream.set_write_timeout(None).is_err() {
+        return fail("the holder connection's timeouts could not be cleared");
+    }
     let mut out = io::stdout().lock();
     match first {
         H2C::Output(b) => {

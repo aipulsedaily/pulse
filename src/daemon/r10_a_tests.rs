@@ -71,7 +71,7 @@ fn typed_lines_survive_an_interactive_shell() {
         assert!(!l.chars().any(|c| c.is_control()), "{what}: a control character in a typed line");
     }
     let reader = &bootstrap::nested_injection("cafebabe12345678").reader;
-    assert!(reader.contains("case $__pulse_r in ''|*[^0-9]*);;"), "the erase row is checked digits-only with `[^0-9]`");
+    assert!(reader.contains("case $__qr in ''|*[^0-9]*);;"), "the erase row is checked digits-only with `[^0-9]`");
 }
 
 // (R10's `stray_payload_lines_are_inert_in_zsh_too` pinned the R10 framing
@@ -95,11 +95,11 @@ fn the_reader_clears_inherited_staging_first() {
     let r = full[full.find(";#';").expect("the fish head") + 4..].to_string();
     // (R13, A4: and the "no hooks here" note's t, x.)
     let names = ["a", "b", "c", "z", "e", "h", "r", "k", "s", "d", "t", "x"];
-    let clear = format!(" unset {};", names.iter().map(|n| format!("__pulse_{n}")).collect::<Vec<_>>().join(" "));
+    let clear = format!(" unset {};", names.iter().map(|n| format!("__q{n}")).collect::<Vec<_>>().join(" "));
     assert!(r.starts_with(&clear), "the reader starts by clearing its staging: {}", &r[..120]);
     let after = clear.len();
     for n in names {
-        let v = format!("__pulse_{n}");
+        let v = format!("__q{n}");
         if let Some(i) = r[after..].find(&format!("{v}=")) {
             assert!(i > 0, "{v} is assigned only after it was cleared");
         }

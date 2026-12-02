@@ -301,7 +301,7 @@ fn create_attach(run: &Path, spawn: Duration) -> i32 {
     let (rd, mut wr) = pipe();
     wr.write_all(&credential()).unwrap();
     let mut out = Vec::new();
-    let waits = AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn };
+    let waits = AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn, handshake: super::attach::HANDSHAKE_WAIT };
     let code = attach_tty(&args(&[NO_SUCH_CMD]), Ok(run.to_path_buf()), rd.as_raw_fd(), &mut out, NONCE, waits);
     drop(wr);
     code
@@ -432,12 +432,15 @@ fn a_held_reservation_is_never_unlinked() {
         Ok(fd) => fd,
         Err(_) => panic!("premise: a free reservation is taken"),
     };
-    holder::cleanup(&run, ID);
+    // (R15: the ending holder's own sidecar, its socket gone: its files.)
+    let me = std::process::id();
+    std::fs::write(run.join(format!("{ID}.json")), format!(r#"{{"pid":{me},"proto":{}}}"#, pulse_hold::PROTO)).unwrap();
+    assert_eq!(holder::cleanup(&run, ID, me), holder::Cleanup::Busy);
     assert!(lock.exists(), "a held reservation's file stays");
     assert!(matches!(attach::reserve_creation(&run, ID, Duration::ZERO), Err(attach::Reserve::Busy)), "and still excludes the next creator");
     // SAFETY: our reservation.
     unsafe { libc::close(held) };
-    holder::cleanup(&run, ID);
+    assert_eq!(holder::cleanup(&run, ID, me), holder::Cleanup::Removed);
     assert!(!lock.exists(), "control: free, it is removed");
     let _ = std::fs::remove_dir_all(&run);
 }
@@ -519,7 +522,7 @@ fn a_live_endpoint_is_never_unlinked() {
     }
     let _reap = Reap(pid);
     drop(wr);
-    let v = attach::await_ready(rd.as_raw_fd(), LONG);
+    let v = attach::await_ready(rd.as_raw_fd(), LONG, false);
     assert!(matches!(v, Err(SpawnError::NotStarted(_))), "nothing started beside a live endpoint: {v:?}");
     let mut st = 0;
     // SAFETY: our own child.

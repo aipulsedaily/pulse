@@ -10,7 +10,6 @@
 //! is no tty here to fall back to a plain shell on.
 
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,7 +17,7 @@ use std::time::{Duration, Instant};
 use pulse_hold::wire::{self, pipe, AttachReq, C2H, H2C};
 use pulse_hold::PROTO;
 
-use super::attach::{peer_label, spawn_holder, AttachArgs};
+use super::attach::{connect_bounded, peer_label, spawn_holder, AttachArgs, HANDSHAKE_WAIT};
 
 /// How long the client waits for pulse.exe's HELLO.
 const HELLO_WAIT: Duration = Duration::from_secs(20);
@@ -114,14 +113,18 @@ pub fn run(run: &Path, a: AttachArgs) -> i32 {
     }
     let sock = run.join(format!("{}.sock", a.id));
     let mut created_here = false;
-    let stream = match UnixStream::connect(&sock) {
+    let stream = match connect_bounded(&sock, HANDSHAKE_WAIT) {
         Ok(s) => s,
+        // R15 (A10): only a PROVEN absence creates (see `attach_tty`).
+        Err(e) if super::ctl::connect_verdict(&Err(io::Error::new(e.kind(), ""))) != super::ctl::Liveness::Stale => {
+            return refuse(&out, &format!("the session's socket could not be checked ({e})"));
+        }
         Err(_) if a.create => {
             match spawn_holder(run, &a, cols, rows, secret, super::attach::READY_WAIT) {
                 Ok(c) => created_here = c,
                 Err(e) => return refuse(&out, &format!("could not start the session holder: {e}")),
             }
-            match UnixStream::connect(&sock) {
+            match connect_bounded(&sock, HANDSHAKE_WAIT) {
                 Ok(s) => s,
                 Err(e) => return refuse(&out, &format!("holder socket: {e}")),
             }
@@ -142,14 +145,24 @@ pub fn run(run: &Path, a: AttachArgs) -> i32 {
     let (Ok(mut w), Ok(mut rd)) = (stream.try_clone(), stream.try_clone()) else {
         return refuse(&out, "socket clone failed");
     };
+    // R15 (A10): the handshake is bounded (a wedged holder never answers).
+    if stream.set_read_timeout(Some(HANDSHAKE_WAIT)).is_err() || stream.set_write_timeout(Some(HANDSHAKE_WAIT)).is_err() {
+        return refuse(&out, "the holder connection's timeouts could not be set");
+    }
     if wire::write_frame(&mut w, &C2H::Attach(req)).is_err() {
         return refuse(&out, "holder went away");
     }
     match wire::read_frame::<H2C>(&mut rd) {
         Ok(H2C::Output(b)) => {
+            if stream.set_read_timeout(None).is_err() || stream.set_write_timeout(None).is_err() {
+                return refuse(&out, "the holder connection's timeouts could not be cleared");
+            }
             if !send_output(&out, &b) {
                 return 255;
             }
+        }
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            return refuse(&out, "the session holder did not answer in time (alive but not answering — not known gone)");
         }
         Ok(H2C::Refused(r)) => return refuse(&out, &format!("holder refused: {r}")),
         Ok(H2C::Exit(c)) => {

@@ -475,8 +475,22 @@ pub fn hold_own_build_at(exe: &Path, image: &Path, rt: &Path) -> OwnBuild {
     let rt_c = match std::fs::canonicalize(rt) {
         Ok(c) => c,
         // R14 (A3): an unresolvable build root proves nothing about `exe`.
-        Err(e) if exe.starts_with(rt) => return OwnBuild::Unheld(format!("its build directory could not be resolved ({e})")),
-        Err(_) => return OwnBuild::NotABuild,
+        // R15 (A6, Neon 1 F4): nor does a mere path comparison with the
+        // LOGICAL root: under a symlinked home (`/home -> /var/home`) `exe`
+        // is physical and `rt` is not, so "not under `rt`" was no proof (R14
+        // went on as `NotABuild`, unheld). Standalone only when `exe` is
+        // positively outside the runtime root `rt` lives in (`~/.pulse`),
+        // which must itself resolve — both its logical and physical paths.
+        Err(e) => {
+            let outside = rt.parent().is_some_and(|pulse| {
+                std::fs::canonicalize(pulse).is_ok_and(|pc| !exe.starts_with(rt) && !exe.starts_with(pulse) && !exe.starts_with(&pc))
+            });
+            return if outside {
+                OwnBuild::NotABuild
+            } else {
+                OwnBuild::Unheld(format!("its build directory could not be resolved ({e})"))
+            };
+        }
     };
     if !exe.starts_with(&rt_c) && !exe.starts_with(rt) {
         return OwnBuild::NotABuild;
