@@ -1241,6 +1241,16 @@ pub(crate) fn kill_verdict_for(code: Option<i32>, stdout: &str, id: Uuid, expect
             return Err(KillErr::Replaced(actual));
         }
     }
+    // R15 integration (A5 x B1): the holder this build re-execs into (the
+    // session's own, another build) lacks the instance check — it answered
+    // `unsupported <id> <inst> (…)`, exit `KILL_UNSUPPORTED_RC`, and handed
+    // nothing over: an older build, exactly as the side lane's `noqual`.
+    // Nothing ended; the kill stays queued and backs off. (`error <id>: …`,
+    // exit 3 — "a holder may be starting under this id" among them — stays
+    // `Failed`: uncertain, kept queued, never an absence.)
+    if code == Some(KILL_UNSUPPORTED_RC) && word("unsupported").is_some() {
+        return Err(KillErr::OldBuild);
+    }
     let killed = lines.iter().any(|l| *l == format!("killed {id}"));
     let absent = lines.iter().any(|l| *l == format!("absent {id}"));
     let ended = word("ended").filter(|e| !e.is_empty());
@@ -1276,6 +1286,11 @@ pub(crate) const KILL_INST_CAP: &str = "kill-inst";
 /// any holder.
 pub(crate) const KILL_NOQUAL: &str = "noqual";
 const KILL_NOQUAL_RC: i32 = 9;
+
+/// R15 integration (the contract with section A, `ctl::KILL_UNSUPPORTED_RC`):
+/// the holder's exit when a qualified kill met a session of another build
+/// that does not advertise `KILL_INST_CAP` (its `unsupported` answer).
+pub(crate) const KILL_UNSUPPORTED_RC: i32 = 7;
 
 /// The side lane's UNQUALIFIED kill body (None: no usable build) — kept
 /// for the probes' own fixtures only: no daemon path sends it (R15, B1:
@@ -3747,9 +3762,19 @@ impl Core {
             return;
         }
         let Some(writer) = self.sessions.lock().get(&id).map(|s| s.writer.clone()) else { return };
+        #[cfg(test)]
+        super::testpoint::hit_for("wants-writer", id);
         let mut w = writer.lock();
         #[cfg(test)]
         super::testpoint::hit_for("auth-writer", id);
+        // R15 integration (B2's closing contract, Astra 2b): a terminal being
+        // deleted gets nothing typed — not the credential, not the refusal —
+        // whoever held the writer while the deletion began.
+        if nesthook::closing(id) {
+            drop(w);
+            nesthook::emit_log(log::Level::Info, format!("terminal {id}: a holder's auth request is not answered — the terminal is being deleted"));
+            return;
+        }
         let now_gen = self.sessions.lock().get(&id).map(|s| s.gen);
         let selected = writer_is(&writer, &self.sessions.lock(), id);
         let typed = self
@@ -8074,6 +8099,15 @@ pub(super) fn test_set_upload_dead(id: Uuid) {
     }
 }
 
+/// TEST ONLY (R15 integration): terminal `id`'s upload started over a
+/// transport that is still alive (this process stands in for its ssh).
+#[cfg(test)]
+pub(super) fn test_set_upload_alive(id: Uuid) {
+    if let Some(u) = uploads().get_mut(&id) {
+        u.ssh_pids = vec![Arc::new(super::procinfo::ProcWatch::new(std::process::id()))];
+    }
+}
+
 /// TEST ONLY: terminal `id`'s upload started with no process evidence.
 #[cfg(test)]
 pub(super) fn test_upload_pids_empty(id: Uuid) -> bool {
@@ -9036,6 +9070,11 @@ impl Core {
         // (output is observed after the fact anyway): every stream line is
         // a comment whose remainder is a syntax error.
         let mut w = writer.lock();
+        // R15 integration (B2's closing contract): nothing more of the
+        // stream for a terminal being deleted.
+        if super::nesthook::closing(id) {
+            return false;
+        }
         // The upload map is a leaf: copy out, release, then judge.
         let owns = uploads()
             .get(&id)
@@ -9150,6 +9189,12 @@ impl Core {
         } else {
             None
         };
+        // R15 integration (B2's closing contract): a terminal being deleted
+        // gets neither the end line nor the held bytes — the writer is let
+        // go unused (the upload still ends below; what it held is said).
+        if guard.is_some() && super::nesthook::closing(id) {
+            guard = None;
+        }
         let fresh = |proven: Option<Instant>| proven.is_some_and(|at| !waited && proof_now(id).saturating_duration_since(at) <= PROOF_TTL);
         if proven.is_some() && !fresh(proven) {
             super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: the remote shell's reply no longer vouches for it — the writer was busy since (held input needs process evidence now)"));

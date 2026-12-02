@@ -468,13 +468,21 @@ impl Drop for KillSlot {
 #[cfg(test)]
 pub(crate) static TEST_NETWORK_REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// R15 integration: the ONE policy for every spawn point of the suite —
+/// the side lanes here, the tty lane (`session::spawn_with`) and the pipe
+/// lane (`pipelane::connect`). Any of `programs` that is an ssh, sftp or
+/// scp client (by file stem, whatever its directory) is refused, nothing
+/// spawned, counted once in `TEST_NETWORK_REFUSED`. A new spawn point
+/// calls this, never a copy of it.
 #[cfg(test)]
-fn test_no_network(program: &str, args: &[String]) -> std::io::Result<()> {
-    let stem = Path::new(program).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if matches!(stem.as_str(), "ssh" | "sftp" | "scp") {
-        TEST_NETWORK_REFUSED.fetch_add(1, Ordering::SeqCst);
-        eprintln!("[test] network refused: {program} {}", args.join(" "));
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "tests never reach a network (ssh/sftp/scp refused)"));
+pub(crate) fn test_no_network(programs: &[&str], args: &[String]) -> std::io::Result<()> {
+    for program in programs {
+        let stem = Path::new(program).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if matches!(stem.as_str(), "ssh" | "sftp" | "scp") {
+            TEST_NETWORK_REFUSED.fetch_add(1, Ordering::SeqCst);
+            eprintln!("[test] network refused: {program} {}", args.join(" "));
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "tests never reach a network (ssh/sftp/scp refused)"));
+        }
     }
     Ok(())
 }
@@ -500,7 +508,7 @@ pub fn run_sftp(
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     #[cfg(test)]
-    test_no_network(&sftp.to_string_lossy(), args)?;
+    test_no_network(&[&sftp.to_string_lossy()], args)?;
     let child = std::process::Command::new(sftp)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -568,7 +576,7 @@ pub fn run_hidden(
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     #[cfg(test)]
-    test_no_network(program, args)?;
+    test_no_network(&[program], args)?;
     let mut child = std::process::Command::new(program)
         .args(args)
         .stdin(if stdin.is_some() {

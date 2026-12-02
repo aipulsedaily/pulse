@@ -120,11 +120,11 @@ pub(crate) fn discard_reason_text(reason: &str) -> &'static str {
     }
 }
 
-/// R15-E: the reasons an event carries, each once, in order. ASSUMED wire
-/// shape (B2 item 5 keeps every reason): `DiscardEvent.reason` holds one
-/// reason, or several joined by ',' (also '+' or ';'); whitespace around
-/// each is ignored. If B2 carries them as a list instead, each element is
-/// one entry here.
+/// R15-E: the reasons an event carries, each once, in order. The wire shape
+/// (R15 integration, B2 item 5): `DiscardEvent.reason` is exactly ONE
+/// reason — each reason of an episode is its own event. The split on ','
+/// (also '+' or ';', whitespace trimmed) is defensive only: a joined value
+/// never comes from this daemon.
 pub(crate) fn discard_reasons(reason: &str) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
     for r in reason.split([',', '+', ';']).map(str::trim).filter(|r| !r.is_empty()) {

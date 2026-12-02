@@ -525,7 +525,14 @@ impl Core {
             .lock()
             .get(&id)
             .map(|s| (s.writer.clone(), s.gen));
+        #[cfg(test)]
+        super::testpoint::hit_for("wants-writer", id);
         let mut guard = session.as_ref().map(|(w, _)| w.lock());
+        // R15 integration (B2's closing contract, Astra 2b): nothing is
+        // typed into a terminal being deleted (its entry goes with it).
+        if guard.is_some() && nesthook::closing(id) {
+            return;
+        }
         let e = {
             let mut map = self.reestablish.lock();
             match map.get(&id) {
@@ -571,7 +578,15 @@ impl Core {
     pub(super) fn type_reestablish_line(&self, id: Uuid, cmd: &str) -> bool {
         let writer = self.sessions.lock().get(&id).map(|s| s.writer.clone());
         let Some(w) = writer else { return false };
+        #[cfg(test)]
+        super::testpoint::hit_for("wants-writer", id);
         let mut w = w.lock();
+        // R15 integration (B2's closing contract): a terminal being deleted
+        // gets no line — the completion's reader and payload lines included
+        // (they are sent through here). Not sent: the caller stops.
+        if nesthook::closing(id) {
+            return false;
+        }
         // EVERY leg is load-bearing. Discarding these errors and returning
         // `true` reported a send that never reached the PTY - the caller
         // then advanced the chain (or declared the resume typed) on a write
@@ -606,8 +621,15 @@ impl Core {
             self.cancel_reestablish(id, "session gone before the step could be typed");
             return;
         };
+        #[cfg(test)]
+        super::testpoint::hit_for("wants-writer", id);
         let typed = {
             let mut w = writer.lock();
+            // R15 integration (B2's closing contract): no step is typed into
+            // a terminal being deleted (its entry goes with it).
+            if nesthook::closing(id) {
+                return;
+            }
             let (cmd, total) = match self.reestablish.lock().get(&id) {
                 Some(e) => match e.steps.get(idx) {
                     Some(c) => (c.clone(), e.steps.len()),
@@ -981,6 +1003,19 @@ pub(super) fn term_tail(
     }
     out.reverse();
     out
+}
+
+/// TEST ONLY (R15 integration): the two chain-typing paths, driven directly
+/// (the closing contract's tests: `r15_int_tests`).
+#[cfg(test)]
+impl Core {
+    pub(super) fn test_send_reestablish_step(&self, id: Uuid, idx: usize) {
+        self.send_reestablish_step(id, idx);
+    }
+
+    pub(super) fn test_finish_resume(&self, id: Uuid) {
+        self.finish_resume(id, |_| true, "test");
+    }
 }
 
 #[cfg(test)]

@@ -263,24 +263,11 @@ pub static TEST_PIPE: Mutex<Option<std::collections::HashMap<uuid::Uuid, TestPip
 /// TEST ONLY (R15 CD-4, Astra integration): the test suite never reaches a
 /// network — at EVERY process boundary a terminal can spawn through: the
 /// tty lane's ConPTY child (`spawn_with`) and the pipe lane's `ssh -T`
-/// child (`pipelane::connect`), beside the side lanes R14 guarded
-/// (`ssh_transport::run_hidden` / `run_sftp`). Any of `programs` that is an
-/// ssh, sftp or scp client (by file stem, whatever its directory) is
-/// refused as an unreachable host would be — an error, nothing spawned —
-/// counted in the one suite-wide counter (`TEST_NETWORK_REFUSED`) and
-/// reported on stderr with its arguments.
+/// child (`pipelane::connect`), beside the side lanes R14 guarded. One
+/// policy and one counter: `ssh_transport::test_no_network` (R15
+/// integration folded CD's copy into it).
 #[cfg(test)]
-pub(crate) fn test_no_network(programs: &[&str], args: &[String]) -> std::io::Result<()> {
-    for program in programs {
-        let stem = Path::new(program).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        if matches!(stem.as_str(), "ssh" | "sftp" | "scp") {
-            crate::ssh_transport::TEST_NETWORK_REFUSED.fetch_add(1, Ordering::SeqCst);
-            eprintln!("[test] network refused: {program} {}", args.join(" "));
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "tests never reach a network (ssh/sftp/scp refused)"));
-        }
-    }
-    Ok(())
-}
+pub(crate) use crate::ssh_transport::test_no_network;
 
 /// A publication signal (see `Session::publish_gate` / `exit_gate`).
 pub type Gate = Arc<(Mutex<GateState>, parking_lot::Condvar)>;

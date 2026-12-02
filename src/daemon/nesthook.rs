@@ -4021,6 +4021,9 @@ mod tests {
         // A line that is NOT ours erases nothing — including one that merely
         // starts the same way, and one with our text plus a trailing edit.
         let near = reader.replace("__pulse_b", "__pulse_X");
+        // R15 integration: A's shorter reader keeps `__pulse_b` (the fish
+        // head) — premise: this is a near-miss, not the reader itself.
+        assert_ne!(near, reader, "premise: the reader still carries `__pulse_b`");
         assert_eq!(
             erase_start_row(&[format!("root@host:~# {near}")], 0, &inj.reader),
             None,

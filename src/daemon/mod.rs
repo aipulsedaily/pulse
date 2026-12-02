@@ -655,6 +655,22 @@ struct NestedLife {
 ///     `remote_probe::SIDECAR_GUARD`, held across one probe sidecar's write
 ///     or removal — R14 (r14-b): one guard PER TERMINAL (its sidecar file
 ///     and its owner reservation), the table held only for the lookup.
+///     R15 (r15-b, integration): `persist::LAUNCH_REV` (the per-file launch
+///     revocation counter) is a leaf taken under `persist` or under a
+///     checkpoint file's commit guard (read with the record it authorizes,
+///     bumped in the hold of the End/Kill/Delete it accompanies), never
+///     held across anything; `remote_probe::SIDECAR_GONE` (the deleted
+///     terminals' tombstones) is a leaf under a terminal's sidecar guard;
+///     `persist::RETIRE_DUE` (owed token retirements) is a leaf, now also
+///     taken under `persist` (the settlement's hold). R15 (r15-b2):
+///     `nesthook::CLOSING` (the terminals being deleted) is a leaf under
+///     `nesthooks` (the mark and the router's lookup, one order) and read
+///     alone under a terminal's `Session.writer` by every producer that
+///     captured it; `nesthook::INGEST_MARKS` and the per-terminal discard
+///     publication slots (`PUBLISHED`: a slot is taken with nothing held and
+///     ranks before everything above — under it, the status update's
+///     `state` hold, then the broadcast's `snapshot_order` → `state` →
+///     `clients`; nothing takes a slot under any lock) are leaves.
 ///
 /// Blocking calls and the locks held across them (the complete list):
 /// - a PTY write: that session's `Session.writer` only;

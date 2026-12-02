@@ -607,8 +607,9 @@ impl Holder {
         //
         //
         // R15 (A1, Neon 1 F1 / Astra 10 / Opus A L1): only a REQUIRED query
-        // (`ReplyKey::optional`: anything but a colour query — CPR/DSR, DA,
-        // … which the attached terminal always answers) is evidence of a
+        // (`ReplyKey::required`: exactly the replies the attached terminal
+        // was measured to give — DA1/DA2, DSR/CPR, DECRQM, XTWINOPS 14t/18t)
+        // is evidence of a
         // dead link, and it stays owed until ITS reply or the handoff: no
         // other input retires it (R14 retired it on any newer keystroke —
         // a key in flight before a CPR, then a dead link, and the program
@@ -627,7 +628,7 @@ impl Holder {
         } else {
             let declined = self.unanswered.retire_optional(|t| t.elapsed() >= QUERY_WAIT);
             if declined > 0 {
-                self.log(&format!("{declined} optional terminal query(ies) (colour) not answered by the attached terminal — left unanswered"));
+                self.log(&format!("{declined} optional terminal query(ies) (colour, or another the attached terminal does not answer) not answered — left unanswered"));
             }
         }
     }
@@ -1640,6 +1641,36 @@ mod r15_query_tests {
         assert!(h.active.is_none(), "control: a required DA1 left unanswered hands the link off");
         let da1 = &answers[2];
         assert_eq!(count(&h.inq, da1), 1, "and the holder answers it once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R15 integration: vim's start asks DA2 and DECRQM (and a CPR); the
+    /// attached terminal — Pulse behind ConPTY and ssh.exe — ANSWERS them
+    /// (its replies below are the ones recorded on the R15 integration
+    /// run), so they are required, and an idle vim keeps its client: the
+    /// terminal's own replies settle the mirror's queries, nothing is
+    /// injected. Control: the same start with the DECRQM reply lost — a
+    /// required query unanswered — hands the silent link off and the
+    /// holder answers it once.
+    #[test]
+    fn a_vim_start_keeps_its_client() {
+        const VIM: &[u8] = b"\x1b[>c\x1b[?2004$p\x1b[6n";
+        const TERMINAL: &[u8] = b"\x1b[>0;10;1c\x1b[?2004;2$y\x1b[1;1R";
+        let (mut h, _peer, dir) = attached("vim");
+        let answers = asked_long_ago(&mut h, VIM);
+        assert_eq!(answers.len(), 3, "premise: the mirror answers DA2, DECRQM and the CPR: {answers:?}");
+        assert!(answers.iter().all(|a| pulse_hold::replies::key_of(a).is_some_and(|k| k.required())), "premise: all three required");
+        h.on_client_input(TERMINAL.to_vec());
+        h.answer_queries();
+        assert!(h.active.is_some() && h.unanswered.is_empty(), "an idle vim start keeps its client");
+        assert_eq!(h.inq, TERMINAL, "only the terminal's own answers reach the PTY");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut h, _peer, dir) = attached("vim-dead");
+        let answers = asked_long_ago(&mut h, VIM);
+        h.on_client_input(b"\x1b[>0;10;1c\x1b[1;1R".to_vec());
+        h.answer_queries();
+        assert!(h.active.is_none(), "control: the DECRQM left unanswered hands the link off");
+        assert_eq!(count(&h.inq, &answers[1]), 1, "and the holder answers it once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -481,6 +481,8 @@ fn a_new_runtime_install_clears_the_discard_event() {
         staged: persist::Staged::default(),
         rc_token: "0123456789abcdef".into(),
         reused_pending: false,
+        attach_tokens: vec![],
+        auth: None,
     };
     core.persist_install(id, 3, plan, 0);
     assert!(discard(&core, id).is_none(), "the event went with the episode");

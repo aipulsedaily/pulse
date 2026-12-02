@@ -51,17 +51,38 @@ fn osc_key(body: &[u8]) -> ReplyKey {
 }
 
 impl ReplyKey {
-    /// R15 (A1, Neon 1 F1 / Astra 10 / Opus A L1): a query a terminal may
-    /// simply NOT answer — the colour queries (OSC 4 palette, OSC 10/11/12
-    /// foreground/background/cursor), which the Windows console swallows
-    /// and every program asks with a timeout of its own. Everything else
-    /// (CPR/DSR, DA, XTWINOPS, DECRQM, …) is REQUIRED: the attached
-    /// terminal always answers it, and a program may block on it.
-    pub fn optional(&self) -> bool {
+    /// R15 (A1; integration): is this reply one the ATTACHED terminal is
+    /// known to give? REQUIRED is exactly that set — measured, not assumed:
+    /// Pulse's terminal behind ConPTY and ssh.exe (the console host answers
+    /// some itself, Pulse's daemon the ones it passes on) answered, on the
+    /// R15 integration run (`vtq.py` over the loopback rig):
+    ///   DA1 `CSI ? … c`, DA2 `CSI > … c`, DSR `CSI 0 n`, CPR `CSI … R`,
+    ///   DECRQM (`CSI ? Ps ; Pm $ y` and `CSI Ps ; Pm $ y`), XTWINOPS 14t
+    ///   (`CSI 4 ; … t`) and 18t (`CSI 8 ; … t`) — plus DA3 and DECRQSS,
+    ///   which the mirror never answers (DCS replies: no key here);
+    /// and left UNANSWERED: OSC 4/10/11/12 (colours), XTWINOPS 13t/19t, the
+    /// kitty keyboard query and XTVERSION. Only a required query may hold
+    /// a client to the reply (vim asks DA2 and DECRQM at every start: they
+    /// are answered, so an idle vim keeps its client); EVERYTHING ELSE is
+    /// optional — retired unanswered once its wait is over, never a reason
+    /// to hand a client off — including any reply a future mirror adds that
+    /// is not in this list.
+    pub fn required(&self) -> bool {
         match self {
-            ReplyKey::Osc(k) => k.starts_with("4;") || matches!(k.as_str(), "10" | "11" | "12"),
-            ReplyKey::Csi { .. } => false,
+            ReplyKey::Csi { marker, inter, fin, sel } => match (*marker, inter.as_slice(), *fin) {
+                (b'?' | b'>', b"", b'c') => true,      // DA1, DA2
+                (0, b"", b'n' | b'R') => true,         // DSR, CPR
+                (0 | b'?', b"$", b'y') => true,        // DECRPM (DECRQM's reply)
+                (0, b"", b't') => matches!(sel, Some(4 | 8)), // XTWINOPS 14t, 18t
+                _ => false,
+            },
+            ReplyKey::Osc(_) => false,
         }
+    }
+
+    /// Not `required`: a query the attached terminal may simply not answer.
+    pub fn optional(&self) -> bool {
+        !self.required()
     }
 }
 
@@ -214,10 +235,12 @@ impl<T> Pending<T> {
         false
     }
 
-    /// R15 (A1): the oldest REQUIRED query (see `ReplyKey::optional`; a
-    /// reply without a key is required too — nothing proves it optional).
+    /// R15 (A1; integration): the oldest REQUIRED query (see
+    /// `ReplyKey::required`). A reply without a key (a DCS, say) is
+    /// optional: no client reply could ever settle it, and nothing shows
+    /// the attached terminal gives it.
     pub fn oldest_required(&self) -> Option<&T> {
-        self.items.iter().find(|x| !x.1.as_ref().is_some_and(ReplyKey::optional)).map(|x| &x.0)
+        self.items.iter().find(|x| x.1.as_ref().is_some_and(ReplyKey::required)).map(|x| &x.0)
     }
 
     /// R15 (A1): forget (unanswered) the OPTIONAL queries for which
@@ -226,7 +249,7 @@ impl<T> Pending<T> {
     /// here: it stays until its own reply or the holder's handoff answers it.
     pub fn retire_optional(&mut self, expired: impl Fn(&T) -> bool) -> usize {
         let before = self.items.len();
-        self.items.retain(|x| !(x.1.as_ref().is_some_and(ReplyKey::optional) && expired(&x.0)));
+        self.items.retain(|x| x.1.as_ref().is_some_and(ReplyKey::required) || !expired(&x.0));
         before - self.items.len()
     }
 
@@ -267,13 +290,62 @@ mod tests {
         assert_ne!(key_of(b"\x1b]10;rgb:1/2/3\x07"), Some(osc11));
     }
 
-    /// R15 (A1): only the colour queries are optional.
+    /// R15 (A1; integration): REQUIRED is exactly what the attached terminal
+    /// answers. Each pair is (the mirror's reply — what the holder owes —,
+    /// the attached terminal's own reply, recorded through Pulse behind
+    /// ConPTY and ssh.exe on the R15 integration run): the terminal's
+    /// reply settles the mirror's query, and it is required. The queries the
+    /// attached terminal left unanswered are optional, and so is a reply
+    /// the scanner cannot key (a DCS).
+    #[test]
+    fn required_queries_are_exactly_those_the_attached_terminal_answers() {
+        let answered: [(&str, &[u8], &[u8]); 9] = [
+            ("DA1", b"\x1b[?6c", b"\x1b[?61;6;7;21;22;23;24;28;32;42c"),
+            ("DA2", b"\x1b[>0;2600;1c", b"\x1b[>0;10;1c"),
+            ("DSR", b"\x1b[0n", b"\x1b[0n"),
+            ("CPR", b"\x1b[12;40R", b"\x1b[1;1R"),
+            ("DECRQM private", b"\x1b[?2004;1$y", b"\x1b[?2004;2$y"),
+            ("DECRQM private 1", b"\x1b[?1;2$y", b"\x1b[?1;2$y"),
+            ("DECRQM ansi", b"\x1b[4;2$y", b"\x1b[4;2$y"),
+            ("XTWINOPS 14t", b"\x1b[4;384;640t", b"\x1b[4;672;1280t"),
+            ("XTWINOPS 18t", b"\x1b[8;24;80t", b"\x1b[8;42;160t"),
+        ];
+        for (name, mirror, terminal) in answered {
+            let k = key_of(mirror).unwrap_or_else(|| panic!("{name}: keyed"));
+            assert!(k.required() && !k.optional(), "{name}: answered by the attached terminal: required");
+            assert_eq!(key_of(terminal).as_ref(), Some(&k), "{name}: the terminal's own reply settles it");
+        }
+        let unanswered: [(&str, &[u8]); 8] = [
+            ("OSC 10", b"\x1b]10;rgb:0/0/0\x07"),
+            ("OSC 11", b"\x1b]11;rgb:0/0/0\x1b\\"),
+            ("OSC 12", b"\x1b]12;rgb:0/0/0\x07"),
+            ("OSC 4", b"\x1b]4;1;rgb:0/0/0\x07"),
+            ("XTWINOPS 19t", b"\x1b[9;50;200t"),
+            ("XTWINOPS 13t", b"\x1b[3;0;0t"),
+            ("kitty keyboard", b"\x1b[?0u"),
+            ("OSC 52", b"\x1b]52;c;x\x07"),
+        ];
+        for (name, mirror) in unanswered {
+            let k = key_of(mirror).unwrap_or_else(|| panic!("{name}: keyed"));
+            assert!(k.optional() && !k.required(), "{name}: not answered by the attached terminal: optional");
+        }
+        assert_eq!(key_of(b"\x1bP>|xterm(1)\x1b\\"), None, "premise: a DCS reply (XTVERSION) has no key");
+        let mut p: Pending<u8> = Pending::default();
+        p.push(1, b"\x1bP>|xterm(1)\x1b\\".to_vec());
+        p.push(2, b"\x1b[9;50;200t".to_vec());
+        p.push(3, b"\x1b[>0;2600;1c".to_vec());
+        assert_eq!(p.oldest_required(), Some(&3), "an unkeyed or unanswered query never holds the client");
+        assert_eq!(p.retire_optional(|_| true), 2, "both retired once expired");
+        assert_eq!(p.drain_answers(), (1, b"\x1b[>0;2600;1c".to_vec()), "the DA2 still owed");
+    }
+
+    /// R15 (A1): the colour queries are optional, a CPR is not.
     #[test]
     fn only_colour_queries_are_optional() {
         for r in [&b"\x1b]11;rgb:0/0/0\x07"[..], b"\x1b]10;rgb:0/0/0\x07", b"\x1b]12;rgb:0/0/0\x07", b"\x1b]4;1;rgb:0/0/0\x07"] {
             assert!(key_of(r).unwrap().optional(), "{r:?}");
         }
-        for r in [&b"\x1b[3;7R"[..], b"\x1b[0n", b"\x1b[?62;22c", b"\x1b[>0;95;0c", b"\x1b[8;24;80t", b"\x1b[?2004;1$y", b"\x1b]52;c;x\x07"] {
+        for r in [&b"\x1b[3;7R"[..], b"\x1b[0n", b"\x1b[?62;22c", b"\x1b[>0;95;0c", b"\x1b[8;24;80t", b"\x1b[?2004;1$y"] {
             assert!(!key_of(r).unwrap().optional(), "{r:?}");
         }
         let mut p: Pending<u8> = Pending::default();
