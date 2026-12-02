@@ -342,9 +342,12 @@ fn a_failed_save_never_creates_under_a_token_no_disk_names() {
         core.typed_arm(ep);
         crate::daemon::privfile::test_fail_writes(&path, false);
         let rt = core.persist.lock().get(&id).map(|r| (r.typed_new_token.clone(), r.typed_attach_only));
+        // R12 (B1-1): the attach-only rc carries a throwaway token minted
+        // now — never the live shell's own `T0` (R11).
+        let rt = rt.map(|(t, a)| (if leg == "live, creation token minted now" && t != "T0" && !t.is_empty() { "fresh".to_string() } else { t }, a));
         let want = match leg {
             "live, creation token recorded" => Some(("C1".to_string(), false)),
-            "live, creation token minted now" => Some(("T0".to_string(), true)),
+            "live, creation token minted now" => Some(("fresh".to_string(), true)),
             _ => None,
         };
         assert_eq!(rt, want, "{leg}");
