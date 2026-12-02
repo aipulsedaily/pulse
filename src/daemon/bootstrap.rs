@@ -1380,8 +1380,10 @@ __tc_emit init "{\"v\":1,\"pid\":$$,\"shell\":\"zsh\",\"home\":\"$(__tc_json_str
 /// scrub the injection line out of the interactive history so the user's
 /// `history` / Up-arrow never shows Pulse's plumbing.
 ///
-/// Gated on the last entry actually being ours (`__pulse_z`, a variable name
-/// that exists nowhere else): with `HISTCONTROL=ignorespace` — Ubuntu's stock
+/// Gated on the last entry actually being ours (`__pulse_b`, a name that
+/// exists nowhere else — R15: the reader line's own fish-head list; R14 keyed
+/// on `__pulse_z`, which the shortened POSIX reader no longer spells): with
+/// `HISTCONTROL=ignorespace` — Ubuntu's stock
 /// `ignoreboth` includes it — our leading-space line was never recorded at
 /// all and entry 1 is then the USER'S last command, which must obviously
 /// never be deleted. Belt (leading space) and braces (this scrub), because
@@ -1389,7 +1391,7 @@ __tc_emit init "{\"v\":1,\"pid\":$$,\"shell\":\"zsh\",\"home\":\"$(__tc_json_str
 const BASH_HIST_SCRUB: &str = r#"__tc_hscrub() {
   local h n
   h=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)
-  case $h in *__pulse_z*) ;; *) return 0 ;; esac
+  case $h in *__pulse_b*) ;; *) return 0 ;; esac
   h=${h#"${h%%[! ]*}"}; n=${h%%[!0-9]*}
   [ -n "$n" ] && builtin history -d "$n" 2>/dev/null
   return 0
@@ -1562,22 +1564,67 @@ pub const NESTED_LINE_MAX: usize = 3800;
 /// evaluating nothing (there is no fish body), and never in a shell that
 /// carries a Pulse token. Run in real fish, dash, busybox sh, bash and zsh
 /// by `generated_scripts`.
-const NESTED_READER_TEMPLATE: &str = " true '\\' ; : ';begin; set -l __pulse_l (sh -c \"stty -echo 2>/dev/null; head -n 4; stty echo 2>/dev/null\"); if test (count $__pulse_l) -eq 4; and string match -q -- \" : *#pb:*\" $__pulse_l[1]; and string match -q -- \" : *#pc:*\" $__pulse_l[2]; and string match -q -- \" : *#pz:*\" $__pulse_l[3]; and string match -q -- \" : *#pe:*\" $__pulse_l[4]; set -l __pulse_r (string match -r -- \"^ : . #pe:([0-9]+)[|]\" $__pulse_l[4]); set -q __pulse_r[2]; and printf \"\\e[%s;1H\\e[J\" $__pulse_r[2]; set -l __pulse_t (string match -r -- \"[|]([0-9a-f]+).\\$\" $__pulse_l[4]); if not set -q __TC_TOK; and set -q __pulse_t[2]; printf \"\\e]7717;%s;hnote;%s\\a\" $__pulse_t[2] {NOHOOK_FAMILY_HEX}; end; end; end;#'; unset __pulse_a __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_t __pulse_x;stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in \" : ' #pb:'\"*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in \" : ' #pb:'\"*)case $__pulse_c in \" : ' #pc:'\"*)case $__pulse_z in \" : ' #pz:'\"*)case $__pulse_e in \" : ' #pe:\"*)__pulse_e=${__pulse_e#\" : ' #pe:\"};__pulse_e=${__pulse_e%\"'\"};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;__pulse_t=${__pulse_e##*|};__pulse_e=${__pulse_e%|*};[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#\" : ' #pb:'\"}${__pulse_c#\" : ' #pc:'\"}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#\" : ' #pz:'\"}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_t;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;[ -z \"${__TC_TOK-}\" ]&&case ${__pulse_t-} in ''|*[^0-9a-f]*);;*)case $__pulse_k in '')__pulse_x={NOHOOK_FAMILY_HEX};;*)__pulse_x={NOHOOK_DECODE_HEX};;esac;printf '\\033]7717;%s;hnote;%s\\007' \"$__pulse_t\" \"$__pulse_x\";;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_t __pulse_x;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
+///
+/// R15 (A9, Opus B R14-1, reproduced): THE LINE IS TYPED AT A LINE EDITOR,
+/// and busybox ash's holds about 2048 bytes (Alpine): R14's fish head grew
+/// the line to 2583 bytes, ash cut it, and `sudo su` into ash sat at the
+/// `> ` continuation prompt with the payload and the user's next commands
+/// absorbed into an unterminated command line (it worked in R13). The line
+/// is now capped at `READER_LINE_MAX` (pinned), separately from
+/// `NESTED_LINE_MAX` (the payload lines are read by `read`, not the line
+/// editor). To get there, with the same logic: the POSIX staging variables
+/// are `__q<x>` (R14: `__pulse_<x>`; a prefix no Pulse body uses — the
+/// bodies the reader evaluates use `__p<x>` names of their own — every one
+/// cleared first and last); the fish head keeps the readable `__pulse_b`
+/// (its own, block-local list of the four lines — the line still says whose
+/// plumbing it is), checks the four tags in ONE anchored match over their
+/// first nine bytes (a regex: fish 4's globs have no `?`), and its locals
+/// are short; the two "no hooks here" notes share
+/// their hex head and tail (`printf` joins them around the family word —
+/// the bytes sent are the same). Typed at an interactive busybox ash on a
+/// pty by `generated_scripts`, and at root's ash after `sudo su` by the
+/// `nohook_ash` probe.
+const NESTED_READER_TEMPLATE: &str = " true '\\' ; : ';begin;set -l __pulse_b (sh -c \"stty -echo;head -n 4;stty echo\" 2>/dev/null);if string match -qr -- \"^ : . #pb: : . #pc: : . #pz: : . #pe:\\$\" (string join \"\" (string sub -l 9 -- $__pulse_b \"\"));set -l r (string match -r -- \"#pe:([0-9]+)[|]\" $__pulse_b[4]);set -q r[2];and printf \"\\e[%s;1H\\e[J\" $r[2];set -l t (string match -r -- \"[|]([0-9a-f]+).\\$\" $__pulse_b[4]);if not set -q __TC_TOK;and set -q t[2];printf \"\\e]7717;%s;hnote;%s\\a\" $t[2] {NOHOOK_FAMILY_HEX};end;end;end;#'; unset __qa __qb __qc __qz __qe __qh __qr __qk __qs __qd __qt __qx;stty -echo 2>/dev/null;case $- in *a*)set +a;__qa=1;;*)__qa=;;esac;__qh=;IFS= read -r __qb;case $__qb in \" : ' #pb:'\"*)IFS= read -r __qc;IFS= read -r __qz;IFS= read -r __qe;;esac;stty echo 2>/dev/null;__qk=;case $__qb in \" : ' #pb:'\"*)case $__qc in \" : ' #pc:'\"*)case $__qz in \" : ' #pz:'\"*)case $__qe in \" : ' #pe:\"*)__qe=${__qe#\" : ' #pe:\"};__qe=${__qe%\"'\"};__qr=${__qe%%|*};__qe=${__qe#*|};case $__qr in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__qr\";;esac;__qt=${__qe##*|};__qe=${__qe%|*};[ -n \"${BASH_VERSION-}\" ]&&__qh=${__qb#\" : ' #pb:'\"}${__qc#\" : ' #pc:'\"}&&__qk=${__qe%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__qh=${__qz#\" : ' #pz:'\"}&&__qk=${__qe#*|};;esac;;esac;;esac;;esac;case $__qk in [0-9]*' '[0-9]*)__qs=$(printf %s \"$__qh\"|cksum 2>/dev/null)&&[ \"$__qs\" = \"$__qk\" ]&&__qd=$(printf %s \"$__qh\"|base64 -d 2>/dev/null)&&[ -n \"$__qd\" ]&&{ unset __qb __qc __qz __qe __qh __qr __qk __qs __qt;[ -n \"$__qa\" ]&&set -a;eval \"$__qd\";};;esac;[ -z \"${__TC_TOK-}\" ]&&case ${__qt-} in ''|*[^0-9a-f]*);;*)__qx={NOHOOK_DECODE_WORD};case $__qk in '')__qx={NOHOOK_FAMILY_WORD};;esac;printf '\\033]7717;%s;hnote;{NOHOOK_HEX_HEAD}%s{NOHOOK_HEX_TAIL}\\007' \"$__qt\" \"$__qx\";;esac;unset __qb __qc __qz __qe __qh __qr __qk __qs __qd __qt __qx;[ -n \"${__qa-}\" ]&&set -a;unset __qa";
+/// R14: round 14's reader (the fish head, 2583 bytes: too long for
+/// busybox ash's line editor) — still Pulse's own noise in a journal
+/// recorded before the upgrade.
+const R14_READER_TEMPLATE: &str = " true '\\' ; : ';begin; set -l __pulse_l (sh -c \"stty -echo 2>/dev/null; head -n 4; stty echo 2>/dev/null\"); if test (count $__pulse_l) -eq 4; and string match -q -- \" : *#pb:*\" $__pulse_l[1]; and string match -q -- \" : *#pc:*\" $__pulse_l[2]; and string match -q -- \" : *#pz:*\" $__pulse_l[3]; and string match -q -- \" : *#pe:*\" $__pulse_l[4]; set -l __pulse_r (string match -r -- \"^ : . #pe:([0-9]+)[|]\" $__pulse_l[4]); set -q __pulse_r[2]; and printf \"\\e[%s;1H\\e[J\" $__pulse_r[2]; set -l __pulse_t (string match -r -- \"[|]([0-9a-f]+).\\$\" $__pulse_l[4]); if not set -q __TC_TOK; and set -q __pulse_t[2]; printf \"\\e]7717;%s;hnote;%s\\a\" $__pulse_t[2] {NOHOOK_FAMILY_HEX}; end; end; end;#'; unset __pulse_a __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_t __pulse_x;stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in \" : ' #pb:'\"*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in \" : ' #pb:'\"*)case $__pulse_c in \" : ' #pc:'\"*)case $__pulse_z in \" : ' #pz:'\"*)case $__pulse_e in \" : ' #pe:\"*)__pulse_e=${__pulse_e#\" : ' #pe:\"};__pulse_e=${__pulse_e%\"'\"};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;__pulse_t=${__pulse_e##*|};__pulse_e=${__pulse_e%|*};[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#\" : ' #pb:'\"}${__pulse_c#\" : ' #pc:'\"}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#\" : ' #pz:'\"}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_t;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;[ -z \"${__TC_TOK-}\" ]&&case ${__pulse_t-} in ''|*[^0-9a-f]*);;*)case $__pulse_k in '')__pulse_x={NOHOOK_FAMILY_HEX};;*)__pulse_x={NOHOOK_DECODE_HEX};;esac;printf '\\033]7717;%s;hnote;%s\\007' \"$__pulse_t\" \"$__pulse_x\";;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_t __pulse_x;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
 const R13_READER_TEMPLATE: &str = " unset __pulse_a __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_t __pulse_x;stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in \" : ' #pb:'\"*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in \" : ' #pb:'\"*)case $__pulse_c in \" : ' #pc:'\"*)case $__pulse_z in \" : ' #pz:'\"*)case $__pulse_e in \" : ' #pe:\"*)__pulse_e=${__pulse_e#\" : ' #pe:\"};__pulse_e=${__pulse_e%\"'\"};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;__pulse_t=${__pulse_e##*|};__pulse_e=${__pulse_e%|*};[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#\" : ' #pb:'\"}${__pulse_c#\" : ' #pc:'\"}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#\" : ' #pz:'\"}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_t;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;[ -z \"${__TC_TOK-}\" ]&&case ${__pulse_t-} in ''|*[^0-9a-f]*);;*)case $__pulse_k in '')__pulse_x={NOHOOK_FAMILY_HEX};;*)__pulse_x={NOHOOK_DECODE_HEX};;esac;printf '\\033]7717;%s;hnote;%s\\007' \"$__pulse_t\" \"$__pulse_x\";;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_t __pulse_x;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
 /// The reader line itself: `NESTED_READER_TEMPLATE` with the hex of the two
 /// "no hooks here" notes (`NOHOOK_NOTE_FAMILY_JSON`, `NOHOOK_NOTE_DECODE_JSON`).
 static NESTED_READER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| reader_from(NESTED_READER_TEMPLATE));
+/// R15: round 14's reader — still Pulse's own noise in an older journal.
+static R14_READER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| reader_from(R14_READER_TEMPLATE));
+
+/// R15 (A9, Opus B R14-1): the most bytes the READER line may have. It is
+/// typed at the nested shell's prompt, into its line editor: busybox ash's
+/// (Alpine) cuts a line at about 2048 bytes (measured: 2000 runs, 2100 is
+/// cut) and leaves the shell in a quote continuation. Separate from
+/// `NESTED_LINE_MAX`, which bounds the payload lines (`read` takes those,
+/// in canonical mode).
+pub const READER_LINE_MAX: usize = 2000;
 /// R14: round 13's reader (no fish head) — still Pulse's own noise in a
 /// journal recorded before the upgrade.
 static R13_READER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| reader_from(R13_READER_TEMPLATE));
 
-/// A reader template with the hex of the two "no hooks here" notes.
+/// A reader template with the hex of the two "no hooks here" notes — whole
+/// (`{NOHOOK_FAMILY_HEX}`, `{NOHOOK_DECODE_HEX}`), or (R15) as their common
+/// head and tail around the word that tells them apart
+/// (`{NOHOOK_HEX_HEAD}`, `{NOHOOK_FAMILY_WORD}`/`{NOHOOK_DECODE_WORD}`,
+/// `{NOHOOK_HEX_TAIL}`): the reader prints head, word, tail — the same bytes.
 fn reader_from(template: &str) -> String {
     let kind = format!("\"kind\":\"{NOHOOK_KIND}\"");
     debug_assert!(NOHOOK_NOTE_FAMILY_JSON.contains(&kind) && NOHOOK_NOTE_DECODE_JSON.contains(&kind));
+    let (fam, dec) = (NOHOOK_NOTE_FAMILY_JSON.as_bytes(), NOHOOK_NOTE_DECODE_JSON.as_bytes());
+    let head = fam.iter().zip(dec).take_while(|(a, b)| a == b).count();
+    let tail = fam.iter().rev().zip(dec.iter().rev()).take_while(|(a, b)| a == b).count();
     template
-        .replace("{NOHOOK_FAMILY_HEX}", &pulse_hold::hex(NOHOOK_NOTE_FAMILY_JSON.as_bytes()))
-        .replace("{NOHOOK_DECODE_HEX}", &pulse_hold::hex(NOHOOK_NOTE_DECODE_JSON.as_bytes()))
+        .replace("{NOHOOK_FAMILY_HEX}", &pulse_hold::hex(fam))
+        .replace("{NOHOOK_DECODE_HEX}", &pulse_hold::hex(dec))
+        .replace("{NOHOOK_HEX_HEAD}", &pulse_hold::hex(&fam[..head]))
+        .replace("{NOHOOK_HEX_TAIL}", &pulse_hold::hex(&fam[fam.len() - tail..]))
+        .replace("{NOHOOK_FAMILY_WORD}", &pulse_hold::hex(&fam[head..fam.len() - tail]))
+        .replace("{NOHOOK_DECODE_WORD}", &pulse_hold::hex(&dec[head..dec.len() - tail]))
 }
 
 /// N9: the reader lines earlier Pulse builds typed, still recognized as
@@ -1598,7 +1645,7 @@ const R12_READER: &str = " unset __pulse_a __pulse_b __pulse_c __pulse_z __pulse
 pub(crate) fn is_nested_reader(cmd: &str) -> bool {
     let c = cmd.trim();
     c.len() >= 24
-        && [NESTED_READER.as_str(), R13_READER.as_str()].into_iter().chain(PAST_NESTED_READERS).any(|r| {
+        && [NESTED_READER.as_str(), R14_READER.as_str(), R13_READER.as_str()].into_iter().chain(PAST_NESTED_READERS).any(|r| {
             let r = r.trim();
             r.starts_with(c) || c.starts_with(r)
         })
@@ -1700,9 +1747,10 @@ impl NestedInjection {
             format!("{te}{row}|{bs}|{zs}|{}'", self.ack_tok.as_deref().unwrap_or_default()),
         ]
     }
-    /// Every line fits the canonical-mode limit.
+    /// Every line fits its limit: the reader the line editor's
+    /// (`READER_LINE_MAX`, R15), the payload lines the canonical-mode one.
     pub fn within_line_limit(&self) -> bool {
-        self.reader.len() <= NESTED_LINE_MAX
+        self.reader.len() <= READER_LINE_MAX
             && self.payload_lines().iter().all(|l| l.len() <= NESTED_LINE_MAX)
     }
 }
@@ -2045,28 +2093,28 @@ mod tests {
         // The erase is a ROW the shell formats itself — digits only — not a
         // blob it evaluates.
         assert!(
-            inj.reader.contains(r#"__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\033[%s;1H\033[J' "$__pulse_r";;esac"#),
+            inj.reader.contains(r#"__qr=${__qe%%|*};__qe=${__qe#*|};case $__qr in ''|*[^0-9]*);;*)printf '\033[%s;1H\033[J' "$__qr";;esac"#),
             "the erase must be a digits-only row the shell formats"
         );
 
         // NOTHING UNTAGGED IS EVER EVALUATED (the H2-shaped desync). Exactly
-        // one eval, and the only string it can see is `__pulse_h`, which is
+        // one eval, and the only string it can see is `__qh`, which is
         // reset first and assigned ONLY inside the four nested tag cases.
         assert_eq!(inj.reader.matches("eval").count(), 1, "one eval, of the body only");
-        assert!(inj.reader.contains(r#"[ "$__pulse_s" = "$__pulse_k" ]&&__pulse_d=$(printf %s "$__pulse_h"|base64 -d 2>/dev/null)&&[ -n "$__pulse_d" ]&&{ "#));
-        let reset = inj.reader.find("__pulse_h=;").expect("the body string is reset first");
+        assert!(inj.reader.contains(r#"[ "$__qs" = "$__qk" ]&&__qd=$(printf %s "$__qh"|base64 -d 2>/dev/null)&&[ -n "$__qd" ]&&{ "#));
+        let reset = inj.reader.find("__qh=;").expect("the body string is reset first");
         let first_read = inj.reader.find("read -r").unwrap();
-        assert!(reset < first_read, "a stale __pulse_h must never survive into the eval");
+        assert!(reset < first_read, "a stale __qh must never survive into the eval");
         let [tb, tc, tz, te] = NESTED_TAGS;
         let gate = format!(
-            "case $__pulse_b in \"{tb}\"*)case $__pulse_c in \"{tc}\"*)case $__pulse_z in \"{tz}\"*)case $__pulse_e in \"{te}\"*)"
+            "case $__qb in \"{tb}\"*)case $__qc in \"{tc}\"*)case $__qz in \"{tz}\"*)case $__qe in \"{te}\"*)"
         );
         let gate_at = inj.reader.find(&gate).expect("all four tags gate the body");
         let gate_end = inj.reader[gate_at..].find(";;esac;;esac;;esac;;esac;").unwrap() + gate_at;
-        for (i, _) in inj.reader.match_indices("__pulse_h=$").chain(inj.reader.match_indices("__pulse_h=${")) {
+        for (i, _) in inj.reader.match_indices("__qh=$").chain(inj.reader.match_indices("__qh=${")) {
             assert!(
                 gate_at < i && i < gate_end,
-                "__pulse_h may only be assigned inside the tag gate (offset {i})"
+                "__qh may only be assigned inside the tag gate (offset {i})"
             );
         }
         // ...and the first line decides whether the other three are read at
@@ -2074,7 +2122,7 @@ mod tests {
         // any more of the user's input.
         assert!(
             inj.reader.contains(&format!(
-                "IFS= read -r __pulse_b;case $__pulse_b in \"{tb}\"*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac"
+                "IFS= read -r __qb;case $__qb in \"{tb}\"*)IFS= read -r __qc;IFS= read -r __qz;IFS= read -r __qe;;esac"
             )),
             "lines 2-4 must only be read after line 1 proved to be ours"
         );
@@ -2140,7 +2188,7 @@ mod tests {
         );
         assert!(bash.contains("builtin history -d"), "history scrub missing");
         assert!(
-            bash.contains("case $h in *__pulse_z*)"),
+            bash.contains("case $h in *__pulse_b*)"),
             "the scrub must only ever delete OUR line"
         );
         // ...and NOT the login-chain/motd prelude: a nested shell already ran
@@ -2206,12 +2254,12 @@ mod tests {
     #[test]
     fn the_reader_never_exports_its_staging() {
         let r = NESTED_READER.as_str();
-        let off = r.find("case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;").expect("allexport off first");
+        let off = r.find("case $- in *a*)set +a;__qa=1;;*)__qa=;;esac;").expect("allexport off first");
         assert!(off < r.find("read -r").unwrap(), "before anything is read");
-        let unset = r.find("{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_t;").expect("staging gone before the body");
-        let restore = r.find("[ -n \"$__pulse_a\" ]&&set -a;eval").expect("restored for the body only");
+        let unset = r.find("{ unset __qb __qc __qz __qe __qh __qr __qk __qs __qt;").expect("staging gone before the body");
+        let restore = r.find("[ -n \"$__qa\" ]&&set -a;eval").expect("restored for the body only");
         assert!(unset < restore);
-        assert!(r.ends_with("[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a"), "restored on every path");
+        assert!(r.ends_with("[ -n \"${__qa-}\" ]&&set -a;unset __qa"), "restored on every path");
     }
 
     /// M9: `posix_cksum` is the utility's — vectors printed by the cksum of
@@ -2246,20 +2294,20 @@ mod tests {
         assert_eq!(b, posix_cksum(inj.bash_b64.as_bytes()), "the bash body's sum first");
         assert_eq!(z, posix_cksum(inj.zsh_b64.as_bytes()), "the zsh body's second");
         assert!(
-            inj.reader.contains(r#"[ -n "${BASH_VERSION-}" ]&&__pulse_h=${__pulse_b#" : ' #pb:'"}${__pulse_c#" : ' #pc:'"}&&__pulse_k=${__pulse_e%%|*}"#),
+            inj.reader.contains(r#"[ -n "${BASH_VERSION-}" ]&&__qh=${__qb#" : ' #pb:'"}${__qc#" : ' #pc:'"}&&__qk=${__qe%%|*}"#),
             "bash checks against the first sum"
         );
         assert!(
-            inj.reader.contains(r#"[ -n "${ZSH_VERSION-}" ]&&__pulse_h=${__pulse_z#" : ' #pz:'"}&&__pulse_k=${__pulse_e#*|}"#),
+            inj.reader.contains(r#"[ -n "${ZSH_VERSION-}" ]&&__qh=${__qz#" : ' #pz:'"}&&__qk=${__qe#*|}"#),
             "zsh against the second"
         );
         assert!(
-            inj.reader.contains(r#"__pulse_e=${__pulse_e#" : ' #pe:"};__pulse_e=${__pulse_e%"'"};__pulse_r=${__pulse_e%%|*}"#),
+            inj.reader.contains(r#"__qe=${__qe#" : ' #pe:"};__qe=${__qe%"'"};__qr=${__qe%%|*}"#),
             "R11: the erase line's tag and closing quote are stripped before the row and sums are split"
         );
         // N9: a well-formed expected sum, a SUCCESSFUL cksum equal to it, a
         // successful non-empty decode — only then the one eval.
-        let proof = r#"case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s "$__pulse_h"|cksum 2>/dev/null)&&[ "$__pulse_s" = "$__pulse_k" ]&&__pulse_d=$(printf %s "$__pulse_h"|base64 -d 2>/dev/null)&&[ -n "$__pulse_d" ]&&{ "#;
+        let proof = r#"case $__qk in [0-9]*' '[0-9]*)__qs=$(printf %s "$__qh"|cksum 2>/dev/null)&&[ "$__qs" = "$__qk" ]&&__qd=$(printf %s "$__qh"|base64 -d 2>/dev/null)&&[ -n "$__qd" ]&&{ "#;
         let guard = inj.reader.find(proof).expect("the eval needs the proof");
         let evl = inj.reader.find("eval").expect("eval");
         assert!(guard < evl && inj.reader[guard..evl].matches(";;").count() == 0, "the only eval is inside the proven branch");

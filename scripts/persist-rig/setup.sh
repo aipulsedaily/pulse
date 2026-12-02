@@ -6,6 +6,8 @@
 #   - pwuser: password auth (rig-pass-7731) for the in-band upload probes
 #     (a host without key auth — the side lane cannot be used there);
 #   - root's login shell is bash (the probes inject bash hooks into it);
+#     `nohook_ash` switches it to busybox ash for its own run (R15: the
+#     main Alpine case, plain `sudo su` into ash) and back;
 #   - zsh: generated_scripts runs the nested reader and hooks in it, and at
 #     an interactive zsh prompt through a pty (python3);
 #   - mallory: a second unprivileged account (cross-user refusals).

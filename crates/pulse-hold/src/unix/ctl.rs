@@ -3,7 +3,6 @@
 
 use std::io::{BufRead, Write};
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -71,15 +70,41 @@ pub fn connect_verdict(r: &std::io::Result<()>) -> Liveness {
     }
 }
 
+/// R15 (A10, Opus B R14-2): how long a liveness check waits for a
+/// session's socket to take the connection — a holder that is alive but
+/// wedged (its backlog full) makes a unix `connect` WAIT — before the check
+/// says Unknown (never "gone").
+pub(super) const PROBE_WAIT: Duration = Duration::from_secs(2);
+
+/// The verdict of one bounded connect to session `id`'s socket in `run`.
+pub fn sock_verdict(run: &Path, id: &str) -> Liveness {
+    path_verdict(&run.join(format!("{id}.sock")))
+}
+
+/// The verdict of one bounded connect to the socket at `path`.
+pub fn path_verdict(path: &Path) -> Liveness {
+    connect_verdict(&super::attach::connect_bounded(path, PROBE_WAIT).map(|_| ()))
+}
+
 pub fn liveness(run: &Path, id: &str, sc: &Sidecar) -> Liveness {
-    // M6: "another boot" only when BOTH boot ids are known and differ — a
-    // boot id that could not be read here proves nothing: the socket decides.
-    if let Some(now) = sys::boot_id() {
-        if !sc.boot.is_empty() && sc.boot != now {
-            return Liveness::Stale;
+    // R15 (A2, Astra 3): the SOCKET first. The run directory outlives a
+    // boot: a holder started in this boot under the id of an old-boot
+    // sidecar answers on its socket before its own sidecar replaces the old
+    // one — R14 read the old boot id first and declared that live session
+    // stale (gc then unlinked its socket). A socket that answers is live,
+    // whatever the sidecar says; one that provably does not is gone.
+    match sock_verdict(run, id) {
+        Liveness::Unknown(why) => {
+            // M6: "another boot" only when BOTH boot ids are known and
+            // differ — a boot id that could not be read here proves
+            // nothing. An unanswerable socket of another boot is gone.
+            match sys::boot_id() {
+                Some(now) if !sc.boot.is_empty() && sc.boot != now => Liveness::Stale,
+                _ => Liveness::Unknown(why),
+            }
         }
+        v => v,
     }
-    connect_verdict(&UnixStream::connect(run.join(format!("{id}.sock"))).map(|_| ()))
 }
 
 /// J11: one `ls` scan of the runtime directory: the session ids found, and
@@ -140,7 +165,7 @@ fn reexec_build(sc: &Sidecar) -> Option<String> {
 
 pub(super) fn ctl(run: &Path, id: &str, msg: &C2H) -> Result<H2C, String> {
     let sock = run.join(format!("{id}.sock"));
-    let mut s = UnixStream::connect(&sock).map_err(|e| format!("no session {id}: {e}"))?;
+    let mut s = super::attach::connect_bounded(&sock, PROBE_WAIT).map_err(|e| format!("no session {id}: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
     wire::write_frame(&mut s, msg).map_err(|e| e.to_string())?;
     wire::read_frame::<H2C>(&mut s).map_err(|e| e.to_string())
@@ -161,7 +186,7 @@ pub fn cmd_ls() -> i32 {
 }
 
 /// The listing of run dir `run` (one JSON object per line).
-fn ls_at(run: &Path, out: &mut impl Write) {
+pub(super) fn ls_at(run: &Path, out: &mut impl Write) {
     let run = run.to_path_buf();
     // J11: an enumeration that failed (or a liveness that could not be
     // checked) is reported as such — a final `incomplete` record — never as
@@ -174,10 +199,9 @@ fn ls_at(run: &Path, out: &mut impl Write) {
                 // M6: no sidecar (only a socket, or it vanished since the
                 // scan): never a default (proto 0) session. Only a socket
                 // proven dead is stale; anything else is unknown.
-                match connect_verdict(&UnixStream::connect(run.join(format!("{id}.sock"))).map(|_| ())) {
+                match sock_verdict(&run, &id) {
                     Liveness::Stale => {
-                        let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "stale": true }));
-                        gc_session_if_dead(&run, &id);
+                        listed_stale(&run, &id, out, &mut incomplete);
                         continue;
                     }
                     // A holder binds its socket, then writes its sidecar: a
@@ -210,8 +234,7 @@ fn ls_at(run: &Path, out: &mut impl Write) {
         match liveness(&run, &id, &sc) {
             Liveness::Live => {}
             Liveness::Stale => {
-                let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "stale": true }));
-                gc_session_if_dead(&run, &id);
+                listed_stale(&run, &id, out, &mut incomplete);
                 continue;
             }
             Liveness::Unknown(why) => {
@@ -304,6 +327,11 @@ pub fn valid_inst(i: &str) -> bool {
 /// id — nothing was ended; the answer is `replaced <id> <running inst>`.
 pub const KILL_REPLACED_RC: i32 = 5;
 
+/// R15 (A2, Astra 3 / Neon 2 R14-1): how long a kill waits for a creation
+/// reservation another party holds (a creator's check, a holder publishing
+/// itself, gc) before it answers UNCERTAIN.
+pub(super) const KILL_RESERVE_WAIT: Duration = Duration::from_secs(2);
+
 /// The kill of session `id` in run dir `run`: the line(s) it answers and
 /// the exit code. R14 (A5): with `expect` (`--inst`), only while the
 /// session runs THAT holder instance — checked by the holder itself, in the
@@ -314,7 +342,18 @@ pub const KILL_REPLACED_RC: i32 = 5;
 ///  - `replaced <id> <inst>` (`KILL_REPLACED_RC`): another instance runs
 ///    under the id — it was NOT ended;
 ///  - `absent <id>` (0): nothing runs under the id (proven);
-///  - `error <id>: …` (3).
+///  - `unsupported <id> <inst> (…)` (`KILL_UNSUPPORTED_RC`, R15): the
+///    session runs another build that does not advertise the instance check
+///    (`QUALIFIED_KILL_CAP`) — nothing was handed over, nothing ended;
+///  - `error <id>: …` (3) — R15: also while another party holds the id's
+///    creation reservation (a holder may be starting): UNCERTAIN.
+///
+/// R15 (A2, Astra 3): "absent" is decided UNDER the creation reservation
+/// (`attach::reserve_creation`): with it held, no holder can be starting
+/// under the id, so a proven-dead check (and the collection that goes with
+/// it) means what it says. R14 answered `absent` from a missing socket while
+/// a reserved holder was still about to bind — End succeeded, then the
+/// session came up.
 pub(super) fn kill_at(run: &Path, id: &str, expect: Option<&str>) -> (String, i32) {
     // Pulse counts a kill done only on one of two positive answers on
     // stdout: "killed <id>" (the holder acknowledged) or "absent <id>" (no
@@ -322,46 +361,137 @@ pub(super) fn kill_at(run: &Path, id: &str, expect: Option<&str>) -> (String, i3
     // non-zero and the kill stays queued.
     // K10: "absent" only on PROOF (no socket, nobody listening, another
     // boot, the holder's process gone) — a check that failed is an error.
-    let sc = match sidecar_read(run, id) {
-        Ok(Some(sc)) => sc,
-        Ok(None) => {
-            return match connect_verdict(&UnixStream::connect(run.join(format!("{id}.sock"))).map(|_| ())) {
-                Liveness::Stale => {
-                    gc_session_if_dead(run, id);
-                    (format!("absent {id}"), 0)
-                }
-                Liveness::Live => (format!("error {id}: a socket without a sidecar"), 3),
-                Liveness::Unknown(why) => (format!("error {id}: its socket could not be checked ({why})"), 3),
-            };
+    let lock = match super::attach::reserve_creation(run, id, KILL_RESERVE_WAIT) {
+        Ok(fd) => fd,
+        Err(super::attach::Reserve::Busy) => {
+            return (format!("error {id}: a holder may be starting under this id (its creation is in progress) — nothing ended, not known absent"), 3)
         }
-        Err(why) => return (format!("error {id}: {why}"), 3),
+        Err(super::attach::Reserve::Failed(e)) => return (format!("error {id}: its creation reservation could not be checked ({e})"), 3),
     };
-    match liveness(run, id, &sc) {
-        Liveness::Live => {}
-        Liveness::Stale => {
-            gc_session_if_dead(run, id);
-            return (format!("absent {id}"), 0);
-        }
-        Liveness::Unknown(why) => {
-            if sys::proven_gone(sc.pid) {
-                // Its holder process is PROVEN gone (ESRCH, this boot): the
-                // session is. (Its files stay until a check can prove the
-                // socket dead.) M6: EPERM, or no usable pid, proves nothing.
-                return (format!("absent {id}"), 0);
-            }
-            return (format!("error {id}: holder {} not proven gone and not answering ({why})", sc.pid), 3);
-        }
-    }
+    let decided = kill_verdict(run, id);
+    // SAFETY: our reservation's descriptor (released as it closes) — before
+    // anything is handed to a holder (its own end cleans up under it).
+    unsafe { libc::close(lock) };
+    let sc = match decided {
+        Ok(sc) => sc,
+        Err(answer) => return answer,
+    };
     if skewed(&sc) {
         // R14 (A5): a build this one hands over to may not know the
         // instance check: what its sidecar says is checked first.
         if expect.is_some_and(|w| !sc.inst.is_empty() && w != sc.inst) {
             return (format!("replaced {id} {}", sc.inst), KILL_REPLACED_RC);
         }
+        // R15 (A5, Astra 5): an instance-qualified kill is handed only to a
+        // build that ADVERTISES the check (`version` … `caps kill-inst`): an
+        // older one may ignore `--inst` and end whatever runs.
+        if expect.is_some() {
+            if let Err(why) = build_has_cap(&sc.build, QUALIFIED_KILL_CAP) {
+                return (format!("unsupported {id} {} ({why})", sc.inst), KILL_UNSUPPORTED_RC);
+            }
+        }
         let why = reexec_build(&sc).unwrap_or_default();
         return (format!("error {id}: the session runs another build ({why})"), 3);
     }
     kill_answer(id, ctl(run, id, &C2H::Kill { expect: expect.map(str::to_string) }))
+}
+
+/// `kill_at`'s decision under the creation reservation: the live session's
+/// sidecar (Ok), or the final answer (Err) — `absent` (its files collected
+/// here, still under the reservation) or an error.
+fn kill_verdict(run: &Path, id: &str) -> Result<Sidecar, (String, i32)> {
+    let sc = match sidecar_read(run, id) {
+        Ok(Some(sc)) => sc,
+        Ok(None) => {
+            return Err(match sock_verdict(run, id) {
+                Liveness::Stale => {
+                    collect_dead_held(run, id);
+                    (format!("absent {id}"), 0)
+                }
+                Liveness::Live => (format!("error {id}: a socket without a sidecar"), 3),
+                Liveness::Unknown(why) => (format!("error {id}: its socket could not be checked ({why})"), 3),
+            });
+        }
+        Err(why) => return Err((format!("error {id}: {why}"), 3)),
+    };
+    match liveness(run, id, &sc) {
+        Liveness::Live => Ok(sc),
+        Liveness::Stale => {
+            collect_dead_held(run, id);
+            Err((format!("absent {id}"), 0))
+        }
+        Liveness::Unknown(why) => {
+            if sys::proven_gone(sc.pid) {
+                // Its holder process is PROVEN gone (ESRCH, this boot): the
+                // session is. (Its files stay until a check can prove the
+                // socket dead.) M6: EPERM, or no usable pid, proves nothing.
+                return Err((format!("absent {id}"), 0));
+            }
+            Err((format!("error {id}: holder {} not proven gone and not answering ({why})", sc.pid), 3))
+        }
+    }
+}
+
+/// R15 (A5, Astra 5): the word in `pulse-hold version`'s `caps` list that
+/// says this build's holder checks `kill --inst` itself (R14's `expect`).
+/// A build without it is never handed an instance-qualified kill. Pulse
+/// (r15-b) checks the same word before it sends one.
+pub const QUALIFIED_KILL_CAP: &str = "kill-inst";
+
+/// R15 (A5): the exit status of a qualified kill this build would have to
+/// hand to another build that does not advertise `QUALIFIED_KILL_CAP`:
+/// nothing was handed over, nothing ended (`unsupported <id> <inst> (…)`).
+pub const KILL_UNSUPPORTED_RC: i32 = 7;
+
+/// R15 (A5): does the installed build `sha` advertise `cap` in its
+/// `version` line? Run (bounded) and read — Err says why not.
+fn build_has_cap(sha: &str, cap: &str) -> Result<(), String> {
+    let Some(bin) = sys::verified_build(sha) else {
+        return Err(format!("build {} is not installed", sys::build_label(sha)));
+    };
+    let out = run_bounded(&bin, &["version"], Duration::from_secs(5))?;
+    if version_caps(&out).any(|c| c == cap) {
+        Ok(())
+    } else {
+        Err(format!("build {} does not advertise {cap}", sys::build_label(sha)))
+    }
+}
+
+/// (pure) The capability words of a `version` line (the words after `caps`).
+pub fn version_caps(line: &str) -> impl Iterator<Item = &str> {
+    line.lines().next().unwrap_or("").split_whitespace().skip_while(|w| *w != "caps").skip(1)
+}
+
+/// Run `bin args` with no input, its stdout read — killed (its own child,
+/// by its pid) after `limit`.
+fn run_bounded(bin: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(bin)
+        .args(args)
+        .env_remove("PULSE_HOLD_REEXEC")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("it could not be run ({e})"))?;
+    let mut out = String::new();
+    // (A `version` line is far below a pipe's capacity: read after the exit.)
+    let t0 = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if t0.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("its `version` did not answer".into());
+            }
+        }
+    }
+    if let Some(mut o) = child.stdout.take() {
+        let _ = o.read_to_string(&mut out);
+    }
+    Ok(out)
 }
 
 /// (pure) What the holder's answer to a kill proves (see `kill_at`).
@@ -414,25 +544,73 @@ pub fn cmd_screen(id: &str) -> i32 {
 }
 
 fn gc_session_if_dead(run: &Path, id: &str) {
-    // A creator holds `<id>.lock` from before its holder exists until the
-    // socket answers: a session being started is never swept from under it.
-    // R14 (A2): the same checked, path-verified reservation a creator takes
-    // (`attach::reserve_creation`), without waiting: held by a starter (or
-    // a holder not yet bound), the session is left alone.
-    let Ok(lock) = super::attach::reserve_creation(run, id, Duration::ZERO) else { return };
-    // Dead = PROVEN dead (K10): another boot's sidecar, no socket, or
-    // nobody listening (this machine's run dir only — another machine's
-    // sessions live in their own directory). A check that failed
-    // (permissions, resources) or an unreadable sidecar removes nothing.
-    if let Ok(sc) = sidecar_read(run, id) {
-        if liveness(run, id, &sc.unwrap_or_default()) == Liveness::Stale {
+    let _ = settle_dead(run, id);
+}
+
+/// R15 (A2): what `settle_dead` found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Settle {
+    /// Proven dead under the reservation: its files are collected.
+    Gone,
+    /// Not proven dead (live, or the check failed): nothing removed.
+    Kept,
+    /// Another party holds the creation reservation — a holder may be
+    /// starting under the id: nothing is known, nothing removed.
+    Busy,
+}
+
+/// A session's collection, under its creation reservation. A creator
+/// holds `<id>.lock` from before its holder exists until the holder's
+/// socket answers AND (R15) its sidecar is published: a session being
+/// started is never swept from under it. R14 (A2): the same checked,
+/// path-verified reservation a creator takes (`attach::reserve_creation`),
+/// without waiting: held by a starter (or a holder not yet published), the
+/// session is left alone (`Busy`).
+pub(super) fn settle_dead(run: &Path, id: &str) -> Settle {
+    let Ok(lock) = super::attach::reserve_creation(run, id, Duration::ZERO) else { return Settle::Busy };
+    let r = if collect_dead_held(run, id) { Settle::Gone } else { Settle::Kept };
+    // SAFETY: our reservation's descriptor (released as it closes).
+    unsafe { libc::close(lock) };
+    r
+}
+
+/// `settle_dead` by a caller that holds the reservation: collect the
+/// session's files when it is PROVEN dead; true when it was.
+fn collect_dead_held(run: &Path, id: &str) -> bool {
+    // Dead = PROVEN dead (K10): no socket, nobody listening, or (R15: only
+    // when the socket cannot be checked) another boot's sidecar — this
+    // machine's run dir only (another machine's sessions live in their own
+    // directory). A check that failed (permissions, resources) or an
+    // unreadable sidecar removes nothing.
+    match sidecar_read(run, id) {
+        Ok(sc) if liveness(run, id, sc.as_ref().unwrap_or(&Sidecar::default())) == Liveness::Stale => {
             holder::cleanup_held(run, id);
             let _ = std::fs::remove_file(run.join(format!("{id}.log")));
             let _ = std::fs::remove_file(run.join(format!("{id}.log.1")));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// R15 (A2): an `ls` entry whose check said stale: listed `stale` only
+/// when it is proven so under the creation reservation (and collected);
+/// while a holder may be starting under the id it is `unknown` and the
+/// listing incomplete — never an absence a reader could prune on.
+fn listed_stale(run: &Path, id: &str, out: &mut impl Write, incomplete: &mut Vec<String>) {
+    match settle_dead(run, id) {
+        Settle::Gone => {
+            let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "stale": true }));
+        }
+        Settle::Busy => {
+            let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unknown": true }));
+            incomplete.push(format!("{id}: a holder may be starting under this id"));
+        }
+        Settle::Kept => {
+            let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unknown": true }));
+            incomplete.push(format!("{id}: it came up (or could not be checked) while it was listed"));
         }
     }
-    // SAFETY: our reservation's descriptor (released as it closes).
-    unsafe { libc::close(lock) };
 }
 
 /// An upload's temporary file: the side lane's and the in-band uploader's
@@ -1030,13 +1208,18 @@ pub fn cmd_self_check(expect: &str) -> i32 {
 }
 
 pub fn cmd_version() -> i32 {
-    let sha = sys::self_sha();
-    println!(
-        "pulse-hold {} proto {PROTO} build {}",
-        env!("CARGO_PKG_VERSION"),
-        &sha[..sha.len().min(12)]
-    );
+    println!("{}", version_line());
     0
+}
+
+/// `pulse-hold version`: `pulse-hold <version> proto <P> build <sha12> caps
+/// <word>…`. R15 (A5): the `caps` list names what this build's holder does
+/// that an older one may not — `QUALIFIED_KILL_CAP` (its holder checks
+/// `kill --inst` itself). Words are only ever added; a reader looks for
+/// the word after `caps`.
+pub fn version_line() -> String {
+    let sha = sys::self_sha();
+    format!("pulse-hold {} proto {PROTO} build {} caps {QUALIFIED_KILL_CAP}", env!("CARGO_PKG_VERSION"), &sha[..sha.len().min(12)])
 }
 
 pub fn cmd_render(args: &[String]) -> i32 {
@@ -1215,7 +1398,8 @@ mod listing_tests {
     /// M6 (reproduced by Opus B): a boot id that could not be read HERE is
     /// not "another boot" — the socket decides. A live session whose sidecar
     /// recorded a real boot keeps its files, and kill never says "absent".
-    /// Premise: a KNOWN other boot is stale. Control: unreadable boot, no
+    /// Premise: a KNOWN other boot is stale when its socket cannot answer
+    /// (R15: a socket that answers is live). Control: unreadable boot, no
     /// socket — proven dead, collected.
     #[test]
     fn an_unreadable_boot_id_is_not_another_boot() {
@@ -1229,8 +1413,17 @@ mod listing_tests {
         let l = hang_up_listener(&d, id);
         let sc = sidecar_read(&d, id).unwrap().unwrap();
         sys::TEST_BOOT.with(|t| *t.borrow_mut() = Some(Some("this-boot".into())));
-        assert_eq!(liveness(&d, id, &sc), Liveness::Stale, "premise: a KNOWN other boot is stale");
+        // R15 (A2, Astra 3): the socket first — one that answers is live,
+        // whatever boot its sidecar names (R14: stale, and gc unlinked it).
+        assert_eq!(liveness(&d, id, &sc), Liveness::Live, "a live socket outvotes an old boot's sidecar");
+        // Premise: a KNOWN other boot settles a socket that cannot be
+        // checked (here ELOOP) — stale.
+        let o = "e0000000-0000-0000-0000-0000000000ef";
+        std::fs::write(d.join(format!("{o}.json")), format!(r#"{{"boot":"an-earlier-boot","pid":1,"proto":{PROTO}}}"#)).unwrap();
+        std::os::unix::fs::symlink(format!("{o}.sock"), d.join(format!("{o}.sock"))).unwrap();
+        assert_eq!(liveness(&d, o, &sidecar_read(&d, o).unwrap().unwrap()), Liveness::Stale, "premise: a KNOWN other boot, its socket unanswerable, is stale");
         sys::TEST_BOOT.with(|t| *t.borrow_mut() = Some(None));
+        assert!(matches!(liveness(&d, o, &sidecar_read(&d, o).unwrap().unwrap()), Liveness::Unknown(_)), "an unreadable boot id: unknown");
         assert_eq!(liveness(&d, id, &sc), Liveness::Live, "an unreadable boot id: the socket decides");
         gc_session_if_dead(&d, id);
         assert!(d.join(format!("{id}.json")).exists() && d.join(format!("{id}.sock")).exists(), "gc keeps a live session's files");

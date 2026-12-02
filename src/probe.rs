@@ -14396,6 +14396,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("typed_lane_off", case_typed_lane_off),
         ("nohook_after_sudo_su", case_nohook_after_sudo_su),
         ("nohook_fish", case_nohook_fish),
+        ("nohook_ash", case_nohook_ash),
     ];
 
     let selected: Vec<_> = match case {
@@ -14544,9 +14545,20 @@ fn case_typed_lane_off() -> anyhow::Result<()> {
     // R14 (A4, Astra 15): what the typed lane would leave on the HOST — a
     // holder session (a socket) or an uploaded build — read before and
     // after the episode: nothing may appear.
-    let host_state = || rig_run(&rig, "ls -1 $HOME/.pulse/run/*/ $HOME/.pulse/rt/ 2>/dev/null | sort; echo HOST-STATE-END", b"");
+    // R15 (A7, Astra 12): every directory is reported as ABSENT, or listed
+    // (`DIR` + its entries) — an enumeration that FAILED is `UNREADABLE`
+    // and fails the case (R14's `2>/dev/null` read it as empty).
+    let host_state = || {
+        rig_run(
+            &rig,
+            "inv() { if [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; then echo \"ABSENT $1\"; return; fi; \
+             if l=$(ls -1A \"$1\" 2>&1); then echo \"DIR $1\"; printf '%s\\n' \"$l\" | sort | sed 's/^/  /'; else echo \"UNREADABLE $1: $l\"; fi; }; \
+             inv \"$HOME/.pulse/rt\"; inv \"$HOME/.pulse/run\"; for m in \"$HOME\"/.pulse/run/*/; do [ -d \"$m\" ] && inv \"${m%/}\"; done; echo HOST-STATE-END",
+            b"",
+        )
+    };
     let before = host_state()?;
-    anyhow::ensure!(before.contains("HOST-STATE-END"), "premise: the host's Pulse state is readable: {before:?}");
+    anyhow::ensure!(before.contains("HOST-STATE-END") && !before.contains("UNREADABLE"), "premise: the host's Pulse state is readable: {before:?}");
     let log0 = daemon_log_len();
     let mut c = Conn::open()?;
     let _ = c.first_snapshot()?;
@@ -14599,6 +14611,7 @@ fn case_typed_lane_off() -> anyhow::Result<()> {
     // R14: and on the host, nothing of the lane: no holder session, no
     // upload.
     let after = host_state()?;
+    anyhow::ensure!(after.contains("HOST-STATE-END") && !after.contains("UNREADABLE"), "the host's Pulse state could not be read after the episode: {after:?}");
     anyhow::ensure!(after == before, "with the typed lane off the host's Pulse state changed:\nbefore {before:?}\nafter  {after:?}");
     ensure_no_new_panics(log0)?;
     c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
@@ -14636,44 +14649,91 @@ fn case_nohook_fish() -> anyhow::Result<()> {
     nohook_held_case("fish", "__probe_nohook_fish__", 13900)
 }
 
-/// The host-side gate of `nohook_held_case` (installed as root): a `stty`
-/// first on root's PATH that, while armed, marks the reader's `-echo`
-/// ("entered") and holds its `echo` ("in the reads" → wait for "open").
-const NOHOOK_GATE: &str = "/tmp/pulse-nohook-gate";
-fn nohook_gate_script() -> String {
+/// R15 (A9, Opus B R14-1): the main use case on Alpine — plain `sudo su`
+/// into root's OWN login shell, busybox ash (the rig's root shell is ash
+/// for this case: it is switched from the rig's bash, and back after). R14's
+/// 2583-byte reader line overflowed ash's line editor and wedged it in a
+/// `> ` continuation (the payload and the user's commands swallowed).
+fn case_nohook_ash() -> anyhow::Result<()> {
+    nohook_held_case("ash", "__probe_nohook_ash__", 14100)
+}
+
+/// The host-side gate of `nohook_held_case`: a per-run `stty` wrapper (its
+/// own directory, first on root's PATH through a per-run sudoers drop-in —
+/// R15, Astra 12: never an overwritten `/usr/local/bin/stty`) that, while
+/// armed, marks the reader's `-echo` ("entered") and, at its `echo` (right
+/// after its last read), records ITS OWN TERMINAL in "in-reads" and waits —
+/// bounded (60 s) — for "open"; "released" says it went on.
+fn nohook_gate_script(g: &str) -> String {
     format!(
-        "#!/bin/sh\nif [ -e {g}/armed ]; then\n  case \"$1\" in\n    -echo) : > {g}/entered;;\n    echo) : > {g}/in-reads; while [ ! -e {g}/open ]; do sleep 0.1; done;;\n  esac\nfi\nexec /bin/stty \"$@\"\n",
-        g = NOHOOK_GATE
+        "#!/bin/sh\nif [ -e {g}/armed ]; then\n  case \"$1\" in\n    -echo) : > {g}/entered;;\n    echo) tty > {g}/in-reads.tmp 2>&1; mv {g}/in-reads.tmp {g}/in-reads; n=0; while [ ! -e {g}/open ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done; : > {g}/released;;\n  esac\nfi\nexec /bin/stty \"$@\"\n"
     )
 }
 
+/// R13/R14/R15 (A4, Astra 12): the held line is PROVEN held.
+///  1. The gate (above) holds the nested shell's reader between its last
+///     read and its note, and names the terminal it reads.
+///  2. The line is typed through the controller (`SendRaw`): its `Done` is
+///     the DAEMON'S receipt that the chunk went through the input path (and
+///     was held, or written) — not an asynchronous send still in flight.
+///  3. On THAT terminal (not a host-wide `pgrep` guess), `FIONREAD` is 0:
+///     the daemon holds the line.
+///  4. The gate opens; the note comes; the daemon reports exactly the
+///     line's bytes delivered on that acknowledgement — and only then does
+///     the shell's output show it.
+///  5. Cleanup waits for the reader to have gone on ("released") before the
+///     gate is removed.
 fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
     let Some(rig) = persist_rig() else {
         return Err(skip(format!("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with sudo and {shell})")));
     };
-    let probe = rig_run(&rig, &format!("command -v {shell}; sudo -n true && echo SUDO-OK"), b"")?;
+    let probe = rig_run(&rig, &format!("command -v {shell}; sudo -n true && echo SUDO-OK; command -v visudo"), b"")?;
     anyhow::ensure!(probe.contains("SUDO-OK"), "premise: the rig has passwordless sudo: {probe:?}");
     // (Alpine installs dash as /usr/bin/dash — no /bin/dash.)
     let suffix = format!("/{shell}");
     let path = probe.lines().map(str::trim).find(|l| l.starts_with('/') && l.ends_with(&suffix)).map(str::to_string);
     let Some(path) = path else { anyhow::bail!("premise: the rig has {shell}: {probe:?}") };
-    // The gate, first on root's PATH (sudo's secure_path), DISARMED.
+    anyhow::ensure!(probe.contains("/visudo"), "premise: the rig has visudo (the gate's sudoers drop-in is checked before use): {probe:?}");
+    // The gate: a per-run directory, first on root's PATH (sudo's
+    // secure_path, set by a per-run drop-in checked by visudo first),
+    // DISARMED.
+    let run_tag = Uuid::new_v4().simple().to_string()[..8].to_string();
+    let g = format!("/tmp/pulse-nohook-gate-{run_tag}");
+    let drop_in = format!("/etc/sudoers.d/zz-pulse-nohook-{run_tag}");
+    let ash_root = shell == "ash";
     let install = format!(
-        "rm -rf {g}; mkdir -p {g}; chmod 777 {g}; printf %s {b64} | base64 -d > /usr/local/bin/stty; chmod 755 /usr/local/bin/stty",
-        g = NOHOOK_GATE,
-        b64 = crate::daemon::bootstrap::base64_encode(nohook_gate_script().as_bytes())
+        "set -e; rm -rf {g}; mkdir -p {g}/bin; chmod 755 {g} {g}/bin; printf %s {b64} | base64 -d > {g}/bin/stty; chmod 755 {g}/bin/stty; \
+         printf 'Defaults secure_path=\"{g}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\\n' > {g}/sudoers; \
+         visudo -cf {g}/sudoers >/dev/null; install -m 0440 {g}/sudoers {drop_in}; chmod 777 {g}{ash}; echo GATE-INSTALLED",
+        b64 = crate::daemon::bootstrap::base64_encode(nohook_gate_script(&g).as_bytes()),
+        // (ash: root's own login shell for this case; the rig's is restored after.)
+        ash = if ash_root { format!("; grep '^root:' /etc/passwd | cut -d: -f7 > {g}/root-shell; sed -i 's#^\\(root:.*:\\)[^:]*$#\\1{path}#' /etc/passwd") } else { String::new() },
     );
-    rig_script(&rig, &install, true)?;
-    struct Ungate<'a>(&'a [String]);
+    let installed = rig_script(&rig, &install, true)?;
+    struct Ungate<'a>(&'a [String], String, String);
     impl Drop for Ungate<'_> {
         fn drop(&mut self) {
-            let _ = rig_script(self.0, &format!("touch {NOHOOK_GATE}/open; rm -f /usr/local/bin/stty; rm -rf {NOHOOK_GATE}"), true);
+            let (g, drop_in) = (&self.1, &self.2);
+            // Open the gate; wait (bounded) for a reader held in it to go on
+            // before anything of the gate is removed; restore root's shell.
+            let _ = rig_script(
+                self.0,
+                &format!(
+                    "touch {g}/open; n=0; while [ -e {g}/in-reads ] && [ ! -e {g}/released ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done; \
+                     rm -f {drop_in}; if [ -s {g}/root-shell ]; then s=$(cat {g}/root-shell); sed -i \"s#^\\(root:.*:\\)[^:]*\\$#\\1$s#\" /etc/passwd; fi; rm -rf {g}"
+                ),
+                true,
+            );
         }
     }
-    let _ungate = Ungate(&rig);
-    let which = rig_run(&rig, &format!("sudo su -s {path} -c 'command -v stty'"), b"")?;
-    anyhow::ensure!(which.trim() == "/usr/local/bin/stty", "premise: the gate is the stty the nested {shell} runs: {which:?}");
-    let opener = format!("sudo su -s {path}");
+    let _ungate = Ungate(&rig, g.clone(), drop_in.clone());
+    anyhow::ensure!(installed.contains("GATE-INSTALLED"), "the gate could not be installed: {installed:?}");
+    let opener = if ash_root { "sudo su".to_string() } else { format!("sudo su -s {path}") };
+    let which = rig_run(&rig, &format!("{opener} -c 'command -v stty; echo SHELL-IS-$0'"), b"")?;
+    anyhow::ensure!(which.lines().next().map(str::trim) == Some(format!("{g}/bin/stty").as_str()), "premise: the gate is the stty the nested {shell} runs: {which:?}");
+    if ash_root {
+        anyhow::ensure!(rig_run(&rig, "sudo grep '^root:' /etc/passwd", b"")?.trim().ends_with(&format!(":{path}")), "premise: root's own login shell is ash for this case");
+    }
     let log0 = daemon_log_len();
     let mut c = Conn::open()?;
     let _ = c.first_snapshot()?;
@@ -14683,7 +14743,7 @@ fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
     let mut ctl = Conn::open_ctl(&master_token()?, None)?;
     let mut rid = rid0;
     await_hooked_prompt(&mut ctl, &mut rid, id, 120)?;
-    rig_run(&rig, &format!("touch {NOHOOK_GATE}/armed"), b"")?;
+    rig_run(&rig, &format!("touch {g}/armed"), b"")?;
     c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
     await_log(log0, 30, &format!("terminal {id}: nested hook injection armed (depth 1"))?;
     // Barrier: the reader entered its reads, read the payload, and is held
@@ -14691,7 +14751,7 @@ fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
     let gate_at = |what: &str| -> anyhow::Result<()> {
         let t0 = Instant::now();
         loop {
-            if rig_run(&rig, &format!("test -e {NOHOOK_GATE}/{what} && echo GATE-YES"), b"")?.contains("GATE-YES") {
+            if rig_run(&rig, &format!("test -e {g}/{what} && echo GATE-YES"), b"")?.contains("GATE-YES") {
                 return Ok(());
             }
             anyhow::ensure!(t0.elapsed() < Duration::from_secs(40), "the nested {shell}'s reader never reached {what:?}");
@@ -14699,24 +14759,29 @@ fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
     };
     gate_at("entered")?;
     gate_at("in-reads")?;
+    // The terminal the gate (the nested shell's reader) reads: ITS tty.
+    let tty = rig_run(&rig, &format!("cat {g}/in-reads"), b"")?.trim().to_string();
+    anyhow::ensure!(tty.starts_with("/dev/pts/"), "premise: the gate named its terminal: {tty:?}");
     anyhow::ensure!(log_since(log0).contains(&format!("terminal {id}: nested hook payload written")), "premise: the payload was written before the reader's last read");
     // (fish has no `$((…))`: its own arithmetic.)
     let line: &[u8] = if shell == "fish" { b"echo NOHOOK(math 40 + 2)\r" } else { b"echo NOHOOK$((6*7))\r" };
-    c.send(&C2D::Input { id, bytes: line.to_vec() })?;
+    // The daemon's receipt: `SendRaw` answers once the chunk went through
+    // the input path (`write_user_input`: held here, or written).
+    ctl_send(&mut ctl, &mut rid, id, line)?;
     // The line is not in the nested shell's tty while the note is withheld
-    // (the daemon holds it). Read as root from the shell's own stdin.
+    // (the daemon holds it). Read as root, on the gate's own terminal.
     let pending = rig_run(
         &rig,
         &format!(
-            "sudo python3 -c 'import fcntl,termios,struct,subprocess; p=subprocess.check_output([\"pgrep\",\"-nx\",\"{shell}\"]).split()[0].decode(); f=open(\"/proc/%s/fd/0\"%p,\"rb\",buffering=0); b=fcntl.ioctl(f,termios.FIONREAD,struct.pack(\"i\",0)); print(\"PENDING=%d\"%struct.unpack(\"i\",b)[0])'"
+            "sudo python3 -c 'import fcntl,termios,struct,os; f=os.open(\"{tty}\",os.O_RDONLY|os.O_NOCTTY|os.O_NONBLOCK); b=fcntl.ioctl(f,termios.FIONREAD,struct.pack(\"i\",0)); print(\"PENDING=%d\"%struct.unpack(\"i\",b)[0])'"
         ),
         b"",
     )?;
-    anyhow::ensure!(pending.contains("PENDING=0"), "the line reached the nested {shell}'s tty before its acknowledgement (not held): {pending:?}");
+    anyhow::ensure!(pending.contains("PENDING=0"), "the line reached the nested {shell}'s tty ({tty}) before its acknowledgement (not held): {pending:?}");
     let screen = screen_lines(&mut ctl, &mut rid, id)?;
     anyhow::ensure!(!screen.iter().any(|x| x.trim_start().starts_with("NOHOOK42")), "it ran before the acknowledgement");
     // The acknowledgement may come now.
-    rig_run(&rig, &format!("touch {NOHOOK_GATE}/open"), b"")?;
+    rig_run(&rig, &format!("touch {g}/open"), b"")?;
     let acked = Instant::now();
     let noted = await_log(log0, 30, &format!("terminal {id}: the nested shell at depth 1 (opener {opener}) has no Pulse hooks"))?;
     let delivered = format!("terminal {id}: {} byte(s) of input held during the hook injection delivered — the injected shell acknowledged its payload", line.len());
@@ -14724,14 +14789,15 @@ fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
     let (at_note, at_release) = (log.find("has no Pulse hooks").unwrap_or(usize::MAX), log.find(&delivered).unwrap_or(0));
     anyhow::ensure!(at_note < at_release, "released on the note, after it:\n{noted}");
     anyhow::ensure!(acked.elapsed() < Duration::from_secs(8), "the release came {:?} after the gate opened — not the note's doing", acked.elapsed());
+    gate_at("released")?;
     await_screen(&mut ctl, &mut rid, id, 15, "NOHOOK42", |l| l.iter().any(|x| x.trim_start().starts_with("NOHOOK42")))?;
     let mine: String = log_since(log0).lines().filter(|l| l.contains(&id.to_string())).collect::<Vec<_>>().join("\n");
     for forbidden in ["were not delivered", "could not be delivered", "DISCARDED", "nested shell hooked (depth 1"] {
         anyhow::ensure!(!mine.contains(forbidden), "the no-hooks {shell}: the daemon logged {forbidden:?}:\n{mine}");
     }
-    println!("[probe]   {shell}: the line was held through the reads (not in the tty), released on the note, then ran");
+    println!("[probe]   {shell}: the line was held through the reads (not in {tty}), released on the note, then ran");
     ensure_no_new_panics(log0)?;
-    rig_run(&rig, &format!("rm -f {NOHOOK_GATE}/armed"), b"")?;
+    rig_run(&rig, &format!("rm -f {g}/armed"), b"")?;
     c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
     delete_terminal(&mut c, id);
     Ok(())
@@ -14996,9 +15062,9 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     }
     // set -a: nothing of the reader (its encoded body carries the token),
     // and not the token, reaches a child's environment.
-    let (_, out, _) = reader_run("bash", "set -a", &hooks, "echo LEAK=$(env | grep -c -e '^__pulse_' -e '^__TC_TOK=')")?;
+    let (_, out, _) = reader_run("bash", "set -a", &hooks, "echo LEAK=$(env | grep -c -e '^__pulse_' -e '^__q[a-z]=' -e '^__TC_TOK=')")?;
     check(inited(&out) && out.contains("LEAK=0"), format!("bash set -a: nothing exported ({:?})", out.lines().last()));
-    let (_, out, _) = reader_run("zsh", "setopt allexport", &hooks, "echo LEAK=$(env | grep -c -e '^__pulse_' -e '^__TC_TOK=')")?;
+    let (_, out, _) = reader_run("zsh", "setopt allexport", &hooks, "echo LEAK=$(env | grep -c -e '^__pulse_' -e '^__q[a-z]=' -e '^__TC_TOK=')")?;
     check(inited(&out) && out.contains("LEAK=0"), format!("zsh allexport: nothing exported ({:?})", out.lines().last()));
     // R10 (Astra): nor DURING the staging, in bash and zsh — not under
     // allexport, and not when the staging names arrive already EXPORTED
@@ -15009,12 +15075,12 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     rig_exec(
         &rig,
         "rm -rf /tmp/gs-wrap; mkdir -p /tmp/gs-wrap; for b in stty cksum base64; do r=$(command -v $b); \
-         printf '#!/bin/sh\\nenv | grep -c -e ^__pulse_ -e ^__TC_TOK= >> /tmp/gs-wrap.log\\nexec %s \"$@\"\\n' \"$r\" > /tmp/gs-wrap/$b; chmod 755 /tmp/gs-wrap/$b; done",
+         printf '#!/bin/sh\\nenv | grep -c -e ^__pulse_ -e ^__q[a-z]= -e ^__TC_TOK= >> /tmp/gs-wrap.log\\nexec %s \"$@\"\\n' \"$r\" > /tmp/gs-wrap/$b; chmod 755 /tmp/gs-wrap/$b; done",
         b"",
     )?;
     for (shell, prelude) in [
-        ("bash", "export __pulse_b=OLD __pulse_h=OLD __pulse_k=OLD __pulse_d=OLD"),
-        ("zsh", "export __pulse_b=OLD __pulse_h=OLD __pulse_k=OLD __pulse_d=OLD"),
+        ("bash", "export __qb=OLD __qh=OLD __qk=OLD __qd=OLD"),
+        ("zsh", "export __qb=OLD __qh=OLD __qk=OLD __qd=OLD"),
         ("bash", "set -a"),
         ("zsh", "setopt allexport"),
     ] {
@@ -15027,7 +15093,7 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     }
     // ...nor to a child the BODY starts (the promotion execs the holder):
     // during the eval, none of the reader's staging is exported.
-    let inner = bs::nested_payload_for("1111222233334444", "echo INNER=$(env | grep -c -e '^__pulse_')").expect("payload");
+    let inner = bs::nested_payload_for("1111222233334444", "echo INNER=$(env | grep -c -e '^__pulse_' -e '^__q[a-z]=')").expect("payload");
     // (Payloads are bash bodies — zsh is given none to evaluate.)
     let (_, out, _) = reader_run("bash", "set -a; __TC_TOK=1111222233334444", &inner, "")?;
     check(out.contains("INNER=0"), format!("bash allexport: the body's children inherit none of the reader's staging ({:?})", out.trim()));
@@ -15150,6 +15216,23 @@ fn case_generated_scripts() -> anyhow::Result<()> {
         // (The echoed reader line spells `hnote` itself: the note is the
         // OSC, under the injection's token.)
         check(r.reader_ran && r.answered && !r.out.contains(&format!("]7717;{tok};hnote;")), format!("fish (interactive): with a token, nothing said ({})", r.tail()));
+    }
+    // R15 (A9, Opus B R14-1, reproduced): an interactive BUSYBOX ASH —
+    // Alpine's root shell, what `sudo su` opens there. Its line editor holds
+    // about 2048 bytes: R14's 2583-byte reader was cut, the shell sat at the
+    // `> ` continuation prompt, and the payload and the commands after it
+    // were absorbed (never run). The reader (≤ `READER_LINE_MAX`) is
+    // accepted, its reads take the four lines unseen, it says "no hooks
+    // here" (family) once, and the shell runs the next command.
+    let (_, have_ash, _) = rig_exec(&rig, "command -v ash || echo NO-ASH", b"")?;
+    check(!have_ash.contains("NO-ASH"), "premise: the rig has busybox ash".into());
+    if !have_ash.contains("NO-ASH") {
+        let body = &hooks.bash_b64[..32];
+        let r = pty_session(&rig, "ash -i", &[], Some(&hooks.reader), &hooks.payload_lines(), &["echo AFTER$((1+1))".to_string()])?;
+        check(
+            r.reader_ran && r.answered && r.out.matches(&note("family")).count() == 1 && r.out.contains("AFTER2") && !r.out.contains(body) && !r.out.contains("\n> "),
+            format!("busybox ash (interactive): the reader line is accepted whole, its reads take the lines unseen, no hooks here once, and the shell runs on (reader ran {}, {})", r.reader_ran, r.tail()),
+        );
     }
     // A desync's stray payload lines at an interactive prompt — R11 (A2,
     // Astra 10): each is the `:` no-op with one quoted argument. Typed at

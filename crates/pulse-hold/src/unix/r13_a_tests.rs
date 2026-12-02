@@ -117,7 +117,7 @@ fn a_terminal_whose_inspection_fails_is_never_asked_for_the_credential() {
     assert!(rc != 0 && err != libc::ENOTTY && err != libc::EINTR, "premise: a hung-up terminal's inspection fails with neither ENOTTY nor EINTR (rc {rc}, errno {err})");
     assert_eq!(RawTty::enter(s.as_raw_fd()).state, RawState::Failed, "an inspection failure on a terminal proves nothing: fail closed");
     let mut out = Vec::new();
-    let quick = AuthWaits { ask: SHORT, ack: SHORT, trailer: SHORT, spawn: SHORT };
+    let quick = AuthWaits { ask: SHORT, ack: SHORT, trailer: SHORT, spawn: SHORT, handshake: super::attach::HANDSHAKE_WAIT };
     let run = scratch("hup");
     assert_eq!(attach_tty(&args(false), Ok(run.clone()), s.as_raw_fd(), &mut out, NONCE, quick), NO_SHELL_RC);
     assert!(out.is_empty(), "nothing is asked: {:?}", String::from_utf8_lossy(&out));
@@ -227,7 +227,7 @@ fn create_attach(run: &Path, spawn: Duration) -> i32 {
     let (rd, mut wr) = pipe();
     wr.write_all(&credential()).unwrap();
     let mut out = Vec::new();
-    let waits = AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn };
+    let waits = AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn, handshake: super::attach::HANDSHAKE_WAIT };
     let code = attach_tty(&args(true), Ok(run.to_path_buf()), rd.as_raw_fd(), &mut out, NONCE, waits);
     drop(wr);
     code
@@ -359,7 +359,7 @@ fn the_status_words_decide_what_may_fall_back() {
         let (r, mut w) = pipe();
         w.write_all(say).unwrap();
         let keep = keep_open.then_some(w);
-        let v = attach::await_ready(r.as_raw_fd(), SHORT);
+        let v = attach::await_ready(r.as_raw_fd(), SHORT, false);
         drop(keep);
         v
     };
@@ -476,7 +476,7 @@ fn a_creating_attach_without_its_build_starts_no_holder() {
     let mut a = args(true);
     a.build_unheld = Some("collected".into());
     let mut out = Vec::new();
-    let waits = AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn: LONG };
+    let waits = AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn: LONG, handshake: super::attach::HANDSHAKE_WAIT };
     let code = attach_tty(&a, Ok(run.clone()), rd.as_raw_fd(), &mut out, NONCE, waits);
     no_hook();
     assert_eq!(code, 127, "a plain shell instead");

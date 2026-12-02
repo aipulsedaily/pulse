@@ -82,7 +82,7 @@ fn fish_runs_its_own_reader_and_posix_quotes_it() {
     assert!(posix_comment.is_none(), "POSIX takes no part of the line for a comment");
     assert!((head.len()..end).all(|i| !posix_bare.contains(&i)), "POSIX: the fish reader is one quoted word");
     let posix_at = end + 4;
-    assert!(r[posix_at..].starts_with(" unset __pulse_a") && posix_bare.contains(&(posix_at + 1)), "POSIX: its reader runs");
+    assert!(r[posix_at..].starts_with(" unset __qa ") && posix_bare.contains(&(posix_at + 1)), "POSIX: its reader runs");
     // fish: the string ends right before `;<FISH>` (its `\'` is a quote);
     // the fish reader is code; the `#` after it starts the comment.
     let (fish_bare, fish_comment) = unquoted(span, true);
@@ -93,13 +93,18 @@ fn fish_runs_its_own_reader_and_posix_quotes_it() {
     assert_eq!(opens, fish.matches("end").count(), "balanced blocks");
     let reads = fish.find("head -n 4").expect("reads the four lines");
     assert!(fish[..reads].contains("stty -echo") && fish[reads..].find("stty echo").is_some(), "with echo off, restored");
-    for (i, tag) in ["#pb:", "#pc:", "#pz:", "#pe:"].iter().enumerate() {
-        assert!(fish.contains(&format!("string match -q -- \" : *{tag}*\" $__pulse_l[{}]", i + 1)), "tag {tag} checked on line {}", i + 1);
-    }
+    // R15 (A9): the four tags in order, in one anchored match over the
+    // first nine bytes of each line (` : ' #pX:` — `.` for the quote fish's
+    // code may not spell; a regex: fish 4's globs have no `?`); the
+    // trailing "" keeps `string sub` off stdin when fewer lines came.
+    assert!(
+        fish.contains("string match -qr -- \"^ : . #pb: : . #pc: : . #pz: : . #pe:\\$\" (string join \"\" (string sub -l 9 -- $__pulse_b \"\"))"),
+        "the four tags checked, in order"
+    );
     let note = fish.find("hnote").expect("the note");
     assert!(reads < note && fish[..note].contains("not set -q __TC_TOK"), "after the reads, never in a shell with a Pulse token");
     assert!(fish[note..].contains(&pulse_hold::hex(NOHOOK_NOTE_FAMILY_JSON.as_bytes())), "the family note");
     assert!(!fish.contains("eval") && !fish.contains("source"), "fish evaluates nothing");
-    assert!(inj.within_line_limit(), "the whole line fits the canonical-mode limit: {}", r.len());
+    assert!(inj.within_line_limit(), "the whole line fits the line editor's limit: {}", r.len());
     assert!(bootstrap::is_nested_reader(r));
 }

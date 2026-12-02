@@ -654,13 +654,16 @@ def s6_security():
                       "    ls.add(p[9])\n"
                       "print('NETSOCKS', len(inos & ls))\"")
         check(lst is not None and "NETSOCKS 0" in lst, f"S6 the holder has no network socket: {(lst or '').strip()!r}")
-    # Wrong secret from the right uid: refused (falls back to a plain shell,
-    # never into the held session).
+    # Wrong secret from the right uid: refused — never into the held
+    # session. R15 (A4, Astra 6): and, the session existing (this client
+    # did not create it), NO plain shell either (R14 fell back to one: the
+    # session's rc a second time) — attach-only, exit 8.
     M = Local(L.sid)
     M.connect(secret=b"\x00" * 32, expect=False)
-    time.sleep(4)
-    check(M.info is None and b"continuing without persistence" in bytes(M.stream),
-          "S6 wrong secret refused: no hattach, degraded to a plain shell")
+    M.wait(lambda: M.proc.poll() is not None, 15, "the refused client's end")
+    check(M.info is None and b"only attaches to it" in bytes(M.stream) and b"continuing without persistence" not in bytes(M.stream)
+          and M.proc.returncode == 8,
+          f"S6 wrong secret refused: no hattach, no shell — attach-only (rc {M.proc.returncode})")
     M.kill()
     L.send("exit\r")
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")

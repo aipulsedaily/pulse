@@ -86,6 +86,12 @@ pub const STATUS_STARTING: u8 = b'S';
 pub const STATUS_NO_SHELL: u8 = b'F';
 /// R13 (A2): the socket is bound: the session is up.
 pub const STATUS_READY: u8 = b'R';
+/// R15 (A3, Astra 4): written by the systemd-scope RELAY (never by a
+/// holder): it PROVED that no holder under systemd-run said a word, and a
+/// plain double-forked holder follows on the same pipe. Only after it may
+/// the pipe's close with no word be read as "nothing started" on the scope
+/// route (see `attach::await_ready`).
+pub const STATUS_SCOPE_SILENT: u8 = b'P';
 
 /// One status word to the creating attach (best effort: an attach that is
 /// gone has nothing left to decide).
@@ -283,7 +289,10 @@ struct Holder {
     engine: Engine,
     master: RawFd,
     child: i32,
-    listener: UnixListener,
+    /// The session's socket; None once the holder is ending (R15, A2:
+    /// closed BEFORE its files are cleaned up — a creator that finds the
+    /// session stale from then on finds it so truthfully).
+    listener: Option<UnixListener>,
     pending: Vec<(Conn, Instant)>,
     /// Connections being closed after a reply or a kick: flushed without
     /// blocking the loop, closed when empty or after DRAIN_FOR.
@@ -307,10 +316,6 @@ struct Holder {
     /// Queries the attached client has not answered yet, oldest first:
     /// (when, the reply that settles it, the answer the mirror would give).
     unanswered: Pending<Instant>,
-    /// R14: when the active client last sent input (None: nothing yet). A
-    /// client that sent something AFTER a query it left unanswered is a
-    /// live link whose terminal declined that query — never a dead one.
-    client_input_at: Option<Instant>,
     /// The active client's input, scanned for the replies that settle them
     /// (across frames; reset with every new client).
     rscan: ReplyScan,
@@ -358,7 +363,8 @@ impl Holder {
     /// — its draining part is pinned by a test of this, not of a helper).
     fn poll_set(&self) -> PollSet {
         let mut fds: Vec<libc::pollfd> = Vec::new();
-        fds.push(libc::pollfd { fd: self.listener.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        // (A negative fd is ignored by poll: an ending holder accepts nothing.)
+        fds.push(libc::pollfd { fd: self.listener.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         let hup_wait = self.master_hup.is_some_and(|t| t.elapsed() < HUP_RECHECK);
         let master_ix = if self.master >= 0 && !hup_wait {
             let mut ev = libc::POLLIN;
@@ -599,35 +605,42 @@ impl Holder {
         // client off — closing it is what guarantees its terminal's late
         // answer can never arrive as a second one.
         //
-        // R14: a client that DID send something back after the query (a
-        // reply to another query, a key) is no dead link: its terminal
-        // declined this query — a Windows console swallows some (OSC 11, the
-        // background colour fish 4 and others ask for at every start) — and
-        // the attached terminal stays the one responder: the query is
-        // retired unanswered, as by any terminal that does not support it.
-        // R13 handed such a live client off three seconds into every fish
-        // start (the ssh link closed, the terminal reconnected).
-        if self.unanswered.oldest().is_some_and(|t| t.elapsed() >= QUERY_WAIT) {
-            let input_at = self.client_input_at;
-            let declined = self.unanswered.retire_front_while(|t| t.elapsed() >= QUERY_WAIT && input_at.is_some_and(|at| at > *t));
+        //
+        // R15 (A1, Neon 1 F1 / Astra 10 / Opus A L1): only a REQUIRED query
+        // (`ReplyKey::optional`: anything but a colour query — CPR/DSR, DA,
+        // … which the attached terminal always answers) is evidence of a
+        // dead link, and it stays owed until ITS reply or the handoff: no
+        // other input retires it (R14 retired it on any newer keystroke —
+        // a key in flight before a CPR, then a dead link, and the program
+        // waited forever: the handoff found nothing left to answer).
+        // An OPTIONAL query (OSC 4/10/11/12 — the background colour fish 4
+        // and others ask at every start, swallowed by a Windows console) is
+        // never a reason to hand a client off, alone: once its wait is over
+        // it is retired unanswered (declined, as by any terminal without
+        // the feature) and the attached terminal stays the one responder.
+        // A handoff for a required query answers the optional ones still
+        // owed with it, once, in order.
+        if self.unanswered.oldest_required().is_some_and(|t| t.elapsed() >= QUERY_WAIT) {
+            self.log("terminal query unanswered by the client — holder answers, client handed off");
+            // drop_active answers every unsettled query, once.
+            self.drop_active();
+        } else {
+            let declined = self.unanswered.retire_optional(|t| t.elapsed() >= QUERY_WAIT);
             if declined > 0 {
-                self.log(&format!("{declined} terminal query(ies) declined by a live client — left unanswered"));
-            }
-            if self.unanswered.oldest().is_some_and(|t| t.elapsed() >= QUERY_WAIT) {
-                self.log("terminal query unanswered by the client — holder answers, client handed off");
-                // drop_active answers every unsettled query, once.
-                self.drop_active();
+                self.log(&format!("{declined} optional terminal query(ies) (colour) not answered by the attached terminal — left unanswered"));
             }
         }
     }
 
-    /// The active client's input: replies in it settle exactly the queries
-    /// they answer (keys, pastes and other input settle nothing).
-    fn note_client_input(&mut self, b: &[u8]) {
+    /// The active client's input (`C2H::Input`): replies in it settle
+    /// exactly the queries they answer (keys, pastes and other input settle
+    /// nothing; replies may span frames); all of it goes to the PTY.
+    fn on_client_input(&mut self, b: Vec<u8>) {
         let (scan, pend) = (&mut self.rscan, &mut self.unanswered);
-        scan.feed(b, |k| {
+        scan.feed(&b, |k| {
             pend.settle(&k);
         });
+        self.inq.extend(b);
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -850,7 +863,6 @@ impl Holder {
         self.rscan = ReplyScan::default();
         self.engine.set_direct_client(req.pipe);
         self.active = Some(Active { conn, htok: req.htok });
-        self.client_input_at = None;
         self.detached_since = None;
         // A fresh mark right after the image, even when nothing new arrived
         // since the last one (an idle session): it ends Pulse's re-delivery
@@ -890,7 +902,15 @@ impl Holder {
             // draining (an EOF instead reads as a dropped link).
             a.conn.flush_while_progressing(EXIT_STALL, EXIT_MAX);
         }
-        cleanup(&self.run, &self.args.id);
+        // R15 (A2, Neon 2 R14-1 / Neon 1 F3 / Astra 3): the socket is CLOSED
+        // first — from here on a connect is refused, so a creator that finds
+        // the session stale finds it truthfully, and replaces it under its
+        // reservation. R14 cleaned up with the listener still open.
+        self.listener = None;
+        #[cfg(test)]
+        holder_point("cleanup");
+        let done = cleanup(&self.run, &self.args.id, std::process::id());
+        self.log(&format!("cleanup: {done}"));
         std::process::exit(0);
     }
 
@@ -975,7 +995,7 @@ impl Holder {
             // are done, so `fds[pend_base + i]` always is pending[i].
             let mut accepted: Vec<(Conn, Instant)> = Vec::new();
             if fds[0].revents & libc::POLLIN != 0 {
-                while let Ok((s, _)) = self.listener.accept() {
+                while let Some(Ok((s, _))) = self.listener.as_ref().map(UnixListener::accept) {
                     if sys::peer_uid(&s) != Some(sys::euid()) {
                         let u = sys::peer_uid(&s);
                         self.log(&format!("REJECTED connection from uid {u:?}"));
@@ -1068,14 +1088,7 @@ impl Holder {
                 }
                 for m in msgs {
                     match m {
-                        C2H::Input(b) => {
-                            // Only the client's reply to a query settles
-                            // THAT query (an arrow key, Esc or a paste
-                            // settles nothing; replies may span frames).
-                            self.note_client_input(&b);
-                            self.client_input_at = Some(Instant::now());
-                            self.inq.extend(b);
-                        }
+                        C2H::Input(b) => self.on_client_input(b),
                         C2H::Resize { cols, rows } => self.resize(cols, rows),
                         C2H::Detach => gone = true,
                         // (R14: an attached client's end, for this instance only.)
@@ -1112,31 +1125,72 @@ impl Holder {
     }
 }
 
-/// Remove every runtime artifact of session `id`. R14 (A2): its creation
-/// reservation's file only while it is held HERE (`reserve_creation`, no
-/// wait): a lock file unlinked under a starter that holds it would let the
-/// next creator lock a fresh file beside it — two starters, one id.
-pub fn cleanup(run: &Path, id: &str) {
-    match super::attach::reserve_creation(run, id, Duration::ZERO) {
-        Ok(fd) => {
-            cleanup_held(run, id);
-            unsafe { libc::close(fd) };
-        }
-        Err(_) => cleanup_files(run, id),
+/// What an ending holder's `cleanup` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cleanup {
+    /// Its own files are removed (and the reservation's file, held here).
+    Removed,
+    /// Another party holds the creation reservation: NOTHING is removed —
+    /// that party owns what is under the id now (a creator replaces a stale
+    /// endpoint itself), and gc sweeps what is left once it is free.
+    Busy,
+    /// Under the reservation, the files are not this holder's (another
+    /// holder's live socket, a sidecar naming another holder, or none):
+    /// nothing is removed.
+    NotOurs,
+}
+
+impl std::fmt::Display for Cleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Cleanup::Removed => "its files removed",
+            Cleanup::Busy => "another party holds the creation reservation — nothing removed (it owns the id now; gc sweeps the rest)",
+            Cleanup::NotOurs => "the session's files are another holder's (or unproven) — nothing removed",
+        })
     }
 }
 
-/// `cleanup` by a caller that holds `id`'s reservation: the lock file too.
-pub fn cleanup_held(run: &Path, id: &str) {
-    cleanup_files(run, id);
-    let _ = std::fs::remove_file(run.join(format!("{id}.lock")));
+/// An ending holder's cleanup of session `id`, on behalf of the holder
+/// process `pid` (its listener already closed).
+///
+/// R15 (A2, Neon 2 R14-1 / Neon 1 F3 / Astra 3): R14 unlinked `sock`,
+/// `json` and `agent` whenever the reservation was BUSY — the busy party
+/// was a creator replacing this very session, and the unlinks hit ITS new
+/// socket and sidecar (a session no kill, gc or listing could name). Now:
+///  - reservation busy: nothing is removed (see `Cleanup::Busy`);
+///  - reservation held here (so nothing can be starting under the id): the
+///    socket must be PROVEN stale, and only files whose sidecar names THIS
+///    holder (its pid, this boot) are removed — with the lock file, which
+///    is only ever unlinked while it is held (R14, A2: a lock file unlinked
+///    under a starter that holds it would let the next creator lock a fresh
+///    file beside it — two starters, one id).
+pub fn cleanup(run: &Path, id: &str, pid: u32) -> Cleanup {
+    let Ok(fd) = super::attach::reserve_creation(run, id, Duration::ZERO) else { return Cleanup::Busy };
+    let stale = super::ctl::sock_verdict(run, id) == super::ctl::Liveness::Stale;
+    let ours = super::ctl::sidecar_read(run, id).ok().flatten().is_some_and(|sc| {
+        sc.pid == i64::from(pid) && sys::boot_id().is_none_or(|b| sc.boot.is_empty() || sc.boot == b)
+    });
+    let r = if stale && ours {
+        cleanup_held(run, id);
+        Cleanup::Removed
+    } else {
+        Cleanup::NotOurs
+    };
+    // SAFETY: our reservation's descriptor (released as it closes).
+    unsafe { libc::close(fd) };
+    r
 }
 
-/// The session's files other than its reservation.
-fn cleanup_files(run: &Path, id: &str) {
-    for ext in ["sock", "json", "agent"] {
+/// The files of session `id`, removed by a caller that holds `id`'s
+/// reservation and PROVED the session dead (gc, kill) or its own
+/// (`cleanup`): the lock file too.
+pub fn cleanup_held(run: &Path, id: &str) {
+    // The socket last: while it is there, nothing that checks the id finds
+    // it stale before its sidecar and agent link are gone.
+    for ext in ["agent", "json", "sock"] {
         let _ = std::fs::remove_file(run.join(format!("{id}.{ext}")));
     }
+    let _ = std::fs::remove_file(run.join(format!("{id}.lock")));
 }
 
 /// Become the holder (called in the detached grandchild, or by `__hold`).
@@ -1178,7 +1232,7 @@ pub fn holder_main(args: HoldArgs) -> ! {
     // A live (or unverifiable) one is another holder's: this one ends
     // before its first word (its starter then finds that session up).
     let sock_path = run.join(format!("{}.sock", args.id));
-    if super::ctl::connect_verdict(&UnixStream::connect(&sock_path).map(|_| ())) != super::ctl::Liveness::Stale {
+    if super::ctl::path_verdict(&sock_path) != super::ctl::Liveness::Stale {
         unsafe { libc::_exit(4) };
     }
     // Same-uid processes must not ptrace the holder to lift the PTY master
@@ -1287,7 +1341,7 @@ pub fn holder_main(args: HoldArgs) -> ! {
     // R14 (A2): the staleness proof again, at the unlink itself (the
     // reservation keeps every Pulse creator out meanwhile; this keeps a
     // live endpoint of anything else from ever being unlinked).
-    let stale = super::ctl::connect_verdict(&UnixStream::connect(&sock_path).map(|_| ())) == super::ctl::Liveness::Stale;
+    let stale = super::ctl::path_verdict(&sock_path) == super::ctl::Liveness::Stale;
     if stale {
         let _ = std::fs::remove_file(&sock_path);
     }
@@ -1306,15 +1360,6 @@ pub fn holder_main(args: HoldArgs) -> ! {
     let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
     let _ = listener.set_nonblocking(true);
     sys::set_cloexec(listener.as_raw_fd());
-    // R13 (A2): up — the last word; the pipe is closed.
-    status_word(status, STATUS_READY);
-    // R14 (A2): up — the reservation is released (the socket answers from
-    // here on: the next creator finds the session live).
-    for fd in [status, lock] {
-        if fd >= 0 {
-            unsafe { libc::close(fd) };
-        }
-    }
     // Only now (the socket answers): a gc that finds this session's log
     // finds a live session behind it, never a half-started one.
     let log = log_open(&run, &args.id);
@@ -1330,7 +1375,7 @@ pub fn holder_main(args: HoldArgs) -> ! {
         engine,
         master,
         child,
-        listener,
+        listener: Some(listener),
         pending: Vec::new(),
         draining: Vec::new(),
         master_hup: None,
@@ -1348,7 +1393,6 @@ pub fn holder_main(args: HoldArgs) -> ! {
         killing: None,
         queries_answered: 0,
         unanswered: Pending::default(),
-        client_input_at: None,
         rscan: ReplyScan::default(),
         idle_owed: false,
         started: Instant::now(),
@@ -1358,8 +1402,25 @@ pub fn holder_main(args: HoldArgs) -> ! {
         last_reap_check: Instant::now(),
         args,
     };
+    // R15 (A2, Neon 2 R14-1 / Astra 3): the sidecar is PUBLISHED before
+    // the holder says it is up and releases the creation reservation: from
+    // the release on, the id names this holder in full (socket AND sidecar)
+    // — no gc, kill, listing or ending predecessor can meet a live socket
+    // without its sidecar, or an old sidecar beside the new socket, outside
+    // the reservation. (R14 released first and published after.)
+    #[cfg(test)]
+    holder_point("publish");
     let side = h.sidecar();
     write_atomic(&run.join(format!("{}.json", h.args.id)), side.as_bytes());
+    // R13 (A2): up — the last word; the pipe is closed.
+    status_word(status, STATUS_READY);
+    // R14 (A2): up — the reservation is released (the socket answers from
+    // here on: the next creator finds the session live).
+    for fd in [status, lock] {
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+        }
+    }
     let up = format!(
         "{} up: holder pid {} child pid {child} {}x{} proto {PROTO} persist '{}'",
         h.args.id,
@@ -1408,7 +1469,7 @@ mod poll_set_tests {
             engine: Engine::new(80, 24, "i".into(), Config::default()),
             master: -1,
             child: -1,
-            listener,
+            listener: Some(listener),
             pending: Vec::new(),
             draining: Vec::new(),
             master_hup: None,
@@ -1424,7 +1485,6 @@ mod poll_set_tests {
             killing: None,
             queries_answered: 0,
             unanswered: Pending::default(),
-        client_input_at: None,
             rscan: ReplyScan::default(),
             idle_owed: false,
             started: Instant::now(),
@@ -1450,14 +1510,19 @@ mod poll_set_tests {
     }
 }
 
+/// R15 (A1, Neon 1 F1 / Astra 10 / Opus A L1): Phase 4 on REAL mirror
+/// answers (the engine's own replies to the queries asked), the production
+/// input path (`on_client_input`) and the production handoff
+/// (`answer_queries`, `drop_active`). Replaces R14's test, which pinned the
+/// keystroke heuristic (any newer input retired every expired query).
 #[cfg(test)]
-mod r14_query_tests {
+mod r15_query_tests {
     use super::*;
 
     /// A holder (no PTY, no child) with an attached client: (holder, the
     /// client's end of its connection, its scratch dir).
     fn attached(tag: &str) -> (Holder, UnixStream, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("pulse-r14q-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pulse-r15q-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let listener = UnixListener::bind(dir.join("t.sock")).unwrap();
@@ -1468,7 +1533,7 @@ mod r14_query_tests {
             engine: Engine::new(80, 24, "i".into(), Config::default()),
             master: -1,
             child: -1,
-            listener,
+            listener: Some(listener),
             pending: Vec::new(),
             draining: Vec::new(),
             master_hup: None,
@@ -1484,7 +1549,6 @@ mod r14_query_tests {
             killing: None,
             queries_answered: 0,
             unanswered: Pending::default(),
-            client_input_at: None,
             rscan: ReplyScan::default(),
             idle_owed: false,
             started: Instant::now(),
@@ -1497,43 +1561,88 @@ mod r14_query_tests {
         (h, peer, dir)
     }
 
-    /// R14: a client that sent something back after a query it left
-    /// unanswered (here: an OSC 11 its Windows console swallowed) is a live
-    /// link — it stays attached, and the query is retired UNANSWERED (the
-    /// attached terminal remains the one responder). R13 handed it off
-    /// (`QUERY_WAIT` into every fish start). Control: a client silent since
-    /// the query is the dead link Phase 4 is for — handed off, answered
-    /// once by the mirror.
+    /// The program on the PTY asks `queries`, `QUERY_WAIT` (and a bit) ago,
+    /// while the client is attached: the mirror's own answers, one per
+    /// query, are owed (as `answer_queries` records them, aged).
+    fn asked_long_ago(h: &mut Holder, queries: &[u8]) -> Vec<Vec<u8>> {
+        let asked = Instant::now().checked_sub(QUERY_WAIT + Duration::from_millis(200)).expect("an instant 3 s ago");
+        let _ = h.engine.ingest_with_mark(queries, false, "");
+        let answers = h.engine.take_reply_list();
+        for a in &answers {
+            h.unanswered.push(asked, a.clone());
+        }
+        answers
+    }
+
+    fn count(hay: &[u8], needle: &[u8]) -> usize {
+        hay.windows(needle.len()).filter(|w| *w == needle).count()
+    }
+
+    /// A REQUIRED query (a CPR) and an optional one (OSC 11), asked
+    /// together; the user types (unrelated keys, after the queries); the
+    /// link is dead. Phase 4 hands the client off and the holder answers
+    /// the CPR — once. R14 retired both on the keystroke and the
+    /// disconnect that followed answered NOTHING: the program waited on its
+    /// cursor position forever.
     #[test]
-    fn a_live_client_that_declines_a_query_stays_attached() {
-        let answer = b"\x1b]11;rgb:0000/0000/0000\x1b\\".to_vec();
-        let Some(asked) = Instant::now().checked_sub(QUERY_WAIT + Duration::from_millis(200)) else { return };
-        let (mut h, _peer, dir) = attached("live");
-        h.unanswered.push(asked, answer.clone());
-        h.client_input_at = Some(asked + Duration::from_millis(50));
+    fn a_required_query_is_answered_after_unrelated_keys_and_a_disconnect() {
+        let (mut h, _peer, dir) = attached("req");
+        let answers = asked_long_ago(&mut h, b"\x1b]11;?\x07\x1b[6n");
+        assert_eq!(answers.len(), 2, "premise: the mirror answers both queries: {answers:?}");
+        let cpr = answers.iter().find(|a| a.ends_with(b"R")).expect("premise: the CPR answer").clone();
+        assert!(!pulse_hold::replies::key_of(&cpr).unwrap().optional(), "premise: a CPR is required");
+        h.on_client_input(b"ls -l\x1b[A".to_vec());
+        // Phase 4 (the loop's every turn), then the disconnect.
         h.answer_queries();
-        assert!(h.active.is_some(), "a live client is never handed off");
-        assert!(h.unanswered.is_empty() && h.inq.is_empty(), "the declined query is retired, never answered by the mirror");
+        h.drop_active();
+        assert_eq!(count(&h.inq, &cpr), 1, "the holder answered the CPR, once: {:?}", String::from_utf8_lossy(&h.inq));
+        assert!(h.unanswered.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
-        let (mut h, _peer, dir) = attached("dead");
-        h.unanswered.push(asked, answer.clone());
-        h.client_input_at = asked.checked_sub(Duration::from_millis(50));
+    }
+
+    /// An OPTIONAL query alone (OSC 11, which a Windows console swallows),
+    /// the client IDLE: Phase 4 reached it (witness: it is retired) and the
+    /// client stays attached — never handed off for a colour query alone
+    /// (R14 dropped an idle client's link 3 s after every such query).
+    /// Nothing is answered behind the attached terminal.
+    #[test]
+    fn an_idle_client_is_not_dropped_for_an_optional_query() {
+        let (mut h, _peer, dir) = attached("opt");
+        let answers = asked_long_ago(&mut h, b"\x1b]11;?\x07");
+        assert_eq!(answers.len(), 1, "premise: {answers:?}");
+        assert!(pulse_hold::replies::key_of(&answers[0]).unwrap().optional(), "premise: OSC 11 is optional");
         h.answer_queries();
-        assert!(h.active.is_none(), "control: silent since the query — handed off");
-        assert_eq!(h.inq, answer, "and answered once, by the mirror");
+        assert!(h.unanswered.is_empty(), "witness: Phase 4 reached the expired query (retired, declined)");
+        assert!(h.active.is_some(), "an idle live client is never handed off for a colour query");
+        assert!(h.inq.is_empty(), "and the mirror answered nothing behind it");
         let _ = std::fs::remove_dir_all(&dir);
-        // A newer query the live client sent nothing after is still the
-        // dead-link case.
-        let (mut h, _peer, dir) = attached("newer");
-        h.unanswered.push(asked, answer.clone());
-        h.unanswered.push(asked + Duration::from_millis(100), answer.clone());
-        h.client_input_at = Some(asked + Duration::from_millis(50));
+    }
+
+    /// fish 4's start: OSC 11, DSR and DA1. The attached terminal answers
+    /// DSR and DA1 and swallows OSC 11: the client stays attached and the
+    /// mirror answers nothing (the terminal is the one responder). Control:
+    /// a REQUIRED query the client leaves unanswered (a second DA1) still
+    /// hands a silent link off.
+    #[test]
+    fn a_fish_start_keeps_its_client() {
+        let (mut h, _peer, dir) = attached("fish");
+        let answers = asked_long_ago(&mut h, b"\x1b]11;?\x1b\\\x1b[5n\x1b[c");
+        assert_eq!(answers.len(), 3, "premise: {answers:?}");
+        h.on_client_input(b"\x1b[0n\x1b[?62;22c".to_vec());
         h.answer_queries();
-        assert!(h.active.is_none() && h.inq == answer, "the newer, unanswered query hands it off (answered once)");
+        assert!(h.active.is_some() && h.unanswered.is_empty(), "the fish start keeps its client");
+        assert_eq!(h.inq, b"\x1b[0n\x1b[?62;22c", "only the terminal's own answers reach the PTY");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut h, _peer, dir) = attached("fish-dead");
+        let answers = asked_long_ago(&mut h, b"\x1b]11;?\x1b\\\x1b[5n\x1b[c");
+        h.on_client_input(b"\x1b[0n".to_vec());
+        h.answer_queries();
+        assert!(h.active.is_none(), "control: a required DA1 left unanswered hands the link off");
+        let da1 = &answers[2];
+        assert_eq!(count(&h.inq, da1), 1, "and the holder answers it once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-
 #[cfg(test)]
 mod draining_tests {
     /// F5 (draining POLLOUT): a draining connection with bytes pending is
