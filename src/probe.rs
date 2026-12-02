@@ -14393,6 +14393,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("inband_restart_isolated", case_inband_restart_isolated),
         ("typed_consent_binding", case_typed_consent_binding),
         ("wsl_inband_upload", case_wsl_inband_upload),
+        ("typed_lane_off", case_typed_lane_off),
     ];
 
     let selected: Vec<_> = match case {
@@ -14418,7 +14419,10 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         print!("[probe] {name} … ");
         use std::io::Write;
         let _ = std::io::stdout().flush();
-        let result = f();
+        // R13 (A5): the typed-ssh lane is experimental and OFF unless the
+        // daemon runs with `PULSE_TYPED_LANE=1`: its cases run against a
+        // daemon started with it, `typed_lane_off` against one without.
+        let result = prepare_typed_lane(name).and_then(|()| f());
         // Cleanup runs regardless of pass/fail so nothing leaks into the sidebar.
         sweep_probes();
         match result {
@@ -14453,6 +14457,136 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
             skipped.join(", ")
         );
     }
+    Ok(())
+}
+
+// ───────────── review round 13 (A5): the typed-ssh lane's opt-in ─────────────
+
+/// The cases that drive the TYPED-ssh persistence lane (an ssh typed in a
+/// pwsh/cmd/WSL tab, promoted): experimental, off unless the daemon runs
+/// with `PULSE_TYPED_LANE=1` — they keep running with it so the lane does
+/// not rot. (`held_no_checkpoint` has a typed leg.)
+const TYPED_LANE_CASES: [&str; 12] = [
+    "typed_held_ssh",
+    "typed_restart",
+    "typed_nockpt_history",
+    "held_no_checkpoint",
+    "typed_holder_replaced",
+    "typed_aba",
+    "typed_tui_detached_exit",
+    "typed_inband_kill",
+    "inband_ssh_death",
+    "inband_restart_isolated",
+    "typed_consent_binding",
+    "wsl_inband_upload",
+];
+
+/// The typed lane's opt-in, as the daemon reads it (agreed with r13-b).
+const TYPED_LANE_ENV: &str = "PULSE_TYPED_LANE";
+
+/// What the isolated daemon was last started with by THIS probe (None: it
+/// was started by someone else — its environment is not known).
+static TYPED_LANE_STARTED: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// R13 (A5): before a case that needs one, the isolated daemon runs with
+/// the typed lane ON (`TYPED_LANE_CASES`) or OFF (`typed_lane_off`): the
+/// probe sets or clears `PULSE_TYPED_LANE` in its own environment (every
+/// daemon it starts — here or in a case's restart — inherits it) and
+/// restarts the daemon unless it started it that way itself. A daemon it
+/// did not start (unknown environment) is restarted too; an installed
+/// daemon is never touched (`ensure_isolated_daemon`).
+fn prepare_typed_lane(name: &str) -> anyhow::Result<()> {
+    let want = if TYPED_LANE_CASES.contains(&name) {
+        true
+    } else if name == "typed_lane_off" {
+        false
+    } else {
+        return Ok(());
+    };
+    if want {
+        std::env::set_var(TYPED_LANE_ENV, "1");
+    } else {
+        std::env::remove_var(TYPED_LANE_ENV);
+    }
+    let mut started = TYPED_LANE_STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if *started == Some(want) {
+        return Ok(());
+    }
+    ensure_isolated_daemon(name)?;
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    drop(restart_isolated_daemon(c, false)?);
+    *started = Some(want);
+    println!("[probe]   (isolated daemon restarted with the typed lane {})", if want { "ON" } else { "OFF" });
+    Ok(())
+}
+
+/// R13 (A5; the user's decision of 2026-12-02): with `PULSE_TYPED_LANE`
+/// UNSET, a typed ssh in a pwsh tab behaves as v0.1.22 did — a plain ssh
+/// whose shell gets Pulse's nested hooks, and nothing else:
+///   - the daemon says the lane is off (r13-b's log line) and asks nothing
+///     (no "could be kept running" question; the tab's persist status
+///     stays empty), and a consent given anyway is refused
+///     (`typed_lane_off`);
+///   - nothing is promoted, uploaded or answered: no promotion, no holder
+///     install or stream, no held session — and on the host the shell is
+///     NOT under a holder (`PULSE_HOLD_ID` unset);
+///   - the remote shell is hooked (the v0.1.22 nested injection) and runs
+///     what the user types.
+fn case_typed_lane_off() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host)".into()));
+    };
+    anyhow::ensure!(std::env::var_os(TYPED_LANE_ENV).is_none(), "premise: the probe runs this case with {TYPED_LANE_ENV} unset");
+    let opener = format!("ssh {}", rig.join(" "));
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_probe_terminal(&mut c, "__probe_typed_lane_off__")?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 13500u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    // v0.1.22: the remote shell is hooked.
+    await_log(log0, 60, "nested shell hooked (depth 1")?;
+    // The daemon's own word that the lane is off (once per depth-1 init).
+    await_log(log0, 30, &format!("terminal {id}: typed ssh — the typed-ssh persistence lane is off"))?;
+    // A consent given anyway is refused.
+    rid += 1;
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: None }, 20)? {
+        CtlBody::Err { code, .. } if code == "typed_lane_off" => {}
+        other => anyhow::bail!("PersistHost with the typed lane off returned {other:?} (expected the typed_lane_off refusal)"),
+    }
+    // The remote shell runs what is typed — and is not under a holder.
+    await_screen(&mut ctl, &mut rid, id, 30, "the remote prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_millis(400));
+    c.send(&C2D::Input { id, bytes: b"echo LANEOFF=$((6*7)) HOLD=${PULSE_HOLD_ID-none}\r".to_vec() })?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 20, "LANEOFF", |l| l.iter().any(|x| x.starts_with("LANEOFF=42")))?;
+    let line = shot.iter().find(|x| x.starts_with("LANEOFF=42")).cloned().unwrap_or_default();
+    anyhow::ensure!(line.trim_end() == "LANEOFF=42 HOLD=none", "the typed ssh's shell runs under a holder: {line:?}");
+    // Everything the daemon did for this tab: hooks, and nothing of the
+    // typed lane.
+    let seen = log_since(log0);
+    let mine: String = seen.lines().filter(|l| l.contains(&id.to_string())).collect::<Vec<_>>().join("\n");
+    for forbidden in [
+        "could be kept running while the PC is off",
+        "typed-ssh persistence allowed",
+        "typed-ssh promotion",
+        "in-band holder install",
+        "the holder stream",
+        "new held session",
+        "REATTACHED",
+    ] {
+        anyhow::ensure!(!mine.contains(forbidden), "with the typed lane off the daemon logged {forbidden:?} for the tab:\n{mine}");
+    }
+    let snap = c.snapshot_until(10, |s| s.terminals.iter().any(|t| t.id == id))?;
+    let t = snap.terminals.iter().find(|t| t.id == id).expect("the tab");
+    anyhow::ensure!(t.persist.is_none(), "the tab carries a persist status with the lane off: {:?}", t.persist);
+    ensure_no_new_panics(log0)?;
+    c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+    delete_terminal(&mut c, id);
     Ok(())
 }
 
@@ -14638,6 +14772,57 @@ fn case_generated_scripts() -> anyhow::Result<()> {
             !inited(&out) && !out.contains("PARTIAL-RAN") && out.contains("END"),
             format!("{shell}: a decoder that fails after partial output: nothing is evaluated ({:?})", out.trim()),
         );
+    }
+    // R13 (A4, Opus A R12-1): "no hooks here". A shell that evaluates
+    // nothing says so ONCE under the injection's token (`hnote`, kind
+    // `nohook`): busybox ash / dash (no family), a bash or zsh without
+    // `cksum` (nothing decoded). Never a shell that carries a token (the
+    // parent back in front), never one that evaluated its body (its `init`
+    // is the answer), never for lines that are not ours, never for a
+    // payload without a note token (the promotion).
+    let note = |why: &str| {
+        let json = if why == "family" { bs::NOHOOK_NOTE_FAMILY_JSON } else { bs::NOHOOK_NOTE_DECODE_JSON };
+        format!("\x1b]7717;{tok};hnote;{}\x07", pulse_hold::hex(json.as_bytes()))
+    };
+    let any_note = |out: &str| out.contains(";hnote;");
+    let (_, have_dash, _) = rig_exec(&rig, "command -v dash || echo NO-DASH", b"")?;
+    let mut posix = vec!["sh"];
+    if have_dash.contains("NO-DASH") {
+        println!("[probe]   (no dash on the rig: busybox sh only)");
+    } else {
+        posix.push("dash");
+    }
+    for shell in posix {
+        let (_, out, err) = reader_run(shell, "", &hooks, "echo END")?;
+        check(
+            out.matches(&note("family")).count() == 1 && !inited(&out) && out.contains("END"),
+            format!("{shell}: no hooks here — said once, and the shell runs on ({:?} {:?})", out.trim(), err.trim()),
+        );
+        let (_, out, _) = reader_run(shell, "__TC_TOK=OLD", &hooks, "echo END")?;
+        check(!any_note(&out) && out.contains("END"), format!("{shell}: a shell with a token never says it ({:?})", out.trim()));
+        let (_, out, _) = reader_run(shell, "", &bs::nested_injection_with("echo BODY-RAN"), "echo END")?;
+        check(!any_note(&out) && out.contains("END"), format!("{shell}: a payload with no note token says nothing ({:?})", out.trim()));
+        // The first line is the user's, not ours: the reads stop, nothing said.
+        let mut stray = hooks.payload_lines().to_vec();
+        stray.insert(0, "echo USERLINE".into());
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &stray, "echo END", None)?;
+        check(!any_note(&out), format!("{shell}: lines that are not ours: nothing said ({:?})", out.trim()));
+    }
+    // A body that is evaluated (and here sets no token and says no init):
+    // the eval path never says it — whatever the body does.
+    let quiet_body = bs::NestedInjection { ack_tok: Some(tok.to_string()), ..bs::nested_injection_with("echo BODY-RAN") };
+    let (_, out, _) = reader_run("bash", "", &quiet_body, "echo END")?;
+    check(out.contains("BODY-RAN") && !any_note(&out), format!("bash: an evaluated body never says it ({:?})", out.trim()));
+    for shell in ["bash", "zsh"] {
+        let (_, out, _) = reader_run(shell, "", &hooks, "echo END")?;
+        check(inited(&out) && !any_note(&out), format!("{shell}: hooked — its init is the answer, no note"));
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &hooks.payload_lines(), "echo END", Some("/tmp/gs-bin"))?;
+        check(
+            out.matches(&note("decode")).count() == 1 && !inited(&out) && out.contains("END"),
+            format!("{shell}: nothing decoded (no cksum) — said once ({:?})", out.trim()),
+        );
+        let (_, out, _) = run_lines(shell, "__TC_TOK=OLD", &hooks.reader, &hooks.payload_lines(), "echo END", Some("/tmp/gs-bin"))?;
+        check(!any_note(&out), format!("{shell}: nothing decoded in a shell with a token: nothing said"));
     }
     // set -a: nothing of the reader (its encoded body carries the token),
     // and not the token, reaches a child's environment.

@@ -28,6 +28,9 @@ pub struct AttachArgs {
     pub ring_mb: usize,
     pub pipe: bool,
     pub cmd: Vec<String>,
+    /// R13 (A3): set by `cmd_attach` when this process's own build could
+    /// not be held (`sys::OwnBuild::Unheld`): no holder is started from it.
+    pub build_unheld: Option<String>,
 }
 
 pub fn parse(args: &[String]) -> Result<AttachArgs, String> {
@@ -40,6 +43,7 @@ pub fn parse(args: &[String]) -> Result<AttachArgs, String> {
         ring_mb: 48,
         pipe: false,
         cmd: Vec::new(),
+        build_unheld: None,
     };
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
@@ -112,19 +116,25 @@ impl RawTty {
     /// requested changes was made (POSIX), and its result went unchecked
     /// (R11 advertised the handshake on a terminal that never became raw).
     /// The terminal's settings are read back and judged instead.
+    ///
+    /// R13 (A1, Astra 2): only a VERIFIED non-terminal is `NotTty` — the
+    /// first inspection failed with `ENOTTY` (no line discipline at all).
+    /// An inspection that is interrupted is retried; one that fails for any
+    /// other reason (`EIO` on a hung-up terminal, `EBADF`, …) proves nothing
+    /// about echo and canonical editing, so it is `Failed`: no handshake is
+    /// advertised (R12 took every first failure for "not a terminal").
     pub(super) fn enter(fd: i32) -> Self {
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
-        // SAFETY: a termios out-parameter of the right type.
-        if unsafe { libc::tcgetattr(fd, &mut t) } != 0 {
-            return Self { fd, saved: None, state: RawState::NotTty };
+        match tc_get(fd, &mut t) {
+            Ok(()) => {}
+            Err(e) if e == libc::ENOTTY => return Self { fd, saved: None, state: RawState::NotTty },
+            Err(_) => return Self { fd, saved: None, state: RawState::Failed },
         }
         let mut raw = t;
         let mut now: libc::termios = unsafe { std::mem::zeroed() };
-        // SAFETY: termios values of the right type, on the caller's fd.
-        let ok = unsafe {
-            libc::cfmakeraw(&mut raw);
-            libc::tcsetattr(fd, libc::TCSANOW, &raw) == 0 && libc::tcgetattr(fd, &mut now) == 0
-        } && is_raw(&now);
+        // SAFETY: a termios value of the right type.
+        unsafe { libc::cfmakeraw(&mut raw) };
+        let ok = tc_set(fd, &raw).is_ok() && tc_get(fd, &mut now).is_ok() && is_raw(&now);
         Self { fd, saved: Some(t), state: if ok { RawState::Raw } else { RawState::Failed } }
     }
 
@@ -133,6 +143,46 @@ impl RawTty {
             unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, t) };
         }
     }
+}
+
+/// `tcgetattr(fd)`, retried while interrupted; the errno on failure.
+fn tc_get(fd: i32, t: &mut libc::termios) -> Result<(), i32> {
+    loop {
+        #[cfg(test)]
+        let fault = TEST_TCGET_FAULTS.with(|f| f.borrow_mut().pop_front());
+        #[cfg(not(test))]
+        let fault: Option<i32> = None;
+        // SAFETY: a termios out-parameter of the right type.
+        let e = match fault {
+            Some(e) => e,
+            None if unsafe { libc::tcgetattr(fd, t) } == 0 => return Ok(()),
+            None => sys::errno().raw_os_error().unwrap_or(0),
+        };
+        if e != libc::EINTR {
+            return Err(e);
+        }
+    }
+}
+
+/// `tcsetattr(fd, TCSANOW)`, retried while interrupted.
+fn tc_set(fd: i32, t: &libc::termios) -> Result<(), i32> {
+    loop {
+        // SAFETY: a termios value of the right type, on the caller's fd.
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, t) } == 0 {
+            return Ok(());
+        }
+        let e = sys::errno().raw_os_error().unwrap_or(0);
+        if e != libc::EINTR {
+            return Err(e);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: errnos `tc_get` reports before it inspects the terminal,
+    /// one per call, in order (an `EINTR` is retried like the real one).
+    pub(super) static TEST_TCGET_FAULTS: std::cell::RefCell<std::collections::VecDeque<i32>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 impl Drop for RawTty {
@@ -406,9 +456,12 @@ pub(super) struct AuthWaits {
     pub ask: Duration,
     pub ack: Duration,
     pub trailer: Duration,
+    /// R13 (A2): how long a creating attach waits for its holder's word
+    /// (`READY_WAIT`; see `spawn_holder`).
+    pub spawn: Duration,
 }
 
-pub(super) const AUTH_WAITS: AuthWaits = AuthWaits { ask: AUTH_WAIT, ack: ACK_WAIT, trailer: TRAILER_WAIT };
+pub(super) const AUTH_WAITS: AuthWaits = AuthWaits { ask: AUTH_WAIT, ack: ACK_WAIT, trailer: TRAILER_WAIT, spawn: READY_WAIT };
 
 /// Read the secret line Pulse types after `hauth`, keeping everything else
 /// the terminal delivers meanwhile (see `Auth`).
@@ -508,19 +561,90 @@ pub(super) fn peer_label() -> String {
         .unwrap_or_default()
 }
 
+/// Why `spawn_holder` did not leave a running holder behind.
+///
+/// R13 (A2, Astra 3): R12 answered every failure after its fork with one
+/// "holder did not come up", and the caller ran its command as a plain
+/// shell — while the delayed holder could still run that same command (the
+/// same rc, the same created token) a moment later: two shells, one
+/// identity. A failure is now one of two kinds, and only one may fall back.
+#[derive(Debug)]
+pub(super) enum SpawnError {
+    /// PROVEN: no holder this call started runs the command, nor ever will
+    /// — the failure came before any fork, or the holder said it could not
+    /// start the shell (`holder::STATUS_NO_SHELL`), or it ended before it
+    /// said it was about to start one (its status pipe closed with no
+    /// word). The caller may run the command itself.
+    NotStarted(String),
+    /// A holder was forked and may have started — or may still start — the
+    /// session's shell with this command: no other shell may run it.
+    Uncertain(String),
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpawnError::NotStarted(w) | SpawnError::Uncertain(w) => f.write_str(w),
+        }
+    }
+}
+
+/// How long a creating attach waits for its holder to say it is up
+/// (`holder::STATUS_READY`). A holder that ends sooner is known sooner (its
+/// status pipe closes); this bounds only a holder that is alive and silent.
+pub(super) const READY_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a holder started under `systemd-run` may take to say it is
+/// starting before systemd-run is taken for hung (a dead user bus).
+const SCOPE_WAIT: Duration = Duration::from_secs(4);
+
+/// A pipe: (read end, write end), both close-on-exec unless `inherit_wr`.
+fn status_pipe(inherit_wr: bool) -> io::Result<(i32, i32)> {
+    let mut p = [0i32; 2];
+    // SAFETY: two fds for a fresh pipe.
+    if unsafe { libc::pipe(p.as_mut_ptr()) } != 0 {
+        return Err(sys::errno());
+    }
+    sys::set_cloexec(p[0]);
+    if !inherit_wr {
+        sys::set_cloexec(p[1]);
+    }
+    Ok((p[0], p[1]))
+}
+
+fn close_fd(fd: i32) {
+    // SAFETY: an fd the caller owns and gives up.
+    unsafe { libc::close(fd) };
+}
+
 /// Create the holder for `a.id` (double-fork, or a systemd user scope when
 /// logind would otherwise kill it at logout and linger is on). Returns once
-/// its socket accepts: `Ok(true)` when THIS call created it, `Ok(false)`
-/// when a concurrent attach did first.
+/// it said it is up (its socket accepts): `Ok(true)` when THIS call created
+/// it, `Ok(false)` when a concurrent attach did first.
+///
+/// R13 (A2): readiness is REPORTED, not polled for: the holder writes its
+/// words on a status pipe (`holder::STATUS_*`) — "starting the shell" just
+/// before it forks it, "no shell" when that fork failed, "ready" once its
+/// socket is bound — and the pipe closes when it ends. What the words prove
+/// decides between `SpawnError::NotStarted` (the caller may fall back) and
+/// `SpawnError::Uncertain` (it may not); see `await_ready`.
 ///
 /// (There is no "end whatever holds this id first" here: an attach client
 /// can prove nothing about a holder it did not create, so it never ends
 /// one. Each holder incarnation gets its own id from Pulse.)
-pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, secret: [u8; 32]) -> io::Result<bool> {
+pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, secret: [u8; 32], ready_wait: Duration) -> Result<bool, SpawnError> {
+    let not_started = |e: io::Error| SpawnError::NotStarted(e.to_string());
+    // R13 (A3): never a holder from an image no build holds (it was
+    // collected and could not be installed again): proven, nothing started.
+    if let Some(why) = &a.build_unheld {
+        return Err(SpawnError::NotStarted(format!(
+            "this build was removed and could not be installed again ({why}); Pulse uploads it again on the next connection"
+        )));
+    }
     let lockp = sys::cstr(&run.join(format!("{}.lock", a.id)).to_string_lossy());
     let lock = unsafe { libc::open(lockp.as_ptr(), libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC, 0o600) };
     if lock < 0 {
-        return Err(sys::errno());
+        return Err(not_started(sys::errno()));
     }
     unsafe { libc::flock(lock, libc::LOCK_EX) };
     let sock = run.join(format!("{}.sock", a.id));
@@ -530,95 +654,51 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
         match super::ctl::connect_verdict(&UnixStream::connect(&sock).map(|_| ())) {
             super::ctl::Liveness::Live => return Ok(false), // another attach created it meanwhile
             super::ctl::Liveness::Stale => {}
-            super::ctl::Liveness::Unknown(why) => return Err(io::Error::other(format!("the session's socket could not be checked: {why}"))),
+            super::ctl::Liveness::Unknown(why) => return Err(SpawnError::NotStarted(format!("the session's socket could not be checked: {why}"))),
         }
         let lg = logind::verdict();
         let mut persist = lg.verdict.clone();
-        let mut p = [0i32; 2];
-        if unsafe { libc::pipe(p.as_mut_ptr()) } != 0 {
-            return Err(sys::errno());
-        }
-        let (rd, wr) = (p[0], p[1]);
-        sys::set_cloexec(wr);
+        let (rd, wr) = status_pipe(false).map_err(not_started)?;
+        // The holder's status words; its write end is the holder's only.
+        let (srd, swr) = match status_pipe(true) {
+            Ok(p) => p,
+            Err(e) => {
+                close_fd(rd);
+                close_fd(wr);
+                return Err(not_started(e));
+            }
+        };
         let pid = unsafe { libc::fork() };
         if pid < 0 {
-            return Err(sys::errno());
+            let e = sys::errno();
+            for fd in [rd, wr, srd, swr] {
+                close_fd(fd);
+            }
+            return Err(not_started(e));
         }
         if pid == 0 {
-            unsafe {
-                libc::close(wr);
-                libc::setsid();
-            }
+            close_fd(wr);
+            close_fd(srd);
+            unsafe { libc::setsid() };
             // The secret is read HERE, once: a systemd-run that fails after
             // consuming a pipe must not leave the fallback without it.
             let secret = read_secret_fd(rd);
             if lg.use_scope {
-                let mut q = [0i32; 2];
-                if unsafe { libc::pipe(q.as_mut_ptr()) } != 0 {
-                    unsafe { libc::_exit(7) };
-                }
-                let (srd, swr) = (q[0], q[1]);
-                sys::set_cloexec(swr);
-                // The scope makes the holder a unit of the user's systemd
-                // manager (kept alive by linger) instead of a member of this
-                // login session's scope, which logind tears down at logout.
-                let me = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                let unit = format!("--unit=pulse-hold-{}", &a.id[..a.id.len().min(36)]);
-                let mut argv: Vec<String> = vec![
-                    "systemd-run".into(),
-                    "--user".into(),
-                    "--scope".into(),
-                    "--quiet".into(),
-                    "--collect".into(),
-                    unit,
-                    "--".into(),
-                    me,
-                    "__hold".into(),
-                    "--id".into(),
-                    a.id.clone(),
-                    "--size".into(),
-                    format!("{cols}x{rows}"),
-                    "--reap-days".into(),
-                    a.reap_days.to_string(),
-                    "--ring-mb".into(),
-                    a.ring_mb.to_string(),
-                    "--persist".into(),
-                    lg.verdict.clone(),
-                    "--secret-fd".into(),
-                    srd.to_string(),
-                    "--".into(),
-                ];
-                argv.extend(a.cmd.iter().cloned());
-                let c: Vec<std::ffi::CString> = argv.iter().map(|s| sys::cstr(s)).collect();
-                let mut cp: Vec<*const libc::c_char> = c.iter().map(|s| s.as_ptr()).collect();
-                cp.push(std::ptr::null());
-                // systemd-run in a grandchild, watched: when it cannot
-                // register the scope (no user bus — "Failed to connect to
-                // bus") it exits, and the holder still starts below as a
-                // plain double fork instead of the session silently not
-                // being held at all.
-                let g = unsafe { libc::fork() };
-                if g == 0 {
-                    unsafe {
-                        libc::execvp(cp[0], cp.as_ptr());
-                        libc::_exit(127);
-                    }
-                }
-                unsafe { libc::close(srd) };
-                let _ = sys::write_all_fd(swr, &secret);
-                unsafe { libc::close(swr) };
-                if g > 0 && scope_came_up(&sock, g) {
+                if start_in_scope(a, cols, rows, &lg.verdict, &secret, swr, ready_wait) {
                     unsafe { libc::_exit(0) };
                 }
-                // No systemd-run after all: plain double fork below — and
-                // honestly so: outside a scope, logind may end it at logout.
+                // No systemd-run after all (and PROVEN: no holder under it
+                // started a shell): plain double fork below — and honestly
+                // so: outside a scope, logind may end it at logout.
                 persist = "scope-failed".to_string();
             }
             let pid2 = unsafe { libc::fork() };
             if pid2 != 0 {
+                // (A failed fork: the status pipe closes unannounced —
+                // proven, nothing started.)
                 unsafe { libc::_exit(0) };
             }
-            detach_stdio(&[]);
+            detach_stdio(&[swr]);
             holder::holder_main(HoldArgs {
                 id: a.id.clone(),
                 cols,
@@ -628,23 +708,30 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
                 reap_days: a.reap_days,
                 ring_mb: a.ring_mb,
                 persist,
+                status_fd: swr,
+                run: Some(run.to_path_buf()),
             });
         }
-        unsafe { libc::close(rd) };
+        close_fd(rd);
+        // Only the holder's side may keep the status pipe open: its end of
+        // it closing is what proves it ended.
+        close_fd(swr);
         let _ = sys::write_all_fd(wr, &secret);
-        unsafe { libc::close(wr) };
-        // The child exits promptly on every path (a scope that came up, or
-        // the double fork's first half).
+        close_fd(wr);
+        let verdict = await_ready(srd, ready_wait);
+        close_fd(srd);
+        // The first child: gone at once on the double-fork path; on the
+        // scope path it relays the holder's words — nothing it could still
+        // say changes this verdict.
         let mut st = 0;
-        unsafe { libc::waitpid(pid, &mut st, 0) };
-        let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_secs(5) {
-            if UnixStream::connect(&sock).is_ok() {
-                return Ok(true);
+        // SAFETY: our own child, not yet reaped (its pid cannot be reused).
+        unsafe {
+            if libc::waitpid(pid, &mut st, libc::WNOHANG) == 0 {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, &mut st, 0);
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
-        Err(io::Error::other("holder did not come up"))
+        verdict.map(|()| true)
     })();
     unsafe {
         libc::flock(lock, libc::LOCK_UN);
@@ -653,28 +740,210 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
     result
 }
 
-/// Wait for a holder started under `systemd-run` (pid `g`) to come up:
-/// true once its socket accepts; false when systemd-run exited first (it
-/// could not register the scope) or hung (a dead user bus) — then it is
-/// stopped and the caller starts the holder itself.
-fn scope_came_up(sock: &Path, g: i32) -> bool {
+/// R13 (A2): wait at most `wait` for what a holder's status pipe `fd`
+/// proves (see `holder::STATUS_*`):
+/// - "ready" → `Ok`;
+/// - "no shell" → `NotStarted` (it could not fork the shell, and ended);
+/// - the pipe closed with no word → `NotStarted` (it ended before it was
+///   about to start the shell: nothing runs the command);
+/// - the pipe closed after "starting" → `Uncertain` (the shell may run);
+/// - nothing decisive within `wait` → `Uncertain`: a holder that is alive
+///   and silent may still start the shell later.
+pub(super) fn await_ready(fd: i32, wait: Duration) -> Result<(), SpawnError> {
+    let until = Instant::now() + wait;
+    let mut started = false;
+    let mut b = [0u8; 64];
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(SpawnError::Uncertain(if started {
+                "the session holder started the session's shell but did not come up in time".into()
+            } else {
+                "the session holder did not report in time (it may still start the session's shell)".into()
+            }));
+        }
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut pfd, 1, left.as_millis().clamp(1, 1000) as i32) } <= 0 {
+            continue;
+        }
+        // SAFETY: reads into a buffer of the given length.
+        let n = unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+        if n < 0 {
+            let e = sys::errno();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(SpawnError::Uncertain(format!("the session holder's status could not be read ({e})")));
+        }
+        if n == 0 {
+            return Err(if started {
+                SpawnError::Uncertain("the session holder ended after it started the session's shell".into())
+            } else {
+                SpawnError::NotStarted("the session holder ended before it started the session's shell".into())
+            });
+        }
+        for &c in &b[..n as usize] {
+            match c {
+                holder::STATUS_READY => return Ok(()),
+                holder::STATUS_NO_SHELL => return Err(SpawnError::NotStarted("the session holder could not start the session's shell".into())),
+                holder::STATUS_STARTING => started = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// In the first child: start the holder under `systemd-run --user --scope`
+/// (logind would otherwise end it at logout), its status words relayed to
+/// `status` (the attach's pipe). True when the holder REPORTED — it is up,
+/// it said it could not start the shell, or it said it is starting one
+/// (then no second holder may start one, whatever follows); false when it
+/// is PROVEN that no holder under systemd-run said it is starting a shell
+/// (systemd-run could not register the scope, or hung and was stopped
+/// first): the caller then starts the holder itself.
+fn start_in_scope(a: &AttachArgs, cols: u16, rows: u16, verdict: &str, secret: &[u8; 32], status: i32, ready_wait: Duration) -> bool {
+    let Ok((qr, qw)) = status_pipe(true) else { return false };
+    let Ok((srd, swr)) = status_pipe(true) else {
+        close_fd(qr);
+        close_fd(qw);
+        return false;
+    };
+    // (The secret's write end is ours only.)
+    sys::set_cloexec(swr);
+    // The scope makes the holder a unit of the user's systemd manager (kept
+    // alive by linger) instead of a member of this login session's scope,
+    // which logind tears down at logout.
+    let me = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let unit = format!("--unit=pulse-hold-{}", &a.id[..a.id.len().min(36)]);
+    let mut argv: Vec<String> = vec![
+        "systemd-run".into(),
+        "--user".into(),
+        "--scope".into(),
+        "--quiet".into(),
+        "--collect".into(),
+        unit,
+        "--".into(),
+        me,
+        "__hold".into(),
+        "--id".into(),
+        a.id.clone(),
+        "--size".into(),
+        format!("{cols}x{rows}"),
+        "--reap-days".into(),
+        a.reap_days.to_string(),
+        "--ring-mb".into(),
+        a.ring_mb.to_string(),
+        "--persist".into(),
+        verdict.to_string(),
+        "--secret-fd".into(),
+        srd.to_string(),
+        "--status-fd".into(),
+        qw.to_string(),
+        "--".into(),
+    ];
+    argv.extend(a.cmd.iter().cloned());
+    let c: Vec<std::ffi::CString> = argv.iter().map(|s| sys::cstr(s)).collect();
+    let mut cp: Vec<*const libc::c_char> = c.iter().map(|s| s.as_ptr()).collect();
+    cp.push(std::ptr::null());
+    // systemd-run in a grandchild, watched: when it cannot register the
+    // scope (no user bus — "Failed to connect to bus") it exits, and the
+    // holder still starts as a plain double fork instead of the session
+    // silently not being held at all.
+    let g = unsafe { libc::fork() };
+    if g == 0 {
+        // Its holder speaks on `qw` only: the attach's pipe is relayed.
+        close_fd(status);
+        unsafe {
+            libc::execvp(cp[0], cp.as_ptr());
+            libc::_exit(127);
+        }
+    }
+    close_fd(srd);
+    close_fd(qw);
+    if g > 0 {
+        let _ = sys::write_all_fd(swr, secret);
+    }
+    close_fd(swr);
+    if g < 0 {
+        close_fd(qr);
+        return false;
+    }
+    let reported = relay_scope(qr, status, g, ready_wait);
+    close_fd(qr);
+    reported
+}
+
+/// `start_in_scope`'s watch over systemd-run (pid `g`): the holder's words
+/// on `qr` are relayed to `status` as they come. True once one of them
+/// settles the attach's verdict (see `await_ready`), or once the holder
+/// said it is starting the shell; false when it is proven that it said
+/// neither: every writer of `qr` is gone first (systemd-run exited), or
+/// nothing came within `SCOPE_WAIT` and systemd-run was stopped (what it
+/// got out before it died is still read and counted).
+pub(super) fn relay_scope(qr: i32, status: i32, g: i32, ready_wait: Duration) -> bool {
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(4) {
-        if UnixStream::connect(sock).is_ok() {
+    let mut started = false;
+    let mut b = [0u8; 64];
+    let relay = |b: &[u8], started: &mut bool| -> bool {
+        let _ = sys::write_all_fd(status, b);
+        *started |= b.contains(&holder::STATUS_STARTING);
+        b.contains(&holder::STATUS_READY) || b.contains(&holder::STATUS_NO_SHELL)
+    };
+    loop {
+        if t0.elapsed() >= if started { ready_wait } else { SCOPE_WAIT } {
+            if started {
+                // It said it is starting the shell: the attach's own wait
+                // decides; no second holder.
+                return true;
+            }
+            // systemd-run hung (a dead user bus): stopped — and whatever it
+            // or its holder said before it died still counts.
+            unsafe {
+                libc::kill(g, libc::SIGKILL);
+                let mut st = 0;
+                libc::waitpid(g, &mut st, 0);
+            }
+            let _ = sys::set_nonblocking(qr, true);
+            loop {
+                // SAFETY: reads into a buffer of the given length.
+                let n = unsafe { libc::read(qr, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+                if n <= 0 {
+                    break;
+                }
+                if relay(&b[..n as usize], &mut started) {
+                    return true;
+                }
+            }
+            return started;
+        }
+        let mut pfd = libc::pollfd { fd: qr, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut pfd, 1, 50) } <= 0 {
+            continue;
+        }
+        // SAFETY: reads into a buffer of the given length.
+        let n = unsafe { libc::read(qr, b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+        if n < 0 && sys::errno().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if n <= 0 {
+            // Every writer is gone: systemd-run exited (it could not
+            // register the scope), or its holder ended.
+            let mut st = 0;
+            // SAFETY: our own child, not yet reaped.
+            unsafe {
+                if libc::waitpid(g, &mut st, libc::WNOHANG) == 0 {
+                    libc::kill(g, libc::SIGKILL);
+                    libc::waitpid(g, &mut st, 0);
+                }
+            }
+            return started;
+        }
+        if relay(&b[..n as usize], &mut started) {
             return true;
         }
-        let mut st = 0;
-        if unsafe { libc::waitpid(g, &mut st, libc::WNOHANG) } == g {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
     }
-    unsafe {
-        libc::kill(g, libc::SIGKILL);
-        let mut st = 0;
-        libc::waitpid(g, &mut st, 0);
-    }
-    false
 }
 
 pub fn read_secret_fd(fd: i32) -> [u8; 32] {
@@ -713,12 +982,27 @@ pub fn cmd_attach(args: &[String]) -> i32 {
     // and BEFORE any re-exec: an install that keeps being re-executed into
     // another build still refreshes its own (R9 marked only after the
     // attach, so a re-exec never marked the build that was invoked).
-    let _use = sys::hold_build();
-    let a = match parse(args) {
+    //
+    // R13 (A3, Opus B R12-1): the build held is the RUNNING image — one a
+    // collection took between this exec and the hold is installed again
+    // from the image itself (`sys::hold_own_build`). When that fails, this
+    // attach starts no holder (`spawn_holder`): a session would run from a
+    // deleted binary that no later Pulse can find, re-exec or end. It may
+    // still attach to a session that runs (its own build, held by it).
+    let own = sys::hold_own_build();
+    let mut a = match parse(args) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("pulse-hold attach: {e}");
             return 2;
+        }
+    };
+    let _use = match own {
+        sys::OwnBuild::Held(u) => Some(u),
+        sys::OwnBuild::NotABuild => None,
+        sys::OwnBuild::Unheld(why) => {
+            a.build_unheld = Some(why);
+            None
         }
     };
     let run = sys::run_dir();
@@ -781,9 +1065,12 @@ pub(super) fn attach_tty(a: &AttachArgs, run: io::Result<PathBuf>, fd: i32, out:
     let stream = match UnixStream::connect(&sock) {
         Ok(s) => s,
         Err(_) if a.create => {
-            match spawn_holder(&run, a, cols, rows, secret) {
+            match spawn_holder(&run, a, cols, rows, secret, waits.spawn) {
                 Ok(c) => created_here = c,
-                Err(e) => return exec_fallback(&tty, a, &format!("could not start the session holder: {e}")),
+                Err(SpawnError::NotStarted(e)) => return exec_fallback(&tty, a, &format!("could not start the session holder: {e}")),
+                // R13 (A2): a holder that may run the command (the same
+                // rc) is as good as one this attach created: no second shell.
+                Err(SpawnError::Uncertain(e)) => return fallback_after_spawn(&tty, a, true, &e),
             }
             match UnixStream::connect(&sock) {
                 Ok(s) => s,

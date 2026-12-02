@@ -44,7 +44,7 @@ const ID: &str = "c1200000-0000-0000-0000-00000000000a";
 const NO_SUCH_CMD: &str = "/nonexistent/r12-a-fallback-must-not-run";
 const LONG: Duration = Duration::from_secs(60);
 const SHORT: Duration = Duration::from_millis(150);
-const WAITS: AuthWaits = AuthWaits { ask: LONG, ack: LONG, trailer: LONG };
+const WAITS: AuthWaits = AuthWaits { ask: LONG, ack: LONG, trailer: LONG, spawn: LONG };
 
 /// `TC_RC` is process-wide: the tests that read or set it take turns.
 static ENV: Mutex<()> = Mutex::new(());
@@ -95,6 +95,7 @@ fn args(create: bool) -> AttachArgs {
         ring_mb: 8,
         pipe: false,
         cmd: vec![NO_SUCH_CMD.into(), "--rcfile".into(), "rc".into()],
+        build_unheld: None,
     }
 }
 
@@ -275,9 +276,13 @@ fn a_terminal_that_did_not_go_raw_is_never_asked_for_the_credential() {
         let t = RawTty::enter(s.as_raw_fd());
         assert_eq!(t.state, RawState::Raw, "control: a pty goes raw");
     }
-    assert_eq!(RawTty::enter(-1).state, RawState::NotTty);
+    // R13 (A1, Astra 2): only a VERIFIED non-terminal (ENOTTY: a pipe) is
+    // `NotTty`; a bad fd proves nothing — `Failed`.
+    let (prd, _pwr) = pipe();
+    assert_eq!(RawTty::enter(prd.as_raw_fd()).state, RawState::NotTty);
+    assert_eq!(RawTty::enter(-1).state, RawState::Failed);
     let mut out = Vec::new();
-    let quick = AuthWaits { ask: SHORT, ack: SHORT, trailer: SHORT };
+    let quick = AuthWaits { ask: SHORT, ack: SHORT, trailer: SHORT, spawn: SHORT };
     assert_eq!(attach_tty(&args(false), Ok(run_dir("rawok")), s.as_raw_fd(), &mut out, NONCE, quick), super::attach::AUTH_CLOSED_RC);
     let hauth = String::from_utf8_lossy(&out).into_owned();
     assert!(hauth.contains(&format!("7717;{NONCE};hauth;")), "control: a raw terminal is asked: {hauth:?}");

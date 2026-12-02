@@ -117,7 +117,7 @@ pub fn run(run: &Path, a: AttachArgs) -> i32 {
     let stream = match UnixStream::connect(&sock) {
         Ok(s) => s,
         Err(_) if a.create => {
-            match spawn_holder(run, &a, cols, rows, secret) {
+            match spawn_holder(run, &a, cols, rows, secret, super::attach::READY_WAIT) {
                 Ok(c) => created_here = c,
                 Err(e) => return refuse(&out, &format!("could not start the session holder: {e}")),
             }

@@ -40,6 +40,8 @@ mod r11_a_tests;
 #[cfg(test)]
 mod r12_a_tests;
 #[cfg(test)]
+mod r13_a_tests;
+#[cfg(test)]
 mod r10_c_tests;
 
 /// TEST ONLY: named contested points on production paths. A test ARMS a
