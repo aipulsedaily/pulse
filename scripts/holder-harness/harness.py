@@ -106,6 +106,21 @@ def rsh_ok(cmd, stdin=None, timeout=60):
     return out
 
 
+def local_argv():
+    """Every command line on THIS machine (where the harness and Pulse's ssh
+    client run). Its own children are always readable; another account's
+    process whose cmdline cannot be read is skipped."""
+    out = []
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                with open(f"/proc/{p}/cmdline", "rb") as f:
+                    out.append(f.read().replace(b"\0", b" ").decode(errors="replace"))
+            except OSError:
+                pass
+    return "\n".join(out)
+
+
 def as_user(user, cmd):
     if not AS_USER:
         return None
@@ -414,8 +429,18 @@ def s1_seam():
     L.send("echo ROOTPID=$$ ME=$(whoami)\r")
     L.wait_text("ME=root")
     rootpid = re.search(r"ROOTPID=(\d+) ME=root", L.text()).group(1)
+    # Every command line on the HOST (where the holder and the attach client
+    # run) and on this machine (where the ssh client that carries the
+    # nonce runs: the same machine as the host on a local rig, the CI
+    # runner outside the rig's container in CI). The token is on none; the
+    # nonce rides the ssh client's command line; and the host scan really
+    # read the attach client's own command line (witness — a scan that
+    # could read nothing would otherwise "find no token").
     argv = rsh("cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' '")
-    check(L.tok not in argv and L.nonce in argv, "S1 the verb token is on no argv (only the hauth nonce is)")
+    here = local_argv()
+    check(L.tok not in argv and L.tok not in here and L.nonce in here and f"attach --id {L.sid}" in argv,
+          f"S1 the verb token is on no argv (only the hauth nonce is): host scan read the attach client {f'attach --id {L.sid}' in argv}, "
+          f"nonce on the client's argv {L.nonce in here}, token absent {L.tok not in argv and L.tok not in here}")
     N = 3000
     L.send(f"for i in $(seq 1 {N}); do echo \"line $i\"; sleep 0.004; done; echo LOOP; echo DONE\r")
     time.sleep(4)
@@ -640,10 +665,17 @@ def s6_security():
     # The pattern is read from a file outside the scanned places, so the
     # scanning processes' own argv never contains it.
     as_user("root", f"umask 077; echo {hexs} > /root/s6.pat")
-    scan = as_user("root", f"grep -rlf /root/s6.pat /proc/[0-9]*/cmdline /proc/[0-9]*/environ {home}/.pulse /tmp 2>/dev/null | head -3; rm -f /root/s6.pat; echo SCANNED")
+    hpid = rsh(f"cat $HOME/.pulse/run/*/{L.sid}.json").split('"pid":')[1].split(",")[0]
+    # The scan must be able to READ what it scans: the holder is
+    # non-dumpable, so its environ (and fd table) need CAP_SYS_PTRACE even
+    # for root (CI's container grants it: rig.sh). A denied read is a
+    # failure, never a clean scan (R16 CI: `2>/dev/null` hid the denials and
+    # the scan "passed" without reading the holder).
+    scan = as_user("root", f"cat /proc/{hpid}/environ > /dev/null && echo HOLDER-READABLE; "
+                   f"grep -rlf /root/s6.pat /proc/[0-9]*/cmdline /proc/[0-9]*/environ {home}/.pulse /tmp 2>/root/s6.err | head -3; "
+                   "echo DENIED=$(grep -c 'Permission denied' /root/s6.err); rm -f /root/s6.pat /root/s6.err; echo SCANNED")
     if scan is not None:
-        check(scan.strip() == "SCANNED", f"S6 the secret is on no argv/environ/disk: {scan.strip()!r}")
-        hpid = rsh(f"cat $HOME/.pulse/run/*/{L.sid}.json").split('"pid":')[1].split(",")[0]
+        check(scan.strip() == "HOLDER-READABLE\nDENIED=0\nSCANNED", f"S6 the secret is on no argv/environ/disk (every place read): {scan.strip()!r}")
         lst = as_user("root", "python3 -c \"import os,re\n"
                       f"fds=[os.readlink('/proc/{hpid}/fd/'+f) for f in os.listdir('/proc/{hpid}/fd')]\n"
                       "inos={m.group(1) for f in fds for m in [re.match(r'socket:\\[(\\d+)\\]',f)] if m}\n"

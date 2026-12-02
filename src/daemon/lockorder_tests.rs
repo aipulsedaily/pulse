@@ -622,8 +622,11 @@ fn only_this_pcs_orphans_are_adopted_and_into_their_own_session() {
     for f in [crate::state::data_dir().join("holder-secrets.json"), crate::state::journals_dir().join(format!("{id}.remote.json"))] {
         let sddl = privfile::dacl_sddl(&f).expect("dacl");
         let me = privfile::current_user_sid().expect("sid");
-        assert!(sddl.starts_with("D:P"), "{sddl}");
-        assert!(sddl.split('(').skip(1).all(|a| { let w = a.trim_end_matches(')').rsplit(';').next().unwrap_or(""); w == "SY" || w == me }), "{sddl}");
+        assert!(sddl.starts_with("D:P"), "protected: {sddl}");
+        // Compared as SIDs, never as SDDL text (the built-in Administrator
+        // is `LA` there).
+        let who = privfile::dacl_trustees(&f).expect("trustees");
+        assert_eq!(privfile::owner_only(&who, &me), Ok(()), "{sddl} {who:?}");
     }
     persist::PersistFile::delete(id);
     // The list marks exactly the adoptable one.

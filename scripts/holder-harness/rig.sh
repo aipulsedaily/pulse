@@ -9,7 +9,10 @@ case "${1:-}" in
 up)
     PUB="$2"
     docker rm -f "$NAME" >/dev/null 2>&1 || true
-    docker run -d --name "$NAME" -p 127.0.0.1:2222:2222 alpine:3.20 sleep infinity >/dev/null
+    # SYS_PTRACE: the harness inspects the (non-dumpable) holder's fd table
+    # and environ as root (S6) — without it even root is denied, and an
+    # inspection that cannot read must fail, not pass.
+    docker run -d --name "$NAME" --cap-add SYS_PTRACE -p 127.0.0.1:2222:2222 alpine:3.20 sleep infinity >/dev/null
     docker exec "$NAME" sh -c '
         set -e
         apk add --no-cache openssh bash sudo procps python3 coreutils >/dev/null

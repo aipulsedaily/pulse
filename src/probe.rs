@@ -15886,10 +15886,14 @@ eof = [False]
 # earlier input is still unread: lines arrive split or cut, every byte
 # written (measured on the CI rig: 20 x 1000 bytes typed ahead gave 4 intact
 # lines; waiting for the slave's queue to empty before each line, every line
-# intact, 3800-byte ones too). There each typed line waits until the shell
-# has read everything typed before it. A real Linux pty (the hosts Pulse
-# types into) holds type-ahead (n_tty backpressure): there the lines are
-# typed ahead as before, nothing paced.
+# intact, 3800-byte ones too). There each write waits until the shell has
+# read everything written before it AND has finished with it: a line editor
+# (zsh's ZLE) reads a burst at once and works through it, echoing as it
+# goes, so an empty queue alone is not "done" — its output must have gone
+# quiet too (CI run 2: zsh's inert-secret leg typed `echo` while ZLE was
+# still applying the `^U`s). A real Linux pty (the hosts Pulse types into)
+# holds type-ahead (n_tty backpressure): there everything is typed ahead as
+# before, nothing paced.
 os.set_blocking(fd, False)
 wstat = {"writes": 0, "partial": 0, "unwritten": 0, "paced": 0}
 try:
@@ -15920,10 +15924,19 @@ def until(pred, secs):
     while time.time() < end and not pred() and not eof[0]:
         pump(0.05)
     return pred()
+def quiet(gap, secs):
+    end = time.time() + secs
+    while time.time() < end and not eof[0]:
+        n = len(out)
+        pump(gap)
+        if len(out) == n:
+            return True
+    return False
 def write_all(data):
     if PACE:
         wstat["paced"] += 1
         until(lambda: inq() == 0, 20)
+        quiet(0.5, 8)
     end = time.time() + 30
     while data and not eof[0] and time.time() < end:
         _, w, _ = select.select([], [fd], [], 0.05)
@@ -15946,6 +15959,14 @@ def cooked_silent():
 res = {}
 typed(spec.get("ready_cmd") or "echo RDY$((40+2))")
 res["ready"] = until(lambda: b"RDY42" in out, 20)
+if PACE and res["ready"]:
+    # On WSL1 the next write must land AT the prompt (in the line editor),
+    # never while the shell is still finishing the readiness command (the
+    # tty still cooked: measured, a `^U` then reaches zsh literally): wait
+    # for the prompt (PS1 is "$ " here; fish draws its own, bounded) after
+    # the answer.
+    at = out.rfind(b"RDY42")
+    until(lambda: b"$ " in out[at:], 8)
 for l in spec["pre"]:
     typed(l)
 for r in spec["raw"]:

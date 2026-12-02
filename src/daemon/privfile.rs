@@ -229,6 +229,100 @@ pub(crate) fn dacl_sddl_of(f: &std::fs::File) -> std::io::Result<String> {
     }
 }
 
+/// TEST ONLY: who a DACL grants — every ACE's (type, trustee SID) with the
+/// SID in its full `S-1-…` form, read from the ACL itself. Never the SDDL
+/// text: SDDL abbreviates well-known accounts (`LA` is the built-in
+/// Administrator, `BA`, `SY`, …), so a text compare against the token's SID
+/// string fails for exactly those users (CI runs as the built-in
+/// Administrator). An ACE whose layout is not the basic allowed/denied one
+/// is reported with an empty SID (never matches a trustee).
+#[cfg(all(test, windows))]
+unsafe fn ace_trustees(dacl: *const windows::Win32::Security::ACL) -> std::io::Result<Vec<(u8, String)>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{AclSizeInformation, GetAce, GetAclInformation, ACE_HEADER, ACL_SIZE_INFORMATION, PSID};
+    let err = |e: windows::core::Error| std::io::Error::other(e.to_string());
+    if dacl.is_null() {
+        return Err(std::io::Error::other("no DACL (everyone has access)"));
+    }
+    let mut info = ACL_SIZE_INFORMATION::default();
+    GetAclInformation(dacl, (&mut info as *mut ACL_SIZE_INFORMATION).cast(), std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32, AclSizeInformation).map_err(err)?;
+    let mut out = Vec::new();
+    for i in 0..info.AceCount {
+        let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+        GetAce(dacl, i, &mut ace).map_err(err)?;
+        let kind = (*(ace as *const ACE_HEADER)).AceType;
+        // ACCESS_ALLOWED_ACE (0) and ACCESS_DENIED_ACE (1): header, mask, SID.
+        if kind > 1 {
+            out.push((kind, String::new()));
+            continue;
+        }
+        let sid = PSID(ace.cast::<u8>().add(std::mem::size_of::<ACE_HEADER>() + 4).cast());
+        let mut s = windows::core::PWSTR::null();
+        ConvertSidToStringSidW(sid, &mut s).map_err(err)?;
+        let text = s.to_string().map_err(|e| std::io::Error::other(e.to_string()));
+        let _ = LocalFree(Some(HLOCAL(s.0.cast())));
+        out.push((kind, text?));
+    }
+    Ok(out)
+}
+
+/// TEST ONLY: `path`'s DACL trustees (see `ace_trustees`).
+#[cfg(all(test, windows))]
+pub(crate) fn dacl_trustees(path: &Path) -> std::io::Result<Vec<(u8, String)>> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let rc = GetNamedSecurityInfoW(&HSTRING::from(path.as_os_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, Some(&mut dacl), None, &mut sd);
+        if rc.0 != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc.0 as i32));
+        }
+        let out = ace_trustees(dacl);
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        out
+    }
+}
+
+/// TEST ONLY: an open file's DACL trustees (see `ace_trustees`).
+#[cfg(all(test, windows))]
+pub(crate) fn dacl_trustees_of(f: &std::fs::File) -> std::io::Result<Vec<(u8, String)>> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let rc = GetSecurityInfo(HANDLE(f.as_raw_handle()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, Some(&mut dacl), None, Some(&mut sd));
+        if rc.0 != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc.0 as i32));
+        }
+        let out = ace_trustees(dacl);
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        out
+    }
+}
+
+/// TEST ONLY: the owner-only rule on a DACL's trustees — at least one ACE,
+/// every ACE an ALLOW for SYSTEM (`S-1-5-18`) or for `me` (the token user's
+/// full SID), compared as SIDs. Err names the offending ACE.
+#[cfg(all(test, windows))]
+pub(crate) fn owner_only(trustees: &[(u8, String)], me: &str) -> Result<(), String> {
+    if trustees.is_empty() {
+        return Err("no ACE at all".into());
+    }
+    for (kind, sid) in trustees {
+        if *kind != 0 || (sid != "S-1-5-18" && sid != me) {
+            return Err(format!("an ACE (type {kind}) for {sid:?}; allowed: S-1-5-18 and {me}"));
+        }
+    }
+    Ok(())
+}
+
 /// TEST/diagnostic: `path`'s DACL as SDDL (`D:P(A;;FA;;;SY)…`).
 #[cfg(all(test, windows))]
 pub(crate) fn dacl_sddl(path: &Path) -> std::io::Result<String> {
@@ -342,22 +436,22 @@ mod tests {
     #[test]
     fn a_secret_file_is_private_from_its_creation() {
         let p = dir().join("born-private.json");
-        let seen = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
+        let seen = std::sync::Arc::new(parking_lot::Mutex::new((String::new(), Vec::new())));
         let s2 = seen.clone();
         *TEST_AFTER_CREATE.lock() = Some((
             p.clone(),
             Box::new(move |f: &std::fs::File| {
-                *s2.lock() = dacl_sddl_of(f).unwrap_or_else(|e| format!("unreadable: {e}"));
+                *s2.lock() = (
+                    dacl_sddl_of(f).unwrap_or_else(|e| format!("unreadable: {e}")),
+                    dacl_trustees_of(f).unwrap_or_default(),
+                );
             }),
         ));
         write_durable(&p, b"{}", true).expect("write");
-        let sddl = seen.lock().clone();
+        let (sddl, who) = seen.lock().clone();
         let me = current_user_sid().expect("sid");
         assert!(sddl.starts_with("D:P"), "protected at creation: {sddl:?}");
-        for ace in sddl.split('(').skip(1) {
-            let who = ace.trim_end_matches(')').rsplit(';').next().unwrap_or("");
-            assert!(who == "SY" || who == me, "an ACE for {who} at creation: {sddl}");
-        }
+        assert_eq!(owner_only(&who, &me), Ok(()), "at creation: {sddl} {who:?}");
     }
 
     /// D11: a secrets file grants the current user and SYSTEM only — no
@@ -371,15 +465,45 @@ mod tests {
         let sddl = dacl_sddl(&p).expect("dacl");
         let me = current_user_sid().expect("sid");
         assert!(sddl.starts_with("D:P"), "the DACL is protected (nothing inherited): {sddl}");
-        let aces: Vec<&str> = sddl.split('(').skip(1).map(|a| a.trim_end_matches(')')).collect();
-        assert!(!aces.is_empty(), "{sddl}");
-        for ace in aces {
-            let who = ace.rsplit(';').next().unwrap_or("");
-            assert!(who == "SY" || who == me, "an ACE for {who} on a secrets file: {sddl}");
-        }
+        // Compared as SIDs (the built-in Administrator is `LA` in SDDL).
+        let who = dacl_trustees(&p).expect("trustees");
+        assert_eq!(owner_only(&who, &me), Ok(()), "a secrets file: {sddl} {who:?}");
+        assert!(who.iter().any(|(_, s)| *s == me), "premise: the user's own ACE is read as its SID: {who:?}");
         // The control: a non-secret store keeps the directory's ACL.
         let q = dir().join("plain.json");
         write_durable(&q, b"{}", false).expect("write");
         assert!(!dacl_sddl(&q).expect("dacl").starts_with("D:P"), "control: plain stores inherit");
+        // The check itself: an ACE for anyone else, or a deny, is caught.
+        assert!(owner_only(&[(0, "S-1-5-18".into()), (0, "S-1-1-0".into())], &me).is_err(), "control: Everyone is caught");
+        assert!(owner_only(&[(1, me.clone())], &me).is_err(), "control: a deny is caught");
+        assert!(owner_only(&[], &me).is_err(), "control: an empty DACL is caught");
+    }
+
+    /// CI fix: a user who IS the built-in Administrator (SDDL abbreviates
+    /// that account to `LA`) is recognized by SID — the abbreviated SDDL a
+    /// text compare stumbled on, converted by Windows itself.
+    #[cfg(windows)]
+    #[test]
+    fn an_abbreviated_trustee_is_compared_as_its_sid() {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+        use windows::Win32::Security::{GetSecurityDescriptorDacl, ACL, PSECURITY_DESCRIPTOR};
+        use windows::core::BOOL;
+        unsafe {
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from("D:P(A;;FA;;;SY)(A;;FA;;;LA)"), SDDL_REVISION_1, &mut sd, None).expect("sddl");
+            let (mut present, mut defaulted) = (BOOL(0), BOOL(0));
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted).expect("dacl");
+            let who = ace_trustees(dacl).expect("trustees");
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            assert_eq!(who.len(), 2, "{who:?}");
+            assert_eq!(who[0], (0, "S-1-5-18".to_string()));
+            let la = &who[1].1;
+            assert!(la.starts_with("S-1-5-21-") && la.ends_with("-500"), "LA is this machine's built-in Administrator: {la}");
+            assert_eq!(owner_only(&who, la), Ok(()), "a built-in Administrator user is the owner");
+            assert!(owner_only(&who, "S-1-5-21-1-2-3-1001").is_err(), "control: another user is not");
+        }
     }
 }
