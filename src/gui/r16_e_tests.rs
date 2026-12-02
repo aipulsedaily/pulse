@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::gui::daemon_gate::tests::{acquire, temp_dir};
 use crate::gui::daemon_gate::{self, UpdateHeld, UpdatePending};
 use crate::gui::ipc::{IpcClient, TestPeer};
-use crate::gui::r11_e_tests::{fake_daemon_now, stop_fake, this_test_as_child, this_test_as_detached_child};
+use crate::gui::r11_e_tests::{fake_daemon_now, stop_fake};
 use crate::protocol::{C2D, D2C};
 use crate::spawn_audit::{hidden_window_lines, scan_rust};
 use crate::state::{SharedState, TerminalMeta};
@@ -104,71 +104,113 @@ fn the_script_audit_catches_every_spelling_of_a_hidden_window() {
     }
 }
 
-/// A child of the constructor test (not a test): prints the processes
-/// attached to its console (none: no console).
-#[test]
-#[ignore = "a child process of the r16 constructor test"]
-fn console_child() {
-    if std::env::var_os("PULSE_R16E_CONSOLE").is_none() {
-        return;
+/// What console program `pid` was given, seen by attaching to it: Ok — it
+/// has a console, with `Some(visible)` its console window's visibility
+/// (`None`: no window at all); Err — it has no console (AttachConsole's
+/// error, after `settle` of retries: a process still initializing is not
+/// yet attachable). Only a CONSOLE-LESS caller can attach (the probe child).
+fn console_of_pid(pid: u32, settle: Duration) -> Result<Option<bool>, u32> {
+    use windows::Win32::System::Console::{AttachConsole, FreeConsole, GetConsoleWindow};
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    let end = std::time::Instant::now() + settle;
+    loop {
+        // SAFETY: attach, read the window handle, detach — this process's
+        // own console state only (it has none before and after).
+        match unsafe { AttachConsole(pid) } {
+            Ok(()) => {
+                let hwnd = unsafe { GetConsoleWindow() };
+                let visible = (!hwnd.is_invalid()).then(|| unsafe { IsWindowVisible(hwnd) }.as_bool());
+                unsafe {
+                    let _ = FreeConsole();
+                }
+                return Ok(visible);
+            }
+            Err(e) if std::time::Instant::now() >= end => return Err((e.code().0 as u32) & 0xFFFF),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
     }
-    let mut pids = [0u32; 64];
-    // SAFETY: a buffer this frame owns, sized by the slice.
-    let n = unsafe { windows::Win32::System::Console::GetConsoleProcessList(&mut pids) } as usize;
-    let list: Vec<String> = pids[..n.min(pids.len())].iter().map(ToString::to_string).collect();
-    println!("PULSE_R16E_CONSOLE=[{}]", list.join(","));
 }
 
-fn console_of(mut cmd: std::process::Command) -> (u32, Vec<u32>) {
-    let child = cmd.env("PULSE_R16E_CONSOLE", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
-    let pid = child.id();
-    let out = child.wait_with_output().unwrap();
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let list = text.split("PULSE_R16E_CONSOLE=[").nth(1).and_then(|r| r.split(']').next()).unwrap_or_else(|| panic!("the child reported: {text}"));
-    (pid, list.split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect())
+/// The probe (a child of the constructor test, not a test), started by
+/// `detached_command`: a process with NO console in every build (the
+/// release test binary is even a GUI-subsystem program) — the GUI's own
+/// situation. It starts a real console program, `ping.exe` (bounded, it
+/// starts nothing itself), through each constructor and looks at what that
+/// program got. The report goes to a file: the std handles are not to be
+/// trusted around AttachConsole/FreeConsole.
+#[test]
+#[ignore = "a child process of the r16 constructor test"]
+fn constructor_probe_child() {
+    let Some(out) = std::env::var_os("PULSE_R16E_PROBE_OUT") else { return };
+    let mut report = Vec::new();
+    let mut mine = [0u32; 8];
+    // SAFETY: a buffer this frame owns, sized by the slice.
+    let n = unsafe { windows::Win32::System::Console::GetConsoleProcessList(&mut mine) };
+    report.push(format!("PROBE-CONSOLE={n}"));
+    for (label, mut cmd, settle) in [
+        ("HIDDEN", crate::hidden_command("ping.exe"), Duration::from_secs(10)),
+        ("DETACHED", crate::detached_command("ping.exe"), Duration::from_secs(2)),
+    ] {
+        let mut child = cmd.args(["-n", "10", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("ping.exe");
+        let seen = console_of_pid(child.id(), settle);
+        let alive = matches!(child.try_wait(), Ok(None));
+        let _ = child.kill();
+        let _ = child.wait();
+        report.push(match seen {
+            Ok(None) => format!("{label} console=yes window=none alive={alive}"),
+            Ok(Some(v)) => format!("{label} console=yes window=visible:{v} alive={alive}"),
+            Err(code) => format!("{label} console=no err={code} alive={alive}"),
+        });
+    }
+    std::fs::write(out, report.join("\n")).expect("report");
 }
 
 /// Astra 16a ("check the constructed command itself"): what the two
-/// constructors build, observed from the child. This test process has a
-/// console (premise: a child started WITHOUT the guard would share it, so
-/// no window can open even if the guard is lost). `hidden_command`'s child
-/// has a console of its own (it is in its list, this process is not);
-/// `detached_command`'s child has none.
+/// constructors build, observed on a real CONSOLE program (what production
+/// starts: ssh.exe, cmd.exe, wsl.exe) from a console-less starter (the GUI's
+/// situation). `hidden_command`'s child HAS a console — of its own, and no
+/// visible window (none, or a hidden one); `detached_command`'s child has
+/// none. Witnesses: the probe really has no console (so its attaches are
+/// meaningful) and both children were still running when looked at.
 ///
-/// R16 CI: a test runner may give this process NO console (nextest on
-/// GitHub's runner). The premise is then built, never skipped, and with no
-/// window anywhere: the test re-runs itself in a child started by
-/// `hidden_command` — CREATE_NO_WINDOW gives that child a console of its
-/// own that is never shown — and the checks run there. (No AllocConsole:
-/// that could show a window.)
+/// R16 CI: the release test binary is a GUI-subsystem program (the
+/// crate's `windows_subsystem`), for which CREATE_NO_WINDOW means nothing,
+/// and a runner may give the test no console: the observation therefore
+/// never uses the test binary as the observed child, and runs in a probe
+/// started console-less on purpose — the same in debug and release, with or
+/// without a console here. The control "a bare Command from a console-less
+/// parent opens a visible window" is not run: it would show a window.
 #[test]
 fn the_constructors_build_windowless_children() {
-    let mut mine = [0u32; 64];
-    // SAFETY: a buffer this frame owns, sized by the slice.
-    let n = unsafe { windows::Win32::System::Console::GetConsoleProcessList(&mut mine) } as usize;
-    if n == 0 {
-        assert!(std::env::var_os("PULSE_R16E_RELAY").is_none(), "the relay child has no console either: the premise cannot be built");
-        let out = crate::hidden_command(std::env::current_exe().expect("exe"))
-            .args(["gui::r16_e_tests::the_constructors_build_windowless_children", "--exact", "--nocapture", "--test-threads=1"])
-            .env("PULSE_R16E_RELAY", "1")
-            .stdin(Stdio::null())
-            .output()
-            .expect("the relay child");
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && text.contains("R16E-CONSTRUCTORS-CHECKED"),
-            "the checks, run in a windowless child with a console of its own: {text}\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return;
-    }
-    assert!(mine[..n].contains(&std::process::id()), "premise: this test process has a console (an unguarded child would share it)");
-    let (pid, list) = console_of(this_test_as_child("gui::r16_e_tests::console_child"));
-    assert!(list.contains(&pid), "the hidden child has a console of its own: {list:?}");
-    assert!(!list.contains(&std::process::id()), "not this process's console: {list:?}");
-    let (_, list) = console_of(this_test_as_detached_child("gui::r16_e_tests::console_child"));
-    assert!(list.is_empty(), "the detached child has no console: {list:?}");
-    println!("R16E-CONSTRUCTORS-CHECKED");
+    let out = std::env::temp_dir().join(format!("pulse-r16e-probe-{}.txt", Uuid::new_v4()));
+    let mut probe = crate::detached_command(std::env::current_exe().expect("exe"))
+        .args(["gui::r16_e_tests::constructor_probe_child", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("PULSE_R16E_PROBE_OUT", &out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the probe");
+    let end = std::time::Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        if let Some(s) = probe.try_wait().expect("probe status") {
+            break s;
+        }
+        assert!(std::time::Instant::now() < end, "the probe did not finish in 90 s");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    let _ = std::fs::remove_file(&out);
+    assert!(status.success(), "the probe failed: {report}");
+    let lines: Vec<&str> = report.lines().collect();
+    assert_eq!(lines.first().copied(), Some("PROBE-CONSOLE=0"), "premise: the probe has no console of its own: {report}");
+    let hidden = lines.iter().find(|l| l.starts_with("HIDDEN ")).unwrap_or_else(|| panic!("{report}"));
+    assert!(
+        hidden.ends_with("alive=true") && (hidden.contains("console=yes window=none") || hidden.contains("console=yes window=visible:false")),
+        "hidden_command: a console of its own, never a visible window: {report}"
+    );
+    let detached = lines.iter().find(|l| l.starts_with("DETACHED ")).unwrap_or_else(|| panic!("{report}"));
+    assert!(detached.contains("console=no") && detached.ends_with("alive=true"), "detached_command: no console at all: {report}");
 }
 
 /// Is `pid` a running process? Ends it (by its own handle) if it is.
