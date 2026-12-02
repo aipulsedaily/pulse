@@ -76,6 +76,23 @@ pub const HAUTH_ACK: &str = "ack";
 /// See `HAUTH_ACK`.
 pub const HAUTH_CLOSED: &str = "closed";
 
+/// R16 (A10; the contract agreed with r16-b, Astra 4): the exit status of
+/// an ATTACH-ONLY attach (`attach` without `--create`: Pulse's lane for a
+/// session id it already knows) that PROVED no session runs under its id —
+/// no socket (or nobody listening), checked under the id's creation
+/// reservation (no holder starting either). Nothing was started; the rc it
+/// was handed is removed. Distinct from every other end: a refusal or an
+/// unprovable state is `NO_SHELL_RC` (8), a hand-off 4, a closed credential
+/// read 6. Pulse may then decide on a NEW creation, under its own
+/// authorization (a fresh incarnation).
+pub const ATTACH_ABSENT_RC: i32 = 10;
+
+/// R16 (A10): the `hnote` kind an attach-only attach prints, stamped with
+/// its `hauth` nonce (the tty lane's in-band word), right before it exits
+/// `ATTACH_ABSENT_RC`. The pipe lane says it in its REFUSED frame instead
+/// (`{"reason":…,"absent":true}`).
+pub const NOTE_ABSENT: &str = "absent";
+
 /// The 7717 OSC for one holder verb.
 pub fn osc(htok: &str, verb: &str, json: &str) -> Vec<u8> {
     format!("\x1b]7717;{htok};{verb};{}\x07", crate::hex(json.as_bytes())).into_bytes()

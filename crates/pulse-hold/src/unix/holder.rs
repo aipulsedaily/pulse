@@ -915,6 +915,36 @@ impl Holder {
         std::process::exit(0);
     }
 
+    /// R16 (A2, Astra 2b): a holder whose sidecar could not be published
+    /// retires everything it started — still under the creation reservation
+    /// (its caller holds it): the listener closed and its socket unlinked
+    /// (only the inode it bound — `bound`, its path's identity read right
+    /// after the bind: a socket's own `fstat` names its sockfs inode, never
+    /// the path's), the PTY closed (a hangup for the session), the shell's
+    /// process group killed and reaped. Nothing of it answers under the id
+    /// afterwards; no client ever attached.
+    fn retire_unpublished(&mut self, sock: &Path, bound: Option<(u64, u64)>) {
+        use std::os::unix::fs::MetadataExt;
+        self.listener = None;
+        if bound.is_some_and(|b| std::fs::symlink_metadata(sock).is_ok_and(|m| (m.dev(), m.ino()) == b)) {
+            let _ = std::fs::remove_file(sock);
+        }
+        if self.master >= 0 {
+            unsafe { libc::close(self.master) };
+            self.master = -1;
+        }
+        if self.child > 0 {
+            let mut st = 0;
+            // SAFETY: our own child (a session and process-group leader
+            // since its `setsid`), not yet reaped: its pid is still ours.
+            unsafe {
+                libc::kill(-self.child, libc::SIGKILL);
+                libc::kill(self.child, libc::SIGKILL);
+                libc::waitpid(self.child, &mut st, 0);
+            }
+        }
+    }
+
     fn reap_check(&mut self) {
         if self.last_reap_check.elapsed() < Duration::from_secs(60) {
             return;
@@ -1359,6 +1389,9 @@ pub fn holder_main(args: HoldArgs) -> ! {
         }
     };
     let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+    // R16 (A2): the identity of the endpoint THIS holder bound (see
+    // `Holder::retire_unpublished`).
+    let bound = std::fs::symlink_metadata(&sock_path).ok().map(|m| (std::os::unix::fs::MetadataExt::dev(&m), std::os::unix::fs::MetadataExt::ino(&m)));
     let _ = listener.set_nonblocking(true);
     sys::set_cloexec(listener.as_raw_fd());
     // Only now (the socket answers): a gc that finds this session's log
@@ -1412,7 +1445,30 @@ pub fn holder_main(args: HoldArgs) -> ! {
     #[cfg(test)]
     holder_point("publish");
     let side = h.sidecar();
-    write_atomic(&run.join(format!("{}.json", h.args.id)), side.as_bytes());
+    // R16 (A2, Astra 2b): the publication's RESULT decides. R15 ignored a
+    // failed write or rename (a full filesystem, a read-only run dir) and
+    // said READY: a running holder beside a missing — or another holder's,
+    // obsolete — identity, which no listing, gc or kill could name truly.
+    // A failed publication retires what this holder started (its shell and
+    // its endpoint) while it STILL holds the creation reservation, and ends
+    // without READY: its attach saw "starting", so it reports UNCERTAIN and
+    // runs no second shell (no fallback); nothing is left under the id.
+    if let Err(e) = write_atomic(&run.join(format!("{}.json", h.args.id)), side.as_bytes()) {
+        h.log(&format!("the session's sidecar could not be published ({e}) — its shell and socket are retired, nothing announced"));
+        h.retire_unpublished(&sock_path, bound);
+        // The reservation is released only now (the endpoint is gone): its
+        // file is unlinked while held, as every lock is (and only when this
+        // holder holds it: an older starter passes none).
+        if lock >= 0 {
+            let _ = std::fs::remove_file(run.join(format!("{}.lock", h.args.id)));
+        }
+        for fd in [status, lock] {
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+        }
+        unsafe { libc::_exit(6) };
+    }
     // R13 (A2): up — the last word; the pipe is closed.
     status_word(status, STATUS_READY);
     // R14 (A2): up — the reservation is released (the socket answers from
@@ -1434,11 +1490,17 @@ pub fn holder_main(args: HoldArgs) -> ! {
     h.run()
 }
 
-pub fn write_atomic(p: &Path, data: &[u8]) {
+/// Write `data` to `p` atomically (a temporary beside it, renamed into
+/// place). R16 (A2, Astra 2b): the result is the caller's to act on — R15
+/// returned nothing and its caller announced a sidecar that may never have
+/// been written. A failed attempt leaves no temporary behind.
+pub fn write_atomic(p: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = p.with_extension("json.tmp");
-    if std::fs::write(&tmp, data).is_ok() {
-        let _ = std::fs::rename(&tmp, p);
+    let r = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, p));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
+    r
 }
 
 /// The poll entries for connections still draining (a reply or a kick on
@@ -1522,7 +1584,7 @@ mod r15_query_tests {
 
     /// A holder (no PTY, no child) with an attached client: (holder, the
     /// client's end of its connection, its scratch dir).
-    fn attached(tag: &str) -> (Holder, UnixStream, PathBuf) {
+    pub(super) fn attached(tag: &str) -> (Holder, UnixStream, PathBuf) {
         let dir = std::env::temp_dir().join(format!("pulse-r15q-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1565,7 +1627,7 @@ mod r15_query_tests {
     /// The program on the PTY asks `queries`, `QUERY_WAIT` (and a bit) ago,
     /// while the client is attached: the mirror's own answers, one per
     /// query, are owed (as `answer_queries` records them, aged).
-    fn asked_long_ago(h: &mut Holder, queries: &[u8]) -> Vec<Vec<u8>> {
+    pub(super) fn asked_long_ago(h: &mut Holder, queries: &[u8]) -> Vec<Vec<u8>> {
         let asked = Instant::now().checked_sub(QUERY_WAIT + Duration::from_millis(200)).expect("an instant 3 s ago");
         let _ = h.engine.ingest_with_mark(queries, false, "");
         let answers = h.engine.take_reply_list();
@@ -1575,7 +1637,7 @@ mod r15_query_tests {
         answers
     }
 
-    fn count(hay: &[u8], needle: &[u8]) -> usize {
+    pub(super) fn count(hay: &[u8], needle: &[u8]) -> usize {
         hay.windows(needle.len()).filter(|w| *w == needle).count()
     }
 
@@ -1674,6 +1736,70 @@ mod r15_query_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+/// R16 (A5, Astra 10): DA3 and DECRQSS — answered by the attached terminal
+/// (measured), now owed by the mirror too (`replies::QueryScan`) and keyed
+/// (`ReplyKey::Dcs`). The production paths: the engine's answers as the
+/// holder records them, the client input path, Phase 4 and the disconnect.
+#[cfg(test)]
+mod r16_query_tests {
+    use super::*;
+    use pulse_hold::replies::{key_of, DA3_ANSWER, DECRQSS_ANSWER};
+
+    /// (name, query, owed answer, the terminal's reply)
+    type Family = (&'static str, &'static [u8], &'static [u8], &'static [u8]);
+
+    const FAMILIES: [Family; 2] = [
+        // (name, the program's query, what the mirror owes, the attached
+        // terminal's own reply — recorded on the R15 integration run)
+        ("DA3", b"\x1b[=c", DA3_ANSWER, b"\x1bP!|00000000\x1b\\"),
+        ("DECRQSS", b"\x1bP$qm\x1b\\", DECRQSS_ANSWER, b"\x1bP1$r0m\x1b\\"),
+    ];
+
+    /// The terminal's reply WITHHELD, the client typing other keys, then
+    /// the link drops: the holder answers the query exactly once. And with
+    /// the link silent past `QUERY_WAIT` (Phase 4): handed off, answered once.
+    #[test]
+    fn a_withheld_dcs_query_is_answered_once_by_the_holder() {
+        for (name, query, owed, _) in FAMILIES {
+            let (mut h, _peer, dir) = r15_query_tests::attached(&format!("r16-{name}"));
+            let answers = r15_query_tests::asked_long_ago(&mut h, query);
+            assert_eq!(answers, vec![owed.to_vec()], "{name}: the mirror owes its answer");
+            assert!(key_of(owed).is_some_and(|k| k.required()), "{name}: required");
+            h.on_client_input(b"ls -l\x1b[A".to_vec());
+            h.drop_active();
+            assert_eq!(r15_query_tests::count(&h.inq, owed), 1, "{name}: answered once at the disconnect: {:?}", String::from_utf8_lossy(&h.inq));
+            assert!(h.unanswered.is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+
+            let (mut h, _peer, dir) = r15_query_tests::attached(&format!("r16-{name}-p4"));
+            let _ = r15_query_tests::asked_long_ago(&mut h, query);
+            h.answer_queries();
+            assert!(h.active.is_none(), "{name}: a silent link is handed off (Phase 4)");
+            assert_eq!(r15_query_tests::count(&h.inq, owed), 1, "{name}: and the holder answers it once");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Control: the attached terminal's own reply (split across frames)
+    /// settles the query — the client is kept, nothing is injected behind
+    /// it, and a later disconnect owes nothing.
+    #[test]
+    fn the_terminals_own_dcs_reply_settles_it() {
+        for (name, query, _, reply) in FAMILIES {
+            let (mut h, _peer, dir) = r15_query_tests::attached(&format!("r16-{name}-ok"));
+            let _ = r15_query_tests::asked_long_ago(&mut h, query);
+            let (a, b) = reply.split_at(reply.len() / 2);
+            h.on_client_input(a.to_vec());
+            h.on_client_input(b.to_vec());
+            h.answer_queries();
+            assert!(h.active.is_some() && h.unanswered.is_empty(), "{name}: settled by the terminal, the client kept");
+            h.drop_active();
+            assert_eq!(h.inq, reply, "{name}: only the terminal's own reply reached the PTY");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 #[cfg(test)]
 mod draining_tests {
     /// F5 (draining POLLOUT): a draining connection with bytes pending is

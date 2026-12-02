@@ -12641,6 +12641,35 @@ fn await_log(from: u64, secs: u64, needle: &str) -> anyhow::Result<String> {
     }
 }
 
+/// R16 (A8, Astra 16b): wait until terminal `id`'s NEXT nested hook
+/// injection after `anchor` (a line of that terminal) is ACKNOWLEDGED — the
+/// shell hooked, or its "no hooks here" stand-down — judged on that
+/// terminal's own lines only. A "stopped" (no acknowledgement) or another
+/// terminal's line never counts. When the daemon's lines carry the
+/// injection's serial (`#N` — a format B2 may add), the resolution must name
+/// the same one.
+fn wait_injection_acked(from: u64, id: Uuid, anchor: &str, secs: u64) -> anyhow::Result<String> {
+    let mine = format!("terminal {id}: ");
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let log = log_since(from);
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(&mine)).collect();
+        let after: Vec<&str> = lines.iter().position(|l| l.contains(anchor)).map(|i| lines[i + 1..].to_vec()).unwrap_or_default();
+        if let Some(armed) = after.iter().position(|l| l.contains("nested hook injection armed")) {
+            let serial = |l: &str| l.split("injection #").nth(1).and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()).map(str::to_string);
+            let want = serial(after[armed]);
+            let acked = after[armed + 1..].iter().find(|l| {
+                (l.contains("nested shell hooked (depth") || l.contains("nested hook injection stood down")) && (want.is_none() || serial(l) == want)
+            });
+            if let Some(l) = acked {
+                return Ok(l.to_string());
+            }
+        }
+        anyhow::ensure!(Instant::now() < deadline, "terminal {id}: the injection after {anchor:?} was never acknowledged:\n{}", after.join("\n"));
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// REMOTE PERSISTENCE — the headline and invariants 1, 2 and 5, against a
 /// real sshd (`TC_PERSIST_RIG`):
 ///
@@ -14229,6 +14258,11 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
             return r;
         }
         Some("composer_demo_arm") => return case_composer_demo_arm(),
+        // R16 (A9): `update_keeps_sessions`' updater process — the GUI's own
+        // update handoff (`daemon_gate::hand_off_update`: the gate, the
+        // quiesce, the update-in-progress marker), then the process EXITS
+        // holding it, exactly as the GUI hands off to Update.exe.
+        Some("update_handoff_child") => update_handoff_child(),
         // Hidden ops helper (perf-wave-3): gracefully stop the daemon this
         // data dir's daemon.json points at — Shutdown frame with the
         // request_shutdown linger, then wait out the lock release exactly
@@ -14364,6 +14398,8 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("nohook_after_sudo_su", case_nohook_after_sudo_su),
         ("nohook_fish", case_nohook_fish),
         ("nohook_ash", case_nohook_ash),
+        ("held_attach_only", case_held_attach_only),
+        ("update_keeps_sessions", case_update_keeps_sessions),
     ];
 
     let selected: Vec<_> = match case {
@@ -14491,6 +14527,18 @@ fn prepare_typed_lane(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// R16 (A8, Astra 12): the host inventory's shell functions (POSIX sh).
+/// `gone P`: P is PROVEN absent — its parent was entered and listed and P
+/// is not in the listing, or (recursively) the parent itself is proven
+/// absent; a parent that cannot be entered or listed proves nothing.
+/// `inv P`: `ABSENT P` (proven), `DIR P` + its entries, or `UNREADABLE P:
+/// why` (an enumeration or a traversal that failed — never "absent").
+const HOST_INVENTORY: &str = "gone() { q=${1%/*}; [ -z \"$q\" ] && q=/; m=${1##*/}; \
+     if l=$(cd \"$q\" 2>/dev/null && ls -1A . 2>/dev/null); then if printf '%s\\n' \"$l\" | grep -qxF -- \"$m\"; then return 1; fi; return 0; fi; \
+     [ \"$q\" = / ] && return 1; gone \"$q\"; }; \
+     inv() { if [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; then if gone \"$1\"; then echo \"ABSENT $1\"; else echo \"UNREADABLE $1: an ancestor could not be searched\"; fi; return; fi; \
+     if l=$(ls -1A \"$1\" 2>&1); then echo \"DIR $1\"; printf '%s\\n' \"$l\" | sort | sed 's/^/  /'; else echo \"UNREADABLE $1: $l\"; fi; };";
+
 /// R13 (A5; the user's decision of 2026-12-02): with `PULSE_TYPED_LANE`
 /// UNSET, a typed ssh in a pwsh tab behaves as v0.1.22 did — a plain ssh
 /// whose shell gets Pulse's nested hooks, and nothing else:
@@ -14515,12 +14563,14 @@ fn case_typed_lane_off() -> anyhow::Result<()> {
     // R15 (A7, Astra 12): every directory is reported as ABSENT, or listed
     // (`DIR` + its entries) — an enumeration that FAILED is `UNREADABLE`
     // and fails the case (R14's `2>/dev/null` read it as empty).
+    // R16 (A8, Astra 12): ABSENT only on a successful traversal of its
+    // parent (`HOST_INVENTORY`'s `gone`) — `! -e && ! -L` both held when an
+    // ancestor could not be searched (R15 then reported a hidden directory
+    // as absent).
     let host_state = || {
         rig_run(
             &rig,
-            "inv() { if [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; then echo \"ABSENT $1\"; return; fi; \
-             if l=$(ls -1A \"$1\" 2>&1); then echo \"DIR $1\"; printf '%s\\n' \"$l\" | sort | sed 's/^/  /'; else echo \"UNREADABLE $1: $l\"; fi; }; \
-             inv \"$HOME/.pulse/rt\"; inv \"$HOME/.pulse/run\"; for m in \"$HOME\"/.pulse/run/*/; do [ -d \"$m\" ] && inv \"${m%/}\"; done; echo HOST-STATE-END",
+            &format!("{HOST_INVENTORY} inv \"$HOME/.pulse/rt\"; inv \"$HOME/.pulse/run\"; for m in \"$HOME\"/.pulse/run/*/; do [ -d \"$m\" ] && inv \"${{m%/}}\"; done; echo HOST-STATE-END"),
             b"",
         )
     };
@@ -14625,15 +14675,378 @@ fn case_nohook_ash() -> anyhow::Result<()> {
     nohook_held_case("ash", "__probe_nohook_ash__", 14100)
 }
 
+/// R16 (A9): the update handoff of `update_keeps_sessions`, in a process of
+/// its own (`--probe update_handoff_child`; `PULSE_PROBE_UPDATE_FROM`/`_TO`):
+/// the GUI's `hand_off_update`, then `exit` while holding the gate — the
+/// marker stays, starts are held until the replacement is deployed.
+fn update_handoff_child() -> ! {
+    let from = std::env::var("PULSE_PROBE_UPDATE_FROM").unwrap_or_default();
+    let to = std::env::var("PULSE_PROBE_UPDATE_TO").unwrap_or_default();
+    match crate::gui::daemon_gate::hand_off_update(&crate::state::data_dir(), &from, &to) {
+        Ok(h) => {
+            println!("HANDOFF-OK");
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            h.exit(0)
+        }
+        Err(e) => {
+            println!("HANDOFF-FAILED {e:#}");
+            std::process::exit(3)
+        }
+    }
+}
+
+/// The daemon of this data dir now: (pid, its executable path as started).
+fn daemon_now() -> anyhow::Result<(u32, String)> {
+    let info: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
+    let exe = crate::daemon::procinfo::read_process_cmdline(info.pid).and_then(|a| a.into_iter().next()).unwrap_or_default();
+    Ok((info.pid, exe.trim_matches('"').to_string()))
+}
+
+/// Deploy `exe` as `version` into this data dir's `bin\` (the GUI's
+/// bin-sync: under the service gate, the running service quiesced, the
+/// copies verified, `.version` committed, an update's hold ended), then
+/// start the service the way the GUI's connect does (`connect_or_spawn`:
+/// the installed `bin\pulse.exe`, through the gate's admission).
+fn deploy_and_start(exe: &std::path::Path, version: &str) -> anyhow::Result<Conn> {
+    let dir = crate::state::data_dir();
+    let deployed = crate::bin_sync_in(&dir, exe, version).map_err(|e| anyhow::anyhow!("{e}"))?;
+    anyhow::ensure!(deployed, "bin-sync of v{version} deployed nothing");
+    let client = crate::gui::ipc::connect_or_spawn(egui::Context::default(), None)?;
+    drop(client);
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    Ok(c)
+}
+
+/// R16 (A9) — USER REQUIREMENT (2026-12-02): updating Pulse never ends a
+/// remote session. A held Pulse ssh session started by build N (its holder
+/// N, deployed in `bin\` and started the GUI's way), a long-lived marker
+/// process in it and a job that prints WHILE Pulse is down; then the REAL
+/// update path — the GUI's handoff (`hand_off_update` in its own process,
+/// which exits holding the gate: the quiesce and the update-in-progress
+/// marker), the new GUI's bin-sync of build N+1 (`TC_PROBE_NEXT_EXE`, a
+/// pulse.exe embedding a DIFFERENT holder build) and its connect, which
+/// starts the new service from `bin\`. Asserted:
+///  - the SAME holder instance (`ls`), the marker pid alive, the tab
+///    reattached ("REATTACHED", never "new held session"), the screen
+///    restored by the holder (the line printed while Pulse was down shows);
+///  - NO kill: none queued, the holder never asked to end;
+///  - the reattach went through the skew path: the new build's attach client
+///    re-exec'd the OLD build's binary with NO `--create` (its argv), and the
+///    new build's gc keeps the old build ("a session runs it");
+///  - a second reattach (the link cut) does the same, creating nothing.
+fn case_update_keeps_sessions() -> anyhow::Result<()> {
+    ensure_isolated_daemon("update_keeps_sessions")?;
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG".into()));
+    };
+    let Some(next) = std::env::var_os("TC_PROBE_NEXT_EXE").map(std::path::PathBuf::from) else {
+        return Err(skip("no TC_PROBE_NEXT_EXE (a pulse.exe embedding a different holder build: scripts/persist-rig/update-probe.ps1 builds it)".into()));
+    };
+    let me = std::env::current_exe()?;
+    let (ver_n, ver_n1) = (format!("{}-probe-n", env!("CARGO_PKG_VERSION")), format!("{}-probe-n1", env!("CARGO_PKG_VERSION")));
+    let bin_exe = crate::state::data_dir().join("bin").join("pulse.exe");
+    let log0 = daemon_log_len();
+    // Build N, installed and started the way a user's Pulse runs.
+    let mut c = deploy_and_start(&me, &ver_n)?;
+    let (pid_n, exe_n) = daemon_now()?;
+    anyhow::ensure!(std::path::Path::new(&exe_n) == bin_exe, "premise: build N's service runs from bin\\ ({exe_n})");
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, "__probe_update_keeps__", &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 16500u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    await_log(log0, 10, "new held session")?;
+    let sid = hold_id_of(id);
+    let tag = &id.simple().to_string()[..8];
+    // The held session's build N (its holder's sidecar), and its instance.
+    let ls_line = |rig: &[String]| -> anyhow::Result<Option<serde_json::Value>> {
+        let (_, out, _) = rig_exec(rig, "for b in \"$HOME\"/.pulse/rt/*/pulse-hold; do \"$b\" ls && break; done", b"")?;
+        Ok(out.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| v["id"].as_str() == Some(sid.as_str())))
+    };
+    let (_, side, _) = rig_exec(&rig, &format!("cat \"$HOME\"/.pulse/run/*/{sid}.json"), b"")?;
+    let sc: serde_json::Value = serde_json::from_str(side.trim()).map_err(|e| anyhow::anyhow!("the session's sidecar ({side:?}): {e}"))?;
+    let (build_n, inst0) = (sc["build"].as_str().unwrap_or("").to_string(), sc["inst"].as_str().unwrap_or("").to_string());
+    anyhow::ensure!(build_n.len() == 64 && !inst0.is_empty(), "premise: the holder named its build and instance: {sc}");
+    let n12 = build_n[..12].to_string();
+    // The marker, and a job that prints only once Pulse is down.
+    let flag = format!("/tmp/pulse-upd-{tag}");
+    ctl_send(&mut ctl, &mut rid, id, format!("sleep 100000 & echo MARK=$!; (while [ ! -e {flag} ]; do sleep 0.2; done; echo DURING-UPDATE-{tag}; : > {flag}.done) &\r").as_bytes())?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 20, "MARK", |l| l.iter().any(|x| x.starts_with("MARK=")))?;
+    let mark = shot.iter().find_map(|l| l.strip_prefix("MARK=")).unwrap_or("").trim().to_string();
+    anyhow::ensure!(mark.parse::<u32>().is_ok(), "premise: the marker's pid: {mark:?}");
+    std::thread::sleep(Duration::from_millis(2800)); // a durable, idle checkpoint
+
+    // ── the update: the GUI's handoff, in a process that exits holding it.
+    let log_u = daemon_log_len();
+    drop(ctl);
+    drop(c);
+    let out = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new(&me)
+            .args(["--probe", "update_handoff_child"])
+            .env("PULSE_PROBE_UPDATE_FROM", &ver_n)
+            .env("PULSE_PROBE_UPDATE_TO", &ver_n1)
+            .creation_flags(crate::NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .output()?
+    };
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    anyhow::ensure!(said.contains("HANDOFF-OK"), "the update handoff failed: {said}");
+    anyhow::ensure!(crate::state::data_dir().join("update-pending.json").exists(), "premise: the handoff's marker holds starts");
+    anyhow::ensure!(matches!(crate::daemon::procinfo::process_image(pid_n), crate::daemon::procinfo::ProcImage::Gone), "premise: build N's service was quiesced");
+    // Pulse is down: the session keeps running, and prints.
+    rig_run(&rig, &format!("touch {flag}"), b"")?;
+    // Barrier: the job printed (its own word after the line).
+    let printed = rig_run(&rig, &format!("n=0; while [ ! -e {flag}.done ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done; test -e {flag}.done && echo PRINTED"), b"")?;
+    anyhow::ensure!(printed.contains("PRINTED"), "premise: the session printed while Pulse was down");
+    // ── the new GUI: bin-sync of build N+1 (ends the update's hold), connect.
+    let mut c = deploy_and_start(&next, &ver_n1)?;
+    anyhow::ensure!(!crate::state::data_dir().join("update-pending.json").exists(), "the deploy of the update's target ended its hold");
+    let (_, exe_n1) = daemon_now()?;
+    anyhow::ensure!(std::path::Path::new(&exe_n1) == bin_exe && std::fs::read(&bin_exe)? == std::fs::read(&next)?, "the new service is build N+1, from bin\\ ({exe_n1})");
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let after = await_log(log_u, 180, "REATTACHED to the held session")?;
+    anyhow::ensure!(!after.contains("new held session"), "the update started a NEW session:\n{after}");
+    await_screen(&mut ctl, &mut rid, id, 30, "the line printed while Pulse was down", |l| l.iter().any(|x| x.contains(&format!("DURING-UPDATE-{tag}"))))?;
+    let t = ctl_term(&mut ctl, &mut rid, id)?;
+    anyhow::ensure!(t.status == "running" && t.persist.as_ref().is_some_and(|p| p.held), "the tab is reattached and held: {} {:?}", t.status, t.persist);
+    // The same instance; the marker alive; nothing asked to end it.
+    let now = ls_line(&rig)?;
+    anyhow::ensure!(now.as_ref().and_then(|v| v["inst"].as_str()) == Some(inst0.as_str()), "not the same holder instance: {now:?} (was {inst0})");
+    let alive = rig_run(&rig, &format!("kill -0 {mark} && echo MARK-ALIVE"), b"")?;
+    anyhow::ensure!(alive.contains("MARK-ALIVE"), "the marker process {mark} died in the update");
+    let (_, hlog, _) = rig_exec(&rig, &format!("cat \"$HOME\"/.pulse/run/*/{sid}.log"), b"")?;
+    anyhow::ensure!(!hlog.contains("kill requested") && !hlog.contains("kill REFUSED"), "a kill reached the holder:\n{hlog}");
+    anyhow::ensure!(!crate::state::data_dir().join("holder-pending-kills.json").exists(), "a kill was queued in the update");
+    // The skew path: the attach client now is the OLD build's binary,
+    // re-exec'd WITHOUT --create; and the new build's gc keeps the old one.
+    // (The holder itself — forked from the CREATING attach, never exec'd —
+    // still shows that attach's argv: it is left out by its pid.)
+    let holder_pid = sc["pid"].as_i64().unwrap_or(-1).to_string();
+    let skew_attach = |rig: &[String]| -> anyhow::Result<String> {
+        let (_, ps_out, _) = rig_exec(rig, "ps -eo pid=,args=", b"")?;
+        Ok(ps_out
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.contains(" attach ") && l.contains(&sid) && l.split_whitespace().next() != Some(holder_pid.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    };
+    let attach = skew_attach(&rig)?;
+    anyhow::ensure!(
+        attach.lines().count() >= 1 && attach.lines().all(|l| l.contains(&format!("/rt/{n12}/pulse-hold attach"))) && !attach.contains("--create"),
+        "the reattach did not go through the old build, attach-only: {attach:?}"
+    );
+    let n1 = {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new(&next).arg("--holders").creation_flags(crate::NO_WINDOW).stdin(std::process::Stdio::null()).output()?;
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        v.as_array().and_then(|a| a.iter().find(|b| b["arch"] == "x86_64")).and_then(|b| b["sha"].as_str()).map(|s| s.chars().take(12).collect::<String>()).unwrap_or_default()
+    };
+    anyhow::ensure!(n1.len() == 12 && n1 != n12, "premise: N+1 embeds a DIFFERENT holder build ({n1:?} vs {n12})");
+    let (_, gc, _) = rig_exec(&rig, &format!("\"$HOME/.pulse/rt/{n1}/pulse-hold\" gc; test -x \"$HOME/.pulse/rt/{n12}/pulse-hold\" && echo OLD-BUILD-KEPT"), b"")?;
+    anyhow::ensure!(gc.contains(&format!("kept {n12}: a session runs it")) && gc.contains("OLD-BUILD-KEPT"), "the new build's gc did not keep the running old build:\n{gc}");
+    // A second reattach (the link cut): the same, creating nothing.
+    let log_2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_ssh_children()? >= 1, "no ssh.exe to kill");
+    let again = await_log(log_2, 90, "REATTACHED to the held session")?;
+    anyhow::ensure!(!again.contains("new held session"), "the second reattach created a session:\n{again}");
+    let attach = skew_attach(&rig)?;
+    anyhow::ensure!(attach.contains(&format!("/rt/{n12}/pulse-hold attach")) && !attach.contains("--create"), "the second reattach: {attach:?}");
+    anyhow::ensure!(ls_line(&rig)?.as_ref().and_then(|v| v["inst"].as_str()) == Some(inst0.as_str()), "the second reattach changed the instance");
+    anyhow::ensure!(rig_run(&rig, &format!("kill -0 {mark} && echo MARK-ALIVE"), b"")?.contains("MARK-ALIVE"), "the marker died");
+    println!("[probe]   update N ({n12}) -> N+1 ({n1}): same instance {inst0}, marker {mark} alive, reattached through the old build (attach-only), no kill");
+    ensure_no_new_panics(log0)?;
+    // Done: the session is ended (Delete), and the isolated service goes
+    // back to this probe's own executable.
+    let _ = rig_run(&rig, &format!("kill {mark}; rm -f {flag} {flag}.done"), b"");
+    delete_terminal(&mut c, id);
+    drop(ctl);
+    let _ = restart_isolated_daemon(c, false)?;
+    Ok(())
+}
+
+/// The pipe frames in `bytes` (what a pipe-lane attach printed).
+fn pipe_frames(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut dec = pulse_hold::wire::pipe::Decoder::default();
+    dec.push(bytes);
+    let mut v = Vec::new();
+    while let Ok(Some(f)) = dec.pop() {
+        v.push(f);
+    }
+    v
+}
+
+/// The JSON payloads of the holder verb `verb` in `bytes`, stamped `tok`.
+fn holder_verbs(bytes: &[u8], tok: &str, verb: &str) -> Vec<serde_json::Value> {
+    let text = String::from_utf8_lossy(bytes);
+    let pre = format!("\x1b]7717;{tok};{verb};");
+    text.match_indices(&pre)
+        .filter_map(|(i, _)| {
+            let rest = &text[i + pre.len()..];
+            let hex = &rest[..rest.find('\x07')?];
+            serde_json::from_slice(&pulse_hold::unhex(hex)?).ok()
+        })
+        .collect()
+}
+
+/// R16 (A10; the contract for r16-b's Astra 4 item): the Pulse lane's
+/// ATTACH-ONLY held commands (`HeldMode::AttachOnly`: a session id Pulse
+/// already knows), GENERATED as Pulse sends them and run by the rig's sshd
+/// against the REAL holder this pulse.exe embeds (installed through the
+/// generated upload):
+///  - a known id whose holder is there: the tty and pipe lanes ATTACH
+///    (`hattach` created:false) — nothing new is created;
+///  - the holder gone: both lanes end with the distinct "absent" exit
+///    (`ATTACH_ABSENT_RC`) — the tty lane's in-band `hnote` absent stamped
+///    with the launch's nonce, the pipe lane's REFUSED `"absent":true` — and
+///    NO shell runs the launch's rc, nothing is created;
+///  - no usable holder binary: the attach-only body ends 8 (no shell);
+///    control: the creating body falls through to today's plain shell.
+fn case_held_attach_only() -> anyhow::Result<()> {
+    use crate::daemon::bootstrap as bs;
+    use crate::daemon::persist as ps;
+    use pulse_hold::verbs;
+    use pulse_hold::wire::pipe as pf;
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host)".into()));
+    };
+    let Some(bin) = ps::bin_for_machine("x86_64") else { anyhow::bail!("this pulse.exe bundles no x86_64 holder (run scripts/build-holder.ps1)") };
+    let (_, up, err) = rig_exec(&rig, &ps::sh_c(&ps::upload_body(bin.h12(), bin.sha)), bin.bytes)?;
+    let (_, have, _) = rig_exec(&rig, &format!("test -x \"$HOME/.pulse/rt/{}/pulse-hold\" && echo HAVE-HOLDER", bin.h12()), b"")?;
+    anyhow::ensure!(have.contains("HAVE-HOLDER"), "premise: the real holder is installed through the generated upload ({up:?} {err:?})");
+    let h = format!("\"$HOME/.pulse/rt/{}/pulse-hold\"", bin.h12());
+    let sid = Uuid::new_v4();
+    let tag = &sid.simple().to_string()[..8];
+    let rc = format!("echo RC-RAN-{tag}\n");
+    let mut secret = [0u8; 32];
+    secret[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    secret[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    let held = bs::HeldSpawn { id: sid, htok: "0123456789abcdef".into(), since: None, hashes: vec![bin.h12().to_string()], reap_days: 0 };
+    let hello = pf::frame(pf::HELLO, serde_json::json!({ "secret": pulse_hold::hex(&secret), "cols": 100, "rows": 30, "term": "xterm-256color", "htok": "fedcba9876543210" }).to_string().as_bytes());
+    let mut credential = verbs::secret_line(&secret, "fedcba9876543210").trim_end_matches('\r').as_bytes().to_vec();
+    credential.extend_from_slice(verbs::SECRET_INERT_TRAILER);
+    let listed = || -> anyhow::Result<Vec<String>> {
+        let (_, out, _) = rig_exec(&rig, &format!("{h} ls"), b"")?;
+        Ok(out.lines().filter(|l| l.contains(&sid.to_string())).map(str::to_string).collect())
+    };
+    let ran_rc = |out: &[u8]| String::from_utf8_lossy(out).contains(&format!("RC-RAN-{tag}"));
+    let run_b = |cmd: &str, stdin: &[u8]| -> anyhow::Result<(Option<i32>, Vec<u8>, String)> {
+        // (The frames are binary: stdout as bytes.)
+        use std::io::Write as _;
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new("ssh.exe")
+            .creation_flags(crate::NO_WINDOW)
+            .args(["-o", "BatchMode=yes", "-T"])
+            .args(&rig)
+            .arg(cmd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut i) = child.stdin.take() {
+            let _ = i.write_all(stdin);
+        }
+        let out = child.wait_with_output()?;
+        Ok((out.status.code(), out.stdout, String::from_utf8_lossy(&out.stderr).into_owned()))
+    };
+
+    // The session, created through the CREATING pipe command.
+    let (_, out, err) = run_b(&bs::ssh_pipe_command_held(rc.as_bytes(), &held), &hello)?;
+    let frames = pipe_frames(&out);
+    anyhow::ensure!(frames.iter().any(|(k, _)| *k == pf::OUTPUT), "premise: the creating command attached: {frames:?} {err:?}");
+    let first = listed()?;
+    let inst = first.first().and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok()).and_then(|v| v["inst"].as_str().map(str::to_string));
+    let Some(inst) = inst else { anyhow::bail!("premise: the created session is listed with its instance: {first:?}") };
+
+    // 1. Known id, holder there: the attach-only commands ATTACH.
+    let (code, out, err) = run_b(&bs::ssh_pipe_command_held_as(rc.as_bytes(), &held, bs::HeldMode::AttachOnly), &hello)?;
+    let frames = pipe_frames(&out);
+    let image: Vec<u8> = frames.iter().filter(|(k, _)| *k == pf::OUTPUT).flat_map(|(_, p)| p.clone()).collect();
+    let att = holder_verbs(&image, "fedcba9876543210", verbs::HATTACH);
+    anyhow::ensure!(
+        att.first().is_some_and(|a| a["created"] == false && a["inst"].as_str() == Some(inst.as_str())) && code != Some(verbs::ATTACH_ABSENT_RC),
+        "pipe, holder there: attached to the same session ({code:?}, {att:?}, {err:?})"
+    );
+    let (code, out, err) = run_b(&bs::ssh_remote_command_held_as(rc.as_bytes(), &held, bs::HeldMode::AttachOnly), &credential)?;
+    let att = holder_verbs(&out, "fedcba9876543210", verbs::HATTACH);
+    anyhow::ensure!(
+        att.first().is_some_and(|a| a["created"] == false && a["inst"].as_str() == Some(inst.as_str())) && code != Some(verbs::ATTACH_ABSENT_RC),
+        "tty, holder there: attached to the same session ({code:?}, {att:?}, {err:?})"
+    );
+    anyhow::ensure!(listed()?.len() == 1, "nothing new was created: {:?}", listed()?);
+
+    // 2. The holder gone: the distinct "absent" exit, no shell, nothing created.
+    let (_, out, _) = rig_exec(&rig, &format!("{h} kill --id {sid} --inst {inst}"), b"")?;
+    anyhow::ensure!(out.contains(&format!("ended {sid} {inst}")), "premise: the session was ended: {out:?}");
+    let (code, out, err) = run_b(&bs::ssh_pipe_command_held_as(rc.as_bytes(), &held, bs::HeldMode::AttachOnly), &hello)?;
+    let refused: Vec<serde_json::Value> = pipe_frames(&out).iter().filter(|(k, _)| *k == pf::REFUSED).filter_map(|(_, p)| serde_json::from_slice(p).ok()).collect();
+    anyhow::ensure!(
+        code == Some(verbs::ATTACH_ABSENT_RC) && refused.first().is_some_and(|r| r["absent"] == true),
+        "pipe, holder gone: absent ({code:?}, {refused:?}, {err:?})"
+    );
+    let (code, out, err) = run_b(&bs::ssh_remote_command_held_as(rc.as_bytes(), &held, bs::HeldMode::AttachOnly), &credential)?;
+    let notes = holder_verbs(&out, &held.htok, verbs::HNOTE);
+    anyhow::ensure!(
+        code == Some(verbs::ATTACH_ABSENT_RC) && notes.iter().any(|n| n["kind"] == verbs::NOTE_ABSENT),
+        "tty, holder gone: absent, said in-band under the launch's nonce ({code:?}, {notes:?}, {err:?})"
+    );
+    anyhow::ensure!(!ran_rc(&out), "no shell ran the launch's rc");
+    anyhow::ensure!(listed()?.is_empty(), "nothing was created: {:?}", listed()?);
+
+    // 3. No usable holder binary: the attach-only body starts nothing (8);
+    // control: the creating body falls through to today's plain shell.
+    let nobin = bs::HeldSpawn { hashes: vec!["000000000000".into()], ..held.clone() };
+    let (code, out, _) = run_b(&bs::ssh_remote_command_held_as(rc.as_bytes(), &nobin, bs::HeldMode::AttachOnly), b"")?;
+    anyhow::ensure!(code == Some(bs::HELD_ATTACH_ONLY_NO_HOLDER_RC) && !ran_rc(&out), "no holder binary: attach-only ends {code:?} without a shell");
+    let (_, out, _) = run_b(&bs::ssh_remote_command_held(rc.as_bytes(), &nobin), b"exit\n")?;
+    anyhow::ensure!(ran_rc(&out), "control: the creating body's plain-shell fallback ran the rc: {:?}", String::from_utf8_lossy(&out));
+    println!("[probe]   attach-only: attached to the known session; absent (rc {}) with no shell once it was gone", verbs::ATTACH_ABSENT_RC);
+    Ok(())
+}
+
 /// The host-side gate of `nohook_held_case`: a per-run `stty` wrapper (its
 /// own directory, first on root's PATH through a per-run sudoers drop-in —
 /// R15, Astra 12: never an overwritten `/usr/local/bin/stty`) that, while
 /// armed, marks the reader's `-echo` ("entered") and, at its `echo` (right
 /// after its last read), records ITS OWN TERMINAL in "in-reads" and waits —
 /// bounded (60 s) — for "open"; "released" says it went on.
-fn nohook_gate_script(g: &str) -> String {
+///
+/// R16 (A8, Astra 12): the wrapper and everything root writes live under a
+/// ROOT-OWNED directory (`r`: `/var/lib/pulse-nohook-<tag>`, its ancestry
+/// root's) — R15 put them in a `chmod 777` directory under `/tmp`, the parent
+/// of a `secure_path` entry. The only directory another account may write is
+/// the probe user's own signal directory (`u`): `armed` and `open`, which
+/// the wrapper only tests for, never writes or follows.
+fn nohook_gate_script(r: &str, u: &str) -> String {
     format!(
-        "#!/bin/sh\nif [ -e {g}/armed ]; then\n  case \"$1\" in\n    -echo) : > {g}/entered;;\n    echo) tty > {g}/in-reads.tmp 2>&1; mv {g}/in-reads.tmp {g}/in-reads; n=0; while [ ! -e {g}/open ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done; : > {g}/released;;\n  esac\nfi\nexec /bin/stty \"$@\"\n"
+        "#!/bin/sh\nif [ -e {u}/armed ]; then\n  case \"$1\" in\n    -echo) : > {r}/state/entered;;\n    echo) tty > {r}/state/in-reads.tmp 2>&1; mv {r}/state/in-reads.tmp {r}/state/in-reads; n=0; while [ ! -e {u}/open ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done; : > {r}/state/released;;\n  esac\nfi\nexec /bin/stty \"$@\"\n"
+    )
+}
+
+/// R16 (A8, Astra 12): the host-wide settings the nohook gate changes
+/// (sudo's `secure_path`, root's login shell) are SERIALIZED across runs —
+/// one run at a time holds this lock directory (made atomically by `mkdir`,
+/// its owner tag inside) — and the lock's holder first rolls back whatever
+/// an earlier, interrupted run left (its drop-in, root's shell from its
+/// backup). A lock older than any run (30 min) is an interrupted run's.
+const NOHOOK_HOST_LOCK: &str = "/var/lib/pulse-nohook.lock";
+
+/// The rollback of run `tag` (root): its drop-in removed, root's login
+/// shell restored from its backup, its state removed, and the host lock
+/// released when it is this run's. Safe to run at ANY point — before the
+/// install began, half-way, or after it.
+fn nohook_rollback_script(tag: &str) -> String {
+    let r = format!("/var/lib/pulse-nohook-{tag}");
+    format!(
+        "n=0; while [ -e {r}/state/in-reads ] && [ ! -e {r}/state/released ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done; \
+         rm -f /etc/sudoers.d/zz-pulse-nohook-{tag}; \
+         if [ -s {r}/root-shell ]; then s=$(cat {r}/root-shell); sed -i \"s#^\\(root:.*:\\)[^:]*\\$#\\1$s#\" /etc/passwd; fi; \
+         rm -rf {r}; if [ \"$(cat {NOHOOK_HOST_LOCK}/owner 2>/dev/null)\" = {tag} ]; then rm -rf {NOHOOK_HOST_LOCK}; fi; echo ROLLED-BACK"
     )
 }
 
@@ -14661,43 +15074,67 @@ fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
     let path = probe.lines().map(str::trim).find(|l| l.starts_with('/') && l.ends_with(&suffix)).map(str::to_string);
     let Some(path) = path else { anyhow::bail!("premise: the rig has {shell}: {probe:?}") };
     anyhow::ensure!(probe.contains("/visudo"), "premise: the rig has visudo (the gate's sudoers drop-in is checked before use): {probe:?}");
-    // The gate: a per-run directory, first on root's PATH (sudo's
-    // secure_path, set by a per-run drop-in checked by visudo first),
-    // DISARMED.
+    // The gate: a per-run ROOT-OWNED directory `r` (its wrapper first on
+    // root's PATH through sudo's secure_path, set by a per-run drop-in
+    // checked by visudo first; root's signals; the backup of root's login
+    // shell) and the probe user's own signal directory `u` (armed, open):
+    // DISARMED. R16 (A8, Astra 12): the rollback is established BEFORE the
+    // first change (the guard below exists before the install runs, and the
+    // rollback is safe at any point of it); host-wide settings are
+    // serialized across runs (`NOHOOK_HOST_LOCK`), and an interrupted run's
+    // leftovers are rolled back first, under that lock.
     let run_tag = Uuid::new_v4().simple().to_string()[..8].to_string();
-    let g = format!("/tmp/pulse-nohook-gate-{run_tag}");
+    let r = format!("/var/lib/pulse-nohook-{run_tag}");
+    let u = format!("/tmp/pulse-nohook-{run_tag}-u");
     let drop_in = format!("/etc/sudoers.d/zz-pulse-nohook-{run_tag}");
     let ash_root = shell == "ash";
-    let install = format!(
-        "set -e; rm -rf {g}; mkdir -p {g}/bin; chmod 755 {g} {g}/bin; printf %s {b64} | base64 -d > {g}/bin/stty; chmod 755 {g}/bin/stty; \
-         printf 'Defaults secure_path=\"{g}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\\n' > {g}/sudoers; \
-         visudo -cf {g}/sudoers >/dev/null; install -m 0440 {g}/sudoers {drop_in}; chmod 777 {g}{ash}; echo GATE-INSTALLED",
-        b64 = crate::daemon::bootstrap::base64_encode(nohook_gate_script(&g).as_bytes()),
-        // (ash: root's own login shell for this case; the rig's is restored after.)
-        ash = if ash_root { format!("; grep '^root:' /etc/passwd | cut -d: -f7 > {g}/root-shell; sed -i 's#^\\(root:.*:\\)[^:]*$#\\1{path}#' /etc/passwd") } else { String::new() },
-    );
-    let installed = rig_script(&rig, &install, true)?;
     struct Ungate<'a>(&'a [String], String, String);
     impl Drop for Ungate<'_> {
         fn drop(&mut self) {
-            let (g, drop_in) = (&self.1, &self.2);
-            // Open the gate; wait (bounded) for a reader held in it to go on
-            // before anything of the gate is removed; restore root's shell.
-            let _ = rig_script(
-                self.0,
-                &format!(
-                    "touch {g}/open; n=0; while [ -e {g}/in-reads ] && [ ! -e {g}/released ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done; \
-                     rm -f {drop_in}; if [ -s {g}/root-shell ]; then s=$(cat {g}/root-shell); sed -i \"s#^\\(root:.*:\\)[^:]*\\$#\\1$s#\" /etc/passwd; fi; rm -rf {g}"
-                ),
-                true,
-            );
+            let (tag, u) = (&self.1, &self.2);
+            // Open the gate (the probe user's own signal), then — as root —
+            // wait (bounded) for a reader held in it to go on before
+            // anything of it is removed; roll the host back.
+            let _ = rig_run(self.0, &format!("touch {u}/open 2>/dev/null; true"), b"");
+            let _ = rig_script(self.0, &nohook_rollback_script(tag), true);
+            let _ = rig_run(self.0, &format!("rm -rf {u}"), b"");
         }
     }
-    let _ungate = Ungate(&rig, g.clone(), drop_in.clone());
+    let _ungate = Ungate(&rig, run_tag.clone(), u.clone());
+    rig_run(&rig, &format!("rm -rf {u}; mkdir -m 0755 {u}"), b"")?;
+    let install = format!(
+        "set -e; umask 022; n=0; \
+         until mkdir {NOHOOK_HOST_LOCK} 2>/dev/null; do \
+           if [ -n \"$(find {NOHOOK_HOST_LOCK} -maxdepth 0 -mmin +30 2>/dev/null)\" ]; then rm -rf {NOHOOK_HOST_LOCK}; continue; fi; \
+           n=$((n+1)); if [ $n -ge 1200 ]; then echo GATE-HOST-BUSY; exit 1; fi; sleep 0.1; done; \
+         echo {run_tag} > {NOHOOK_HOST_LOCK}/owner; \
+         for d in /var/lib/pulse-nohook-*; do [ -d \"$d\" ] || continue; [ \"$d\" = {r} ] && continue; \
+           if [ -s \"$d/root-shell\" ]; then s=$(cat \"$d/root-shell\"); sed -i \"s#^\\(root:.*:\\)[^:]*\\$#\\1$s#\" /etc/passwd; fi; rm -rf \"$d\"; done; \
+         rm -f /etc/sudoers.d/zz-pulse-nohook-*; \
+         mkdir -m 0755 {r} {r}/bin {r}/state; \
+         printf %s {b64} | base64 -d > {r}/bin/stty; chmod 755 {r}/bin/stty; \
+         printf 'Defaults secure_path=\"{r}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\\n' > {r}/sudoers; \
+         visudo -cf {r}/sudoers >/dev/null{ash}; install -m 0440 {r}/sudoers {drop_in}{ash_switch}; echo GATE-INSTALLED",
+        b64 = crate::daemon::bootstrap::base64_encode(nohook_gate_script(&r, &u).as_bytes()),
+        // (ash: root's own login shell for this case — its backup written
+        // BEFORE the switch; the rig's is restored after.)
+        ash = if ash_root { format!("; (umask 077; grep '^root:' /etc/passwd | cut -d: -f7 > {r}/root-shell)") } else { String::new() },
+        ash_switch = if ash_root { format!("; sed -i 's#^\\(root:.*:\\)[^:]*$#\\1{path}#' /etc/passwd") } else { String::new() },
+    );
+    let installed = rig_script(&rig, &install, true)?;
     anyhow::ensure!(installed.contains("GATE-INSTALLED"), "the gate could not be installed: {installed:?}");
+    // The premises of the hygiene: root-owned, not group/other-writable,
+    // up to `/`; the user's signal directory is the only writable one.
+    let owners = rig_run(&rig, &format!("for p in {r}/bin/stty {r}/bin {r}/state {r} /var/lib /var; do stat -c '%U %a %n' $p; done"), b"")?;
+    let root_only = |l: &str| {
+        let mut w = l.split(' ');
+        w.next() == Some("root") && w.next().and_then(|m| u32::from_str_radix(m, 8).ok()).is_some_and(|m| m & 0o022 == 0)
+    };
+    let owned: Vec<&str> = owners.lines().filter(|l| !l.trim().is_empty()).collect();
+    anyhow::ensure!(owned.len() == 6 && owned.iter().all(|l| root_only(l)), "premise: the gate's wrapper and state are under root-owned, non-writable ancestry: {owners:?}");
     let opener = if ash_root { "sudo su".to_string() } else { format!("sudo su -s {path}") };
     let which = rig_run(&rig, &format!("{opener} -c 'command -v stty; echo SHELL-IS-$0'"), b"")?;
-    anyhow::ensure!(which.lines().next().map(str::trim) == Some(format!("{g}/bin/stty").as_str()), "premise: the gate is the stty the nested {shell} runs: {which:?}");
+    anyhow::ensure!(which.lines().next().map(str::trim) == Some(format!("{r}/bin/stty").as_str()), "premise: the gate is the stty the nested {shell} runs: {which:?}");
     if ash_root {
         anyhow::ensure!(rig_run(&rig, "sudo grep '^root:' /etc/passwd", b"")?.trim().ends_with(&format!(":{path}")), "premise: root's own login shell is ash for this case");
     }
@@ -14710,7 +15147,7 @@ fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
     let mut ctl = Conn::open_ctl(&master_token()?, None)?;
     let mut rid = rid0;
     await_hooked_prompt(&mut ctl, &mut rid, id, 120)?;
-    rig_run(&rig, &format!("touch {g}/armed"), b"")?;
+    rig_run(&rig, &format!("touch {u}/armed"), b"")?;
     c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
     await_log(log0, 30, &format!("terminal {id}: nested hook injection armed (depth 1"))?;
     // Barrier: the reader entered its reads, read the payload, and is held
@@ -14718,7 +15155,7 @@ fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
     let gate_at = |what: &str| -> anyhow::Result<()> {
         let t0 = Instant::now();
         loop {
-            if rig_run(&rig, &format!("test -e {g}/{what} && echo GATE-YES"), b"")?.contains("GATE-YES") {
+            if rig_run(&rig, &format!("test -e {r}/state/{what} && echo GATE-YES"), b"")?.contains("GATE-YES") {
                 return Ok(());
             }
             anyhow::ensure!(t0.elapsed() < Duration::from_secs(40), "the nested {shell}'s reader never reached {what:?}");
@@ -14727,7 +15164,7 @@ fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
     gate_at("entered")?;
     gate_at("in-reads")?;
     // The terminal the gate (the nested shell's reader) reads: ITS tty.
-    let tty = rig_run(&rig, &format!("cat {g}/in-reads"), b"")?.trim().to_string();
+    let tty = rig_run(&rig, &format!("cat {r}/state/in-reads"), b"")?.trim().to_string();
     anyhow::ensure!(tty.starts_with("/dev/pts/"), "premise: the gate named its terminal: {tty:?}");
     anyhow::ensure!(log_since(log0).contains(&format!("terminal {id}: nested hook payload written")), "premise: the payload was written before the reader's last read");
     // (fish has no `$((…))`: its own arithmetic.)
@@ -14748,7 +15185,7 @@ fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
     let screen = screen_lines(&mut ctl, &mut rid, id)?;
     anyhow::ensure!(!screen.iter().any(|x| x.trim_start().starts_with("NOHOOK42")), "it ran before the acknowledgement");
     // The acknowledgement may come now.
-    rig_run(&rig, &format!("touch {g}/open"), b"")?;
+    rig_run(&rig, &format!("touch {u}/open"), b"")?;
     let acked = Instant::now();
     let noted = await_log(log0, 30, &format!("terminal {id}: the nested shell at depth 1 (opener {opener}) has no Pulse hooks"))?;
     let delivered = format!("terminal {id}: {} byte(s) of input held during the hook injection delivered — the injected shell acknowledged its payload", line.len());
@@ -14764,7 +15201,7 @@ fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
     }
     println!("[probe]   {shell}: the line was held through the reads (not in {tty}), released on the note, then ran");
     ensure_no_new_panics(log0)?;
-    rig_run(&rig, &format!("rm -f {g}/armed"), b"")?;
+    rig_run(&rig, &format!("rm -f {u}/armed"), b"")?;
     c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
     delete_terminal(&mut c, id);
     Ok(())
@@ -14885,6 +15322,17 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     let up = "0123456789ab";
     let (rc, out, err) = side(&ps::upload_body(up, &sha), fixture.as_bytes())?;
     check(rc == Some(0) && out.contains("ok fixture"), format!("upload: rc {rc:?} {:?} {:?}", out.trim(), err.trim()));
+    // R16 (A8, Astra 12): the host inventory `typed_lane_off` reads. A path
+    // under a directory the user cannot search is UNREADABLE — never ABSENT
+    // (R15's `! -e && ! -L` held there); controls: a missing name in a
+    // searchable directory, and under a missing parent, are ABSENT.
+    rig_script(&rig, "rm -rf /tmp/gs-inv; mkdir -p /tmp/gs-inv/locked/.pulse/rt /tmp/gs-inv/open; chmod 755 /tmp/gs-inv /tmp/gs-inv/open; chmod 700 /tmp/gs-inv/locked\n", true)?;
+    let (_, out, _) = rig_exec(&rig, &format!("{HOST_INVENTORY} inv /tmp/gs-inv/locked/.pulse/rt; inv /tmp/gs-inv/open/nothing; inv /tmp/gs-inv/none/deeper/x"), b"")?;
+    check(
+        out.contains("UNREADABLE /tmp/gs-inv/locked/.pulse/rt") && out.contains("ABSENT /tmp/gs-inv/open/nothing") && out.contains("ABSENT /tmp/gs-inv/none/deeper/x") && !out.contains("ABSENT /tmp/gs-inv/locked"),
+        format!("host inventory: an unsearchable parent is unreadable, never absent ({:?})", out.trim()),
+    );
+    rig_script(&rig, "rm -rf /tmp/gs-inv\n", true)?;
 
     // ── in-band, through the generated reader ──
     // `shell` runs `prelude`, then the READER, then `after`; the payload
@@ -15752,16 +16200,15 @@ fn case_wsl_inband_upload() -> anyhow::Result<()> {
     // given up) is DISCARDED and said — never written raw into a reader
     // still parked in its reads (R14 wrote it). So: wait for the injection
     // into the fallback shell to resolve, then type.
-    let resolved = Instant::now() + Duration::from_secs(60);
-    loop {
-        let s = log_since(log0);
-        let after = s.find("the typed session holder did not attach").map(|i| &s[i..]).unwrap_or("");
-        if after.contains("nested shell hooked (depth 1") || after.contains("nested hook injection stopped at depth 1") {
-            break;
-        }
-        anyhow::ensure!(Instant::now() < resolved, "the hook injection into the fallback shell never resolved:\n{after}");
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    // R16 (A8, Astra 16b): THIS terminal's lines only, anchored on the
+    // injection armed into the fallback shell (the first one armed after
+    // the holder did not attach), and resolved by an ACKNOWLEDGEMENT of
+    // that injection — the shell hooked, or its "no hooks here" stand-down
+    // — the decisions after which typed input is routed to the shell. R15
+    // waited on a global grep that another terminal could satisfy, and took
+    // a "stopped" (no acknowledgement: the input may still be discarded)
+    // for a safe stand-down.
+    wait_injection_acked(log0, id, &format!("terminal {id}: the typed session holder did not attach"), 60)?;
     c.send(&C2D::Input { id, bytes: b"echo UP$((40+2))\r".to_vec() })?;
     await_screen(&mut ctl, &mut rid, id, 20, "UP42", |l| l.iter().any(|x| x.starts_with("UP42")))?;
     anyhow::ensure!(!log_since(log0).contains("new held session"), "a held session started although the credential was withheld");

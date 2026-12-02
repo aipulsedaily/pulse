@@ -955,7 +955,40 @@ pub const SH_SHA256: &str = "__psha() { ( sha256sum \"$1\" || shasum -a 256 \"$1
 /// exists, or creates it running exactly the shell today's body would have
 /// run (`bash --rcfile "$f" -i`). Anything missing falls straight through to
 /// today's body: a host without the holder behaves exactly as before.
+/// (R16: production builds the command through `ssh_remote_command_held_as`;
+/// the creating body itself is what the tests read.)
+#[cfg(test)]
 pub fn ssh_bootstrap_body_held(rc: &[u8], held: &HeldSpawn) -> String {
+    ssh_bootstrap_body_held_as(rc, held, HeldMode::Create)
+}
+
+/// R16 (A10; the contract for r16-b's Astra 4 item): what a Pulse-lane held
+/// launch may do on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldMode {
+    /// Reattach the session, or CREATE it when none runs (`--create`):
+    /// a first launch, or a creation Pulse authorized separately.
+    Create,
+    /// ATTACH ONLY — a session id Pulse already knows (its checkpoint is
+    /// settled, an instance recorded): the attach line carries no
+    /// `--create`, and nothing on the host can start a shell with this
+    /// launch's rc — not the attach client (an absent session ends it
+    /// `verbs::ATTACH_ABSENT_RC` with an `hnote` {"kind":"absent"} stamped
+    /// with this launch's nonce; anything unproven ends it 8), and not the
+    /// body's own fallback (no usable holder binary: the rc is removed and
+    /// the body exits 8 — never today's plain shell). The pipe lane says
+    /// "absent" in its REFUSED frame (`"absent":true`, exit
+    /// `ATTACH_ABSENT_RC`) and otherwise falls back to the tty lane as ever.
+    AttachOnly,
+}
+
+/// R16 (A10): the exit status of an attach-only held body that found no
+/// usable holder binary on the host: nothing started, absence unproven (the
+/// attach client's own "uncertain" status, `NO_SHELL_RC`).
+pub const HELD_ATTACH_ONLY_NO_HOLDER_RC: i32 = 8;
+
+/// `ssh_bootstrap_body_held` in `mode` (see `HeldMode`).
+pub fn ssh_bootstrap_body_held_as(rc: &[u8], held: &HeldSpawn, mode: HeldMode) -> String {
     let b64 = base64_encode(rc);
     let safe = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-');
     let hashes: Vec<String> = held
@@ -972,26 +1005,35 @@ pub fn ssh_bootstrap_body_held(rc: &[u8], held: &HeldSpawn) -> String {
         .unwrap_or_default();
     let htok = if safe(&held.htok) { held.htok.as_str() } else { "" };
     let runs = runs_check("$h");
+    let create = if mode == HeldMode::Create { " --create" } else { "" };
     let held_branch = if hashes.is_empty() || htok.is_empty() {
         String::new()
     } else {
         format!(
             "if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then {SH_TRUST}\
              for h in {}; do if [ -x \"$h\" ] && __phok \"$h\" && {runs}; then export TC_RC=\"$f\" PULSE_HTOK={htok}; \
-             exec \"$h\" attach --id {} --create --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
+             exec \"$h\" attach --id {}{create} --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
              unset PULSE_HTOK PULSE_HOME; ",
             hashes.join(" "),
             held.id,
             held.reap_days
         )
     };
+    // R16 (A10): an attach-only launch never falls through to a shell (its
+    // rc carries the session's hook token): with no usable holder binary it
+    // removes the rc and ends — nothing started, absence unproven.
+    let tail = match mode {
+        HeldMode::Create => "if command -v bash >/dev/null 2>&1; then \
+             if [ -s \"$f\" ]; then export TC_RC=\"$f\"; exec bash --rcfile \"$f\" -i; fi; \
+             rm -f -- \"$f\"; exec bash -i; fi; \
+             rm -f -- \"$f\"; exec sh -i"
+            .to_string(),
+        HeldMode::AttachOnly => format!("rm -f -- \"$f\"; exit {HELD_ATTACH_ONLY_NO_HOLDER_RC}"),
+    };
     format!(
         "f=$(mktemp); printf %s {b64} | base64 -d > \"$f\" 2>/dev/null; \
          {held_branch}\
-         if command -v bash >/dev/null 2>&1; then \
-         if [ -s \"$f\" ]; then export TC_RC=\"$f\"; exec bash --rcfile \"$f\" -i; fi; \
-         rm -f -- \"$f\"; exec bash -i; fi; \
-         rm -f -- \"$f\"; exec sh -i"
+         {tail}"
     )
 }
 
@@ -1001,6 +1043,11 @@ pub fn ssh_bootstrap_body_held(rc: &[u8], held: &HeldSpawn) -> String {
 /// is not a frame and exits — pulse.exe then falls back to the tty lane
 /// (there is no tty here for a plain shell). Empty when nothing is usable.
 pub fn ssh_pipe_command_held(rc: &[u8], held: &HeldSpawn) -> String {
+    ssh_pipe_command_held_as(rc, held, HeldMode::Create)
+}
+
+/// `ssh_pipe_command_held` in `mode` (see `HeldMode`).
+pub fn ssh_pipe_command_held_as(rc: &[u8], held: &HeldSpawn, mode: HeldMode) -> String {
     let b64 = base64_encode(rc);
     let safe = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-');
     let hashes: Vec<String> = held
@@ -1019,11 +1066,12 @@ pub fn ssh_pipe_command_held(rc: &[u8], held: &HeldSpawn) -> String {
         return String::new();
     }
     let runs = runs_check("$h");
+    let create = if mode == HeldMode::Create { " --create" } else { "" };
     let body = format!(
         "f=$(mktemp); printf %s {b64} | base64 -d > \"$f\" 2>/dev/null; \
          if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then {SH_TRUST}\
          for h in {}; do if [ -x \"$h\" ] && __phok \"$h\" && {runs}; then export TC_RC=\"$f\" PULSE_HTOK={}; \
-         exec \"$h\" attach --pipe --id {} --create --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
+         exec \"$h\" attach --pipe --id {}{create} --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
          rm -f -- \"$f\"; echo PULSE-NO-PIPE; exit 5",
         hashes.join(" "),
         held.htok,
@@ -1039,7 +1087,12 @@ pub fn ssh_pipe_command_held(rc: &[u8], held: &HeldSpawn) -> String {
 
 /// `ssh_remote_command` for a held session.
 pub fn ssh_remote_command_held(rc: &[u8], held: &HeldSpawn) -> String {
-    let body = ssh_bootstrap_body_held(rc, held);
+    ssh_remote_command_held_as(rc, held, HeldMode::Create)
+}
+
+/// `ssh_remote_command_held` in `mode` (see `HeldMode`).
+pub fn ssh_remote_command_held_as(rc: &[u8], held: &HeldSpawn, mode: HeldMode) -> String {
+    let body = ssh_bootstrap_body_held_as(rc, held, mode);
     debug_assert!(
         !body.contains('\'') && !body.contains('!') && !body.contains('\\'),
         "remote body must survive any login shell's single-quoting"
