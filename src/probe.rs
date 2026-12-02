@@ -12643,9 +12643,11 @@ fn await_log(from: u64, secs: u64, needle: &str) -> anyhow::Result<String> {
 
 /// R16 (A8, Astra 16b): wait until terminal `id`'s NEXT nested hook
 /// injection after `anchor` (a line of that terminal) is ACKNOWLEDGED — the
-/// shell hooked, or its "no hooks here" stand-down — judged on that
-/// terminal's own lines only. A "stopped" (no acknowledgement) or another
-/// terminal's line never counts. When the daemon's lines carry the
+/// shell hooked, or its "no hooks here" stand-down — or, when the shell in
+/// front acknowledged ITSELF (its own "block hooks active" after the
+/// anchor), until the injection still pending is retired after that —
+/// judged on that terminal's own lines only. A bare "stopped" (no
+/// acknowledgement) or another terminal's line never counts. When the daemon's lines carry the
 /// injection's serial (`#N` — a format B2 may add), the resolution must name
 /// the same one.
 fn wait_injection_acked(from: u64, id: Uuid, anchor: &str, secs: u64) -> anyhow::Result<String> {
@@ -12662,6 +12664,15 @@ fn wait_injection_acked(from: u64, id: Uuid, anchor: &str, secs: u64) -> anyhow:
                 (l.contains("nested shell hooked (depth") || l.contains("nested hook injection stood down")) && (want.is_none() || serial(l) == want)
             });
             if let Some(l) = acked {
+                return Ok(l.to_string());
+            }
+        }
+        // The shell in front reported ITS OWN hooks (a live acknowledgement
+        // of that very shell: "block hooks active") and the injection still
+        // pending for it was retired after that: nothing waits on input any
+        // more — the shell reads it.
+        if let Some(own) = after.iter().position(|l| l.contains("block hooks active")) {
+            if let Some(l) = after[own + 1..].iter().find(|l| l.contains("nested hook injection stopped")) {
                 return Ok(l.to_string());
             }
         }
@@ -16236,8 +16247,16 @@ fn case_wsl_inband_upload() -> anyhow::Result<()> {
     // a "stopped" (no acknowledgement: the input may still be discarded)
     // for a safe stand-down.
     wait_injection_acked(log0, id, &format!("terminal {id}: the typed session holder did not attach"), 60)?;
+    let typed_at = daemon_log_len();
     c.send(&C2D::Input { id, bytes: b"echo UP$((40+2))\r".to_vec() })?;
     await_screen(&mut ctl, &mut rid, id, 20, "UP42", |l| l.iter().any(|x| x.starts_with("UP42")))?;
+    // The routing decision, witnessed: the line went to the shell, nothing
+    // of it was held back or discarded.
+    let routed = log_since(typed_at);
+    anyhow::ensure!(
+        !routed.lines().any(|l| l.contains(&format!("terminal {id}:")) && (l.contains("DISCARDED") || l.contains("held during the hook injection"))),
+        "the typed line was not routed straight to the shell:\n{routed}"
+    );
     anyhow::ensure!(!log_since(log0).contains("new held session"), "a held session started although the credential was withheld");
     let note = c.snapshot_until(10, |s| {
         s.terminal(id).and_then(|t| t.persist.as_ref()).is_some_and(|p| p.note.contains("not persistent this time"))

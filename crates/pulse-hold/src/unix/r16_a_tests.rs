@@ -396,7 +396,9 @@ fn an_uncheckable_socket_is_uncertain_at_both_checks() {
     let sock = run.join(format!("{ID}.sock"));
     let (_l, _f) = wedged_listener(&sock);
     let r = attach::spawn_holder(&run, &args(&STAY, true), 80, 24, SECRET, Duration::from_millis(3000));
-    assert!(matches!(&r, Err(SpawnError::Uncertain(w)) if w.contains("could not be checked")), "(1): {r:?}");
+    // (Decided at the FIRST check — under the reservation, before any fork
+    // — not only by the post-check that follows a `NotStarted`.)
+    assert!(matches!(&r, Err(SpawnError::Uncertain(w)) if w.contains("could not be checked") && !w.contains("afterwards")), "(1): {r:?}");
     assert!(!run.join(format!("{ID}.log")).exists(), "(1): no holder was started");
     let _ = std::fs::remove_dir_all(&run);
     // (2)
