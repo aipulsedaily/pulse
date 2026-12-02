@@ -652,7 +652,10 @@ struct NestedLife {
 /// - everything else runs with no lock held: the certify fsync (on a ticket's
 ///   duplicated handle), checkpoint files (`persist::SaveJob`, after the
 ///   persist lock), block sidecar reads (`block_store_preload`) and writes
-///   (after `blocks`), frame sidecar removal (after `state`), process
+///   (after `blocks`; R12: each under its own file's save sequence —
+///   `blocks::SIDECAR_SAVES`, a per-file leaf held across that one file's
+///   write and rename, nothing taken under it), frame sidecar removal
+///   (after `state`), process
 ///   snapshots (Toolhelp), ssh subprocesses and network I/O.
 ///
 /// Leaf maps taken under a NON-leaf (all documented): `size_want` under
@@ -671,8 +674,13 @@ struct NestedLife {
 /// R11: the `reconnects` map under `state` (a ladder attempt's launch binds
 /// its spawn to its rung in the publication's state hold — a revoked
 /// reservation publishes nothing); reconnect's `MANUAL_SUCCESS` under
-/// `reconnects`; the hook witness `HOOKED` (a leaf, alone). Nothing is
-/// acquired under any of them.
+/// `reconnects` (so `sessions → reconnects → MANUAL_SUCCESS` and
+/// `state → reconnects` are the only chains through the ladder map); the
+/// hook witness `HOOKED` (a leaf, alone). R12 (CD-6): apart from that one
+/// `reconnects → MANUAL_SUCCESS` edge, nothing is acquired under any of
+/// them — and nothing is LOGGED under them either (the logger writes a
+/// file: every ladder transition builds its line in the hold and emits it
+/// after release).
 /// Waits with no lock held: a launch waiting out a retirement (`LIFE`'s
 /// condvar releases it) — on a worker, never a connection thread.
 ///
@@ -687,6 +695,12 @@ struct NestedLife {
 /// writes a held session's checkpoint (`persist_sync_held`) on that
 /// terminal's own ingest thread with no lock held; every pump that may type
 /// into a terminal runs on the `pump-io` tick, never the shared flush tick.
+/// R12 (CD-5): and per terminal — `pump-io` only dispatches; each
+/// terminal's steps run on its own lane (`IoLane`), so a writer blocked on
+/// one terminal holds back that terminal's lane alone. Shared workers that
+/// still touch files: the flush tick's journal fsync (on a duplicated
+/// handle, no lock) and its certification's checkpoint write (after every
+/// lock) — run after the tick's timers, ladder and exit finalizers.
 ///
 /// The deterministic tests in `lockorder_tests` hold one lock of each
 /// formerly inverted pair (or pause the production path inside its lock
@@ -888,6 +902,143 @@ impl<'a> LaunchGuard<'a> {
         }
     }
 }
+
+/// R12 (CD-1): the clients a launch unsubscribed from its terminal for the
+/// world rewrite's resync. Taken only once the spawn is published (nothing
+/// before that can fan out to them: the spawn's ingest is gated), and on
+/// EVERY way out that did not resync them — an unwind included — they are
+/// subscribed again (their old view still stands). R11 unsubscribed them
+/// before spawning and its revoked-reservation return left every attached
+/// GUI deaf to the terminal until it reconnected.
+struct Suspension {
+    id: Uuid,
+    clients: Vec<Arc<ClientConn>>,
+    armed: bool,
+}
+
+impl Suspension {
+    fn begin(core: &Core, id: Uuid) -> Self {
+        let clients = {
+            let clients = core.clients.lock();
+            clients
+                .iter()
+                .filter(|c| c.alive.load(Ordering::Relaxed) && c.attached.lock().remove(&id))
+                .cloned()
+                .collect()
+        };
+        Suspension { id, clients, armed: true }
+    }
+
+    /// The resync owns them now (legacy clients re-subscribed under the
+    /// journal lock; modern ones re-attach on their Reset).
+    fn settle(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl std::ops::Deref for Suspension {
+    type Target = Vec<Arc<ClientConn>>;
+    fn deref(&self) -> &Self::Target {
+        &self.clients
+    }
+}
+
+impl Drop for Suspension {
+    fn drop(&mut self) {
+        if self.armed {
+            for c in &self.clients {
+                c.attached.lock().insert(self.id);
+            }
+        }
+    }
+}
+
+/// R12 (CD-5): which part of a terminal-io tick (`Core::io_tick`) this
+/// thread runs. The io pumps visit each terminal's step only when it is
+/// `io_mine`, and their shared upkeep only when `io_shared`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IoScope {
+    /// Everything (a test driving `io_tick` directly).
+    All,
+    /// The dispatcher: the pumps' shared upkeep, no terminal's steps.
+    Shared,
+    /// One terminal's lane: that terminal's steps only.
+    Terminal(Uuid),
+}
+
+thread_local! {
+    static IO_SCOPE: std::cell::Cell<IoScope> = const { std::cell::Cell::new(IoScope::All) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: `start_io_pump` on this thread finds no thread to start.
+    pub(super) static TEST_IO_PUMP_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// R12 (CD-5): does this thread's io tick run terminal `id`'s steps?
+fn io_mine(id: Uuid) -> bool {
+    IO_SCOPE.with(|s| match s.get() {
+        IoScope::All => true,
+        IoScope::Shared => false,
+        IoScope::Terminal(t) => t == id,
+    })
+}
+
+/// R12 (CD-5): does this thread's io tick run the pumps' shared upkeep?
+fn io_shared() -> bool {
+    IO_SCOPE.with(|s| !matches!(s.get(), IoScope::Terminal(_)))
+}
+
+/// Run `f` in io scope `scope` (restored however `f` ends).
+fn in_io_scope<R>(scope: IoScope, f: impl FnOnce() -> R) -> R {
+    struct Restore(IoScope);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IO_SCOPE.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(IO_SCOPE.with(|s| s.replace(scope)));
+    f()
+}
+
+/// R12 (CD-5): one terminal's terminal-io lane — a thread that runs that
+/// terminal's steps of each tick it is handed (`busy` from the hand-off
+/// until the tick returns). It ends when the dispatcher drops it.
+pub(super) struct IoLane {
+    tx: SyncSender<()>,
+    busy: Arc<AtomicBool>,
+}
+
+impl IoLane {
+    fn start(core: &Arc<Core>, id: Uuid) -> Option<Self> {
+        let (tx, rx) = sync_channel::<()>(1);
+        let busy = Arc::new(AtomicBool::new(false));
+        let lane_busy = busy.clone();
+        let core = core.clone();
+        std::thread::Builder::new()
+            .name(format!("pump-io-{id}"))
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    let tick = catch_unwind(AssertUnwindSafe(|| in_io_scope(IoScope::Terminal(id), || core.io_tick())));
+                    if let Err(e) = tick {
+                        log::error!("terminal {id}: its terminal-io tick panicked: {}", session::panic_payload(&e));
+                    }
+                    lane_busy.store(false, Ordering::SeqCst);
+                    #[cfg(test)]
+                    testpoint::hit_for("io-lane-done", id);
+                }
+            })
+            .ok()?;
+        Some(IoLane { tx, busy })
+    }
+}
+
+/// R12 (CD-5): the dispatcher's lanes, by terminal (owned by the thread
+/// that dispatches: `pump-io`, or the flush thread when `pump-io` could not
+/// start).
+#[derive(Default)]
+pub(super) struct IoLanes(HashMap<Uuid, IoLane>);
 
 /// N5 / R10: each terminal's LIFECYCLE — the exit being retired (that
 /// spawn's generation) and the last generation whose retirement ended.
@@ -1865,6 +2016,8 @@ impl Core {
         // a successor's launch was between admission and publication — no
         // session in the map — tore down the typed lane's state by id).
         let Some(drain) = session::claim_exit(id, gen) else {
+            #[cfg(test)]
+            testpoint::hit_gen("exit-unclaimed", id, gen);
             log::info!("terminal {id}: exit of gen {gen} already finalized (or superseded) — ignored");
             return;
         };
@@ -2191,6 +2344,55 @@ impl Core {
         }
     }
 
+    /// R12 (CD-1): commit what a launch STAGED for its spawn, once that spawn
+    /// is published and before its (gated) ingest is released: the unheld
+    /// block-store rotation (fresh token, epoch bump, the dead session's
+    /// dangling close) and the journal seam (with a dead-in-alt tail's
+    /// closure fix ahead of it). Locks: `blocks` (leaf, map ops only — the
+    /// sidecar is written after it) and the terminal's own `Journal` (its
+    /// append). Nothing else is held.
+    fn commit_launch_world(&self, id: Uuid, seam: Option<(u64, Vec<u8>, Vec<u8>)>, rotation: Option<(String, u64)>) {
+        if let Some((token, abs)) = rotation {
+            let pre = self.block_store_preload(id);
+            let snap = {
+                let mut map = self.blocks.lock();
+                let store = map.entry(id).or_insert_with(|| pre.unwrap_or_else(blocks::BlockStore::empty));
+                // Epoch bump + fresh token + hooks_live reset (P5).
+                store.rotate(token);
+                store.close_dangling(abs, now_ms());
+                (!store.recs.is_empty() || store.epoch > 1).then(|| store.clone())
+            };
+            if let Some(s) = snap {
+                s.save(id);
+            }
+        }
+        let Some((built_at, alt_fix, seam)) = seam else { return };
+        let Ok(journal) = self.journal(id) else { return };
+        let (new_base, note) = {
+            let mut j = journal.lock();
+            // The alt closure was computed from the tail as it stood at
+            // `built_at`; appended after anything else it would close a
+            // region that is no longer the tail's — then the seam alone.
+            let (bytes, note) = if alt_fix.is_empty() {
+                (seam, None)
+            } else if j.absolute_len() == built_at {
+                let n = alt_fix.len();
+                let mut fixed = alt_fix;
+                fixed.extend_from_slice(&seam);
+                (fixed, Some(format!("closing dead alt-screen region in journal (+{n} bytes frame preserve)")))
+            } else {
+                (seam, Some("the journal moved since the restore preface was built — its alt-screen closure is not appended".to_string()))
+            };
+            (j.append(&bytes), note)
+        };
+        if let Some(note) = note {
+            log::info!("terminal {id}: {note}");
+        }
+        if let Some(base) = new_base {
+            self.on_journal_compact(id, base);
+        }
+    }
+
     /// TEST ONLY: `launch_with`, not a ladder attempt, allowed to wait out
     /// a retirement (production enters through `probe_aware_launch`).
     #[cfg(test)]
@@ -2244,7 +2446,7 @@ impl Core {
                     // publication. A ladder never wakes a sleeping terminal.
                     if let Some(r) = rung {
                         if meta.asleep || !self.rung_reserved(id, r) {
-                            log::info!("launch({id}) of reconnect attempt {} dropped: its reservation was revoked while it was queued", r.1);
+                            log::info!("launch({id}) of reconnect attempt {} dropped: its reservation was revoked while it was queued", r.attempt());
                             return LaunchOutcome::NotLaunched;
                         }
                     }
@@ -2571,6 +2773,15 @@ impl Core {
             .journal(id)
             .map(|j| j.lock().absolute_len())
             .unwrap_or(0);
+        // R12 (CD-1): what this launch rewrites in the terminal's world is
+        // STAGED and committed only once the spawn is published — the
+        // unheld block-store rotation `(token, abs)` and the journal seam
+        // (below). A launch that gives its spawn up (a revoked reconnect
+        // reservation, a deleted terminal, a failed spawn) has then changed
+        // nothing but bootstrap files of its own token. R11 rotated, appended
+        // the seam and unsubscribed every attached client BEFORE spawning,
+        // and its revoked-reservation return undid none of it.
+        let mut rotation: Option<(String, u64)> = None;
         let bootstrap_path = if hooked {
             // A held spawn's token was decided (and recorded) by its plan.
             let token = held_plan.as_ref().map(|p| p.rc_token.clone()).unwrap_or_else(bootstrap::mint_token);
@@ -2639,18 +2850,12 @@ impl Core {
                 // STAGED: it commits only if a fresh shell actually speaks.
                 p.staged.rotation = Some((token, abs));
             } else {
-                let pre = self.block_store_preload(id);
-                let snap = {
-                    let mut map = self.blocks.lock();
-                    let store = map.entry(id).or_insert_with(|| pre.unwrap_or_else(blocks::BlockStore::empty));
-                    // Epoch bump + fresh token + hooks_live reset (P5).
-                    store.rotate(token);
-                    store.close_dangling(abs, now_ms());
-                    (!store.recs.is_empty() || store.epoch > 1).then(|| store.clone())
-                };
-                if let Some(s) = snap {
-                    s.save(id);
-                }
+                // R12 (CD-1): STAGED until the spawn is published (a launch
+                // that gives its spawn up — a revoked reconnect
+                // reservation — leaves the store exactly as it was). The
+                // spawn's ingest is gated until then, so its first hook
+                // still finds the new token.
+                rotation = Some((token, abs));
             }
             path
         } else {
@@ -2658,16 +2863,17 @@ impl Core {
         };
 
         // Suspend attached clients for this id during the world-rewrite; live
-        // fanout would hit their stale pre-restore grids.
-        let suspended: Vec<Arc<ClientConn>> = {
-            let clients = self.clients.lock();
-            clients
-                .iter()
-                .filter(|c| c.alive.load(Ordering::Relaxed) && c.attached.lock().remove(&id))
-                .cloned()
-                .collect()
-        };
+        // fanout would hit their stale pre-restore grids. R12 (CD-1): held
+        // by a guard that subscribes them again on EVERY way out that does
+        // not resync them (a spawn given up, a failed spawn, an unwind) —
+        // R11's revoked-reservation return left every attached GUI deaf to
+        // the terminal until it reconnected.
+        let mut suspended = Suspension::begin(self, id);
         let mut preface = serialize::Preface::default();
+        // R12 (CD-1): the journal seam — `(the journal length it was built
+        // against, alt-closure fix + seam bytes)` — appended when the
+        // spawn's ingest may run (`commit_launch_world`).
+        let mut staged_seam: Option<(u64, Vec<u8>, Vec<u8>)> = None;
         if meta.launched_once {
             // Journal-only seam: a concealed sentinel + pad + home separates
             // this session's raw stream from the previous one so a future
@@ -2680,8 +2886,12 @@ impl Core {
             seam.extend(std::iter::repeat_n(b"\r\n".as_slice(), rows as usize).flatten());
             seam.extend_from_slice(b"\x1b[H");
             if let Ok(journal) = self.journal(id) {
-                let mut j = journal.lock();
-                let tail = j.tail();
+                // R12: the tail and the length it ends at, one hold; the
+                // preface is built with the journal released.
+                let (tail, built_at) = {
+                    let j = journal.lock();
+                    (j.tail(), j.absolute_len())
+                };
                 // Older sessions' content, pre-rendered (seams erased) for
                 // attach-time prepending — built BEFORE the seam append so a
                 // dead-in-alt tail's closure fix (`?1049l` + the killed
@@ -2714,21 +2924,9 @@ impl Core {
                         t0.elapsed().as_micros()
                     );
                 }
-                let new_base = if alt_fix.is_empty() {
-                    j.append(&seam)
-                } else {
-                    log::info!(
-                        "terminal {id}: closing dead alt-screen region in journal (+{} bytes frame preserve)",
-                        alt_fix.len()
-                    );
-                    let mut fixed = alt_fix;
-                    fixed.extend_from_slice(&seam);
-                    j.append(&fixed)
-                };
-                drop(j);
-                if let Some(base) = new_base {
-                    self.on_journal_compact(id, base);
-                }
+                // R12 (CD-1): staged, appended at publication — never by a
+                // launch that gives its spawn up.
+                staged_seam = Some((built_at, alt_fix, seam));
             }
             if fast_exits >= 2 {
                 preface.push_info_line(&format!(
@@ -2739,22 +2937,39 @@ impl Core {
         // remote-persistence: the held runtime is installed BEFORE the spawn —
         // the holder's first verb (`hauth`) must find it, however fast the
         // link is. A failed spawn removes it again.
-        let held_spawn = held_plan.take().map(|plan| {
-            let spawn = plan.spawn.clone();
-            self.persist_install(id, 0, plan, launch_off);
-            spawn
-        });
-        let spawned = session::spawn(
+        // R12 (CD-1): with the epoch it was installed under — a launch that
+        // gives the spawn up removes exactly that runtime.
+        let (held_spawn, held_epoch) = match held_plan.take() {
+            Some(plan) => {
+                let spawn = plan.spawn.clone();
+                let epoch = self.persist_install(id, 0, plan, launch_off);
+                (Some(spawn), Some(epoch))
+            }
+            None => (None, None),
+        };
+        // R12 (CD-1): a spawn that publication may still GIVE UP while its
+        // terminal lives — a reconnect attempt (its reservation can be
+        // revoked) — is ingested only once published, like a held one: the
+        // world it would rewrite stays staged until then, and nothing it
+        // wrote is ever journaled, hooked or parsed into a terminal it was
+        // never published to. Every other spawn is ingested from the start
+        // (a ConPTY child waits on its console's startup reply, which only
+        // the ingest gives) — its staged world is committed now, before it
+        // can write a byte.
+        let gated = held_spawn.is_some() || rung.is_some();
+        if !gated {
+            self.commit_launch_world(id, staged_seam.take(), rotation.take());
+        }
+        let spawned = session::spawn_with(
             self.clone(),
             &spawn_meta,
             cols,
             rows,
             preface,
-            bootstrap_path.as_deref(),
-            held_spawn.as_ref(),
+            session::SpawnIo { bootstrap: bootstrap_path.as_deref(), held: held_spawn.as_ref(), gate_ingest: gated },
         );
-        if spawned.is_err() && held_spawn.is_some() {
-            self.persist.lock().remove(&id);
+        if let (Err(_), Some(epoch)) = (&spawned, held_epoch) {
+            self.persist_uninstall_launch(id, epoch);
         }
         let outcome = match spawned {
             Ok(s) => {
@@ -2790,12 +3005,17 @@ impl Core {
                 // lands after (an in-flight attempt, cancelled as such). The
                 // hook window starts at this bind. R10 published first,
                 // cleared `asleep`, then ignored a failed bind.
+                // (R12 CD-6: judged here, logged after the hold.)
+                let revoked;
                 let target = match state.terminal_mut(id) {
                     Some(t) if rung.is_some_and(|r| t.asleep || !self.bind_reconnect_spawn(id, r, spawned_gen)) => {
-                        log::info!("launch({id}): reconnect attempt's reservation was revoked before publication — its spawn is ended");
+                        revoked = true;
                         None
                     }
-                    other => other,
+                    other => {
+                        revoked = false;
+                        other
+                    }
                 };
                 match target {
                     Some(t) => {
@@ -2852,17 +3072,45 @@ impl Core {
                     }
                     None => {
                         drop(state);
+                        if revoked {
+                            log::info!("launch({id}): reconnect attempt's reservation was revoked before publication — its spawn is ended");
+                        } else {
+                            log::info!("launch({id}): the terminal was deleted while it spawned — its spawn is ended");
+                        }
+                        // R12 (CD-1): the spawn was never published, so
+                        // nothing of it is finalized — exactly
+                        // `SpawnGuard`'s give-up (Neon 1 F1, Neon 2 N11-1,
+                        // Astra 7). Its exit is CLAIMED first: no reporter
+                        // (its waiter after the kill, a reader or ingest
+                        // panic) and no gate resolution can then run
+                        // `on_exit` for it — R11 let that teardown close a
+                        // living terminal's open blocks and CLI key, end its
+                        // held runtime and broadcast `Exited`, and stamped
+                        // an expected exit BY ID that the next spawn's death
+                        // consumed (its ladder suppressed). Nothing this
+                        // launch staged was committed (a gated spawn's seam
+                        // and rotation wait for publication), the suspended
+                        // clients are subscribed again as this returns
+                        // (`Suspension`), and what it installed is removed
+                        // by identity.
+                        let _ = session::claim_exit(id, spawned_gen);
+                        #[cfg(test)]
+                        testpoint::hit_for("launch-gave-up", id);
+                        // Every gate resolves Cancelled (the ingest drains,
+                        // deciding nothing, and ends) — after the claim, so
+                        // an exit reported before or after finalizes
+                        // nothing — and before the kill, so the kill's own
+                        // exit report is never left deferred.
+                        for g in gate_guard.gates.drain(..) {
+                            session::resolve_gate(&g, session::Publication::Cancelled);
+                        }
                         let mut s = s;
-                        // A deliberate end (never a ladder's death to judge).
-                        self.mark_expected_exit(id);
                         let _ = s.killer.kill();
                         // K7: the held runtime this launch installed goes
                         // with it (no successor may match its gen 0).
-                        if held_spawn.is_some() {
-                            self.persist.lock().remove(&id);
+                        if let Some(epoch) = held_epoch {
+                            self.persist_uninstall_launch(id, epoch);
                         }
-                        // (The guard cancels the gates as this returns —
-                        // every one, before any finalization.)
                         return LaunchOutcome::NotLaunched;
                     }
                 }
@@ -2898,10 +3146,18 @@ impl Core {
                 // M2: never an early return here — the suspended clients are
                 // re-synced and the snapshot broadcast below either way (R7
                 // returned, leaving every attached GUI detached for good).
+                // R12 (CD-1): a gated spawn's staged world rewrite is
+                // committed only now that it is published (its ingest still
+                // waits: the seam precedes its first byte, its first hook
+                // finds the rotated token). (An ungated one's was committed
+                // before it spawned: nothing is left to commit.)
+                self.commit_launch_world(id, staged_seam.take(), rotation.take());
                 let early_exit = session::gate_deferred(&exit_gate);
                 if early_exit {
-                    if let Some(g) = &spawned_gate {
+                    if held_spawn.is_some() {
                         self.persist_after_spawn(id, spawned_gen, None, Vec::new());
+                    }
+                    if let Some(g) = &spawned_gate {
                         session::resolve_gate(g, session::Publication::Published);
                     }
                 }
@@ -2975,6 +3231,13 @@ impl Core {
                             }
                         }
                     }
+                }
+                // R12 (CD-1): a gated unheld spawn's (a reconnect attempt's)
+                // ingest starts here — the session is published and
+                // everything staged for it is in place. (A held spawn's was
+                // released above; first resolution wins.)
+                if let Some(g) = &spawned_gate {
+                    session::resolve_gate(g, session::Publication::Published);
                 }
                 // K7: published LAST — after the size, the staging and the
                 // held ingest's release: an exit reported before this point
@@ -3158,14 +3421,16 @@ impl Core {
                         });
                     }
                 }
+                // Resynced: the legacy clients re-subscribed above, the
+                // modern ones re-attach on their Reset.
+                suspended.settle();
                 LaunchOutcome::Spawned
             }
             Err(e) => {
                 log::error!("spawn failed for {id}: {e}");
-                // Their old view still stands; resubscribe before the error line.
-                for c in &suspended {
-                    c.attached.lock().insert(id);
-                }
+                // Their old view still stands; resubscribe before the error
+                // line (R12: the guard's own rollback, here explicitly).
+                drop(suspended);
                 self.emit_output(id, format!("\r\n\x1b[31mspawn failed: {e}\x1b[0m\r\n").as_bytes());
                 LaunchOutcome::SpawnFailed
             }
@@ -5559,6 +5824,21 @@ impl Core {
     /// writer runs on `io_tick` (its own thread), so one stalled terminal
     /// can never delay another's fsync, timer or ladder.
     pub(super) fn flush_tick(self: &Arc<Self>) {
+        // P5 wait timeouts ride this existing tick (inv. 5: no new polling
+        // loop); zero cost while no waiter exists. 250ms granularity on
+        // timeouts is documented.
+        if self.waiter_count.load(Ordering::Relaxed) > 0 {
+            self.expire_waiters(now_ms());
+        }
+        // SSH auto-reconnect backoff engine (no-op while the map is empty —
+        // one lock probe per tick). Its launches always run on a worker.
+        self.pump_reconnects();
+        self.pump_exit_finals();
+        // R12 (Astra lock table, shared workers): the journals — whose
+        // certification may write a checkpoint file — come AFTER the
+        // timers, the ladder and the exit finalizers, so a slow disk delays
+        // only the fsyncs behind it this tick, never a timeout or a ladder
+        // rung.
         let journals: Vec<_> = self.journals.lock().iter().map(|(id, j)| (*id, j.clone())).collect();
         for (jid, j) in journals {
             // The fsync itself runs OUTSIDE the journal lock (dup'd handle):
@@ -5575,16 +5855,6 @@ impl Core {
             // and the checkpoint file is written after every lock is gone.
             self.flush_journal(jid, &j);
         }
-        // P5 wait timeouts ride this existing tick (inv. 5: no new polling
-        // loop); zero cost while no waiter exists. 250ms granularity on
-        // timeouts is documented.
-        if self.waiter_count.load(Ordering::Relaxed) > 0 {
-            self.expire_waiters(now_ms());
-        }
-        // SSH auto-reconnect backoff engine (no-op while the map is empty —
-        // one lock probe per tick). Its launches always run on a worker.
-        self.pump_reconnects();
-        self.pump_exit_finals();
         // pw5-F3: coalesced state.json save for relabel-class changes
         // (live_cwd folds, tracker verdicts), off the ingest/tracker
         // threads. K8: serialized under the state mutex (ordered with every
@@ -5598,12 +5868,15 @@ impl Core {
     /// (and so wait on its `Session.writer`): the F2 chain re-establish, the
     /// nested-hook injections, the completion query lane, and the held
     /// sessions' timers (a window's release types held input). Its own
-    /// thread (`pump-io`), never the shared flush tick.
+    /// thread (`pump-io`), never the shared flush tick. R12 (CD-5): run in
+    /// an `IoScope` — the dispatcher's shared upkeep, or one terminal's
+    /// steps on its lane (`io_dispatch`); unscoped (every step) only where a
+    /// test drives it directly.
     pub(super) fn io_tick(self: &Arc<Self>) {
         #[cfg(test)]
         {
             let ids: Vec<Uuid> = self.sessions.lock().keys().copied().collect();
-            for id in ids {
+            for id in ids.into_iter().filter(|id| io_mine(*id)) {
                 testpoint::hit_for("io-tick", id);
             }
         }
@@ -5613,6 +5886,116 @@ impl Core {
         self.pump_nesthook();
         self.pump_completion();
         self.pump_persist();
+    }
+
+    /// R12 (CD-5): the terminals with terminal-io work the pumps may do —
+    /// every id an io pump's per-terminal step would visit (a chain
+    /// re-establish, a hook injection, a completion lane, a held runtime,
+    /// an in-band upload). One map at a time, each lock released before the
+    /// next.
+    fn io_candidates(&self) -> Vec<Uuid> {
+        let mut ids: HashSet<Uuid> = HashSet::new();
+        ids.extend(self.reestablish.lock().keys().copied());
+        ids.extend(self.nesthooks.lock().keys().copied());
+        ids.extend(self.completion.lock().keys().copied());
+        ids.extend(self.persist.lock().keys().copied());
+        ids.extend(persist::upload_ids());
+        let mut ids: Vec<Uuid> = ids.into_iter().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// R12 (CD-5, Opus A low, Astra lock table): one terminal-io tick,
+    /// DISPATCHED PER TERMINAL. The pumps' shared upkeep (expiry of
+    /// promotion records, the pending-kill queue, the quiescence map's
+    /// pruning) runs here, on the dispatching thread; each terminal's own
+    /// steps run on that terminal's lane (`IoLanes`) — so a step parked on
+    /// one terminal's writer (a PTY whose input buffer is full, a pipe-lane
+    /// child not reading its stdin) delays that terminal only. A lane still
+    /// busy with its previous tick is skipped (never two ticks of one
+    /// terminal at once). R11 ran the four pumps one after another over
+    /// every terminal on one thread: one blocked writer stopped every other
+    /// terminal's injections, completion, held-input releases and upload
+    /// and hold timers. A lane that cannot be started runs inline here (the
+    /// R11 behaviour, for that terminal only).
+    ///
+    /// Locks: none held while dispatching; each candidate map is read in
+    /// its own hold. What a lane's pumps hold while they block is theirs
+    /// (that terminal's `Session.writer`, per the Core order).
+    pub(super) fn io_dispatch(self: &Arc<Self>, lanes: &mut IoLanes) {
+        in_io_scope(IoScope::Shared, || self.io_tick());
+        let ids = self.io_candidates();
+        // A lane whose terminal has no io work left ends (its sender
+        // dropped) — never while it is still working (a stuck lane keeps
+        // its place, so a returning terminal never gets a second one).
+        lanes.0.retain(|id, lane| ids.binary_search(id).is_ok() || lane.busy.load(Ordering::SeqCst));
+        for id in ids {
+            let lane = match lanes.0.entry(id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => match IoLane::start(self, id) {
+                    Some(lane) => v.insert(lane),
+                    None => {
+                        log::warn!("terminal {id}: its terminal-io lane could not start — its steps run on the shared tick");
+                        in_io_scope(IoScope::Terminal(id), || self.io_tick());
+                        continue;
+                    }
+                },
+            };
+            if lane.busy.swap(true, Ordering::SeqCst) {
+                #[cfg(test)]
+                testpoint::hit_for("io-lane-busy", id);
+                continue;
+            }
+            if lane.tx.try_send(()).is_err() {
+                // Its thread is gone (it cannot be: its loop catches every
+                // tick's panic) — never leave it marked busy for good.
+                lane.busy.store(false, Ordering::SeqCst);
+                lanes.0.remove(&id);
+            }
+        }
+    }
+
+    /// R12 (CD-5): start the `pump-io` dispatcher (a 250ms tick of
+    /// `io_dispatch`). When its thread cannot start, `on_flush` is set: the
+    /// flush tick then dispatches (`flush_io_duty`) — R11 only logged it,
+    /// and held windows, injections, completion and the chain re-establish
+    /// never advanced (held input sat until an exit).
+    pub(super) fn start_io_pump(self: &Arc<Self>, on_flush: &AtomicBool) {
+        let io_core = self.clone();
+        #[cfg(test)]
+        let refused = TEST_IO_PUMP_REFUSED.with(|r| r.get());
+        #[cfg(not(test))]
+        let refused = false;
+        let spawned = if refused {
+            Err(std::io::Error::other("TEST: no thread for pump-io"))
+        } else {
+            std::thread::Builder::new().name("pump-io".into()).spawn(move || {
+                let mut lanes = IoLanes::default();
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let tick = catch_unwind(AssertUnwindSafe(|| io_core.io_dispatch(&mut lanes)));
+                    if let Err(e) = tick {
+                        log::error!("terminal-io dispatch panicked: {}", session::panic_payload(&e));
+                    }
+                }
+            })
+        };
+        if let Err(e) = spawned {
+            log::error!("the terminal-io pump could not start: {e} — its dispatch rides the flush tick");
+            on_flush.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// R12 (CD-5): the flush thread's terminal-io duty — the dispatch, when
+    /// `pump-io` could not start (`start_io_pump`). The dispatch itself
+    /// never waits on a writer (each terminal's steps run on its lane).
+    pub(super) fn flush_io_duty(self: &Arc<Self>, on_flush: &AtomicBool, lanes: &mut IoLanes) {
+        if on_flush.load(Ordering::SeqCst) {
+            let tick = catch_unwind(AssertUnwindSafe(|| self.io_dispatch(lanes)));
+            if let Err(e) = tick {
+                log::error!("terminal-io dispatch panicked: {}", session::panic_payload(&e));
+            }
+        }
     }
 
     /// M2: finalize exits a launch could not hand a thread to (see
@@ -6528,6 +6911,10 @@ pub fn run() -> anyhow::Result<()> {
     if swept > 0 {
         log::info!("removed {swept} leftover temporary store file(s) of an earlier run");
     }
+    let swept = blocks::BlockStore::sweep_save_temps();
+    if swept > 0 {
+        log::info!("removed {swept} leftover block sidecar temp file(s) of an earlier run");
+    }
     if state_healthy {
         let ids: HashSet<Uuid> = core.state.lock().terminals.iter().map(|t| t.id).collect();
         let mut reaped = 0u32;
@@ -6562,11 +6949,20 @@ pub fn run() -> anyhow::Result<()> {
     // Clean-shutdown top-up on logoff/reboot (no console → message window).
     spawn_shutdown_window(core.clone());
 
+    // R12 (CD-5): whether the terminal-io dispatch must ride the flush tick
+    // (`pump-io` could not start; set below).
+    let io_on_flush = Arc::new(AtomicBool::new(false));
     // Power-loss-grade journal flush: a fast tick fsyncs each dirty journal as
     // soon as its output burst ends (idle >=500ms), capped at 2s for sustained
     // output. Idle terminals therefore lose ~0 on a power cut.
     {
         let flush_core = core.clone();
+        // R12 (CD-5, Opus A low N2): set when `pump-io` cannot start — the
+        // terminal-io dispatch then rides this tick (R11 only logged it:
+        // held windows, injections, completion and the chain re-establish
+        // never advanced, held input sat until an exit).
+        let flush_io = io_on_flush.clone();
+        let mut flush_lanes = IoLanes::default();
         // remote-persistence Phase 4: wake / network-change witnesses for
         // "reconnect now" (see reconnect::reconnect_now).
         let mut prev_wall = 0u64;
@@ -6602,6 +6998,7 @@ pub fn run() -> anyhow::Result<()> {
             if let Err(e) = tick {
                 log::error!("flush tick panicked: {}", session::panic_payload(&e));
             }
+            flush_core.flush_io_duty(&flush_io, &mut flush_lanes);
         });
     }
     // R11 (Astra lock table): the pumps that may TYPE into a terminal -- and
@@ -6610,19 +7007,7 @@ pub fn run() -> anyhow::Result<()> {
     // (`io_tick`). One stalled terminal then delays only those pumps, never
     // the shared flush tick's journal fsyncs, wait timeouts, reconnect
     // ladder or exit finalizers (R10 ran them inline on it).
-    {
-        let io_core = core.clone();
-        let spawned = std::thread::Builder::new().name("pump-io".into()).spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(250));
-            let tick = catch_unwind(AssertUnwindSafe(|| io_core.io_tick()));
-            if let Err(e) = tick {
-                log::error!("terminal-io tick panicked: {}", session::panic_payload(&e));
-            }
-        });
-        if let Err(e) = spawned {
-            log::error!("the terminal-io pump could not start: {e}");
-        }
-    }
+    core.start_io_pump(&io_on_flush);
 
     // Session tracker: every 300ms, read each running Shell/Custom terminal's
     // live cwd (OSC report or PEB) and any hand-run CLI, persisting on change so

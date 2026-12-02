@@ -656,8 +656,10 @@ impl Core {
             // "the previous hop is not positively confirmed": stop, and
             // leave the user the manual resume line instead of typing a
             // session-restoring command into a shell of unknown identity.
+            // R12 (CD-5): this lane's terminals only (every row below).
             parked = map
                 .iter()
+                .filter(|(id, _)| super::io_mine(**id))
                 .filter_map(|(id, e)| match e.phase {
                     Phase::AwaitNestedPrompt { since } => Some((*id, since)),
                     _ => None,
@@ -666,6 +668,7 @@ impl Core {
             // typed-ssh-nested: steps held for the previous step's injection.
             step_holds = map
                 .iter()
+                .filter(|(id, _)| super::io_mine(**id))
                 .filter_map(|(id, e)| match e.phase {
                     Phase::AwaitStepHooked { since, next } => Some((*id, next, since)),
                     _ => None,
@@ -673,6 +676,7 @@ impl Core {
                 .collect();
             let sends = map
                 .iter()
+                .filter(|(id, _)| super::io_mine(**id))
                 .filter_map(|(id, e)| match e.phase {
                     Phase::PendingSend { step, at } if now >= at => Some((*id, step)),
                     _ => None,
@@ -680,6 +684,7 @@ impl Core {
                 .collect();
             let watches = map
                 .iter()
+                .filter(|(id, _)| super::io_mine(**id))
                 .filter_map(|(id, e)| match e.phase {
                     Phase::Watch {
                         sent,

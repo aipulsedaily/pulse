@@ -127,10 +127,16 @@ pub struct Session {
     /// session starts un-muted. One relaxed load per ingest batch — nothing
     /// on the awake path.
     pub mute_fanout: Arc<AtomicBool>,
-    /// remote-persistence: a held spawn's ingest thread waits on this until
-    /// launch() has published the session (and staged its fresh-shell
-    /// effects) — holder verbs must never run against a session that is not
-    /// in the map yet. None for every other spawn.
+    /// The spawn's ingest thread waits on this until launch() has published
+    /// the session (and committed what it staged for it: the journal seam,
+    /// the block-store rotation, a held spawn's fresh-shell effects) —
+    /// holder verbs must never run against a session that is not in the map
+    /// yet. R12 (CD-1): a reconnect attempt's spawn waits too (R11 gated
+    /// held spawns only): publication may give it up while its terminal
+    /// lives (a revoked reservation), and it then never journals, parses or
+    /// hooks a byte into the terminal it was never published to. None for
+    /// every other spawn (ingested from the start: its staged world was
+    /// committed before it spawned).
     pub publish_gate: Option<Gate>,
     /// Opened once launch() published this session (or gave it up): the
     /// exit watcher reports nothing before — an exit can never be finalized
@@ -314,6 +320,8 @@ pub fn report_exit(g: &Gate, core: &Core, id: uuid::Uuid, gen: u64, code: Option
             return;
         }
     }
+    #[cfg(test)]
+    super::testpoint::hit_gen("exit-reported", id, gen);
     core.on_exit(id, gen, code);
 }
 
@@ -566,6 +574,7 @@ fn resolve_program(program: &str) -> (String, Vec<String>) {
 /// systems diverge on resize (alacritty would pull preface rows from
 /// scrollback that conhost never had) and the shell's DSR-guided drawing
 /// lands rows away from the prompt.
+#[cfg(test)]
 pub fn spawn(
     core: Arc<Core>,
     meta: &TerminalMeta,
@@ -575,6 +584,30 @@ pub fn spawn(
     bootstrap: Option<&Path>,
     held: Option<&super::bootstrap::HeldSpawn>,
 ) -> anyhow::Result<Session> {
+    spawn_with(core, meta, cols, rows, preface, SpawnIo { bootstrap, held, gate_ingest: held.is_some() })
+}
+
+/// What a spawn is wired to: its bootstrap file, its holder (a held spawn),
+/// and whether its ingest waits for publication (`Session::publish_gate`;
+/// always for a held spawn).
+pub struct SpawnIo<'a> {
+    pub bootstrap: Option<&'a Path>,
+    pub held: Option<&'a super::bootstrap::HeldSpawn>,
+    pub gate_ingest: bool,
+}
+
+/// `spawn`, with its ingest gated as `io` says (R12 CD-1: a reconnect
+/// attempt's is, like a held spawn's).
+pub fn spawn_with(
+    core: Arc<Core>,
+    meta: &TerminalMeta,
+    cols: u16,
+    rows: u16,
+    preface: super::serialize::Preface,
+    io: SpawnIo<'_>,
+) -> anyhow::Result<Session> {
+    let SpawnIo { bootstrap, held, gate_ingest } = io;
+    let gate_ingest = gate_ingest || held.is_some();
     let id = meta.id;
     let size = PtySize {
         rows,
@@ -836,7 +869,6 @@ pub fn spawn(
     let mute_fanout = Arc::new(AtomicBool::new(false));
     let ingest_mute = mute_fanout.clone();
     let spawned_at = Instant::now();
-    let held_on = held.is_some();
 
     let (event_tx, event_rx) = mpsc::channel();
     let term = Arc::new(FairMutex::new(Term::new(
@@ -925,7 +957,10 @@ pub fn spawn(
     let ingest_term = term.clone();
     let ingest_writer = writer.clone();
     let panic_core = core.clone();
-    let publish_gate: Option<Gate> = held_on.then(new_gate);
+    // R12 (CD-1): a held spawn and a reconnect attempt (`gate_ingest`) are
+    // ingested only once launch() publishes them (see
+    // `Session::publish_gate`).
+    let publish_gate: Option<Gate> = gate_ingest.then(new_gate);
     spawn_guard.gates.extend(publish_gate.clone());
     let ingest_gate = publish_gate.clone();
     let ingest_exit_gate = exit_gate.clone();
@@ -943,10 +978,13 @@ pub fn spawn(
             // barrier, its in-flight count) and nothing is decided on it —
             // no journal, no parser, no hooks, no holder verbs. R10: only a
             // spawn GIVEN UP is cancelled (its terminal deleted, its spawn
-            // failed part-way, its launch unwound); a child that merely
-            // exited before publication is published (`launch`), so what it
-            // wrote — a pipe-lane `hexit`, say — is ingested before its exit
-            // is classified.
+            // failed part-way, its launch unwound, R12: its reconnect
+            // reservation revoked); a child that merely exited before
+            // publication is published (`launch`), so what it wrote — a
+            // pipe-lane `hexit`, say — is ingested before its exit is
+            // classified. R12 (CD-1): a reconnect attempt's spawn waits here
+            // too, so its launch's staged journal seam precedes its first
+            // byte and a revoked attempt leaves no byte behind.
             if let Some(g) = &ingest_gate {
                 if wait_gate(g) == Publication::Cancelled {
                     // The ONE thing still answered: ConPTY's startup cursor

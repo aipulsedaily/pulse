@@ -1863,7 +1863,8 @@ impl Core {
             if map.is_empty() {
                 return;
             }
-            map.iter().map(|(id, e)| (*id, e.serial, e.phase)).collect()
+            // R12 (CD-5): this lane's terminals only.
+            map.iter().filter(|(id, _)| super::io_mine(**id)).map(|(id, e)| (*id, e.serial, e.phase)).collect()
         };
         for (id, serial, phase) in rows {
             // A dead/asleep terminal ends the injection; its own relaunch
