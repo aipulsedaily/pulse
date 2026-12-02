@@ -1219,6 +1219,7 @@ mod listing_tests {
     /// socket — proven dead, collected.
     #[test]
     fn an_unreadable_boot_id_is_not_another_boot() {
+        let _quiet = super::super::test_quiet::fd_quiet();
         assert_eq!(sys::boot_id_from(Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))), None);
         assert_eq!(sys::boot_id_from(Ok(String::new())), None, "an empty read is unknown, not a boot");
         assert_eq!(sys::boot_id_from(Ok(" b1\n".into())).as_deref(), Some("b1"));
@@ -1423,6 +1424,7 @@ mod listing_tests {
     /// listing complete.
     #[test]
     fn ls_never_lists_an_unknown_as_complete() {
+        let _quiet = super::super::test_quiet::fd_quiet();
         let d = tmp("lsx");
         let (a, b, c) = (
             "a0000000-0000-0000-0000-0000000000aa",

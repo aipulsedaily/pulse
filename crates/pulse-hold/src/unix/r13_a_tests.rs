@@ -161,13 +161,15 @@ fn in_child(name: &str) -> bool {
         return true;
     }
     let full = format!("unix::r13_a_tests::{name}");
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([full.as_str(), "--exact", "--test-threads=1", "--nocapture"])
-        .env("R13A_CHILD", name)
-        .env("PULSE_HOLD_NO_LOGIND", "1")
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = super::test_quiet::spawning(|| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([full.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+            .env("R13A_CHILD", name)
+            .env("PULSE_HOLD_NO_LOGIND", "1")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+    })
+    .unwrap();
     let t0 = Instant::now();
     let st = loop {
         if let Some(st) = child.try_wait().unwrap() {

@@ -108,7 +108,7 @@ fn in_child(name: &str, env: &[(&str, String)]) -> bool {
     for (k, v) in env {
         c.env(k, v);
     }
-    let mut child = c.spawn().unwrap();
+    let mut child = super::test_quiet::spawning(|| c.spawn()).unwrap();
     let t0 = Instant::now();
     let st = loop {
         if let Some(st) = child.try_wait().unwrap() {
@@ -425,6 +425,7 @@ fn a_paused_scoped_holder_keeps_the_reservation() {
 /// is path-verified. Control: free, the same cleanup removes it.
 #[test]
 fn a_held_reservation_is_never_unlinked() {
+    let _quiet = super::test_quiet::fd_quiet();
     let run = scratch("unlink");
     let lock = run.join(format!("{ID}.lock"));
     let held = match attach::reserve_creation(&run, ID, Duration::ZERO) {

@@ -31,6 +31,31 @@ mod r13_a_tests;
 #[cfg(test)]
 mod r14_a_tests;
 
+/// TEST ONLY (R14 integration): a spawn copies this test process's whole
+/// descriptor table into the child until its `exec`. For that instant a
+/// CONCURRENT test's `flock`ed lock file, or a listener it dropped, outlives
+/// its own close — the same test-process artifact R11 removed from the kill
+/// test (`ctl::reaped_pid`). R13/R14 added child-process tests (`in_child`),
+/// and `r14_a_tests::a_held_reservation_is_never_unlinked` then failed under
+/// a parallel run (its freed reservation still held). Tests whose verdict
+/// rests on a descriptor's LAST close hold `fd_quiet()` (shared) for their
+/// span; every child spawn of the test binary runs inside `spawning()`
+/// (exclusive; `Command::spawn` returns only after the child's exec), so the
+/// two never overlap. Deterministic, no timing.
+#[cfg(test)]
+pub(crate) mod test_quiet {
+    static SPAWN_QUIET: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    pub(crate) fn fd_quiet() -> std::sync::RwLockReadGuard<'static, ()> {
+        SPAWN_QUIET.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn spawning<R>(f: impl FnOnce() -> R) -> R {
+        let _g = SPAWN_QUIET.write().unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+}
+
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     let sub = args.get(1).map(String::as_str).unwrap_or("");
