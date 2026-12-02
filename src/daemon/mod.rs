@@ -635,7 +635,10 @@ struct NestedLife {
 ///     deleted terminals; map operations and non-blocking enqueues only) →
 ///     `ClientConn.attached`. R14 (CD-2): `clients` is the block
 ///     publication boundary — a subscription's full sync reads `blocks`
-///     (a leaf) and enqueues in the same hold as every Blocks publication
+///     (a leaf) and enqueues in the same hold as every Blocks publication.
+///     R15 (CD-5): so do the P5 controller events (`subs`, a leaf, after
+///     `blocks` is released) and a controller's `ReadBlocks` reply; and a
+///     launch's modern Reset (`Suspension::while_held`) is sent in it
 ///  9. `persist`
 /// 10. `nesthooks` · `reestablish` · `nested_life` · `nested_retry`
 /// 11. leaf maps: `blocks` · `completion` · `comp_quiet` · `nested_open` ·
@@ -1072,9 +1075,24 @@ impl Suspension {
     /// modern client's Reset: never to one that detached), with `c`'s
     /// desired-subscription generation read in that hold (R14 CD-1: the
     /// Reset carries it).
-    fn while_held(&self, c: &Arc<ClientConn>, then: impl FnOnce(u64)) {
+    ///
+    /// R15 (CD-1, Neon 2 R14-4): and `c` is UNSUBSCRIBED in that same hold.
+    /// A held client that sent a plain `Attach` mid-launch (no `Detach`
+    /// first) is subscribed again (`subscribe_synced`) while the hold
+    /// stays armed — its attach may have served the pre-spawn world, so
+    /// the launch's resync still owes it the Reset. R14 sent that Reset
+    /// with the client still in `attached`: live Output could land on the
+    /// grid the Reset cleared, ahead of the re-attach's Replay. Now a
+    /// modern client is never subscribed between a Reset and its
+    /// re-attach, whichever way it re-subscribed during the launch. Taken
+    /// under `clients` (the fan-out's hold, order 8: `clients` →
+    /// `SUSPENDED` → `attached`), so no Output whose recipient check passed
+    /// before the removal is enqueued after the Reset.
+    fn while_held(&self, core: &Core, c: &Arc<ClientConn>, then: impl FnOnce(u64)) {
+        let _fanout = core.clients.lock();
         let held = SUSPENDED.lock();
         if held.as_ref().and_then(|m| m.held.get(&suspended_key(self.id, c))) == Some(&self.serial) {
+            c.attached.lock().remove(&self.id);
             then(desired_sub(&held, self.id, c));
         }
     }
@@ -1137,6 +1155,9 @@ thread_local! {
 thread_local! {
     /// TEST ONLY: `start_io_pump` on this thread finds no thread to start.
     pub(super) static TEST_IO_PUMP_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// TEST ONLY (R15 CD-5): the next lane start of each terminal named
+    /// here, on this thread, finds no thread to start (once per entry).
+    pub(super) static TEST_IO_LANE_REFUSED: std::cell::RefCell<HashSet<Uuid>> = std::cell::RefCell::new(HashSet::new());
 }
 
 /// R12 (CD-5): does this thread's io tick run terminal `id`'s steps?
@@ -1165,6 +1186,21 @@ fn in_io_scope<R>(scope: IoScope, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// R15 (CD-2, Astra lock audit): an attach's diagnostics — the
+/// serialization's perf line, a refused subscription — emitted with its
+/// journal hold released (the daemon's logger writes a file synchronously:
+/// never under a terminal's `Journal`, which its ingest waits on).
+fn attach_diag(id: Uuid, ser_perf: Option<(usize, u128)>, refused: bool) {
+    #[cfg(test)]
+    testpoint::hit_for("attach-diag", id);
+    if let Some((bytes, us)) = ser_perf {
+        log::info!("[perf] attach serialize id={id} bytes={bytes} us={us}");
+    }
+    if refused {
+        log::info!("terminal {id}: attach refused (deleted, or a stale re-attach)");
+    }
+}
+
 /// R12 (CD-5): one terminal's terminal-io lane — a thread that runs that
 /// terminal's steps of each tick it is handed (`busy` from the hand-off
 /// until the tick returns). It ends when the dispatcher drops it.
@@ -1175,6 +1211,10 @@ pub(super) struct IoLane {
 
 impl IoLane {
     fn start(core: &Arc<Core>, id: Uuid) -> Option<Self> {
+        #[cfg(test)]
+        if TEST_IO_LANE_REFUSED.with(|r| r.borrow_mut().remove(&id)) {
+            return None;
+        }
         let (tx, rx) = sync_channel::<()>(1);
         let busy = Arc::new(AtomicBool::new(false));
         let lane_busy = busy.clone();
@@ -1201,7 +1241,12 @@ impl IoLane {
 /// that dispatches: `pump-io`, or the flush thread when `pump-io` could not
 /// start).
 #[derive(Default)]
-pub(super) struct IoLanes(HashMap<Uuid, IoLane>);
+pub(super) struct IoLanes {
+    lanes: HashMap<Uuid, IoLane>,
+    /// R15 (CD-5, Astra lock audit): terminals whose lane could not start
+    /// (said once, until one starts) — retried on the next tick.
+    refused: HashSet<Uuid>,
+}
 
 /// N5 / R10: each terminal's LIFECYCLE — the exit being retired (that
 /// spawn's generation) and the last generation whose retirement ended.
@@ -2218,24 +2263,11 @@ impl Core {
     /// Enqueue a Blocks frame to every client attached to `id` (same
     /// recipient filter as fanout(), but callable without the journal lock).
     fn notify_blocks(&self, id: Uuid, full: bool, recs: Vec<crate::state::BlockRec>) {
-        // P5 events ride the incremental notifications only: a full sync is
-        // attach-time state transfer, not news.
-        if !full {
-            for rec in &recs {
-                let ev = if rec.end_off.is_none() {
-                    CtlEvent::BlockOpened {
-                        id,
-                        rec: rec.clone(),
-                    }
-                } else {
-                    CtlEvent::BlockClosed {
-                        id,
-                        rec: rec.clone(),
-                    }
-                };
-                self.emit_event(Some(id), EV_BLOCKS, &ev);
-            }
-        }
+        // R15 (CD-5, Astra residual): the whole publication — the P5
+        // controller events included — happens after this point, in the
+        // boundary below.
+        #[cfg(test)]
+        testpoint::hit_for("blocks-publish", id);
         // R13 (CD-4, Astra 5's publication part): every block publication
         // of a terminal is enqueued under `clients` and carries the store's
         // state READ IN THAT HOLD (clients → blocks, forward) — the records
@@ -2245,8 +2277,6 @@ impl Core {
         // newer publication, and a record gone from the store meanwhile
         // (evicted, spliced away) is not published again. R12 enqueued the
         // caller's snapshot, after every lock was released.
-        #[cfg(test)]
-        testpoint::hit_for("blocks-publish", id);
         let clients = self.clients.lock();
         let live = {
             let map = self.blocks.lock();
@@ -2261,6 +2291,35 @@ impl Core {
                 (s.epoch, recs)
             })
         };
+        // P5 events ride the incremental notifications only: a full sync is
+        // attach-time state transfer, not news. R15 (CD-5, Astra residual):
+        // emitted HERE, in the publication boundary, from the records as
+        // they stand in this hold (the same order argument as the Blocks
+        // frames, R14 CD-2): a controller's event stream never shows a
+        // record older than one it already showed. A publication whose
+        // record moved on meanwhile (an open publisher that stalled while
+        // the record closed) announces nothing — the newer publication
+        // announces the record as it stands (before this one, or after it).
+        // R14 emitted from the caller's snapshot, outside every hold: a
+        // stalled opener's `BlockOpened` landed after the `BlockClosed`.
+        // Controllers' point reads (`ctl_read_blocks`) read and reply in
+        // this boundary too.
+        if !full {
+            if let Some((_, now)) = &live {
+                for rec in &recs {
+                    let Some(cur) = now.iter().find(|x| (x.epoch, x.start_off) == (rec.epoch, rec.start_off)) else { continue };
+                    if cur.end_off.is_some() != rec.end_off.is_some() {
+                        continue;
+                    }
+                    let ev = if cur.end_off.is_none() {
+                        CtlEvent::BlockOpened { id, rec: cur.clone() }
+                    } else {
+                        CtlEvent::BlockClosed { id, rec: cur.clone() }
+                    };
+                    self.emit_event(Some(id), EV_BLOCKS, &ev);
+                }
+            }
+        }
         let Some((epoch, recs)) = live.filter(|(_, recs)| full || !recs.is_empty()) else { return };
         if let Some(frame) = frame_bytes(&D2C::Blocks { id, epoch, full, recs }) {
             for client in clients.iter() {
@@ -2269,6 +2328,30 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// R15 (CD-5, Astra residual): a controller's `ReadBlocks` — the last
+    /// `last` records of `id`, read and replied in ONE hold of the block
+    /// publication boundary (`clients`, `notify_blocks`'s). Every P5 event
+    /// a subscribed controller receives is therefore either before this
+    /// reply (and in it) or after it (and newer than it): a controller that
+    /// takes the reply as its base and folds the events that follow never
+    /// ends on an older record than the store's. R14 read and replied
+    /// outside the boundary: an event could precede an older reply.
+    pub(super) fn ctl_read_blocks(&self, client: &ClientConn, req_id: u64, id: Uuid, last: u32) {
+        let _boundary = self.clients.lock();
+        let recs = {
+            let map = self.blocks.lock();
+            map.get(&id)
+                .map(|s| {
+                    let n = (last as usize).min(s.recs.len());
+                    s.recs[s.recs.len() - n..].to_vec()
+                })
+                .unwrap_or_default()
+        };
+        #[cfg(test)]
+        testpoint::hit_for("ctl-read-blocks", id);
+        self.ctl_reply(client, req_id, crate::protocol::CtlBody::Blocks { recs });
     }
 
     /// R11 (integration): spawn `gen`'s exit reads (and consumes) the
@@ -3579,7 +3662,7 @@ impl Core {
                     // R14 (CD-1): carrying its desired-subscription
                     // generation, read in the hold that judged it.
                     for c in suspended.iter().filter(|c| c.proto >= 12) {
-                        suspended.while_held(c, |sub| {
+                        suspended.while_held(self, c, |sub| {
                             if let Some(f) = frame_bytes(&D2C::Reset { id, sub }) {
                                 c.enqueue(&f);
                             }
@@ -5276,6 +5359,12 @@ impl Core {
                 // (journal tail, tail base offset, replay bytes, block recs).
                 type HintInputs = (Vec<u8>, u64, Vec<u8>, Vec<crate::state::BlockRec>);
                 let mut hint_job: Option<HintInputs> = None;
+                // R15 (CD-2, Astra lock audit): the serialization's perf line,
+                // decided under the journal lock and EMITTED after it
+                // (`attach_diag` — the logger writes a file synchronously;
+                // R14 logged it, and the refusal below, under `Journal`,
+                // stalling this terminal's ingest behind the log file).
+                let mut ser_perf: Option<(usize, u128)> = None;
                 if let Ok(journal) = self.journal(id) {
                     // pw1 LOCK SPLIT (live-alt arm only): serialize_live_alt
                     // scratch-parses the full 2MB tail — measured 19-24ms on
@@ -5445,13 +5534,7 @@ impl Core {
                             }
                         }
                     };
-                    if let Some(t0) = ser_t0 {
-                        log::info!(
-                            "[perf] attach serialize id={id} bytes={} us={}",
-                            bytes.len(),
-                            t0.elapsed().as_micros()
-                        );
-                    }
+                    ser_perf = ser_t0.map(|t0| (bytes.len(), t0.elapsed().as_micros()));
                     // Re-assert win32-input-mode for the attaching client:
                     // private mode 9001 isn't tracked by the mirror Term, and
                     // the client's key encoder keys off seeing it.
@@ -5503,7 +5586,8 @@ impl Core {
                         .chain(frame_bytes(&D2C::StreamPos { id, off: stream_off }))
                         .collect();
                     let Some(full) = self.subscribe_synced(client, id, reattach, &frames) else {
-                        log::info!("terminal {id}: attach refused (deleted, or a stale re-attach)");
+                        drop(j);
+                        attach_diag(id, ser_perf, true);
                         return;
                     };
                     if let (Some((tail, tail_base)), Some((epoch, recs))) = (hint_tail, full) {
@@ -5564,7 +5648,9 @@ impl Core {
                             client.enqueue(&f);
                         }
                     }
+                    drop(j);
                 }
+                attach_diag(id, ser_perf, false);
                 // Restored-history anchors (proto 7): computed on the hint
                 // worker pool (r2 boot-perf 1 — ~25ms per hooked terminal,
                 // previously serial on this one conn thread for the whole
@@ -6248,8 +6334,10 @@ impl Core {
     /// terminal at once). R11 ran the four pumps one after another over
     /// every terminal on one thread: one blocked writer stopped every other
     /// terminal's injections, completion, held-input releases and upload
-    /// and hold timers. A lane that cannot be started runs inline here (the
-    /// R11 behaviour, for that terminal only).
+    /// and hold timers. R15 (CD-5, Astra lock audit): a lane that cannot be
+    /// started is tried again on a later tick, its steps waiting meanwhile —
+    /// never run inline on this shared thread (R12 did: one blocked writer
+    /// there delayed every other terminal again).
     ///
     /// Locks: none held while dispatching; each candidate map is read in
     /// its own hold. What a lane's pumps hold while they block is theirs
@@ -6260,15 +6348,26 @@ impl Core {
         // A lane whose terminal has no io work left ends (its sender
         // dropped) — never while it is still working (a stuck lane keeps
         // its place, so a returning terminal never gets a second one).
-        lanes.0.retain(|id, lane| ids.binary_search(id).is_ok() || lane.busy.load(Ordering::SeqCst));
+        lanes.lanes.retain(|id, lane| ids.binary_search(id).is_ok() || lane.busy.load(Ordering::SeqCst));
+        lanes.refused.retain(|id| ids.binary_search(id).is_ok());
         for id in ids {
-            let lane = match lanes.0.entry(id) {
+            let lane = match lanes.lanes.entry(id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(v) => match IoLane::start(self, id) {
-                    Some(lane) => v.insert(lane),
+                    Some(lane) => {
+                        lanes.refused.remove(&id);
+                        v.insert(lane)
+                    }
                     None => {
-                        log::warn!("terminal {id}: its terminal-io lane could not start — its steps run on the shared tick");
-                        in_io_scope(IoScope::Terminal(id), || self.io_tick());
+                        // R15 (CD-5, Astra lock audit): its steps wait for a
+                        // lane — the entry stays vacant, so the next tick
+                        // (250 ms) tries again. Never inline here: R12 ran
+                        // the terminal's tick on this shared dispatcher, so
+                        // a step parked on its writer (a full ConPTY input
+                        // buffer) stopped every other terminal's io.
+                        if lanes.refused.insert(id) {
+                            log::warn!("terminal {id}: its terminal-io lane could not start — retried on the next tick");
+                        }
                         continue;
                     }
                 },
@@ -6282,7 +6381,7 @@ impl Core {
                 // Its thread is gone (it cannot be: its loop catches every
                 // tick's panic) — never leave it marked busy for good.
                 lane.busy.store(false, Ordering::SeqCst);
-                lanes.0.remove(&id);
+                lanes.lanes.remove(&id);
             }
         }
     }

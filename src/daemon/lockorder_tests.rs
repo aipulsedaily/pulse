@@ -3680,3 +3680,6 @@ mod r14_cd_tests;
 
 #[path = "r14_int_tests.rs"]
 mod r14_int_tests;
+
+#[path = "r15_cd_tests.rs"]
+mod r15_cd_tests;
