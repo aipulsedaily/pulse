@@ -96,6 +96,7 @@ fn args(create: bool) -> AttachArgs {
         pipe: false,
         cmd: vec![NO_SUCH_CMD.into(), "--rcfile".into(), "rc".into()],
         build_unheld: None,
+        bin: None,
     }
 }
 

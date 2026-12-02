@@ -71,6 +71,11 @@ pub struct HoldArgs {
     pub status_fd: i32,
     /// The run directory the creating attach validated (None: resolved here).
     pub run: Option<PathBuf>,
+    /// R14 (A2, Astra 2): the session's creation reservation
+    /// (`attach::reserve_creation`, -1: none) — inherited from the starter,
+    /// held until the socket is bound (or the holder ends), so no second
+    /// creator can start a shell under this id meanwhile.
+    pub lock_fd: i32,
 }
 
 /// R13 (A2): "about to start the session's shell" — written BEFORE the fork:
@@ -689,9 +694,22 @@ impl Holder {
                 let _ = conn.queue(&r);
                 self.retire(conn);
             }
-            C2H::Kill => {
+            C2H::Kill { expect } => {
+                // R14 (A5, Astra 5; agreed with r14-b): an end is for ONE
+                // instance. Compared here, under the holder's own loop, in
+                // the step that would end it: a successor that replaced the
+                // expected instance under this id before the request arrived
+                // is refused — never ended — and the reply names the
+                // instance this holder runs (or ended).
+                let inst = self.engine.inst().to_string();
+                if let Some(want) = expect.as_deref().filter(|w| *w != inst) {
+                    self.log(&format!("kill REFUSED: it was for instance {want}, this holder runs {inst}"));
+                    let _ = conn.queue(&H2C::Refused(format!("inst {inst}")));
+                    self.retire(conn);
+                    return;
+                }
                 self.log("kill requested: closing the PTY (hangs up every process on it)");
-                let _ = conn.queue(&H2C::Reply("ok".into()));
+                let _ = conn.queue(&H2C::Reply(format!("ok {inst}")));
                 // The acknowledgement must reach the killer before we go.
                 conn.flush_for(Duration::from_millis(200));
                 self.begin_kill();
@@ -1038,7 +1056,8 @@ impl Holder {
                         }
                         C2H::Resize { cols, rows } => self.resize(cols, rows),
                         C2H::Detach => gone = true,
-                        C2H::Kill => self.begin_kill(),
+                        // (R14: an attached client's end, for this instance only.)
+                        C2H::Kill { expect } if expect.as_deref().is_none_or(|w| w == self.engine.inst()) => self.begin_kill(),
                         _ => {}
                     }
                 }
@@ -1071,9 +1090,29 @@ impl Holder {
     }
 }
 
-/// Remove every runtime artifact of session `id`.
+/// Remove every runtime artifact of session `id`. R14 (A2): its creation
+/// reservation's file only while it is held HERE (`reserve_creation`, no
+/// wait): a lock file unlinked under a starter that holds it would let the
+/// next creator lock a fresh file beside it — two starters, one id.
 pub fn cleanup(run: &Path, id: &str) {
-    for ext in ["sock", "json", "agent", "lock"] {
+    match super::attach::reserve_creation(run, id, Duration::ZERO) {
+        Ok(fd) => {
+            cleanup_held(run, id);
+            unsafe { libc::close(fd) };
+        }
+        Err(_) => cleanup_files(run, id),
+    }
+}
+
+/// `cleanup` by a caller that holds `id`'s reservation: the lock file too.
+pub fn cleanup_held(run: &Path, id: &str) {
+    cleanup_files(run, id);
+    let _ = std::fs::remove_file(run.join(format!("{id}.lock")));
+}
+
+/// The session's files other than its reservation.
+fn cleanup_files(run: &Path, id: &str) {
+    for ext in ["sock", "json", "agent"] {
         let _ = std::fs::remove_file(run.join(format!("{id}.{ext}")));
     }
 }
@@ -1086,8 +1125,11 @@ pub fn cleanup(run: &Path, id: &str) {
 /// inherits the pipe (close-on-exec, and closed in the child).
 pub fn holder_main(args: HoldArgs) -> ! {
     let status = args.status_fd;
-    if status >= 0 {
-        sys::set_cloexec(status);
+    let lock = args.lock_fd;
+    for fd in [status, lock] {
+        if fd >= 0 {
+            sys::set_cloexec(fd);
+        }
     }
     #[cfg(test)]
     holder_point("begin");
@@ -1100,10 +1142,23 @@ pub fn holder_main(args: HoldArgs) -> ! {
     // names it. (Opened here: the fds it inherited are closed by now.)
     // R13 (A3): its RUNNING image's build — installed again from the image
     // if a collection took it meanwhile (see `sys::hold_own_build`).
+    // R14 (A3, Astra 3b): and REQUIRED: an image that may be an installed
+    // build and is not held starts nothing (R13 went on unheld). It ends
+    // before saying a word: proven, no shell — its starter may fall back.
+    // Only a positively standalone binary runs without a hold.
     let _use = match sys::hold_own_build() {
         sys::OwnBuild::Held(u) => Some(u),
-        sys::OwnBuild::NotABuild | sys::OwnBuild::Unheld(_) => None,
+        sys::OwnBuild::NotABuild => None,
+        sys::OwnBuild::Unheld(_) => unsafe { libc::_exit(4) },
     };
+    // R14 (A2, Astra 2): an endpoint is replaced only on PROOF that nothing
+    // answers it (`ctl::connect_verdict`: no socket, or nobody listening).
+    // A live (or unverifiable) one is another holder's: this one ends
+    // before its first word (its starter then finds that session up).
+    let sock_path = run.join(format!("{}.sock", args.id));
+    if super::ctl::connect_verdict(&UnixStream::connect(&sock_path).map(|_| ())) != super::ctl::Liveness::Stale {
+        unsafe { libc::_exit(4) };
+    }
     // Same-uid processes must not ptrace the holder to lift the PTY master
     // or the session secret, and a crash must not leave a core with them.
     unsafe {
@@ -1207,8 +1262,13 @@ pub fn holder_main(args: HoldArgs) -> ! {
     #[cfg(test)]
     holder_point("forked");
 
-    let sock_path = run.join(format!("{}.sock", args.id));
-    let _ = std::fs::remove_file(&sock_path);
+    // R14 (A2): the staleness proof again, at the unlink itself (the
+    // reservation keeps every Pulse creator out meanwhile; this keeps a
+    // live endpoint of anything else from ever being unlinked).
+    let stale = super::ctl::connect_verdict(&UnixStream::connect(&sock_path).map(|_| ())) == super::ctl::Liveness::Stale;
+    if stale {
+        let _ = std::fs::remove_file(&sock_path);
+    }
     let old = unsafe { libc::umask(0o077) };
     let listener = UnixListener::bind(&sock_path);
     unsafe { libc::umask(old) };
@@ -1226,8 +1286,12 @@ pub fn holder_main(args: HoldArgs) -> ! {
     sys::set_cloexec(listener.as_raw_fd());
     // R13 (A2): up — the last word; the pipe is closed.
     status_word(status, STATUS_READY);
-    if status >= 0 {
-        unsafe { libc::close(status) };
+    // R14 (A2): up — the reservation is released (the socket answers from
+    // here on: the next creator finds the session live).
+    for fd in [status, lock] {
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+        }
     }
     // Only now (the socket answers): a gc that finds this session's log
     // finds a live session behind it, never a half-started one.
@@ -1315,7 +1379,7 @@ mod poll_set_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let listener = UnixListener::bind(dir.join("t.sock")).unwrap();
-        let args = HoldArgs { id: "a0000000-0000-0000-0000-0000000000aa".into(), cols: 80, rows: 24, cmd: Vec::new(), secret: [0; 32], reap_days: 0, ring_mb: 1, persist: String::new(), status_fd: -1, run: None };
+        let args = HoldArgs { id: "a0000000-0000-0000-0000-0000000000aa".into(), cols: 80, rows: 24, cmd: Vec::new(), secret: [0; 32], reap_days: 0, ring_mb: 1, persist: String::new(), status_fd: -1, run: None, lock_fd: -1 };
         let mut h = Holder {
             run: dir.clone(),
             engine: Engine::new(80, 24, "i".into(), Config::default()),

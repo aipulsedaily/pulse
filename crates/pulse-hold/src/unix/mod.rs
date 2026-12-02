@@ -6,7 +6,9 @@
 //!          [--reap-days N] [--ring-mb N] [--pipe] -- <cmd…>
 //!                    (env PULSE_HTOK = this connection's holder token)
 //!   ls                every session, one JSON line each (stale ones gc'd)
-//!   kill --id <id>    end a session (closes its PTY: hangs up everything)
+//!   kill --id <id> [--inst <inst>]
+//!                     end a session (closes its PTY: hangs up everything) —
+//!                     with --inst, only while it runs that instance
 //!   gc                stale sessions + old content-addressed versions
 //!   self-check <sha>  verify this binary + `~/.pulse` (delivery uses it)
 //!   publish <dir>     an upload renames itself into place (under the publish lock)
@@ -26,6 +28,8 @@ mod r11_a_tests;
 mod r12_a_tests;
 #[cfg(test)]
 mod r13_a_tests;
+#[cfg(test)]
+mod r14_a_tests;
 
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
@@ -35,7 +39,7 @@ pub fn main() -> i32 {
     match sub {
         "attach" => attach::cmd_attach(rest),
         "ls" => ctl::cmd_ls(),
-        "kill" => ctl::cmd_kill(&flag("--id").unwrap_or_default()),
+        "kill" => ctl::cmd_kill(&flag("--id").unwrap_or_default(), flag("--inst").as_deref()),
         "gc" => ctl::cmd_gc(),
         "screen" => ctl::cmd_screen(&flag("--id").unwrap_or_default()),
         "self-check" => ctl::cmd_self_check(rest.first().map(String::as_str).unwrap_or("")),

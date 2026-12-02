@@ -138,7 +138,7 @@ fn reexec_build(sc: &Sidecar) -> Option<String> {
     Some(format!("re-exec failed ({})", sys::errno()))
 }
 
-fn ctl(run: &Path, id: &str, msg: &C2H) -> Result<H2C, String> {
+pub(super) fn ctl(run: &Path, id: &str, msg: &C2H) -> Result<H2C, String> {
     let sock = run.join(format!("{id}.sock"));
     let mut s = UnixStream::connect(&sock).map_err(|e| format!("no session {id}: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
@@ -273,10 +273,14 @@ thread_local! {
     static TEST_AWAIT_SIDECAR: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
 
-pub fn cmd_kill(id: &str) -> i32 {
+pub fn cmd_kill(id: &str, inst: Option<&str>) -> i32 {
     if !sys::valid_id(id) {
         eprintln!("pulse-hold kill: bad id");
         return 2;
+    }
+    if inst.is_some_and(|i| !valid_inst(i)) {
+        println!("error {id}: bad --inst");
+        return 3;
     }
     let run = match sys::run_dir() {
         Ok(r) => r,
@@ -285,14 +289,33 @@ pub fn cmd_kill(id: &str) -> i32 {
             return 4;
         }
     };
-    let (line, code) = kill_at(&run, id);
+    let (line, code) = kill_at(&run, id, inst);
     println!("{line}");
     code
 }
 
-/// The kill of session `id` in run dir `run`: the one line it answers
-/// (`killed`, `absent` or `error`) and the exit code.
-fn kill_at(run: &Path, id: &str) -> (String, i32) {
+/// A holder instance as the holder reports it (`engine.inst()`): hex.
+pub fn valid_inst(i: &str) -> bool {
+    (1..=64).contains(&i.len()) && i.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// R14 (A5, Astra 5; the contract agreed with r14-b): the exit status of a
+/// kill whose expected instance (`--inst`) is NOT the one running under the
+/// id — nothing was ended; the answer is `replaced <id> <running inst>`.
+pub const KILL_REPLACED_RC: i32 = 5;
+
+/// The kill of session `id` in run dir `run`: the line(s) it answers and
+/// the exit code. R14 (A5): with `expect` (`--inst`), only while the
+/// session runs THAT holder instance — checked by the holder itself, in the
+/// step that ends it (and first against the sidecar, before handing over to
+/// another build that may not know the check). Answers:
+///  - `ended <id> <inst>` then `killed <id>` (0): acknowledged; `<inst>` is
+///    the instance the holder actually ended;
+///  - `replaced <id> <inst>` (`KILL_REPLACED_RC`): another instance runs
+///    under the id — it was NOT ended;
+///  - `absent <id>` (0): nothing runs under the id (proven);
+///  - `error <id>: …` (3).
+pub(super) fn kill_at(run: &Path, id: &str, expect: Option<&str>) -> (String, i32) {
     // Pulse counts a kill done only on one of two positive answers on
     // stdout: "killed <id>" (the holder acknowledged) or "absent <id>" (no
     // holder for it exists — verified, not assumed). Anything else exits
@@ -330,11 +353,28 @@ fn kill_at(run: &Path, id: &str) -> (String, i32) {
         }
     }
     if skewed(&sc) {
+        // R14 (A5): a build this one hands over to may not know the
+        // instance check: what its sidecar says is checked first.
+        if expect.is_some_and(|w| !sc.inst.is_empty() && w != sc.inst) {
+            return (format!("replaced {id} {}", sc.inst), KILL_REPLACED_RC);
+        }
         let why = reexec_build(&sc).unwrap_or_default();
         return (format!("error {id}: the session runs another build ({why})"), 3);
     }
-    match ctl(run, id, &C2H::Kill) {
-        Ok(H2C::Reply(r)) if r == "ok" => (format!("killed {id}"), 0),
+    kill_answer(id, ctl(run, id, &C2H::Kill { expect: expect.map(str::to_string) }))
+}
+
+/// (pure) What the holder's answer to a kill proves (see `kill_at`).
+pub(super) fn kill_answer(id: &str, r: Result<H2C, String>) -> (String, i32) {
+    match r {
+        Ok(H2C::Reply(r)) => match r.strip_prefix("ok ").filter(|i| valid_inst(i)) {
+            Some(inst) => (format!("ended {id} {inst}\nkilled {id}"), 0),
+            None => (format!("error {id}: unexpected reply {r:?}"), 3),
+        },
+        Ok(H2C::Refused(r)) => match r.strip_prefix("inst ").filter(|i| valid_inst(i)) {
+            Some(inst) => (format!("replaced {id} {inst}"), KILL_REPLACED_RC),
+            None => (format!("error {id}: refused ({r})"), 3),
+        },
         Ok(other) => (format!("error {id}: {other:?}"), 3),
         Err(e) => (format!("error {id}: {e}"), 3),
     }
@@ -376,32 +416,23 @@ pub fn cmd_screen(id: &str) -> i32 {
 fn gc_session_if_dead(run: &Path, id: &str) {
     // A creator holds `<id>.lock` from before its holder exists until the
     // socket answers: a session being started is never swept from under it.
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-    let Ok(lock) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(run.join(format!("{id}.lock")))
-    else {
-        return;
-    };
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return;
-    }
+    // R14 (A2): the same checked, path-verified reservation a creator takes
+    // (`attach::reserve_creation`), without waiting: held by a starter (or
+    // a holder not yet bound), the session is left alone.
+    let Ok(lock) = super::attach::reserve_creation(run, id, Duration::ZERO) else { return };
     // Dead = PROVEN dead (K10): another boot's sidecar, no socket, or
     // nobody listening (this machine's run dir only — another machine's
     // sessions live in their own directory). A check that failed
     // (permissions, resources) or an unreadable sidecar removes nothing.
-    let Ok(sc) = sidecar_read(run, id) else { return };
-    if liveness(run, id, &sc.unwrap_or_default()) == Liveness::Stale {
-        holder::cleanup(run, id);
-        let _ = std::fs::remove_file(run.join(format!("{id}.log")));
-        let _ = std::fs::remove_file(run.join(format!("{id}.log.1")));
+    if let Ok(sc) = sidecar_read(run, id) {
+        if liveness(run, id, &sc.unwrap_or_default()) == Liveness::Stale {
+            holder::cleanup_held(run, id);
+            let _ = std::fs::remove_file(run.join(format!("{id}.log")));
+            let _ = std::fs::remove_file(run.join(format!("{id}.log.1")));
+        }
     }
-    // (The lock is released when `lock` closes.)
+    // SAFETY: our reservation's descriptor (released as it closes).
+    unsafe { libc::close(lock) };
 }
 
 /// An upload's temporary file: the side lane's and the in-band uploader's
@@ -1035,6 +1066,7 @@ pub fn cmd_hold(args: &[String]) -> i32 {
     let mut persist = String::new();
     let mut fd = -1;
     let mut status_fd = -1;
+    let mut lock_fd = -1;
     let mut cmd = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1054,6 +1086,9 @@ pub fn cmd_hold(args: &[String]) -> i32 {
             // R13 (A2): the status pipe its starter waits on (see
             // `holder::STATUS_*`); kept open across the detach.
             "--status-fd" => status_fd = v.parse().unwrap_or(-1),
+            // R14 (A2): the creation reservation it holds until its socket
+            // is bound (see `attach::reserve_creation`); kept open too.
+            "--lock-fd" => lock_fd = v.parse().unwrap_or(-1),
             "--" => {
                 cmd = args[i + 1..].to_vec();
                 break;
@@ -1070,7 +1105,8 @@ pub fn cmd_hold(args: &[String]) -> i32 {
     }
     let secret = read_secret_fd(fd);
     let status_fd = if status_fd > 2 { status_fd } else { -1 };
-    detach_stdio(&[status_fd]);
+    let lock_fd = if lock_fd > 2 && lock_fd != status_fd { lock_fd } else { -1 };
+    detach_stdio(&[status_fd, lock_fd]);
     holder::holder_main(HoldArgs {
         id,
         cols,
@@ -1082,6 +1118,7 @@ pub fn cmd_hold(args: &[String]) -> i32 {
         persist,
         status_fd,
         run: None,
+        lock_fd,
     })
 }
 
@@ -1196,7 +1233,7 @@ mod listing_tests {
         assert_eq!(liveness(&d, id, &sc), Liveness::Live, "an unreadable boot id: the socket decides");
         gc_session_if_dead(&d, id);
         assert!(d.join(format!("{id}.json")).exists() && d.join(format!("{id}.sock")).exists(), "gc keeps a live session's files");
-        let (line, code) = kill_at(&d, id);
+        let (line, code) = kill_at(&d, id, None);
         assert!(!line.starts_with("absent") && code != 0, "kill never says absent for a live session: {line}");
         // (The accept thread keeps the listener open: remove its socket.)
         drop(l);
@@ -1353,7 +1390,7 @@ mod listing_tests {
         std::os::unix::fs::symlink(format!("{id}.sock"), d.join(format!("{id}.sock"))).unwrap();
         for (pid, absent) in [(0i64, false), (std::process::id() as i64, false), (reaped, true)] {
             std::fs::write(d.join(format!("{id}.json")), format!(r#"{{"pid":{pid},"proto":{PROTO}}}"#)).unwrap();
-            let (line, code) = kill_at(&d, id);
+            let (line, code) = kill_at(&d, id, None);
             assert_eq!(line.starts_with("absent"), absent, "pid {pid}: {line}");
             assert_eq!(code == 0, absent);
         }

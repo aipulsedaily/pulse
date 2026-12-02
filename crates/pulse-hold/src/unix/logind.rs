@@ -120,7 +120,18 @@ pub fn parse_conf(text: &str) -> Option<bool> {
     v
 }
 
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: the verdict this thread's `verdict()` returns (the scope
+    /// path on a rig with no systemd: a local `systemd-run` stand-in).
+    pub(super) static TEST_VERDICT: std::cell::RefCell<Option<Verdict>> = const { std::cell::RefCell::new(None) };
+}
+
 pub fn verdict() -> Verdict {
+    #[cfg(test)]
+    if let Some(v) = TEST_VERDICT.with(|t| t.borrow().clone()) {
+        return v;
+    }
     if std::env::var_os("PULSE_HOLD_NO_LOGIND").is_some() || !Path::new("/run/systemd/system").is_dir() {
         return Verdict::default();
     }
