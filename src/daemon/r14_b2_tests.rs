@@ -153,6 +153,35 @@ fn a_cancel_during_a_failing_payload_write_never_unprotects_its_reader() {
     assert_eq!((d.total, d.reason.as_str()), (13, "quarantined"), "the held line and the next one, said once each");
 }
 
+/// B2-1c (Astra 4c): an acknowledgement read while the payload's LAST line
+/// is still being written (a fast shell answers before the writer records
+/// that it wrote it) is the injection's own: it counts, and what waited is
+/// released at once — not left for INIT_TIMEOUT and discarded.
+#[test]
+fn an_acknowledgement_read_while_the_payload_is_written_counts() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    ssh_tab(&core, id);
+    let tok = core.test_ack_token(id).expect("premise: an injection");
+    core.test_enter_reads(id);
+    assert_eq!(core.write_user_input(id, b"echo MARK\r", "test").expect("input"), Delivery::Held);
+    let out = paused_writer(&core, id, b"#pe:", "test-last-line", false);
+    let (inside, resume) = testpoint::pause_for("test-last-line", id);
+    let c = core.clone();
+    let payload = std::thread::spawn(move || c.test_send_payload(id));
+    inside.recv_timeout(WAIT).expect("premise: the payload's last line is being written");
+    assert!(matches!(phase(&core, id), Some(Phase::Payload)), "premise: still writing");
+    hook(&core, id, &tok, init());
+    resume.send(()).expect("resume");
+    join_within(payload, 60, "the payload send");
+    assert_eq!(core.nesthooks.lock().get(&id).and_then(|e| e.ack), Some(Ack::Hooks), "the acknowledgement counted");
+    assert!(matches!(phase(&core, id), Some(Phase::Hooked)), "hooked once the payload is all out");
+    core.pump_nesthook();
+    let o = text(&out);
+    let at = o.find("echo MARK\r").expect("released");
+    assert!(at > o.find("#pe:").expect("the payload"), "after the payload");
+}
+
 /// B2-1c (Astra 4c): a typed reattach's "the depth is hooked" marker
 /// (`nesthook_on_init`) arriving while the reader is typed (parked in its
 /// reads) leaves it parked: a stand-down then still completes the reads
