@@ -11,21 +11,15 @@
 //! observable state.
 
 use super::*;
-use std::sync::OnceLock;
 use std::thread::JoinHandle;
 
 use crate::protocol::{CtlBody, CtlRequest};
 
 /// Every test here runs against a throwaway data dir — never the user's.
 pub(crate) fn test_data_dir() -> std::path::PathBuf {
-    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let d = std::env::temp_dir().join(format!("pulse-lockorder-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&d);
-        std::env::set_var("TC_DATA_DIR", &d);
-        d
-    })
-    .clone()
+    // (One isolation for the whole test build: `state::data_dir` itself
+    // never reaches the user's data dir in a test process.)
+    crate::state::test_isolated_data_dir()
 }
 
 pub(super) fn test_core() -> Arc<Core> {
@@ -3693,3 +3687,39 @@ mod r15_cd_tests;
 
 #[path = "r15_int_tests.rs"]
 mod r15_int_tests;
+
+/// R16 CI: a test process never touches the user's data dir, whatever ran
+/// first in it (nextest runs each test alone, in its own process).
+#[cfg(test)]
+mod data_dir_isolation {
+    /// The child: a fresh test process started WITHOUT `TC_DATA_DIR` — its
+    /// very first look at the data dir is already the isolated one.
+    #[test]
+    #[ignore]
+    fn data_dir_isolation_child() {
+        if std::env::var_os("PULSE_DATADIR_CHILD").is_none() {
+            return;
+        }
+        assert!(std::env::var_os("TC_DATA_DIR").is_none(), "premise: started without TC_DATA_DIR");
+        let d = crate::state::journals_dir();
+        let user = dirs::data_local_dir().map(|b| b.join("Pulse")).unwrap_or_default();
+        assert!(!d.starts_with(&user), "a test process reached the user's data dir: {d:?}");
+        assert!(d.starts_with(std::env::temp_dir()), "isolated under the temp dir: {d:?}");
+        assert!(crate::state::data_dir_overridden(), "and it counts as overridden (no Run key, no autostart)");
+        println!("ISOLATED-CHILD-OK");
+    }
+
+    #[test]
+    fn a_test_process_never_uses_the_users_data_dir() {
+        let out = crate::hidden_command(std::env::current_exe().expect("exe"))
+            .args(["daemon::lockorder_tests::data_dir_isolation::data_dir_isolation_child", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+            .env_remove("TC_DATA_DIR")
+            .env("PULSE_DATADIR_CHILD", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("child");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("ISOLATED-CHILD-OK"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+

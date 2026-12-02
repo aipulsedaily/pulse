@@ -468,12 +468,71 @@ fn deny_all(child: &Child) {
     }
 }
 
+/// Does this process's token hold `SeDebugPrivilege` at all (enabled or
+/// not)?
+fn holds_debug_privilege() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, LUID};
+    use windows::Win32::Security::{GetTokenInformation, LookupPrivilegeValueW, TokenPrivileges, SE_DEBUG_NAME, TOKEN_PRIVILEGES, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // SAFETY: own-process token, queried into a buffer sized by the first
+    // call; the privilege array is read within its reported count.
+    unsafe {
+        let mut luid = LUID::default();
+        LookupPrivilegeValueW(None, SE_DEBUG_NAME, &mut luid).expect("the SeDebugPrivilege LUID");
+        let mut tok = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).expect("own token");
+        let mut len = 0u32;
+        let _ = GetTokenInformation(tok, TokenPrivileges, None, 0, &mut len);
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        let got = GetTokenInformation(tok, TokenPrivileges, Some(buf.as_mut_ptr().cast()), len, &mut len);
+        let _ = CloseHandle(tok);
+        got.expect("the token's privileges");
+        let tp = &*(buf.as_ptr() as *const TOKEN_PRIVILEGES);
+        let all = std::slice::from_raw_parts(tp.Privileges.as_ptr(), tp.PrivilegeCount as usize);
+        all.iter().any(|p| p.Luid.LowPart == luid.LowPart && p.Luid.HighPart == luid.HighPart)
+    }
+}
+
+/// Remove `SeDebugPrivilege` from this process's token, for good (only ever
+/// FEWER rights: no other test needs it). An elevated runner (GitHub's)
+/// holds it, and with it OpenProcess ignores the DACL `deny_all` sets — so
+/// the premise "this process cannot be opened" needs it gone. A process
+/// that never held it (a normal user's) is unchanged.
+fn drop_debug_privilege() {
+    use windows::Win32::Foundation::{CloseHandle, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_DEBUG_NAME, SE_PRIVILEGE_REMOVED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    if !holds_debug_privilege() {
+        return;
+    }
+    // SAFETY: own-process token, one privilege entry, no previous state asked.
+    unsafe {
+        let mut luid = LUID::default();
+        LookupPrivilegeValueW(None, SE_DEBUG_NAME, &mut luid).expect("the SeDebugPrivilege LUID");
+        let mut tok = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok).expect("own token");
+        let tp = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_REMOVED }] };
+        let r = AdjustTokenPrivileges(tok, false, Some(&tp), 0, None, None);
+        let _ = CloseHandle(tok);
+        r.expect("remove SeDebugPrivilege");
+    }
+}
+
 /// Neon 1 F4: an unended start Pulse cannot open (denied, as an elevated or
 /// protected process is) is NOT taken for gone: quiesce fails and nothing
 /// starts (R11 deleted the record and called the service stopped). Once it
 /// has really exited, its record goes.
+///
+/// R16 CI: on an elevated runner this process holds `SeDebugPrivilege`,
+/// which opens a process whatever its DACL says — the premise is built by
+/// removing it from this test process first (asserted gone). The product is
+/// right either way: an elevated Pulse that CAN inspect the start does.
 #[test]
 fn an_unended_start_that_cannot_be_inspected_fails_closed() {
+    drop_debug_privilege();
+    assert!(!holds_debug_privilege(), "premise: this process holds no SeDebugPrivilege (the DACL binds it)");
     let dir = temp_dir("denied");
     let mut child = idle();
     daemon_gate::record_stray(&dir, &child).unwrap();

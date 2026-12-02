@@ -134,17 +134,41 @@ fn console_of(mut cmd: std::process::Command) -> (u32, Vec<u32>) {
 /// no window can open even if the guard is lost). `hidden_command`'s child
 /// has a console of its own (it is in its list, this process is not);
 /// `detached_command`'s child has none.
+///
+/// R16 CI: a test runner may give this process NO console (nextest on
+/// GitHub's runner). The premise is then built, never skipped, and with no
+/// window anywhere: the test re-runs itself in a child started by
+/// `hidden_command` — CREATE_NO_WINDOW gives that child a console of its
+/// own that is never shown — and the checks run there. (No AllocConsole:
+/// that could show a window.)
 #[test]
 fn the_constructors_build_windowless_children() {
     let mut mine = [0u32; 64];
     // SAFETY: a buffer this frame owns, sized by the slice.
     let n = unsafe { windows::Win32::System::Console::GetConsoleProcessList(&mut mine) } as usize;
-    assert!(n > 0 && mine[..n].contains(&std::process::id()), "premise: this test process has a console (an unguarded child would share it)");
+    if n == 0 {
+        assert!(std::env::var_os("PULSE_R16E_RELAY").is_none(), "the relay child has no console either: the premise cannot be built");
+        let out = crate::hidden_command(std::env::current_exe().expect("exe"))
+            .args(["gui::r16_e_tests::the_constructors_build_windowless_children", "--exact", "--nocapture", "--test-threads=1"])
+            .env("PULSE_R16E_RELAY", "1")
+            .stdin(Stdio::null())
+            .output()
+            .expect("the relay child");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("R16E-CONSTRUCTORS-CHECKED"),
+            "the checks, run in a windowless child with a console of its own: {text}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    assert!(mine[..n].contains(&std::process::id()), "premise: this test process has a console (an unguarded child would share it)");
     let (pid, list) = console_of(this_test_as_child("gui::r16_e_tests::console_child"));
     assert!(list.contains(&pid), "the hidden child has a console of its own: {list:?}");
     assert!(!list.contains(&std::process::id()), "not this process's console: {list:?}");
     let (_, list) = console_of(this_test_as_detached_child("gui::r16_e_tests::console_child"));
     assert!(list.is_empty(), "the detached child has no console: {list:?}");
+    println!("R16E-CONSTRUCTORS-CHECKED");
 }
 
 /// Is `pid` a running process? Ends it (by its own handle) if it is.

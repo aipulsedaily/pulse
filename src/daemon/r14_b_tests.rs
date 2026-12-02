@@ -466,8 +466,8 @@ fn marked_restore(core: &Core, id: Uuid, cli: (u32, u64)) {
 #[test]
 fn an_ended_commands_cli_key_is_never_reinstated_across_two_restores() {
     let id = Uuid::new_v4();
-    let claude = two_open_sidecar(id);
     let core = test_core();
+    let claude = two_open_sidecar(id);
     marked_restore(&core, id, claude);
     assert_eq!(core.cli_blocks.lock().get(&id), None, "premise: the first restore ended the key");
     assert_eq!(PersistFile::load(id).cli_block, None, "the removal is persisted in the checkpoint");

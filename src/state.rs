@@ -15,6 +15,8 @@ use uuid::Uuid;
 /// same value for the daemon process and every probe run that should talk to
 /// it; never combine with `--install` (it would install into the override).
 pub fn data_dir() -> PathBuf {
+    #[cfg(test)]
+    test_isolated_data_dir();
     if let Some(dir) = std::env::var_os("TC_DATA_DIR") {
         if !dir.is_empty() {
             return PathBuf::from(dir);
@@ -28,7 +30,33 @@ pub fn data_dir() -> PathBuf {
 /// daemon). Gates side effects that must never leak out of the sandbox —
 /// most importantly the autostart Run key.
 pub fn data_dir_overridden() -> bool {
+    #[cfg(test)]
+    test_isolated_data_dir();
     std::env::var_os("TC_DATA_DIR").is_some_and(|d| !d.is_empty())
+}
+
+/// TEST BUILDS ONLY: a test process NEVER uses the user's data dir. The
+/// first look at the data dir (from any test, any order, any runner)
+/// points `TC_DATA_DIR` at this process's own throwaway directory unless
+/// the process was started with one. R16 CI (nextest: one process per
+/// test): a fixture that wrote its file before the test's core was made
+/// wrote it into `%LOCALAPPDATA%\Pulse` — the user's own data dir on a
+/// developer PC — and the test then read the isolated dir and found
+/// nothing. Under `cargo test` an earlier test had always isolated the
+/// process first, which hid it.
+#[cfg(test)]
+pub(crate) fn test_isolated_data_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Some(dir) = std::env::var_os("TC_DATA_DIR").filter(|d| !d.is_empty()) {
+            return PathBuf::from(dir);
+        }
+        let d = std::env::temp_dir().join(format!("pulse-lockorder-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        std::env::set_var("TC_DATA_DIR", &d);
+        d
+    })
+    .clone()
 }
 
 pub fn journals_dir() -> PathBuf {
@@ -1772,4 +1800,3 @@ pub mod state_file {
         format!("{name}.{}.{}.tmp", std::process::id(), 7)
     }
 }
-
