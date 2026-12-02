@@ -700,7 +700,6 @@ fn posix_path(p: &std::path::Path) -> String {
 /// lane sends it.) R15 matched `*"kill-inst"*` anywhere in the output.
 #[test]
 fn the_kill_bodys_capability_gate_is_the_holders_grammar() {
-    use std::os::windows::process::CommandExt;
     let id = Uuid::new_v4();
     let (h, inst) = ("0123456789ab", "a1");
     let home = std::env::temp_dir().join(format!("pulse-r16b-cap-{}", id.simple()));
@@ -729,11 +728,10 @@ fn the_kill_bodys_capability_gate_is_the_holders_grammar() {
         assert_eq!(version_has_cap(out, KILL_INST_CAP), want, "the holder's grammar: {out:?}");
         std::fs::write(dir.join("version.txt"), out).expect("version");
         // Exactly as the side lane sends it: `sh -c '<body>'` (sh_c).
-        let o = std::process::Command::new(posix_sh())
+        let o = crate::hidden_command(posix_sh())
             .arg("-c")
             .arg(sh_c(&script))
             .current_dir(&home)
-            .creation_flags(crate::NO_WINDOW)
             .output()
             .expect("sh ran");
         let stdout = String::from_utf8_lossy(&o.stdout);

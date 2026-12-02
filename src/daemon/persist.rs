@@ -1802,6 +1802,21 @@ pub(super) struct PersistPlan {
     pub auth: Option<LaunchAuth>,
 }
 
+/// R16 integration (A10 x B3, Astra 4): the held command's mode for `plan`.
+/// A known, settled session (`expect_reattach`: the record names it live)
+/// is reached ATTACH-ONLY — its command line can create nothing, so an End
+/// committed after the credential decision can never be undone by it; a
+/// session proven gone is re-created only by a separate launch with its
+/// own authorization (`persist_attach_absent`). Anything else (a first
+/// launch, a reused unsettled incarnation that may not exist yet) creates.
+pub(super) fn held_mode_of(plan: &PersistPlan) -> bootstrap::HeldMode {
+    if plan.expect_reattach {
+        bootstrap::HeldMode::AttachOnly
+    } else {
+        bootstrap::HeldMode::Create
+    }
+}
+
 /// R15 (B2): how many earlier creation tokens of one unsettled incarnation
 /// stay attach candidates (each a crash/link loss before its settle).
 const ATTACH_ALTS_KEEP: usize = 4;
@@ -1864,6 +1879,15 @@ pub(super) struct PersistRt {
     attach_alts: Vec<String>,
     /// R15 (B3, Astra 7): see `PersistPlan::auth`.
     launch_auth: Option<LaunchAuth>,
+    /// R16 integration (A10 x B3): this launch's held command was
+    /// ATTACH-ONLY (`held_mode_of`): it can create nothing. Fixed at
+    /// install (`expect_reattach` may change later; this never does).
+    attach_only: bool,
+    /// R16 integration: this attach-only launch's holder PROVED its session
+    /// absent (`persist_attach_absent`): the record no longer names a live
+    /// session, and the link authenticated without interaction — the exit
+    /// that follows starts the separately authorized creation (the ladder).
+    absent_seen: bool,
     /// Bumped every time the held shells' identity in `file` CHANGES — by
     /// any writer: `persist_sync_held`, a certification, the local-
     /// retirement capture, the attach settle (K4). Every snapshot of the
@@ -2179,6 +2203,8 @@ impl PersistRt {
             attach_tokens,
             attach_alts: Vec::new(),
             launch_auth: auth,
+            attach_only: expect_reattach,
+            absent_seen: false,
             typed_new_token: String::new(),
             typed_new_recorded: false,
             typed_attach_only: false,
@@ -3083,7 +3109,69 @@ impl Core {
 
     /// Spawn `gen` of terminal `id` is held and its holder attached.
     pub(super) fn persist_attached_spawn(&self, id: Uuid, gen: u64) -> bool {
-        self.persist.lock().get(&id).is_some_and(|r| (r.gen == gen || r.gen == 0) && r.attached.is_some())
+        // R16 integration: a proven absence counts too — its holder answered
+        // over this very link, authenticated without interaction.
+        self.persist.lock().get(&id).is_some_and(|r| (r.gen == gen || r.gen == 0) && (r.attached.is_some() || r.absent_seen))
+    }
+
+    /// R16 integration (A10 x B3, Astra 4): an ATTACH-ONLY launch's holder
+    /// proved the known session absent (`hnote` kind `absent`, stamped with
+    /// this launch's nonce; the attach client exits `ATTACH_ABSENT_RC`). True
+    /// when the note was an absence note (consumed, whatever it settled).
+    ///
+    /// Settled for exactly the runtime it was stamped for, and only while
+    /// its authorization stands (an End, Kill or Delete committed meanwhile
+    /// leaves the record theirs): the record's session is no longer live
+    /// (`session_live`, `pending`, mark and instance cleared — durably, the
+    /// ordered save the tombstone guards), said on the tab, and the spawn's
+    /// exit starts the reconnect ladder, whose launch plans a NEW incarnation
+    /// with its own `LaunchAuth` (`next_incarnation`: a fresh id, `--create`).
+    /// The attach-only command itself never creates. R15's creating
+    /// reattach made the new session inside the authorized command.
+    fn persist_attach_absent(&self, id: Uuid, gen: u64, token: &str, json: &[u8]) -> bool {
+        let Some(Verb::Note(note)) = verbs::decode(verbs::HNOTE, json) else { return false };
+        if note.kind != verbs::NOTE_ABSENT {
+            return false;
+        }
+        let settled = {
+            let mut map = self.persist.lock();
+            match map.get_mut(&id) {
+                Some(rt)
+                    if (rt.gen == gen || rt.gen == 0)
+                        && !token.is_empty()
+                        && token == rt.nonce
+                        && rt.attach_only
+                        && rt.attached.is_none()
+                        && rt.hexit.is_none()
+                        && rt.kicked.is_none()
+                        && rt.launch_auth.is_none_or(|a| a.valid()) =>
+                {
+                    rt.absent_seen = true;
+                    rt.expect_reattach = false;
+                    rt.file.session_live = false;
+                    rt.file.pending = false;
+                    rt.file.mark = None;
+                    rt.file.mark_off = None;
+                    rt.file.inst.clear();
+                    Some((rt.epoch, SaveJob::of(id, rt)))
+                }
+                _ => None,
+            }
+        };
+        let Some((epoch, job)) = settled else {
+            log::info!("terminal {id}: an absence note not stamped for an attach-only launch of this spawn ignored");
+            return true;
+        };
+        #[cfg(test)]
+        super::testpoint::hit_for("attach-absent-settled", id);
+        let _ = self.persist_run(job);
+        log::info!("terminal {id}: the held session is gone from the host (proven absent) — a new one is started by a separate launch");
+        self.persist_status_for(id, epoch, |s| {
+            s.held = false;
+            s.retry = true;
+            set_note(s, "the held session was gone (server restarted or session ended) — a new one starts".into());
+        });
+        true
     }
 
     /// The re-delivery window is open (no typing side effects).
@@ -3733,6 +3821,13 @@ impl Core {
             return 0;
         }
         if verb == verbs::HNOTE && self.typed_promo_note(id, gen, token, json) {
+            return 0;
+        }
+        // R16 integration (A10): an attach-only attach's proof of absence is
+        // stamped with the launch NONCE (it comes before any `hauth`) —
+        // consumed here, before the generic note handler would show it as
+        // "server: …".
+        if verb == verbs::HNOTE && self.persist_attach_absent(id, gen, token, json) {
             return 0;
         }
         // Only the CURRENT spawn's holder token is trusted: a `cat` of an old
@@ -10377,6 +10472,9 @@ mod r15_b_tests;
 #[cfg(test)]
 #[path = "r16_b_tests.rs"]
 mod r16_b_tests;
+#[cfg(test)]
+#[path = "r16_int_tests.rs"]
+mod r16_int_tests;
 
 #[cfg(test)]
 mod tests {

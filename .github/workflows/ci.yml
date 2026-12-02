@@ -194,7 +194,8 @@ jobs:
   # visibly but test nothing real.
   persist-probes:
     runs-on: windows-latest
-    timeout-minutes: 60
+    # (90: the update probe builds a second pulse.exe and holder.)
+    timeout-minutes: 90
     defaults:
       run:
         shell: pwsh
@@ -231,9 +232,18 @@ jobs:
 
       - name: Persistence probes (disposable WSL1 Alpine sshd)
         # One step: the rig's sshd launcher must stay alive for the probes.
+        # Then the USER REQUIREMENT's end-to-end pin: a Pulse update never
+        # ends a remote session (`update_keeps_sessions`, not in cases.txt:
+        # it builds a NEXT pulse.exe embedding a different holder build and
+        # runs the real update path against a held session on the rig).
+        # Each script's exit code is checked here (pwsh fails a step on its
+        # LAST command's code only).
         run: |
           ./scripts/persist-rig/rig.ps1 -Action up -Name pulse-ci-wsl1 -Port 2313 -Version 1 -WorkDir "$env:RUNNER_TEMP\persist-rig"
           ./scripts/persist-rig/run-probes.ps1 -Exe target/debug/pulse.exe -RigEnv "$env:RUNNER_TEMP\persist-rig\rig.env" -DataDir "$env:RUNNER_TEMP\tc-persist-probe"
+          if ($LASTEXITCODE -ne 0) { throw "persistence probes failed ($LASTEXITCODE)" }
+          ./scripts/persist-rig/update-probe.ps1 -Exe target/debug/pulse.exe -RigEnv "$env:RUNNER_TEMP\persist-rig\rig.env" -DataDir "$env:RUNNER_TEMP\tc-update-probe"
+          if ($LASTEXITCODE -ne 0) { throw "update_keeps_sessions failed ($LASTEXITCODE)" }
 
       - name: Collect the rig's sshd log
         if: failure()
@@ -251,6 +261,9 @@ jobs:
             ${{ runner.temp }}/tc-persist-probe/probe.out
             ${{ runner.temp }}/tc-persist-probe/probe.err
             ${{ runner.temp }}/tc-persist-probe/sshd_rig.log
+            ${{ runner.temp }}/tc-update-probe/daemon.log*
+            ${{ runner.temp }}/tc-update-probe/probe.out
+            ${{ runner.temp }}/tc-update-probe/probe.err
           if-no-files-found: warn
 
       - name: Rig teardown

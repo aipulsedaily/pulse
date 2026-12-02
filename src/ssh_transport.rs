@@ -474,12 +474,19 @@ pub(crate) static TEST_NETWORK_REFUSED: std::sync::atomic::AtomicUsize = std::sy
 /// scp client (by file stem, whatever its directory) is refused, nothing
 /// spawned, counted once in `TEST_NETWORK_REFUSED`. A new spawn point
 /// calls this, never a copy of it.
+/// TEST ONLY (R16 integration): the argument lines of every refused spawn —
+/// what a launch WOULD have run (its remote command included), observable
+/// without a network.
+#[cfg(test)]
+pub(crate) static TEST_REFUSED_ARGS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
 #[cfg(test)]
 pub(crate) fn test_no_network(programs: &[&str], args: &[String]) -> std::io::Result<()> {
     for program in programs {
         let stem = Path::new(program).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         if matches!(stem.as_str(), "ssh" | "sftp" | "scp") {
             TEST_NETWORK_REFUSED.fetch_add(1, Ordering::SeqCst);
+            TEST_REFUSED_ARGS.lock().push(args.join(" "));
             eprintln!("[test] network refused: {program} {}", args.join(" "));
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "tests never reach a network (ssh/sftp/scp refused)"));
         }

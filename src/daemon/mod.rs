@@ -673,6 +673,15 @@ struct NestedLife {
 ///     ranks before everything above — under it, the status update's
 ///     `state` hold, then the broadcast's `snapshot_order` → `state` →
 ///     `clients`; nothing takes a slot under any lock) are leaves.
+///     R16 (r16-b, integration): `persist::SESSION_GONE` (spawns whose
+///     session was removed — recorded by `on_exit` in its `sessions` hold,
+///     read under `persist` in the splice/append admissions) is a leaf;
+///     `persist::DELETED_IDS` and `persist::DELETE_RETRY` (the delete
+///     tombstones and the removals still owed) are leaves under a
+///     checkpoint file's guard (`DELETED_IDS` is also read alone, by a plain
+///     `load`); the test-only `TEST_QUEUE_LOCK` serializes the kill-queue
+///     tests and is held across nothing else. `persist_before_hook`'s
+///     retarget takes `blocks` under `persist` (the order above).
 ///
 /// Blocking calls and the locks held across them (the complete list):
 /// - a PTY write: that session's `Session.writer` only;
@@ -3350,13 +3359,14 @@ impl Core {
         // link is. A failed spawn removes it again.
         // R12 (CD-1): with the epoch it was installed under — a launch that
         // gives the spawn up removes exactly that runtime.
-        let (held_spawn, held_epoch) = match held_plan.take() {
+        let (held_spawn, held_epoch, held_mode) = match held_plan.take() {
             Some(plan) => {
                 let spawn = plan.spawn.clone();
+                let mode = persist::held_mode_of(&plan);
                 let epoch = self.persist_install(id, 0, plan, launch_off);
-                (Some(spawn), Some(epoch))
+                (Some(spawn), Some(epoch), mode)
             }
-            None => (None, None),
+            None => (None, None, bootstrap::HeldMode::Create),
         };
         // R12 (CD-1): a spawn that publication may still GIVE UP while its
         // terminal lives — a reconnect attempt (its reservation can be
@@ -3377,7 +3387,7 @@ impl Core {
             cols,
             rows,
             preface,
-            session::SpawnIo { bootstrap: bootstrap_path.as_deref(), held: held_spawn.as_ref(), gate_ingest: gated },
+            session::SpawnIo { bootstrap: bootstrap_path.as_deref(), held: held_spawn.as_ref(), held_mode, gate_ingest: gated },
         );
         if let (Err(_), Some(epoch)) = (&spawned, held_epoch) {
             self.persist_uninstall_launch(id, epoch);

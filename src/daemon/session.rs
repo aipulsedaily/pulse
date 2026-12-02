@@ -593,7 +593,7 @@ pub fn spawn(
     bootstrap: Option<&Path>,
     held: Option<&super::bootstrap::HeldSpawn>,
 ) -> anyhow::Result<Session> {
-    spawn_with(core, meta, cols, rows, preface, SpawnIo { bootstrap, held, gate_ingest: held.is_some() })
+    spawn_with(core, meta, cols, rows, preface, SpawnIo { bootstrap, held, held_mode: super::bootstrap::HeldMode::Create, gate_ingest: held.is_some() })
 }
 
 /// What a spawn is wired to: its bootstrap file, its holder (a held spawn),
@@ -602,6 +602,12 @@ pub fn spawn(
 pub struct SpawnIo<'a> {
     pub bootstrap: Option<&'a Path>,
     pub held: Option<&'a super::bootstrap::HeldSpawn>,
+    /// R16 integration (A10 x B3, Astra 4): how the held command reaches
+    /// its session — `AttachOnly` for a known, settled session id (the plan
+    /// expects a reattach: the command can create nothing; an absence it
+    /// proves is said, and a creation is a separate, separately authorized
+    /// launch), `Create` otherwise.
+    pub held_mode: super::bootstrap::HeldMode,
     pub gate_ingest: bool,
 }
 
@@ -615,7 +621,7 @@ pub fn spawn_with(
     preface: super::serialize::Preface,
     io: SpawnIo<'_>,
 ) -> anyhow::Result<Session> {
-    let SpawnIo { bootstrap, held, gate_ingest } = io;
+    let SpawnIo { bootstrap, held, held_mode, gate_ingest } = io;
     let gate_ingest = gate_ingest || held.is_some();
     let id = meta.id;
     let size = PtySize {
@@ -724,12 +730,12 @@ pub fn spawn_with(
                 // tries the session holder (reattach or create), then falls
                 // through to exactly today's body.
                 let remote = rc_bytes.as_deref().map(|rc| match held {
-                    Some(h) => super::bootstrap::ssh_remote_command_held(rc, h),
+                    Some(h) => super::bootstrap::ssh_remote_command_held_as(rc, h, held_mode),
                     None => super::bootstrap::ssh_remote_command(rc),
                 });
                 if let (Some(rc), Some(h)) = (rc_bytes.as_deref(), held) {
                     if core.pipe_lane_due(meta) {
-                        let body = super::bootstrap::ssh_pipe_command_held(rc, h);
+                        let body = super::bootstrap::ssh_pipe_command_held_as(rc, h, held_mode);
                         if !body.is_empty() {
                             let (prefix, user) = full_args.split_at(prefix_len.min(full_args.len()));
                             pipe_try = Some(super::persist::pipe_args(prefix, user, &core.pipe_lane_command(body)));

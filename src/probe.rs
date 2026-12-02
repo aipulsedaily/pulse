@@ -14783,16 +14783,12 @@ fn case_update_keeps_sessions() -> anyhow::Result<()> {
     let log_u = daemon_log_len();
     drop(ctl);
     drop(c);
-    let out = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new(&me)
-            .args(["--probe", "update_handoff_child"])
-            .env("PULSE_PROBE_UPDATE_FROM", &ver_n)
-            .env("PULSE_PROBE_UPDATE_TO", &ver_n1)
-            .creation_flags(crate::NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .output()?
-    };
+    let out = crate::hidden_command(&me)
+        .args(["--probe", "update_handoff_child"])
+        .env("PULSE_PROBE_UPDATE_FROM", &ver_n)
+        .env("PULSE_PROBE_UPDATE_TO", &ver_n1)
+        .stdin(std::process::Stdio::null())
+        .output()?;
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
     anyhow::ensure!(said.contains("HANDOFF-OK"), "the update handoff failed: {said}");
     anyhow::ensure!(crate::state::data_dir().join("update-pending.json").exists(), "premise: the handoff's marker holds starts");
@@ -14842,8 +14838,7 @@ fn case_update_keeps_sessions() -> anyhow::Result<()> {
         "the reattach did not go through the old build, attach-only: {attach:?}"
     );
     let n1 = {
-        use std::os::windows::process::CommandExt;
-        let out = std::process::Command::new(&next).arg("--holders").creation_flags(crate::NO_WINDOW).stdin(std::process::Stdio::null()).output()?;
+        let out = crate::hidden_command(&next).arg("--holders").stdin(std::process::Stdio::null()).output()?;
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
         v.as_array().and_then(|a| a.iter().find(|b| b["arch"] == "x86_64")).and_then(|b| b["sha"].as_str()).map(|s| s.chars().take(12).collect::<String>()).unwrap_or_default()
     };
@@ -14938,9 +14933,7 @@ fn case_held_attach_only() -> anyhow::Result<()> {
     let run_b = |cmd: &str, stdin: &[u8]| -> anyhow::Result<(Option<i32>, Vec<u8>, String)> {
         // (The frames are binary: stdout as bytes.)
         use std::io::Write as _;
-        use std::os::windows::process::CommandExt;
-        let mut child = std::process::Command::new("ssh.exe")
-            .creation_flags(crate::NO_WINDOW)
+        let mut child = crate::hidden_command("ssh.exe")
             .args(["-o", "BatchMode=yes", "-T"])
             .args(&rig)
             .arg(cmd)
