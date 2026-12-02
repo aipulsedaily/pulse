@@ -999,3 +999,59 @@ fn splice_and_checkpoint_lines_are_logged_after_every_lock() {
     }
     PersistFile::delete(id);
 }
+
+// ───────────────── B2, the typed lane's fallback (`typed_candidate_spoke`) ─────────────────
+
+/// A pwsh tab (spawn 5) whose typed ssh is in front (as `r12_b1_tests`).
+fn typed_tab(core: &Arc<Core>, id: Uuid, login: &str) -> Uuid {
+    let port = 30000 + (id.as_u128() % 20000) as u32;
+    let opener = format!("ssh -p {port} u@localhost");
+    let args: Vec<String> = vec!["-p".into(), port.to_string(), "u@localhost".into()];
+    let key = host_key("ssh", &args);
+    crate::daemon::lockorder_tests::require_embedded_holders(&args);
+    crate::daemon::lockorder_tests::add_typed_tab(core, id, &opener);
+    add_session(core, id, 5);
+    add_journal(core, id);
+    core.nested_open.lock().insert(id);
+    core.blocks.lock().entry(id).or_insert_with(|| blocks::BlockStore::load(id)).restore_tokens_all("OUT".into(), vec![login.into()], true);
+    consent_set(&key, true);
+    typed_session_id(id, &key)
+}
+
+/// B2 (Neon 1 F2: "the same applies in `typed_candidate_spoke`"): a typed
+/// promotion falls back — its plain shell speaks with the creation token.
+/// Paused right after the settlement's hold (`typed-fallback-settled`,
+/// nothing written yet) the retirement is ALREADY owed (a concurrent
+/// promotion applies it), and a concurrent writer commits a newer write of
+/// the record — the fallback's ordered save is skipped behind it. The
+/// retirement still reaches the record on disk. R14 owed it only after a
+/// FAILED save, and a skipped save lost it.
+#[test]
+fn a_typed_fallback_retirement_is_owed_from_its_hold_and_written_to_the_record_on_disk() {
+    let id = Uuid::new_v4();
+    let core = test_core();
+    let sid = typed_tab(&core, id, "L1");
+    PersistFile::delete(sid);
+    let ep = core.typed_episode(id, 1).expect("premise: the typed episode is in front");
+    core.typed_arm(ep);
+    let c = core.persist.lock().get(&id).map(|r| r.typed_new_token.clone()).unwrap_or_default();
+    assert!(!c.is_empty() && PersistFile::load(sid).pending_token == c, "premise: its creation token is recorded");
+    let (at, go) = testpoint::pause_for("typed-fallback-settled", id);
+    let c2 = core.clone();
+    let tok = c.clone();
+    let hook = std::thread::spawn(move || {
+        c2.on_block_event(id, 5, blocks::BlockEvent { token: tok, verb: blocks::HookVerb::Init { pid: 1, shell: "bash".into(), home: "/home/u".into(), user: "u".into() }, offset_in_chunk: 0 });
+    });
+    at.recv_timeout(T).expect("premise: the fallback settled in its hold, nothing written yet");
+    assert!(retire_due_get(sid).iter().any(|d| d.token == c), "the retirement is owed from the settlement's hold");
+    assert!(PersistFile::update_now(sid, |f| {
+        f.linger_explained = true;
+        true
+    })
+    .expect("premise: a newer write committed"));
+    go.send(()).expect("go");
+    join_within(hook, 10, "the fallback hook");
+    let disk = PersistFile::load(sid);
+    assert!(disk.retired_tokens.contains(&c) && disk.pending_token != c, "the retirement reached the record on disk: {disk:?}");
+    PersistFile::delete(sid);
+}

@@ -3331,7 +3331,12 @@ impl Core {
                             rt.file.typed_token.clear();
                         }
                     }
-                    owed = Some((rt.file_id, RetireDue { token: token.to_string(), abandon }));
+                    // R15 (B2, Neon 1 F2): owed from THIS hold (a concurrent
+                    // promotion applies it), written to the record on disk
+                    // below (`retire_due_write`).
+                    let due = RetireDue { token: token.to_string(), abandon };
+                    retire_due_add(rt.file_id, due.clone());
+                    owed = Some((rt.file_id, due));
                     deferred = Some(SaveJob::of(id, rt));
                     Some((rt.epoch, rt.auth_withheld))
                 }
@@ -3371,16 +3376,23 @@ impl Core {
             if fallback.is_none() {
                 log::info!("terminal {id}: the reattached typed shell's identity is settled by its own hook");
             }
-            let saved = self.persist_run(j);
+            #[cfg(test)]
+            if owed.is_some() {
+                super::testpoint::hit_for("typed-fallback-settled", id);
+            }
+            let _ = self.persist_run(j);
             // R12 (B1-1, Astra 1): a retirement that did not reach the disk
             // is never forgotten — the runtime goes below, and the next
             // promotion reads the disk, which still names this token as the
             // creation candidate (R11 ignored the failure: the next creation
             // ran the fallback shell's token). It is owed to the record until
-            // a save of it succeeds (`typed_arm_reserved` applies it first).
-            if let (Err(e), Some((fid, due))) = (&saved, owed) {
-                log::warn!("terminal {id}: the fallback shell's token could not be retired on disk ({e}) — kept retired in memory until the record is written");
-                retire_due_add(fid, due);
+            // a write of it succeeds (`typed_arm_reserved` applies it first).
+            // R15 (B2, Neon 1 F2): owed since the settlement's hold, and
+            // written as a read-modify-write of the record on disk — R14
+            // registered it only after the ordered save had failed, and lost
+            // it when that save was skipped behind a newer write.
+            if let Some((fid, due)) = owed {
+                retire_due_write(id, fid, due);
             }
             #[cfg(test)]
             if fallback.is_none() {
