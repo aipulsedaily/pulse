@@ -102,8 +102,8 @@ fn line_starting(out: &mut impl std::io::BufRead, prefix: &str) -> String {
 /// that is not the current admission) takes the gate and is refused by the
 /// SAME decision while an update holds starts (it exits before any lock).
 /// Once the update's target is deployed it is admitted UNDER THE GATE and
-/// keeps it until its record is published: a quiesce arriving while it is
-/// paused before its lock is held off.
+/// (R13-E) reserves its start: a quiesce arriving while it is paused before
+/// its lock is held off.
 #[test]
 fn a_daemon_nobody_admitted_takes_the_same_decision_under_the_gate() {
     let dir = temp_dir("runkey");
@@ -129,19 +129,20 @@ fn a_daemon_nobody_admitted_takes_the_same_decision_under_the_gate() {
     let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
     assert_eq!(line_starting(&mut out, "admitted"), "admitted UnderGate");
     assert!(marker(&dir).is_none(), "a deployed update's marker is gone");
-    // Paused before its lock: the gate is still its own.
+    // Paused before its lock: R13-E, its reservation (not the gate) keeps
+    // a quiesce off.
     let (blocked_tx, blocked_rx) = mpsc::channel();
     let early = daemon_gate::quiesce_with(&dir, Duration::from_millis(300), &move || blocked_tx.send(()).unwrap());
-    blocked_rx.try_recv().expect("the quiesce found the gate held by the start");
+    blocked_rx.try_recv().expect("the quiesce found the start under way");
     assert!(early.is_err(), "no quiesce while a self-admitted start has not published its record");
     drop(early);
     writeln!(child.stdin.take().unwrap(), "go").unwrap();
-    // Its record published, the gate is released (by its keeper thread).
-    let g = acquire(&dir, Duration::from_secs(20)).expect("the gate is released once the start has published");
+    // Its record published, the quiesce stops that service.
+    let q = daemon_gate::quiesce_with(&dir, Duration::from_secs(20), &|| {});
+    assert!(q.is_ok(), "{:?}", q.as_ref().err());
+    drop(q);
     let rec: DaemonInfo = serde_json::from_slice(&std::fs::read(dir.join("daemon.json")).unwrap()).unwrap();
     assert_eq!(rec.pid, child.id());
-    drop(g);
-    stop_fake(&dir);
     assert!(reap.wait_exit(Duration::from_secs(10)));
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
@@ -218,7 +219,7 @@ fn the_spawn_itself_is_admitted() {
     assert!(err.is::<UpdateHeld>(), "{err}");
     std::fs::remove_file(dir.join(daemon_gate::UPDATE_MARKER)).unwrap();
     let mut stray = idle();
-    daemon_gate::record_stray(&dir, &stray);
+    daemon_gate::record_stray(&dir, &stray).unwrap();
     let err = daemon_gate::spawn_acked_with(&held, &mut fake_daemon_now(&dir), ACK_WAIT, |_: &mut Child| {
         spawned.fetch_add(1, Ordering::SeqCst);
     }, &|c: &mut Child| c.kill())
@@ -269,7 +270,7 @@ fn a_deploy_ends_only_its_own_targets_hold_by_generation() {
     bin_with(&dir, b"v1", "1.0.0");
     hold(&dir, "g1", "1.0.0", "2.0.0");
     let g = acquire(&dir, Duration::from_secs(5)).unwrap();
-    g.deployed("3.0.0");
+    g.may_deploy("3.0.0").err().expect("a third version may not deploy during the hold");
     assert_eq!(marker(&dir).unwrap().gen, "g1", "a third version's deploy does not end the hold");
     drop(g);
     let src = dir.join("pulse-v3.exe");
@@ -404,8 +405,8 @@ fn every_unended_start_is_tracked_until_it_is_gone() {
     let dir = temp_dir("strays");
     bin_with(&dir, b"v1", "1.0.0");
     let (mut first, mut second) = (idle(), idle());
-    daemon_gate::record_stray(&dir, &first);
-    daemon_gate::record_stray(&dir, &second);
+    daemon_gate::record_stray(&dir, &first).unwrap();
+    daemon_gate::record_stray(&dir, &second).unwrap();
     assert_eq!(strays(&dir), 2);
     let err = refused_connect(&dir);
     assert!(err.is::<UnendedStart>(), "{err}");
@@ -457,7 +458,7 @@ fn deny_all(child: &Child) {
 fn an_unended_start_that_cannot_be_inspected_fails_closed() {
     let dir = temp_dir("denied");
     let mut child = idle();
-    daemon_gate::record_stray(&dir, &child);
+    daemon_gate::record_stray(&dir, &child).unwrap();
     deny_all(&child);
     let rec = daemon_gate::StrayStart { pid: child.id(), created: 1 };
     assert!(
