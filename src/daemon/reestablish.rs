@@ -397,10 +397,15 @@ impl Core {
     /// sequence that still owed an inner-CLI resume leaves the manual hint
     /// in the preface (nested-cli-resume: skipped/aborted ⇒ the hint prints,
     /// exactly as the notice used to carry it).
+    ///
+    /// R14 (Astra lock audit): its lines go through the thread's log
+    /// deferral (`nesthook::emit_log`): the user-input path calls it under
+    /// the terminal's PTY writer, inside a `LogDefer` scope — R13 wrote the
+    /// log file there, so a slow logger delayed the keystrokes.
     pub(super) fn cancel_reestablish(&self, id: Uuid, why: &str) {
         let entry = self.reestablish.lock().remove(&id);
         if let Some(e) = entry {
-            log::info!("terminal {id}: nested chain re-establish stopped — {why}");
+            super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: nested chain re-establish stopped — {why}"));
             self.push_resume_hint(id, &e);
         }
     }
@@ -409,11 +414,21 @@ impl Core {
     /// info line (visible on the next attach/replay — live clients already
     /// have the same command inline in the seam notice) and log it. No-op
     /// for hint-less sequences and dead sessions.
+    ///
+    /// R14 (Astra lock audit): the line is logged after `sessions` and the
+    /// preface are released (R13 logged under both), through the thread's
+    /// log deferral (a caller under a PTY writer writes it after that).
     pub(super) fn push_resume_hint(&self, id: Uuid, e: &Reestablish) {
         let Some(hint) = &e.hint else { return };
-        if let Some(s) = self.sessions.lock().get(&id) {
-            s.preface.lock().push_info_line(hint);
-            log::info!("terminal {id}: inner-CLI resume skipped — {hint}");
+        let pushed = match self.sessions.lock().get(&id) {
+            Some(s) => {
+                s.preface.lock().push_info_line(hint);
+                true
+            }
+            None => false,
+        };
+        if pushed {
+            super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: inner-CLI resume skipped — {hint}"));
         }
     }
 

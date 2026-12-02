@@ -618,7 +618,12 @@ struct NestedLife {
 ///     owner, ranks here — after `Session.master`, before the journals map
 ///     (`persist_splice` and `persist_append_for` hold it across journal →
 ///     term → preface → clients → persist; runtime installs take it, then
-///     `persist`).
+///     `persist`). R14 (r14-b): every RETIREMENT of a runtime takes it too
+///     (exit, a launch giving its spawn up, delete, the typed retirements:
+///     owner → persist). It is taken with no `state`, `sessions`, writer or
+///     journal held, and `state` / `sessions` are NEVER taken under it (the
+///     splice reads its session before taking it). Disk work under it is
+///     that terminal's own: the journal rewrite and its block sidecar save.
 ///  6. the `journals` map, then a terminal's `Journal`
 ///  7. `Session.term`, then `Session.preface` (a serialization reads the
 ///     preface under the term); `Session.prompt` · `Session.osc_cwd` are
@@ -638,7 +643,8 @@ struct NestedLife {
 ///     and state.json's per-file save mutex (`state::state_file`; its path
 ///     map is held only for the lookup); R13 (r13-b, its branch):
 ///     `remote_probe::SIDECAR_GUARD`, held across one probe sidecar's write
-///     or removal.
+///     or removal — R14 (r14-b): one guard PER TERMINAL (its sidecar file
+///     and its owner reservation), the table held only for the lookup.
 ///
 /// Blocking calls and the locks held across them (the complete list):
 /// - a PTY write: that session's `Session.writer` only;
@@ -4786,7 +4792,7 @@ impl Core {
         // (background side lane; queued when the host is unreachable).
         // Read BEFORE the state mutate below removes the meta.
         self.persist_end_remote(id, true);
-        self.persist.lock().remove(&id);
+        self.persist_retire(id);
         self.reconnects.lock().remove(&id);
         self.reestablish.lock().remove(&id);
         self.nesthooks.lock().remove(&id);
