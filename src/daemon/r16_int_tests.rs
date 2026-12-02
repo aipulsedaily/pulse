@@ -70,6 +70,16 @@ fn a_known_session_is_reached_attach_only_and_a_first_launch_creates() {
         if known {
             assert!(ran.iter().all(|a| a.contains(" attach ") && !a.contains("--create")), "every lane attach-only: {ran:#?}");
         }
+        // The (opt-in) pipe lane's command for the same plan, through the
+        // spawn's own builder: attach-only too for a known session.
+        PersistFile::test_reset(id);
+        if known {
+            live_file(s1, "a1").save(id);
+        }
+        let plan = core.persist_plan(id, &meta_of(&core, id)).expect("held");
+        let (tty, pipe) = crate::daemon::session::held_commands(b"echo rc\n", &plan.spawn, held_mode_of(&plan));
+        assert!(tty.contains(" attach ") && pipe.contains("attach --pipe"), "premise: both lanes built: {pipe}");
+        assert_eq!((tty.contains("--create"), pipe.contains("--create")), (!known, !known), "known={known}: tty and pipe lane: {pipe}");
         PersistFile::delete(id);
     }
 }
@@ -85,7 +95,7 @@ fn a_known_session_is_reached_attach_only_and_a_first_launch_creates() {
 /// never shown as "server: …").
 #[test]
 fn a_proven_absence_is_settled_and_the_creation_is_a_separate_launch() {
-    for leg in ["absent", "wrong-token", "creating-launch", "revoked"] {
+    for leg in ["absent", "wrong-token", "creating-launch", "ended", "revoked"] {
         let core = test_core();
         let id = Uuid::new_v4();
         ssh_tab(&core, id);
@@ -101,9 +111,15 @@ fn a_proven_absence_is_settled_and_the_creation_is_a_separate_launch() {
         assert_eq!(mode == bootstrap::HeldMode::AttachOnly, leg != "creating-launch", "({leg}) premise: the mode");
         core.persist_install(id, 4, plan, 0);
         let (nonce, htok) = core.persist.lock().get(&id).map(|r| (r.nonce.clone(), r.htok.clone())).expect("installed");
-        if leg == "revoked" {
+        if leg == "ended" {
             let ids = core.remote_end_identities(s1);
             core.persist_remote_ended(s1, &ids);
+        }
+        if leg == "revoked" {
+            // Only the authorization: an End or Kill whose revocation
+            // committed (its record step) before it reached this runtime.
+            revoke_launches(id);
+            assert!(core.persist.lock().get(&id).is_some_and(|r| r.hexit.is_none() && r.launch_auth.is_some_and(|a| !a.valid())), "premise: revoked, the runtime itself untouched");
         }
         let settled = testpoint::arm_for("attach-absent-settled", id);
         hnote_absent(&core, id, 4, if leg == "wrong-token" { &htok } else { &nonce });
@@ -123,7 +139,7 @@ fn a_proven_absence_is_settled_and_the_creation_is_a_separate_launch() {
         } else {
             assert!(settled.try_recv().is_err(), "({leg}) nothing settled");
             assert!(!core.persist_attached_spawn(id, 4), "({leg}) no ladder qualification from it");
-            if leg != "revoked" {
+            if leg != "ended" {
                 assert_eq!(disk.hold_id, Some(s1), "({leg}) the record is untouched");
                 assert!(disk.session_live || disk.pending, "({leg}) the record is untouched: {disk:?}");
             }

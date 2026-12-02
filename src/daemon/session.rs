@@ -596,6 +596,13 @@ pub fn spawn(
     spawn_with(core, meta, cols, rows, preface, SpawnIo { bootstrap, held, held_mode: super::bootstrap::HeldMode::Create, gate_ingest: held.is_some() })
 }
 
+/// R16 integration (A10 x B3): a held spawn's two remote commands — the tty
+/// lane's and the (opt-in) pipe lane's — both in the plan's `mode`: a
+/// known, settled session is reached attach-only on either lane.
+pub(super) fn held_commands(rc: &[u8], h: &super::bootstrap::HeldSpawn, mode: super::bootstrap::HeldMode) -> (String, String) {
+    (super::bootstrap::ssh_remote_command_held_as(rc, h, mode), super::bootstrap::ssh_pipe_command_held_as(rc, h, mode))
+}
+
 /// What a spawn is wired to: its bootstrap file, its holder (a held spawn),
 /// and whether its ingest waits for publication (`Session::publish_gate`;
 /// always for a held spawn).
@@ -730,12 +737,12 @@ pub fn spawn_with(
                 // tries the session holder (reattach or create), then falls
                 // through to exactly today's body.
                 let remote = rc_bytes.as_deref().map(|rc| match held {
-                    Some(h) => super::bootstrap::ssh_remote_command_held_as(rc, h, held_mode),
+                    Some(h) => held_commands(rc, h, held_mode).0,
                     None => super::bootstrap::ssh_remote_command(rc),
                 });
                 if let (Some(rc), Some(h)) = (rc_bytes.as_deref(), held) {
                     if core.pipe_lane_due(meta) {
-                        let body = super::bootstrap::ssh_pipe_command_held_as(rc, h, held_mode);
+                        let body = held_commands(rc, h, held_mode).1;
                         if !body.is_empty() {
                             let (prefix, user) = full_args.split_at(prefix_len.min(full_args.len()));
                             pipe_try = Some(super::persist::pipe_args(prefix, user, &core.pipe_lane_command(body)));
