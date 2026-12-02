@@ -616,7 +616,9 @@ struct NestedLife {
 ///  7. `Session.term`, then `Session.preface` (a serialization reads the
 ///     preface under the term); `Session.prompt` · `Session.osc_cwd` are
 ///     leaves of the session
-///  8. `clients` → `ClientConn.attached`
+///  8. `clients` → `SUSPENDED` (R13: which clients a launch's suspension
+///     holds; map operations and non-blocking enqueues only) →
+///     `ClientConn.attached`
 ///  9. `persist`
 /// 10. `nesthooks` · `reestablish` · `nested_life` · `nested_retry`
 /// 11. leaf maps: `blocks` · `completion` · `comp_quiet` · `nested_open` ·
@@ -910,23 +912,93 @@ impl<'a> LaunchGuard<'a> {
 /// subscribed again (their old view still stands). R11 unsubscribed them
 /// before spawning and its revoked-reservation return left every attached
 /// GUI deaf to the terminal until it reconnected.
+///
+/// R13 (CD-1, Astra 12a): a client's subscription to a terminal is what IT
+/// asked for: `attached`, plus the hold of a live suspension (`SUSPENDED`)
+/// that took it out of `attached` only to keep output off its stale grid.
+/// Its own `Detach` ends both, so a suspension gives back (rolls back or
+/// resyncs) ONLY the clients it still holds. R12 re-inserted every client
+/// it had taken out: a GUI that detached from the terminal during the
+/// launch was subscribed again behind its back.
 struct Suspension {
     id: Uuid,
+    /// This suspension's serial (its entries in `SUSPENDED`).
+    serial: u64,
     clients: Vec<Arc<ClientConn>>,
     armed: bool,
 }
 
+/// R13 (CD-1): the clients each live `Suspension` holds out of a terminal's
+/// fan-out — `(terminal, client) → the holding suspension's serial`. Order
+/// 8: `clients` → `SUSPENDED` → `ClientConn.attached`. Every judgement of a
+/// hold and the `attached` change it decides are made in ONE hold of it:
+/// `Suspension::begin` (taken out), a client's `Detach` (released, never
+/// given back), and the rollback and legacy resync (given back while still
+/// held). Map operations and a non-blocking enqueue only.
+type SuspendedMap = HashMap<(Uuid, usize), u64>;
+static SUSPENDED: Mutex<Option<SuspendedMap>> = Mutex::new(None);
+static NEXT_SUSPENSION: AtomicU64 = AtomicU64::new(1);
+
+fn suspended_key(id: Uuid, c: &Arc<ClientConn>) -> (Uuid, usize) {
+    // The address names the connection: the suspension (or the Detach's
+    // caller) holds the Arc for as long as the key is in use.
+    (id, Arc::as_ptr(c) as usize)
+}
+
+/// R13 (CD-1): `client` asked to stop receiving `id`: unsubscribed, and
+/// released from any suspension holding it (which then never gives it
+/// back) — one `SUSPENDED` hold.
+fn detach_client(client: &Arc<ClientConn>, id: Uuid) {
+    let mut held = SUSPENDED.lock();
+    if let Some(map) = held.as_mut() {
+        map.remove(&suspended_key(id, client));
+    }
+    client.attached.lock().remove(&id);
+}
+
 impl Suspension {
     fn begin(core: &Core, id: Uuid) -> Self {
+        let serial = NEXT_SUSPENSION.fetch_add(1, Ordering::SeqCst);
         let clients = {
             let clients = core.clients.lock();
+            let mut held = SUSPENDED.lock();
+            let map = held.get_or_insert_with(HashMap::new);
             clients
                 .iter()
                 .filter(|c| c.alive.load(Ordering::Relaxed) && c.attached.lock().remove(&id))
+                .inspect(|c| {
+                    map.insert(suspended_key(id, c), serial);
+                })
                 .cloned()
                 .collect()
         };
-        Suspension { id, clients, armed: true }
+        Suspension { id, serial, clients, armed: true }
+    }
+
+    /// Give `c` back to the terminal if this suspension still holds it (it
+    /// did not `Detach` meanwhile): subscribed again and `then` run, both in
+    /// the hold that judged it. Returns whether it was given back.
+    fn give_back(&self, c: &Arc<ClientConn>, then: impl FnOnce()) -> bool {
+        let mut held = SUSPENDED.lock();
+        let key = suspended_key(self.id, c);
+        let ours = held.as_ref().and_then(|m| m.get(&key)) == Some(&self.serial);
+        if ours {
+            if let Some(m) = held.as_mut() {
+                m.remove(&key);
+            }
+            c.attached.lock().insert(self.id);
+            then();
+        }
+        ours
+    }
+
+    /// Run `then` for `c` only while this suspension still holds it (a
+    /// modern client's Reset: never to one that detached).
+    fn while_held(&self, c: &Arc<ClientConn>, then: impl FnOnce()) {
+        let held = SUSPENDED.lock();
+        if held.as_ref().and_then(|m| m.get(&suspended_key(self.id, c))) == Some(&self.serial) {
+            then();
+        }
     }
 
     /// The resync owns them now (legacy clients re-subscribed under the
@@ -946,8 +1018,21 @@ impl std::ops::Deref for Suspension {
 impl Drop for Suspension {
     fn drop(&mut self) {
         if self.armed {
+            // R13 (CD-1): only the clients it still holds — never one that
+            // detached meanwhile.
             for c in &self.clients {
-                c.attached.lock().insert(self.id);
+                self.give_back(c, || {});
+            }
+        }
+        // Whatever it still holds (settled: the modern clients, which
+        // re-attach on their Reset) is released.
+        let mut held = SUSPENDED.lock();
+        if let Some(map) = held.as_mut() {
+            for c in &self.clients {
+                let key = suspended_key(self.id, c);
+                if map.get(&key) == Some(&self.serial) {
+                    map.remove(&key);
+                }
             }
         }
     }
@@ -1293,7 +1378,7 @@ impl Core {
         let snap = {
             let mut map = self.blocks.lock();
             map.get_mut(&id)
-                .and_then(|s| s.reconcile_with_journal_head(head).then(|| s.clone()))
+                .and_then(|s| s.reconcile_with_journal_head(head).then(|| s.snapshot()))
         };
         if let Some(s) = snap {
             log::warn!(
@@ -1453,7 +1538,7 @@ impl Core {
             // consistent. Never-hooked terminals (claude, cmd: epoch 0, no
             // recs, no sidecar ever written) stay file-free — base=0 on
             // restart is safe when there are no records to misalign.
-            (store.epoch > 0 || !store.recs.is_empty()).then(|| store.clone())
+            (store.epoch > 0 || !store.recs.is_empty()).then(|| store.snapshot())
         };
         if let Some(s) = sidecar {
             s.save(id);
@@ -1700,7 +1785,7 @@ impl Core {
                     match store.on_pre_from(exec_shell, exit, n, cwd, abs_off, now) {
                         Some(i) => {
                             let rec = store.recs.get(i).cloned();
-                            Some((store.epoch, rec.into_iter().collect(), Some(store.clone())))
+                            Some((store.epoch, rec.into_iter().collect(), Some(store.snapshot())))
                         }
                         None => None, // cwd refresh, or close armed
                     }
@@ -1934,7 +2019,7 @@ impl Core {
                 None => store.flush_pending_close(),
             };
             idx.and_then(|i| store.recs.get(i).cloned())
-                .map(|rec| (store.epoch, vec![rec], store.clone()))
+                .map(|rec| (store.epoch, vec![rec], store.snapshot()))
         };
         let Some((epoch, recs, snap)) = outcome else { return };
         self.clear_cli_block_on_close(id, &recs);
@@ -2171,7 +2256,7 @@ impl Core {
                             .into_iter()
                             .filter_map(|i| store.recs.get(i).cloned())
                             .collect();
-                        (store.epoch, recs, store.clone())
+                        (store.epoch, recs, store.snapshot())
                     })
                 })
             };
@@ -2360,7 +2445,7 @@ impl Core {
                 // Epoch bump + fresh token + hooks_live reset (P5).
                 store.rotate(token);
                 store.close_dangling(abs, now_ms());
-                (!store.recs.is_empty() || store.epoch > 1).then(|| store.clone())
+                (!store.recs.is_empty() || store.epoch > 1).then(|| store.snapshot())
             };
             if let Some(s) = snap {
                 s.save(id);
@@ -3293,11 +3378,17 @@ impl Core {
                     // N3: a modern client re-attaches itself on Reset (the
                     // attach arm serves a dead terminal's replay too): it
                     // needs nothing of the live session — sent whatever.
+                    // R13 (CD-1): only to a client the suspension still
+                    // holds — one that detached asked for nothing more.
                     if let Some(f) = frame_bytes(&D2C::Reset { id }) {
                         for c in suspended.iter().filter(|c| c.proto >= 12) {
-                            c.enqueue(&f);
+                            suspended.while_held(c, || c.enqueue(&f));
                         }
                     }
+                    // R13 (CD-1): the legacy clients actually given back
+                    // (those that did not detach meanwhile) — the only ones
+                    // the block sync and the hints below go to.
+                    let mut resubscribed: Vec<Arc<ClientConn>> = Vec::new();
                     if let Some(((term, preface, win32), journal)) = resync {
                         if !legacy.is_empty() {
                             let j = journal.lock();
@@ -3356,17 +3447,26 @@ impl Core {
                                 }
                             }
                             for c in &legacy {
-                                c.attached.lock().insert(id);
-                                if let Some(f) = frame_bytes(&D2C::Reset { id }) {
-                                    c.enqueue(&f);
-                                }
-                                if let Some(f) = &rframe {
-                                    c.enqueue(f);
-                                }
-                                if let Some(f) =
-                                    frame_bytes(&D2C::StreamPos { id, off: stream_off })
-                                {
-                                    c.enqueue(&f);
+                                // R13 (CD-1): subscribed again (and sent
+                                // its resync) only while the suspension
+                                // still holds it, in the hold that judged
+                                // it — R12 re-subscribed a GUI that had
+                                // detached during the launch.
+                                let given = suspended.give_back(c, || {
+                                    if let Some(f) = frame_bytes(&D2C::Reset { id }) {
+                                        c.enqueue(&f);
+                                    }
+                                    if let Some(f) = &rframe {
+                                        c.enqueue(f);
+                                    }
+                                    if let Some(f) =
+                                        frame_bytes(&D2C::StreamPos { id, off: stream_off })
+                                    {
+                                        c.enqueue(&f);
+                                    }
+                                });
+                                if given {
+                                    resubscribed.push(c.clone());
                                 }
                             }
                             drop(j);
@@ -3390,8 +3490,15 @@ impl Core {
                         Some((epoch, recs)) => {
                             let msg = D2C::Blocks { id, epoch, full: true, recs };
                             if let Some(f) = frame_bytes(&msg) {
-                                for c in &legacy {
-                                    c.enqueue(&f);
+                                // R13 (CD-1): to the clients given back that
+                                // are still subscribed (judged in the
+                                // `attached` hold the enqueue runs in — a
+                                // `Detach` takes it too).
+                                for c in &resubscribed {
+                                    let a = c.attached.lock();
+                                    if a.contains(&id) {
+                                        c.enqueue(&f);
+                                    }
                                 }
                             }
                             let D2C::Blocks { recs, .. } = msg else { unreachable!() };
@@ -3417,7 +3524,7 @@ impl Core {
                             recs,
                             cols,
                             rows,
-                            targets: legacy.iter().map(Arc::downgrade).collect(),
+                            targets: resubscribed.iter().map(Arc::downgrade).collect(),
                         });
                     }
                 }
@@ -4404,7 +4511,7 @@ impl Core {
         // to the §5.2 fallback (probe ssh_cli_resume's staggered acceptance
         // pinned it). WSL has no probe sidecar, so it keeps close-time saves.
         if is_ssh {
-            let snap = self.blocks.lock().get(&id).cloned();
+            let snap = self.blocks.lock().get(&id).map(blocks::BlockStore::snapshot);
             if let Some(s) = snap {
                 s.save(id);
             }
@@ -5257,7 +5364,8 @@ impl Core {
                 }
             }
             C2D::Detach { id } => {
-                client.attached.lock().remove(&id);
+                // R13 (CD-1): also out of any suspension holding it.
+                detach_client(client, id);
             }
             C2D::Input { id, bytes } => {
                 // The one input path (`write_user_input`): the user typing

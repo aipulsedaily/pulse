@@ -266,10 +266,10 @@ fn a_block_sidecar_only_moves_forward() {
     let id = Uuid::new_v4();
     let mut live = blocks::BlockStore::empty();
     live.open_block_from(1, "one".into(), 2, 1);
-    let older = live.clone();
+    let older = live.snapshot();
     live.open_block_from(1, "two".into(), 9, 1);
-    let newer = live.clone();
-    assert!(newer.snap_seq() > older.snap_seq(), "premise: the snapshots are sequenced in the order they were taken");
+    let newer = live.snapshot();
+    assert!(newer.seq() > older.seq(), "premise: the snapshots are sequenced in the order they were taken");
     let cmds = |s: &blocks::BlockStore| s.recs.iter().map(|r| r.cmd.clone()).collect::<Vec<_>>();
     // The newer one is written while the older one's save is held mid-way.
     let (at, go) = testpoint::pause_for("sidecar-save", id);
@@ -289,14 +289,14 @@ fn a_block_sidecar_only_moves_forward() {
     // Saved in the other order: the late older snapshot is dropped.
     let mut live2 = blocks::BlockStore::empty();
     live2.open_block_from(1, "a".into(), 2, 1);
-    let early = live2.clone();
+    let early = live2.snapshot();
     live2.open_block_from(1, "b".into(), 9, 1);
-    let late = live2.clone();
+    let late = live2.snapshot();
     late.save(id);
     early.save(id);
     assert_eq!(cmds(&blocks::BlockStore::load(id)), vec!["a", "b"], "a snapshot older than the written one never replaces it");
     // A deletion fences off every snapshot taken before it.
-    let stale = live2.clone();
+    let stale = live2.snapshot();
     blocks::BlockStore::delete_sidecar(id);
     stale.save(id);
     assert!(!crate::state::journals_dir().join(format!("{id}.blocks.json")).exists(), "a deleted terminal's sidecar is never written back");

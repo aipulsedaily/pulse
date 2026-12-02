@@ -2153,7 +2153,7 @@ impl Core {
                         let (n, closed) = s.adopt_history(&scratch);
                         // The snapshot is taken in the merge's own hold (its
                         // save is ordered per file by that snapshot, CD-4).
-                        Some(((n > 0).then(|| s.clone()), n, closed))
+                        Some(((n > 0).then(|| s.snapshot()), n, closed))
                     }
                     None => Some((None, 0, Vec::new())),
                 }
@@ -2457,7 +2457,7 @@ impl Core {
                     let store = blocks.entry(id).or_insert_with(|| pre.unwrap_or_else(blocks::BlockStore::empty));
                     store.rotate(token);
                     store.close_dangling(abs, now_ms());
-                    (!store.recs.is_empty() || store.epoch > 1).then(|| store.clone())
+                    (!store.recs.is_empty() || store.epoch > 1).then(|| store.snapshot())
                 };
                 // A fresh process tree: the runtime nested-episode marker and
                 // the CLI block key belong to the dead one. (Leaves, one at
@@ -3226,13 +3226,17 @@ impl Core {
         // (a gapped image, a mark gone from the ring, no checkpoint mark).
         let same_inst_tokens = same_inst && !file.outer_token.is_empty();
         let pre = self.block_store_preload(id);
-        {
+        let (repaired, cli_closed) = {
             let map = self.persist.lock();
             if !rt_is(&map, id, epoch) {
                 log_after(map, || log::info!("terminal {id}: the reattach's runtime was replaced — its restore is dropped"));
                 return 0;
             }
-            let bepoch = {
+            // R13 (CD-2): a markless reattach's history adoption normalizes
+            // the open records (and persists them) when its replay ends; a
+            // marked one adopts no history, so its restore does.
+            let markless = map.get(&id).is_some_and(|r| r.history_hooks_off);
+            let (bepoch, repaired) = {
                 let mut blocks = self.blocks.lock();
                 let store = blocks.entry(id).or_insert_with(|| pre.unwrap_or_else(blocks::BlockStore::empty));
                 let (outer, nested) = store.tokens();
@@ -3249,8 +3253,17 @@ impl Core {
                 } else {
                     store.restore_tokens(outer, nested, &[]);
                 }
-                store.restore_open();
-                store.epoch
+                // R13 (CD-2, Astra 12b): ONE command in front. The repaired
+                // store is snapshotted in this hold (its save is sequenced by
+                // it) and written after every lock is released.
+                let closed = if markless {
+                    store.restore_open();
+                    Vec::new()
+                } else {
+                    store.restore_one_open()
+                };
+                let repaired = (!closed.is_empty()).then(|| (store.snapshot(), closed));
+                (store.epoch, repaired)
             };
             // R12 (B1-2): the recorded instance's own state only (the attach
             // cleared it from the record across an instance change).
@@ -3261,9 +3274,33 @@ impl Core {
             if same_inst && file.nested_open {
                 self.nested_open.lock().insert(id);
             }
-            if let Some(k) = file.cli_block.filter(|_| same_inst) {
-                self.cli_blocks.lock().entry(id).or_insert(k);
-            }
+            // R13 (CD-2): the CLI key of a record the restore closed goes
+            // with it — compared and removed in this persist hold, as a
+            // history adoption's closes do (`persist_history_adopt`).
+            let closed_keys: Vec<(u32, u64)> = repaired.iter().flat_map(|(_, c)| c.iter().map(|r| (r.epoch, r.start_off))).collect();
+            let cli_closed = {
+                let mut cli = self.cli_blocks.lock();
+                if let Some(k) = file.cli_block.filter(|_| same_inst) {
+                    cli.entry(id).or_insert(k);
+                }
+                let hit = cli.get(&id).is_some_and(|k| closed_keys.contains(k));
+                if hit {
+                    cli.remove(&id);
+                }
+                hit
+            };
+            (repaired.map(|(s, _)| s), cli_closed)
+        };
+        if cli_closed {
+            // The removal above was this record's own: its follow-ons are too
+            // (the same follow-ons as a history adoption's).
+            self.set_inner_cli(id, None);
+            super::remote_probe::delete_sidecar(id);
+        }
+        if let Some(s) = repaired {
+            s.save(id);
+            log::info!("terminal {id}: the reattach left one command in front — the older open record(s) ended where the next began");
+            self.notify_blocks_if_current(id, epoch, &s);
         }
         let (cut, cut_alt) = match cut {
             Some(c) => c,
@@ -3352,9 +3389,9 @@ impl Core {
                 match map.get_mut(&id) {
                     Some(s) if history => {
                         s.splice_history(cut);
-                        (Some(s.clone()), Some(s.history_scratch()))
+                        (Some(s.snapshot()), Some(s.history_scratch()))
                     }
-                    Some(s) => (s.splice_at(cut).then(|| s.clone()), None),
+                    Some(s) => (s.splice_at(cut).then(|| s.snapshot()), None),
                     None => (None, None),
                 }
             };
