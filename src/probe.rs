@@ -14850,10 +14850,13 @@ fn case_update_keeps_sessions() -> anyhow::Result<()> {
     // (the daemon reattaches through it at once and delivers N+1 in the
     // background — `persist_plan`): the old build's attach to its own live
     // holder (a plain reattach: it never creates beside a live holder).
+    // R16 integration (A10 x B3): and ATTACH-ONLY — the record names a live,
+    // settled session, so the daemon's command carries no `--create` (R15's
+    // reattach command could create if it found nothing).
     let attach = skew_attach(&rig)?;
     anyhow::ensure!(
-        attach.lines().count() >= 1 && attach.lines().all(|l| l.contains(&format!("/rt/{n12}/pulse-hold attach"))),
-        "the first reattach did not run the old build's attach: {attach:?}"
+        attach.lines().count() >= 1 && attach.lines().all(|l| l.contains(&format!("/rt/{n12}/pulse-hold attach")) && !l.contains("--create")),
+        "the first reattach did not run the old build's attach, attach-only: {attach:?}"
     );
     let n1 = {
         let out = crate::hidden_command(&next).arg("--holders").stdin(std::process::Stdio::null()).output()?;

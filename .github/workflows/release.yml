@@ -201,6 +201,36 @@ jobs:
         # and uploads to the GitHub Release for tag v<Cargo.toml version>.
         run: .\installer\publish.ps1 -SkipBuild
 
+      - name: Release notes from CHANGELOG.md
+        # After publishing: the GitHub release's notes become this version's
+        # CHANGELOG.md section (from its `## [X.Y.Z]` heading to the next
+        # `## [`). Fail-soft: a missing section, or an edit that does not
+        # go through, warns and never fails the release.
+        if: github.event_name == 'push' || inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $line = Get-Content Cargo.toml | Where-Object { $_ -match '^\s*version\s*=\s*"([^"]+)"' } | Select-Object -First 1
+          $version = [regex]::Match("$line", '"([^"]+)"').Groups[1].Value
+          if (-not $version) { Write-Host '::warning::no version in Cargo.toml - release notes left as they are'; exit 0 }
+          $section = New-Object System.Collections.Generic.List[string]
+          $inside = $false
+          foreach ($l in (Get-Content CHANGELOG.md -ErrorAction SilentlyContinue)) {
+            if ($l -match '^## \[') {
+              if ($inside) { break }
+              $inside = $l.StartsWith("## [$version]")
+              continue
+            }
+            if ($inside) { $section.Add($l) }
+          }
+          $notes = ($section -join "`n").Trim()
+          if (-not $notes) { Write-Host "::warning::CHANGELOG.md has no section for $version - release notes left as they are"; exit 0 }
+          $file = Join-Path $env:RUNNER_TEMP "release-notes-$version.md"
+          [IO.File]::WriteAllText($file, $notes + "`n", (New-Object System.Text.UTF8Encoding $false))
+          gh release edit "v$version" --notes-file $file
+          if ($LASTEXITCODE -ne 0) { Write-Host "::warning::could not set the release notes of v$version (gh exit $LASTEXITCODE)" }
+          exit 0
+
       - name: Pack only (dry run)
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run == true
         env:
