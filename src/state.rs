@@ -750,6 +750,24 @@ pub struct PersistStatus {
     /// once, until the user opens the host's session list. 0 = none.
     #[serde(default)]
     pub orphans: u32,
+    /// R14-B2 (agreed with R14-E): the latest discard of held input on this
+    /// terminal (None = none, or expired with the hover note).
+    #[serde(default)]
+    pub discard: Option<DiscardEvent>,
+}
+
+/// R14-B2 (agreed with R14-E): one published discard of held input.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscardEvent {
+    /// The hold episode; never reused within one daemon run.
+    pub episode: u64,
+    /// Per terminal, 1, 2, 3, ... across all episodes within one daemon run.
+    pub serial: u64,
+    /// Keystrokes discarded by THIS event (each chunk counted once).
+    pub delta: u64,
+    /// Keystrokes discarded so far in this episode, this event included.
+    pub total: u64,
+    pub reason: String,
 }
 
 /// Derived presentation of (status, asleep) — NEVER persisted, NEVER on the

@@ -6972,7 +6972,7 @@ pub fn run() -> anyhow::Result<()> {
         proto: crate::protocol::PROTO,
     };
     // R13-E: published atomically (tmp, flush, rename): never torn.
-    crate::gui::daemon_gate::publish_record(&daemon_info_path(), &serde_json::to_vec(&info)?)?;
+    crate::gui::daemon_gate::publish_record(&daemon_info_path(), &info)?;
     install_autostart();
     if perf::on() {
         // Clients can connect from here (daemon.json is on disk and the

@@ -333,7 +333,7 @@ fn install_holds_the_gate_across_its_copy_and_acks_its_start() {
     let ack = crate::install_in(
         &dir,
         "1.0.0",
-        &[crate::DeployCopy { src, dst: dir.join("bin").join("pulse.exe"), required: true }],
+        &[crate::DeployCopy { src, dst: dir.join("bin").join("pulse.exe") }],
         &mut fake_daemon_now(&dir),
         &|| {
             let (rx, h) = competitor(&dir, &GATE);
@@ -345,7 +345,7 @@ fn install_holds_the_gate_across_its_copy_and_acks_its_start() {
         },
     )
     .unwrap();
-    assert_eq!(ack, Ack::Ready, "the installed service is acked");
+    assert_eq!(ack, crate::Installed::Deployed(Ack::Ready), "the installed service is acked");
     let rec: DaemonInfo = serde_json::from_slice(&std::fs::read(dir.join("daemon.json")).unwrap()).expect("its record exists when install returns");
     let installed = Reap::of(rec.pid);
     assert!(!installed.exited(), "the installed service runs");

@@ -371,7 +371,7 @@ fn a_service_record_is_published_atomically() {
     let old = br#"{"port":1,"token":"old","pid":1,"proto":1}"#;
     std::fs::write(&path, old).unwrap();
     let mut reader = std::fs::File::open(&path).unwrap();
-    daemon_gate::publish_record(&path, br#"{"port":2,"token":"new-and-longer","pid":2,"proto":1}"#).unwrap();
+    daemon_gate::publish_record(&path, &DaemonInfo { port: 2, token: "new-and-longer".into(), pid: 2, proto: 1 }).unwrap();
     let mut seen = Vec::new();
     reader.seek(std::io::SeekFrom::Start(0)).unwrap();
     reader.read_to_end(&mut seen).unwrap();
@@ -380,7 +380,7 @@ fn a_service_record_is_published_atomically() {
     drop(reader);
     let src = include_str!("../daemon/mod.rs");
     assert!(
-        src.contains("daemon_gate::publish_record(&daemon_info_path()") && !src.contains("std::fs::write(daemon_info_path()"),
+        src.contains("daemon_gate::publish_record(&daemon_info_path(), &info)") && !src.contains("std::fs::write(daemon_info_path()"),
         "the daemon publishes daemon.json through publish_record"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -396,17 +396,17 @@ fn a_service_record_is_published_atomically() {
 fn an_install_commits_its_version_last() {
     let dir = temp_dir("r13-install-version");
     bin_with(&dir, b"v2", "2.0.0");
-    let copies = vec![crate::DeployCopy { src: src_file(&dir, b"v1"), dst: dir.join("bin").join("pulse.exe"), required: true }];
+    let copies = vec![crate::DeployCopy { src: src_file(&dir, b"v1"), dst: dir.join("bin").join("pulse.exe") }];
     let ack = crate::install_in(&dir, "1.0.0", &copies, &mut fake_daemon_now(&dir), &|| {}).unwrap();
-    assert_eq!(ack, Ack::Ready);
+    assert_eq!(ack, crate::Installed::Deployed(Ack::Ready));
     assert_eq!(bin_bytes(&dir), b"v1");
     assert_eq!(sidecar(&dir).as_deref(), Some("1.0.0"), "the install records what it deployed");
     stop_fake(&dir);
     // Half-way: pulse.exe is replaced, then a required copy fails.
     bin_with(&dir, b"v2", "2.0.0");
     let copies = vec![
-        crate::DeployCopy { src: src_file(&dir, b"v1"), dst: dir.join("bin").join("pulse.exe"), required: true },
-        crate::DeployCopy { src: dir.join("no-such-source.exe"), dst: dir.join("bin").join("pulse-ctl.exe"), required: true },
+        crate::DeployCopy { src: src_file(&dir, b"v1"), dst: dir.join("bin").join("pulse.exe") },
+        crate::DeployCopy { src: dir.join("no-such-source.exe"), dst: dir.join("bin").join("pulse-ctl.exe") },
     ];
     let shut = dir.join("shutdown-received");
     let _ = std::fs::remove_file(&shut);
@@ -426,7 +426,9 @@ fn an_install_commits_its_version_last() {
 fn bin_sync_stops_nothing_that_is_already_deployed() {
     let dir = temp_dir("r13-binsync-first");
     bin_with(&dir, b"v1", "1.0.0");
-    let src = src_file(&dir, b"v2-mine");
+    // R14-E: the same build as the other deployer's (the deployed
+    // predicate compares the bytes supplied).
+    let src = src_file(&dir, b"v2-theirs");
     let g = acquire(&dir, Duration::from_secs(5)).unwrap();
     let (blocked_tx, blocked_rx) = mpsc::channel();
     let (d, s) = (dir.clone(), src.clone());
@@ -442,9 +444,11 @@ fn bin_sync_stops_nothing_that_is_already_deployed() {
     let ack = daemon_gate::spawn_acked(&g, &mut fake_daemon_now(&dir), ACK_WAIT).unwrap();
     assert_eq!(ack, Ack::Ready);
     let pid: DaemonInfo = serde_json::from_slice(&std::fs::read(dir.join("daemon.json")).unwrap()).unwrap();
+    let theirs_at = std::fs::metadata(dir.join("bin").join("pulse.exe")).unwrap().modified().unwrap();
     drop(g);
     assert_eq!(sync.join().unwrap(), Ok(false), "already deployed");
     assert_eq!(bin_bytes(&dir), b"v2-theirs", "nothing copied over the other deploy");
+    assert_eq!(std::fs::metadata(dir.join("bin").join("pulse.exe")).unwrap().modified().unwrap(), theirs_at, "not rewritten");
     still_serving(&dir, pid.pid);
     stop_fake(&dir);
     // The sidecar names v3, its executable is gone: deployed now.
@@ -473,7 +477,7 @@ fn a_refused_install_stops_nothing() {
     bin_with(&dir, b"v1", "1.0.0");
     let pid = started(&dir);
     hold(&dir, "g1", "1.0.0", "2.0.0");
-    let copies = vec![crate::DeployCopy { src: src_file(&dir, b"v3"), dst: dir.join("bin").join("pulse.exe"), required: true }];
+    let copies = vec![crate::DeployCopy { src: src_file(&dir, b"v3"), dst: dir.join("bin").join("pulse.exe") }];
     let err = crate::install_in(&dir, "3.0.0", &copies, &mut fake_daemon_now(&dir), &|| panic!("copied past a refusal")).expect_err("refused");
     assert!(err.is::<UpdateHeld>(), "{err}");
     still_serving(&dir, pid);
@@ -537,39 +541,6 @@ fn an_unreadable_update_record_holds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ─────────────── E4: the discard toast ───────────────
-
-/// Opus A: the GUI raises a transient toast when a terminal's status note
-/// says MORE keystrokes were discarded (the notes below are the daemon's
-/// `nesthook::undelivered_note` / `with_undelivered` output, verbatim; that
-/// module is the daemon's own): growth only, a first
-/// count is growth, a note that persists or is rewritten around the same
-/// count is not news.
-#[test]
-fn a_discard_is_toasted_once_per_growth() {
-    use crate::gui::{newly_undelivered, undelivered_in};
-    use std::collections::HashMap;
-    assert_eq!(undelivered_in("1 keystroke typed during setup was not delivered — Pulse could not confirm the shell it was typed for"), Some(1));
-    assert_eq!(
-        undelivered_in("not persistent: the host refused · 7 keystrokes typed during setup were not delivered — Pulse could not confirm the shell they were typed for"),
-        Some(7)
-    );
-    assert_eq!(undelivered_in("not persistent: the host refused"), None);
-    let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-    let seen: HashMap<_, _> = [(a, 3)].into();
-    let now: HashMap<_, _> = [(a, 3), (b, 2)].into();
-    assert_eq!(newly_undelivered(&seen, &now), vec![(b, 2)], "a first count is news; an unchanged one is not");
-    let now2: HashMap<_, _> = [(a, 5), (b, 2)].into();
-    assert_eq!(newly_undelivered(&now, &now2), vec![(a, 2)], "growth by how much");
-    // A new episode drops the segment, then a SMALLER count comes back: the
-    // absence resets what was seen (the GUI keeps only the latest counts).
-    let gone: HashMap<_, _> = [(b, 2)].into();
-    assert_eq!(newly_undelivered(&now2, &gone), vec![], "the segment went: nothing to say");
-    let back: HashMap<_, _> = [(a, 1), (b, 2)].into();
-    assert_eq!(newly_undelivered(&gone, &back), vec![(a, 1)], "the next episode's discard is said");
-    let mut grown = newly_undelivered(&HashMap::new(), &now2);
-    grown.sort();
-    let mut want = vec![(a, 5), (b, 2)];
-    want.sort();
-    assert_eq!(grown, want);
-}
+// E4 (the discard toast) is superseded by R14-E: the GUI consumes the
+// daemon's structured `PersistStatus.discard` event (`r14_e_tests`), and no
+// longer parses the hover note.

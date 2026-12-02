@@ -149,12 +149,13 @@ fn copy_retry(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<u
     Err(last.expect("at least one attempt"))
 }
 
-/// One file a deploy copies: source, target, and whether its failure fails
-/// the deploy (pulse.exe) or is only said (pulse-ctl.exe).
+/// One file a deploy supplies: source and target. R14-E (Astra 12): EVERY
+/// supplied file is part of the deployment: a copy that fails fails the
+/// deploy, and nothing is committed (R13 only warned for pulse-ctl.exe and
+/// committed `.version` over a deployment missing it).
 pub(crate) struct DeployCopy {
     pub src: PathBuf,
     pub dst: PathBuf,
-    pub required: bool,
 }
 
 fn deploy_copies(copies: &[DeployCopy]) -> std::io::Result<()> {
@@ -165,16 +166,28 @@ fn deploy_copies(copies: &[DeployCopy]) -> std::io::Result<()> {
         if c.src == c.dst {
             continue;
         }
-        match copy_retry(&c.src, &c.dst) {
-            Ok(_) => {}
-            Err(e) if c.required => return Err(e),
-            Err(e) => {
-                log::warn!("deploy: {} not copied: {e}", c.dst.display());
-                println!("warning: {} copy failed: {e}", c.dst.display());
-            }
-        }
+        copy_retry(&c.src, &c.dst).map_err(|e| std::io::Error::new(e.kind(), format!("{} not copied: {e}", c.dst.display())))?;
     }
     Ok(())
+}
+
+/// R14-E (Astra 12): THE deployed predicate (`daemon_gate::is_deployed`)
+/// over exactly the files this deploy supplies: `bin\.version` names
+/// `version` and every target holds its source's bytes.
+pub(crate) fn deployed_as(dir: &std::path::Path, version: &str, copies: &[DeployCopy]) -> bool {
+    let files: Vec<(&std::path::Path, Option<&std::path::Path>)> = copies.iter().map(|c| (c.dst.as_path(), Some(c.src.as_path()))).collect();
+    gui::daemon_gate::is_deployed(&dir.join("bin"), version, &files)
+}
+
+/// What `install_in` did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Installed {
+    /// The files were replaced and the service started (its ack).
+    Deployed(gui::daemon_gate::Ack),
+    /// R14-E: bin\ already held exactly this deployment: nothing was
+    /// stopped or replaced; a service was started only if none ran (its
+    /// ack: `Exited` when one already holds the lock).
+    AlreadyDeployed(gui::daemon_gate::Ack),
 }
 
 /// R11-E/R12-E: `--install`'s deploy of `version` into `dir`, under the
@@ -199,26 +212,36 @@ fn deploy_copies(copies: &[DeployCopy]) -> std::io::Result<()> {
 /// 4. the copies;
 /// 5. `bin\.version` committed (durably), then the update's hold ended, by
 ///    the generation step 1 saw: the deployment metadata LAST.
+///
+/// R14-E (Astra 12): between 1 and 2, THE deployed predicate over exactly
+/// the files supplied (`deployed_as`): bin\ that already holds them is not
+/// stopped or replaced (R13 quiesced a correct service for a second
+/// install); and every supplied file must be copied before the commit.
 pub(crate) fn install_in(
     dir: &std::path::Path,
     version: &str,
     copies: &[DeployCopy],
     daemon: &mut std::process::Command,
     mid: &dyn Fn(),
-) -> anyhow::Result<gui::daemon_gate::Ack> {
+) -> anyhow::Result<Installed> {
     use gui::daemon_gate::{acquire_with, quiesce_held, spawn_acked, ACK_WAIT, QUIESCE_GATE_WAIT};
     let deadline = std::time::Instant::now() + QUIESCE_GATE_WAIT;
     let gate = acquire_with(dir, QUIESCE_GATE_WAIT, &|| {})?;
     let deploy = gate.may_deploy(version)?;
+    if deployed_as(dir, version, copies) {
+        log::info!("install: v{version} is already deployed in bin\\: nothing stopped or replaced");
+        deploy.deployed();
+        return Ok(Installed::AlreadyDeployed(spawn_acked(&gate, daemon, ACK_WAIT)?));
+    }
     quiesce_held(&gate, deadline, &|| {})
         .map_err(|e| anyhow::anyhow!("the running service could not be stopped ({e:#}): nothing was replaced"))?;
     mid();
     let sidecar = dir.join("bin").join(".version");
     withdraw_sidecar(&sidecar).map_err(|e| anyhow::anyhow!("{e}: nothing was replaced"))?;
-    deploy_copies(copies)?;
+    deploy_copies(copies).map_err(|e| anyhow::anyhow!("{e}: the deployment is incomplete and not recorded; run --install again"))?;
     commit_sidecar(&sidecar, version).map_err(|e| anyhow::anyhow!("{e}"))?;
     deploy.deployed();
-    spawn_acked(&gate, daemon, ACK_WAIT)
+    Ok(Installed::Deployed(spawn_acked(&gate, daemon, ACK_WAIT)?))
 }
 
 /// R13-E: before any executable in bin\ is replaced or removed, its
@@ -236,12 +259,6 @@ fn withdraw_sidecar(sidecar: &std::path::Path) -> Result<(), String> {
 /// flushed and renamed into place.
 fn commit_sidecar(sidecar: &std::path::Path, version: &str) -> Result<(), String> {
     daemon::privfile::write_durable(sidecar, version.as_bytes(), false).map_err(|e| format!("the deployed version could not be recorded ({}): {e}", sidecar.display()))
-}
-
-/// R13-E: bin\ holds `version`: its `.version` names it AND its executable
-/// exists. A sidecar that cannot be read is not a match (the deploy runs).
-fn deployed_is(target: &std::path::Path, version: &str) -> bool {
-    target.is_file() && std::fs::read_to_string(target.with_file_name(".version")).is_ok_and(|v| v.trim() == version)
 }
 
 /// R11-E/R12-E: the uninstall hook's removal of `dir\bin`, under the
@@ -300,7 +317,17 @@ pub(crate) fn bin_sync_in_with(
     use gui::daemon_gate::{acquire_with, quiesce_held, QUIESCE_GATE_WAIT};
     let target = dir.join("bin").join("pulse.exe");
     let sidecar = target.with_file_name(".version");
-    if deployed_is(&target, version) {
+    // R14-E (Astra 12): the files this deploy supplies, decided once: the
+    // same set is checked (THE deployed predicate, before and under the
+    // gate) and copied.
+    let ctl_source = current.with_file_name("pulse-ctl.exe");
+    let mut copies = vec![DeployCopy { src: current.to_path_buf(), dst: target.clone() }];
+    if ctl_source.exists() {
+        copies.push(DeployCopy { src: ctl_source, dst: target.with_file_name("pulse-ctl.exe") });
+    } else {
+        log::warn!("bin-sync: no sibling pulse-ctl.exe; controller CLI not deployed");
+    }
+    if deployed_as(dir, version, &copies) {
         return Ok(false);
     }
     let deployed = std::fs::read_to_string(&sidecar).unwrap_or_default();
@@ -311,21 +338,13 @@ pub(crate) fn bin_sync_in_with(
     // this version go in at all, and is it there already (another deployer
     // finished, and maybe started its service, while this one waited)?
     let deploy = gate.may_deploy(version).map_err(|e| format!("bin-sync: {e:#}; nothing copied, will retry next boot"))?;
-    if deployed_is(&target, version) {
+    if deployed_as(dir, version, &copies) {
         log::info!("bin-sync: v{version} was deployed while this one waited for the gate");
         deploy.deployed();
         return Ok(false);
     }
     quiesce_held(&gate, deadline, on_blocked).map_err(|e| format!("bin-sync: {e:#}; nothing copied, will retry next boot"))?;
     withdraw_sidecar(&sidecar).map_err(|e| format!("bin-sync: {e}; nothing copied, will retry next boot"))?;
-    let ctl_source = current.with_file_name("pulse-ctl.exe");
-    if !ctl_source.exists() {
-        log::warn!("bin-sync: no sibling pulse-ctl.exe; controller CLI not deployed");
-    }
-    let mut copies = vec![DeployCopy { src: current.to_path_buf(), dst: target.clone(), required: true }];
-    if ctl_source.exists() {
-        copies.push(DeployCopy { src: ctl_source, dst: target.with_file_name("pulse-ctl.exe"), required: true });
-    }
     deploy_copies(&copies).map_err(|e| format!("bin-sync: copy failed ({e}); will retry next boot"))?;
     // Sidecar written LAST, only after a successful copy — a failed sync
     // must retry next boot, never lie about the deployed version.
@@ -638,9 +657,9 @@ fn install() -> anyhow::Result<()> {
     // and continue, the main exe still works).
     let ctl_target = target.with_file_name("pulse-ctl.exe");
     let ctl_source = current.with_file_name("pulse-ctl.exe");
-    let mut copies = vec![DeployCopy { src: current.clone(), dst: target.clone(), required: true }];
+    let mut copies = vec![DeployCopy { src: current.clone(), dst: target.clone() }];
     if ctl_source.exists() {
-        copies.push(DeployCopy { src: ctl_source, dst: ctl_target.clone(), required: false });
+        copies.push(DeployCopy { src: ctl_source, dst: ctl_target.clone() });
     } else {
         println!(
             "warning: no sibling pulse-ctl.exe next to this binary; controller CLI not installed"
@@ -670,7 +689,13 @@ fn install() -> anyhow::Result<()> {
     // under the service gate — no Pulse GUI's reconnect starts the old
     // bin\pulse.exe in between. A service that did not stop, or an update to
     // another version in progress, replaces nothing (an error).
-    let ack = install_in(&state::data_dir(), env!("CARGO_PKG_VERSION"), &copies, &mut daemon, &|| {})?;
+    let (ack, kept) = match install_in(&state::data_dir(), env!("CARGO_PKG_VERSION"), &copies, &mut daemon, &|| {})? {
+        Installed::Deployed(ack) => (ack, false),
+        Installed::AlreadyDeployed(ack) => (ack, true),
+    };
+    if kept {
+        println!("bin\\ already holds this build: nothing was stopped or replaced");
+    }
     if ctl_target.exists() {
         println!("Installed controller CLI to {}", ctl_target.display());
     }
@@ -702,6 +727,7 @@ fn install() -> anyhow::Result<()> {
     println!("Installed to {}", target.display());
     let launched = match ack {
         gui::daemon_gate::Ack::Ready => "daemon launched".to_string(),
+        gui::daemon_gate::Ack::Exited if kept => "the daemon already running was kept".to_string(),
         gui::daemon_gate::Ack::Exited => "the daemon exited at once (another instance holds its lock? see daemon.log)".to_string(),
         gui::daemon_gate::Ack::Killed(why) | gui::daemon_gate::Ack::Unended(why) => format!("the daemon did not start: {why}"),
     };

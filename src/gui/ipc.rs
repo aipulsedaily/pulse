@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use crate::gui::daemon_gate::GateHeld;
+use crate::gui::daemon_gate::{GateHeld, StartUnderWay};
 use crate::gui::portowner::PortOwner;
 use crate::protocol::{write_frame, C2D, D2C, DaemonInfo, MAX_FRAME};
 use crate::state::daemon_info_path;
@@ -27,6 +27,10 @@ pub struct IpcClient {
     /// sends C2D::BlockText to a proto < 2 daemon (an old daemon DROPS the
     /// client on an undecodable frame); everything else degrades silently.
     pub proto: u32,
+    /// R14-E: the service's effective typed-ssh persistence lane, from its
+    /// published record (`daemon_gate::ServiceRecord`). Off: nothing of the
+    /// typed lane is offered (its session list included).
+    pub typed_lane: bool,
     /// Millis-since-start of the last frame received; a stale value forces a
     /// reconnect even if the socket looks open (R7).
     last_rx_ms: Arc<AtomicU64>,
@@ -245,13 +249,41 @@ impl std::error::Error for StuckService {}
 /// being applied (vA to vB)…") and an unended start that blocks new ones
 /// (`UnendedStart`) are said too: the GUI shows them instead of the generic
 /// "Daemon unreachable" banner.
+///
+/// R14-E (Astra 13, Opus A, Neon 1 R13-5, Neon 2 F4): a start under way
+/// that has not published (`StartUnderWay`) is said too, by its pid and how
+/// long it has been starting, escalating past `START_PATIENCE`
+/// (`start_notice`). R13 waited 5 s, then dropped it into "could not reach
+/// the daemon after launching it" and the generic banner.
 pub fn skew_notice(e: &anyhow::Error) -> Option<String> {
-    use crate::gui::daemon_gate::{UnendedStart, UpdateHeld};
+    use crate::gui::daemon_gate::{filetime_now, StartUnderWay, UnendedStart, UpdateHeld};
     e.downcast_ref::<ProtoSkew>()
         .map(|s| s.0.clone())
         .or_else(|| e.downcast_ref::<StuckService>().map(|s| s.0.clone()))
         .or_else(|| e.downcast_ref::<UpdateHeld>().map(|s| s.0.clone()))
         .or_else(|| e.downcast_ref::<UnendedStart>().map(|s| s.0.clone()))
+        .or_else(|| e.downcast_ref::<StartUnderWay>().map(|s| start_notice(s, filetime_now()).0))
+}
+
+/// R14-E (pure): what the GUI says about a start under way `s`, as of `now`
+/// (FILETIME u64), and whether it has escalated (past `START_PATIENCE`: it
+/// is not responding, and the user is told which process to end). It never
+/// says who launched it: any process may have (another GUI, the Run key).
+pub fn start_notice(s: &crate::gui::daemon_gate::StartUnderWay, now: u64) -> (String, bool) {
+    use crate::gui::daemon_gate::{age_of, START_PATIENCE};
+    let age = age_of(s.created, now);
+    let pid = s.pid;
+    if age < START_PATIENCE {
+        (format!("The Pulse service is starting (pid {pid}, {}s)\u{2026}", age.as_secs()), false)
+    } else {
+        (
+            format!(
+                "The Pulse service (pid {pid}) is not responding: it has been starting for {}s. End it in Task Manager (pid {pid}), then reopen Pulse.",
+                age.as_secs()
+            ),
+            true,
+        )
+    }
 }
 
 /// A connect failure that is said and never retried into a start (an
@@ -410,7 +442,11 @@ fn stuck_notice(pid: u32, image: RecordedPid, owns_port: bool, answer: OlderAnsw
 }
 
 fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Judge) -> anyhow::Result<IpcClient> {
-    let info: DaemonInfo = serde_json::from_slice(&std::fs::read(info_path)?)?;
+    let bytes = std::fs::read(info_path)?;
+    let info: DaemonInfo = serde_json::from_slice(&bytes)?;
+    // R14-E (Astra 15, Neon 1 R13-6): the service's effective typed-ssh
+    // lane, as its record advertises it (absent, an older Pulse: off).
+    let typed_lane = serde_json::from_slice::<crate::gui::daemon_gate::ServiceRecord>(&bytes).is_ok_and(|r| r.typed_lane);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], info.port));
     if let Err(msg) = crate::protocol::daemon_proto_verdict(info.proto) {
         // M4: an OLDER record. Its pid decides first — never "whatever
@@ -578,6 +614,7 @@ fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Judg
         connected,
         pid: info.pid,
         proto: info.proto,
+        typed_lane,
         last_rx_ms,
         epoch,
         selected,
@@ -662,19 +699,20 @@ pub fn request_shutdown_within(info_path: &std::path::Path, total: Duration) -> 
     Ok(())
 }
 
-/// Connect to the daemon, launching it if needed.
-pub fn connect_or_spawn(ctx: egui::Context) -> anyhow::Result<IpcClient> {
+/// Connect to the daemon, launching it if needed. R14-E: `watch` is the
+/// start under way the last connect reported (`StartUnderWay`), if any.
+pub fn connect_or_spawn(ctx: egui::Context, watch: Option<&StartUnderWay>) -> anyhow::Result<IpcClient> {
     let info_path = daemon_info_path();
-    connect_or_spawn_with(ctx, &info_path, spawn_daemon, &judge_record)
+    connect_or_spawn_watching(ctx, &info_path, spawn_daemon, &judge_record, &SPAWN_GATE, watch)
 }
 
 /// M4: `connect_or_spawn` on its own thread — the GUI never blocks on a
 /// connect, a probe or a spawn (a wedged older daemon once held it ~107 s
 /// per attempt). The result arrives on the returned channel.
-pub fn connect_async(ctx: egui::Context) -> std::sync::mpsc::Receiver<anyhow::Result<IpcClient>> {
+pub fn connect_async(ctx: egui::Context, watch: Option<StartUnderWay>) -> std::sync::mpsc::Receiver<anyhow::Result<IpcClient>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("ipc-connect".into()).spawn(move || {
-        let _ = tx.send(connect_or_spawn(ctx));
+        let _ = tx.send(connect_or_spawn(ctx, watch.as_ref()));
     });
     if let Err(e) = spawned {
         // No thread: the result says so at once (the reconnect loop
@@ -688,7 +726,8 @@ pub fn connect_async(ctx: egui::Context) -> std::sync::mpsc::Receiver<anyhow::Re
 
 /// `connect_or_spawn` against an explicit daemon.json, service starter and
 /// pid judgement (the tests pass fakes; production `spawn_daemon` and
-/// `judge_record`).
+/// `judge_record`), watching no start.
+#[cfg(test)]
 fn connect_or_spawn_with(
     ctx: egui::Context,
     info_path: &std::path::Path,
@@ -699,8 +738,54 @@ fn connect_or_spawn_with(
 }
 
 /// `connect_or_spawn_with` under an explicit in-process spawn gate (tests
-/// use their own).
+/// use their own), watching no start.
+#[cfg(test)]
 pub(crate) fn connect_or_spawn_gated(
+    ctx: egui::Context,
+    info_path: &std::path::Path,
+    spawn: impl FnOnce(&GateHeld) -> anyhow::Result<()>,
+    judge: &dyn Judge,
+    gate: &SpawnGate,
+) -> anyhow::Result<IpcClient> {
+    connect_or_spawn_watching(ctx, info_path, spawn, judge, gate, None)
+}
+
+/// R14-E: `connect_or_spawn_gated`, keeping the CAUSE of a start under way
+/// across retries and timeouts. `watch` is the start the previous connect
+/// reported (`StartUnderWay`). A failure that is not itself said (the gate
+/// stayed busy past this connect's bound, the service did not answer in
+/// time) while that very start is still alive and unpublished is reported
+/// as that start again, never as a generic failure; once it has published
+/// or is gone, the failure is what it is.
+pub(crate) fn connect_or_spawn_watching(
+    ctx: egui::Context,
+    info_path: &std::path::Path,
+    spawn: impl FnOnce(&GateHeld) -> anyhow::Result<()>,
+    judge: &dyn Judge,
+    gate: &SpawnGate,
+    watch: Option<&StartUnderWay>,
+) -> anyhow::Result<IpcClient> {
+    match connect_once(ctx, info_path, spawn, judge, gate) {
+        Err(e) if !is_said(&e) => match watch.filter(|w| still_under_way(info_path, w)) {
+            Some(w) => {
+                log::info!("ipc connect: {e:#}; the service start (pid {}) it waits for is still under way", w.pid);
+                Err(w.clone().into())
+            }
+            None => Err(e),
+        },
+        r => r,
+    }
+}
+
+/// Is the start `w` still alive AND unpublished (its record does not name
+/// it)? Judged on the connect thread (a process query and a file read).
+fn still_under_way(info_path: &std::path::Path, w: &StartUnderWay) -> bool {
+    use crate::gui::daemon_gate::{read_record, stray_state, RecordRead, StrayStart, StrayState};
+    stray_state(&StrayStart { pid: w.pid, created: w.created }) == StrayState::Alive
+        && !matches!(read_record(info_path), RecordRead::Present(r) if r.is_of(w.pid, w.created))
+}
+
+fn connect_once(
     ctx: egui::Context,
     info_path: &std::path::Path,
     spawn: impl FnOnce(&GateHeld) -> anyhow::Result<()>,
@@ -725,6 +810,8 @@ pub(crate) fn connect_or_spawn_gated(
     if updating() {
         return Err(in_process().into());
     }
+    // R14-E: the start under way this connect found (it launched nothing).
+    let mut under_way: Option<StartUnderWay> = None;
     {
         let dir = info_path.parent().unwrap_or(std::path::Path::new("."));
         let held = crate::gui::daemon_gate::acquire_with(dir, crate::gui::daemon_gate::START_GATE_WAIT, &|| gate.on_gate_busy())?;
@@ -747,10 +834,20 @@ pub(crate) fn connect_or_spawn_gated(
         // R13-E: an admitted start that has not published yet (its starter
         // may have died) is waited for below by connecting, never started
         // over and never said as a failure.
+        //
+        // R14-E: if it has not published by the end of the poll below, the
+        // connect reports THAT start (said by its pid and age), never "could
+        // not reach the daemon after launching it": this caller launched
+        // nothing.
         match held.admit() {
             Ok(()) => spawn(&held)?,
-            Err(e) if e.is::<crate::gui::daemon_gate::StartUnderWay>() => log::info!("{e}: connecting once it is up"),
-            Err(e) => return Err(e),
+            Err(e) => match e.downcast::<StartUnderWay>() {
+                Ok(s) => {
+                    log::info!("{s}: connecting once it is up");
+                    under_way = Some(s);
+                }
+                Err(e) => return Err(e),
+            },
         }
     }
     for _ in 0..50 {
@@ -762,6 +859,9 @@ pub(crate) fn connect_or_spawn_gated(
             Err(e) if is_said(&e) => return Err(e),
             Err(_) => {}
         }
+    }
+    if let Some(s) = under_way {
+        return Err(s.into());
     }
     anyhow::bail!("could not reach the daemon after launching it")
 }
