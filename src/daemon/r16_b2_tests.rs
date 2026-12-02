@@ -702,8 +702,10 @@ fn discard_expiry_never_waits_for_a_busy_slot() {
     }
     note_discard(b, b"ls\r", DiscardEp::Inject(u64::MAX - 5), reason::UNOWNED);
     core.flush_undelivered_notice(b);
+    assert!(discard(&core, b).is_some(), "premise: B's event is up");
+    // (Aged: from here any expiry — another test's pump included — may
+    // take it; the assertion below is that THIS one is not held up.)
     core.test_age_discard(b, DISCARD_TTL);
-    assert!(discard(&core, b).is_some(), "premise: B's event is up, and old");
     note_discard(a, b"x", DiscardEp::Inject(u64::MAX - 6), reason::UNOWNED);
     let (allocated, publish) = testpoint::pause_for("discard-allocated", a);
     let c = core.clone();

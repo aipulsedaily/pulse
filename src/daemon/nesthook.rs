@@ -1650,6 +1650,8 @@ pub(crate) fn undelivered_note_for(n: usize, why: &str) -> String {
 
 /// R12, pure: `note` with its undelivered-keystrokes part (if any) replaced
 /// by the one for `n` — any other status it carries is kept in front.
+/// (R16: production says it per reason, `with_undelivered_for`.)
+#[cfg(test)]
 pub(crate) fn with_undelivered(note: &str, n: usize) -> String {
     with_undelivered_for(note, n, reason::UNOWNED)
 }
@@ -1799,6 +1801,12 @@ impl Core {
         for (id, slot) in slots {
             let Some(mut last) = slot.try_lock() else { continue };
             let Some(p) = last.as_mut().filter(|p| p.live && now.saturating_duration_since(p.at) >= DISCARD_TTL) else { continue };
+            // (Only a terminal of THIS core — the slots are process-wide:
+            // one core never retires another's note unseen, as test cores
+            // running side by side would.)
+            if self.state.lock().terminal(id).is_none() {
+                continue;
+            }
             p.live = false;
             let serial = p.serial;
             self.persist_status(id, |s| {
