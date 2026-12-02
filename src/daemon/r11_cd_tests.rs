@@ -459,7 +459,7 @@ fn a_survived_foreign_close_never_forks_its_identity() {
     let recs = recs_of(&core, id);
     assert_eq!(recs.iter().map(|r| r.cmd.as_str()).collect::<Vec<_>>(), vec!["ls", "claude", "claude"], "premise: the survived claude's running copy is kept");
     assert_eq!((recs[1].exit, recs[2].end_off, open_of(&core, id)), (Some(255), None, Some(2)), "premise: the running copy is the open record");
-    let snap = core.blocks.lock().get(&id).cloned().expect("store");
+    let snap = core.blocks.lock().get(&id).map(blocks::BlockStore::snapshot).expect("store");
     snap.save(id);
     // Reattach #2, from the sidecar: claude ended (exit 0, prompt 3).
     let core2 = test_core();

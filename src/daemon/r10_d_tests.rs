@@ -159,7 +159,7 @@ fn a_commands_identity_survives_a_restart_and_a_bare_enter() {
     hook(&core, id, "TOKOLD", 6, pre_n("/", 3));
     hook(&core, id, "TOKOLD", 7, pre_xn(130, 4));
     hook(&core, id, "TOKOLD", 8, exec("claude"));
-    let snap = core.blocks.lock().get(&id).cloned().expect("store");
+    let snap = core.blocks.lock().get(&id).map(blocks::BlockStore::snapshot).expect("store");
     let epoch = snap.epoch;
     snap.save(id);
     let side: serde_json::Value =
