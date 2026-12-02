@@ -38,10 +38,15 @@ pub(crate) fn stop_fake(dir: &Path) {
 }
 
 pub(crate) fn this_test_as_child(name: &str) -> Command {
-    use std::os::windows::process::CommandExt;
-    let mut c = Command::new(std::env::current_exe().unwrap());
-    // R15 integration: no window (a caller may replace it: DETACHED).
-    c.creation_flags(crate::NO_WINDOW);
+    as_child(crate::hidden_command(std::env::current_exe().unwrap()), name)
+}
+
+/// R16-E: `this_test_as_child` with NO console (`crate::detached_command`).
+pub(crate) fn this_test_as_detached_child(name: &str) -> Command {
+    as_child(crate::detached_command(std::env::current_exe().unwrap()), name)
+}
+
+fn as_child(mut c: Command, name: &str) -> Command {
     c.args([name, "--exact", "--ignored", "--nocapture", "--test-threads=1"]);
     c
 }
@@ -120,6 +125,8 @@ fn an_update_holds_starts_in_every_process_until_its_replacement_is_deployed() {
     // The new GUI's bin-sync deploys v2.0.0 (production path, under the gate).
     let src = dir.join("pulse-v2.exe");
     std::fs::write(&src, b"v2").unwrap();
+    // R16-E (Astra 14b): the package carries its controller.
+    std::fs::write(dir.join("pulse-ctl.exe"), b"c2").unwrap();
     assert_eq!(crate::bin_sync_in(&dir, &src, "2.0.0"), Ok(true));
     assert_eq!(std::fs::read(dir.join("bin").join("pulse.exe")).unwrap(), b"v2");
     assert!(!dir.join(daemon_gate::UPDATE_MARKER).exists(), "the deploy ended the hold");

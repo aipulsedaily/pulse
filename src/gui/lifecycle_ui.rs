@@ -60,16 +60,19 @@ fn schedule_self_delete() {
     if !me.starts_with(std::env::temp_dir()) {
         return;
     }
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("cmd")
+    let _ = crate::hidden_command("cmd")
         .arg("/C")
         .arg(format!(
             "ping -n 3 127.0.0.1 >nul & del /f \"{}\"",
             me.display()
         ))
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn();
+}
+
+/// The update window's line while the update runs. R16-E (update safety):
+/// sessions reconnect; an update never closes one.
+pub(crate) fn updating_line(from: &str, to: &str) -> String {
+    format!("v{from} \u{2192} v{to} \u{2014} your sessions reconnect in a moment.")
 }
 
 /// The real app mark (Logo A), rendered from the committed 48x48 RGBA blob
@@ -249,10 +252,7 @@ impl eframe::App for UpdatingUi {
         } else {
             (
                 "Updating Pulse".to_string(),
-                format!(
-                    "v{} \u{2192} v{} \u{2014} your terminals will be right back.",
-                    self.from, self.to
-                ),
+                updating_line(&self.from, &self.to),
                 true,
             )
         };

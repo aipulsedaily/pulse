@@ -240,19 +240,26 @@ fn a_reset_of_a_terminal_this_window_no_longer_wants_changes_nothing() {
     drain(&mut app, &ctx, 2);
     let attached: Vec<Uuid> = sent(&app, &mut peer).into_iter().filter_map(|m| if let C2D::Attach { id, .. } = m { Some(id) } else { None }).collect();
     assert!(attached.contains(&t) && attached.contains(&u), "premise: both attached: {attached:?}");
+    // R16-E: each attach is answered as the daemon answers it (Replay,
+    // then StreamPos): a Reset that arrived before it would be superseded.
     for id in [t, u] {
         peer.deliver(D2C::Replay { id, bytes: b"HELLO GRID\r\n".to_vec() });
+        peer.deliver(D2C::StreamPos { id, off: 0 });
     }
-    drain(&mut app, &ctx, 3);
+    drain(&mut app, &ctx, 5);
     let digest = |app: &crate::gui::App, id: Uuid| app.terms.get(&id).map(|b| b.grid_digest());
     let hello_u = digest(&app, u).unwrap();
 
-    // Control: wanted. Rebuilt blank, re-attached with the Reset's sub.
+    // Control: wanted. Re-attached with the Reset's sub; rebuilt (R16-E:
+    // when the re-attach's Replay arrives).
     let hello_t = digest(&app, t).unwrap();
     peer.deliver(D2C::Reset { id: t, sub: 7 });
     drain(&mut app, &ctx, 2);
-    assert_ne!(digest(&app, t).unwrap(), hello_t, "control: the wanted terminal's grid starts blank");
     let msgs = sent(&app, &mut peer);
+    peer.deliver(D2C::Replay { id: t, bytes: b"NEW\r\n".to_vec() });
+    peer.deliver(D2C::StreamPos { id: t, off: 0 });
+    drain(&mut app, &ctx, 3);
+    assert_ne!(digest(&app, t).unwrap(), hello_t, "control: the wanted terminal's grid is rebuilt");
     assert!(msgs.iter().any(|m| matches!(m, C2D::Reattach { id, sub: 7, .. } if *id == t)), "control: re-attached with sub 7: {msgs:?}");
 
     // This window asked to delete u (the modal's action records it): the

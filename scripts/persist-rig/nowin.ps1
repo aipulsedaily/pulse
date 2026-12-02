@@ -31,7 +31,12 @@ public struct PROCESS_INFORMATION { public System.IntPtr hProcess; public System
 public static extern bool CreateProcessW(string app, System.Text.StringBuilder cmd, System.IntPtr pa, System.IntPtr ta,
     bool inherit, uint flags, System.IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
 [DllImport("kernel32.dll")] public static extern bool CloseHandle(System.IntPtr h);
-[DllImport("kernel32.dll")] public static extern uint ResumeThread(System.IntPtr h);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern uint ResumeThread(System.IntPtr h);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool TerminateProcess(System.IntPtr h, uint code);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern uint WaitForSingleObject(System.IntPtr h, uint ms);
+// The rig's own test (spawn_audit's nowin test): the resume fails as a
+// failed ResumeThread does. Never set otherwise.
+public static bool FailResumeForTest;
 public static System.Diagnostics.Process Start(string cmdline, string cwd) {
     const uint CREATE_NO_WINDOW = 0x08000000, CREATE_UNICODE_ENVIRONMENT = 0x00000400, CREATE_SUSPENDED = 0x00000004;
     var si = new STARTUPINFO(); si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
@@ -41,9 +46,26 @@ public static System.Diagnostics.Process Start(string cmdline, string cwd) {
         throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     // Created suspended: the Process (with its own handle) is taken while
     // the child cannot have ended — its exit code is never lost.
-    var p = System.Diagnostics.Process.GetProcessById(pi.dwProcessId);
-    var h = p.Handle;
-    ResumeThread(pi.hThread);
+    // R16-E (Astra 16b): the resume is CHECKED (0xFFFFFFFF is failure; a
+    // previous count above 1 leaves the thread suspended), and a child that
+    // was not resumed, or whose Process could not be taken, is ended and
+    // waited for before the error is thrown: no suspended child is left
+    // behind holding whatever it was started for.
+    System.Diagnostics.Process p = null;
+    try {
+        p = System.Diagnostics.Process.GetProcessById(pi.dwProcessId);
+        var h = p.Handle;
+        uint prev = FailResumeForTest ? 0xFFFFFFFF : ResumeThread(pi.hThread);
+        int err = FailResumeForTest ? 6 : Marshal.GetLastWin32Error();
+        if (prev == 0xFFFFFFFF || prev > 1)
+            throw new System.ComponentModel.Win32Exception(err, "ResumeThread failed for pid " + pi.dwProcessId + " (returned " + prev + ", error " + err + "); the child was ended");
+    } catch {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 10000);
+        if (p != null) p.Dispose();
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        throw;
+    }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return p;
 }

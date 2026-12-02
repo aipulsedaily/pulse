@@ -18,8 +18,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
-use std::os::windows::process::CommandExt;
-use std::process::{Child as StdChild, ChildStdin, Command, Stdio};
+use std::process::{Child as StdChild, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -156,18 +155,16 @@ pub(crate) fn connect(
     size: PtySize,
     handshake: Duration,
 ) -> Result<PipeConn, PipeFail> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let early = |why: String| PipeFail::Fallback { why, hello_sent: false };
     // R15 (CD-4, Astra integration): the pipe lane's spawn point refuses
     // a network client in a test build (`session::test_no_network`).
     #[cfg(test)]
     super::session::test_no_network(&[program], args).map_err(|e| early(format!("ssh: {e}")))?;
-    let mut child = Command::new(program)
+    let mut child = crate::hidden_command(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| early(format!("ssh: {e}")))?;
     let (Some(mut stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())

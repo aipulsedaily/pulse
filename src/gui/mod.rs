@@ -33,6 +33,8 @@ mod r13_e_tests;
 mod r14_e_tests;
 #[cfg(test)]
 mod r15_e_tests;
+#[cfg(test)]
+mod r16_e_tests;
 /// Public within the crate: the launcher_claude_cwd probe composes its
 /// Claude-kind create through the REAL `claude_dir_spec` path.
 pub mod launcher;
@@ -821,6 +823,16 @@ fn preview_key(backend: &TermBackend, max_chars: usize) -> (u64, u16, u16, usize
         backend.size.rows,
         max_chars,
     )
+}
+
+/// R16-E (Astra 15): an attach answer this window awaits (`App::awaited`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Awaited {
+    /// Its plain `C2D::Attach`.
+    Attach,
+    /// The re-attach of a Reset whose effects wait for its Replay
+    /// (`applied` once they have been).
+    Reset { applied: bool },
 }
 
 /// Derived per-terminal activity, recomputed every frame from `ActivityState`
@@ -1734,6 +1746,14 @@ pub struct App {
     /// R15-E (Astra 13): terminals this window asked the daemon to delete,
     /// until a snapshot without them arrives (`wants_attached`).
     deleting: HashSet<Uuid>,
+    /// R16-E (Astra 15): per terminal, the attach answers (Replay, then
+    /// StreamPos) this window still awaits, in the order it asked. One
+    /// connection's Attach/Reattach are served in order, each answered
+    /// with its Replay and StreamPos enqueued together, in the same
+    /// `clients` hold that mints (Attach) or checks (Reattach) the desired-
+    /// subscription generation, and every Reset to a modern client is
+    /// enqueued in a `clients` hold too (`reset_attached`, `while_held`).
+    awaited: HashMap<Uuid, std::collections::VecDeque<Awaited>>,
     /// The launcher palette (selector §4) — overlay when opened from the +
     /// chevron, or the §6.1 empty-state embed (`embedded` flag). None ⇒ zero
     /// cost, no candidate index.
@@ -2158,6 +2178,7 @@ impl App {
             sandbox_sessions_opened: false,
             undelivered_seen: None,
             deleting: HashSet::new(),
+            awaited: HashMap::new(),
             launcher: None,
             launcher_btn_rect: None,
             pending_create: None,
@@ -2961,6 +2982,7 @@ impl App {
                 self.ipc = Some(client);
                 // Fresh connection: rebuild every screen from journal replay.
                 self.terms.clear();
+                self.awaited.clear();
                 self.blocks.clear();
                 self.history = None;
                 self.blocks_stamp = self.blocks_stamp.wrapping_add(1);
@@ -3088,6 +3110,15 @@ impl App {
                     // Journal tail: replay it into the grid but don't count it as
                     // live activity (it's historical, delivered on attach).
                     parsed += bytes.len();
+                    // R16-E (Astra 15): the Replay answering a Reset's
+                    // accepted re-attach: the Reset's effects happen NOW,
+                    // just before the new world is parsed into a fresh grid.
+                    if let Some(Awaited::Reset { applied }) = self.awaited.get_mut(&id).and_then(|q| q.front_mut()) {
+                        if !*applied {
+                            *applied = true;
+                            self.apply_reset(id);
+                        }
+                    }
                     if let Some(backend) = self.terms.get_mut(&id) {
                         let t0 = self.perf3.is_some().then(Instant::now);
                         backend.advance(&bytes);
@@ -3193,37 +3224,10 @@ impl App {
                         log::info!("reset of {id} ignored: this window no longer shows it (deleted, or never attached)");
                         continue;
                     }
-                    // remote-completion: the world this terminal's listings
-                    // describe is being rewritten. Drop them.
-                    self.comp_cache.remove(&id);
                     // The daemon rewrote this terminal's world (restore); a
                     // fresh serialized Replay follows — via our own re-Attach
-                    // below (proto ≥ 12), or the legacy daemon push. Start
-                    // from a blank grid sized like the others (per-terminal:
-                    // hooked terminals reserve the composer strip). With no
-                    // committed layout
-                    // (occluded/boot GUI) fall back to the terminal's last
-                    // known PTY size, never the 160×42 default (Bug B: the
-                    // default-size flap resized real PTYs on every boot).
-                    let boot_size = self
-                        .state
-                        .terminals
-                        .iter()
-                        .find(|t| t.id == id)
-                        .filter(|t| t.last_cols >= 2 && t.last_rows >= 2)
-                        .map(|t| GridSize {
-                            cols: t.last_cols.min(1000),
-                            rows: t.last_rows.min(1000),
-                            ..GridSize::default()
-                        })
-                        .unwrap_or_default();
-                    let mut backend =
-                        TermBackend::with_scrollback(boot_size, self.prefs.scrollback_lines);
-                    if let Some((layout, cell)) = self.last_grid {
-                        let _ = backend.resize_to(self.layout_for(id, layout), cell);
-                    }
-                    let (cols, rows) = (backend.size.cols, backend.size.rows);
-                    self.terms.insert(id, backend);
+                    // below (proto ≥ 12), or the legacy daemon push.
+                    //
                     // WIDTH-MISMATCH GARBLE FIX: re-announce OUR real grid by
                     // re-attaching (the sleep-Exited arm's proven pattern) —
                     // a proto ≥ 12 daemon suppressed its blind-size Replay
@@ -3237,38 +3241,46 @@ impl App {
                     // re-attach would then DOUBLE the scrollback, so this
                     // gates on the daemon generation.
                     if self.ipc.as_ref().is_some_and(|c| c.proto >= 12) {
-                        // Search matches indexed the replaced grid — drop
-                        // honestly (the r2-M1 shrink's rule).
-                        if self.selected == Some(id) {
-                            self.search = None;
+                        // R16-E (Astra 15): the Reset's destructive effects
+                        // (a fresh grid, the search, the composer latches,
+                        // the activity baseline, the completion cache) wait
+                        // for the Replay that answers THIS re-attach
+                        // (`apply_reset`, from the Replay arm): a re-attach
+                        // the daemon refuses changes nothing here. R15
+                        // applied them at once, so a refused re-attach left
+                        // the search cleared for good.
+                        //
+                        // A Reset that reaches this window while a plain
+                        // Attach of its own is still unanswered was built
+                        // BEFORE the daemon served that Attach (an Attach's
+                        // Replay is enqueued in the same `clients` hold that
+                        // mints its generation, and a Reset in a `clients`
+                        // hold too): that Attach superseded its `sub`, the
+                        // daemon refuses its re-attach, and the Attach's own
+                        // Replay (into the fresh grid the Attach was sent
+                        // with) brings the new world. Such a Reset is
+                        // superseded: no effect, ever. Its re-attach is still
+                        // sent, so a daemon that served it anyway leaves this
+                        // window subscribed (to a doubled scrollback at
+                        // worst), never unsubscribed.
+                        let (cols, rows) = {
+                            let b = self.fresh_backend(id);
+                            (b.size.cols, b.size.rows)
+                        };
+                        let queue = self.awaited.entry(id).or_default();
+                        if queue.contains(&Awaited::Attach) {
+                            log::info!("reset of {id} (sub {sub}): superseded by this window's newer Attach, no effect");
+                        } else {
+                            queue.push_back(Awaited::Reset { applied: false });
                         }
                         // R14 (CD-1): echoing the Reset's desired-
                         // subscription generation — the daemon serves it only
                         // if this client has not detached (or attached
                         // again) since the Reset was queued.
                         self.send(C2D::Reattach { id, cols, rows, sub });
+                    } else {
+                        self.apply_reset(id);
                     }
-                    // Composer: fresh session — draft kept, latches cleared;
-                    // the new session's first live `pre` re-arms (§2.4).
-                    if let Some(st) = self.composers.get_mut(&id) {
-                        st.on_reset();
-                    }
-                    // task #22: the respawn's banner/prompt render is not a
-                    // CLI streaming episode — re-open the suppression window.
-                    let ast = self.activity.entry(id).or_insert_with(ActivityState::new);
-                    ast.cli_suppress_until = Instant::now() + CLI_ATTACH_SUPPRESS;
-                    ast.cli_stream = false;
-                    // Unread: the daemon rewrote this terminal's world — the
-                    // stale baseline names dead content. Drop it; the fresh
-                    // serialized Replay (following this Reset) re-seeds it,
-                    // so the restore never marks unread (post-update boots
-                    // come up with zero dots).
-                    ast.unread_base = None;
-                    ast.unread_pending = false;
-                    ast.unread_adopt = false;
-                    // Bug A: a fresh session may alert once (respawn is a
-                    // deliberate user act, like boot).
-                    ast.armed = true;
                 }
                 D2C::Error { message } => {
                     self.last_error = Some((message, Instant::now()));
@@ -3338,6 +3350,15 @@ impl App {
                 D2C::StreamPos { id, off } => {
                     // Absolute journal offset where live Output resumes:
                     // the base for anchor↔record joins (P2 §3).
+                    //
+                    // R16-E (Astra 15): it ends every attach answer (its
+                    // Replay may have been too large to send): the oldest
+                    // awaited answer is in. A Reset whose Replay never came
+                    // gets its effects now (a blank grid, as R15 had).
+                    let answered = self.awaited.get_mut(&id).and_then(std::collections::VecDeque::pop_front);
+                    if answered == Some(Awaited::Reset { applied: false }) {
+                        self.apply_reset(id);
+                    }
                     if let Some(b) = self.terms.get_mut(&id) {
                         b.set_stream_pos(off);
                     }
@@ -3384,23 +3405,7 @@ impl App {
                     // backend exactly like the D2C::Reset arm (atomic swap);
                     // composer latches were gated by on_exited above.
                     if asleep && self.terms.contains_key(&id) {
-                        let boot_size = self
-                            .state
-                            .terminals
-                            .iter()
-                            .find(|t| t.id == id)
-                            .filter(|t| t.last_cols >= 2 && t.last_rows >= 2)
-                            .map(|t| GridSize {
-                                cols: t.last_cols.min(1000),
-                                rows: t.last_rows.min(1000),
-                                ..GridSize::default()
-                            })
-                            .unwrap_or_default();
-                        let mut backend =
-                            TermBackend::with_scrollback(boot_size, self.prefs.scrollback_lines);
-                        if let Some((layout, cell)) = self.last_grid {
-                            let _ = backend.resize_to(self.layout_for(id, layout), cell);
-                        }
+                        let backend = self.fresh_backend(id);
                         let (cols, rows) = (backend.size.cols, backend.size.rows);
                         self.terms.insert(id, backend);
                         // Search matches indexed the replaced grid — drop
@@ -3408,7 +3413,7 @@ impl App {
                         if self.selected == Some(id) {
                             self.search = None;
                         }
-                        self.send(C2D::Attach { id, cols, rows });
+                        self.send_attach(id, cols, rows);
                     }
                 }
                 // remote-completion: the answer to a Tab's question about a
@@ -3567,6 +3572,77 @@ impl App {
         self.terms.contains_key(&id) && self.state.terminal(id).is_some() && !self.deleting.contains(&id)
     }
 
+    /// A blank grid for terminal `id`, sized like the others (per-terminal:
+    /// hooked terminals reserve the composer strip). With no committed
+    /// layout (occluded/boot GUI) it falls back to the terminal's last known
+    /// PTY size, never the 160×42 default (Bug B: the default-size flap
+    /// resized real PTYs on every boot).
+    fn fresh_backend(&self, id: Uuid) -> TermBackend {
+        let boot_size = self
+            .state
+            .terminals
+            .iter()
+            .find(|t| t.id == id)
+            .filter(|t| t.last_cols >= 2 && t.last_rows >= 2)
+            .map(|t| GridSize { cols: t.last_cols.min(1000), rows: t.last_rows.min(1000), ..GridSize::default() })
+            .unwrap_or_default();
+        let mut backend = TermBackend::with_scrollback(boot_size, self.prefs.scrollback_lines);
+        if let Some((layout, cell)) = self.last_grid {
+            let _ = backend.resize_to(self.layout_for(id, layout), cell);
+        }
+        backend
+    }
+
+    /// R16-E (Astra 15): a plain Attach, whose answer is then awaited (a
+    /// Reset that arrives before it is superseded by it).
+    fn send_attach(&mut self, id: Uuid, cols: u16, rows: u16) {
+        self.awaited.entry(id).or_default().push_back(Awaited::Attach);
+        self.send(C2D::Attach { id, cols, rows });
+    }
+
+    /// The effects of a `D2C::Reset` (the daemon rewrote this terminal's
+    /// world), applied when the new world arrives (R16-E: the Replay that
+    /// answers the Reset's accepted re-attach), and only while this window
+    /// still wants the terminal (R15-E). A fresh blank grid; the search over
+    /// the replaced one dropped; the composer's latches cleared; the
+    /// activity state of a fresh session; the remote listings dropped.
+    fn apply_reset(&mut self, id: Uuid) {
+        if !self.wants_attached(id) {
+            log::info!("reset of {id} not applied: this window no longer shows it");
+            return;
+        }
+        // remote-completion: the world this terminal's listings describe was
+        // rewritten. Drop them.
+        self.comp_cache.remove(&id);
+        let backend = self.fresh_backend(id);
+        self.terms.insert(id, backend);
+        // Search matches indexed the replaced grid — drop honestly (the
+        // r2-M1 shrink's rule).
+        if self.selected == Some(id) {
+            self.search = None;
+        }
+        // Composer: fresh session — draft kept, latches cleared; the new
+        // session's first live `pre` re-arms (§2.4).
+        if let Some(st) = self.composers.get_mut(&id) {
+            st.on_reset();
+        }
+        // task #22: the respawn's banner/prompt render is not a CLI
+        // streaming episode — re-open the suppression window.
+        let ast = self.activity.entry(id).or_insert_with(ActivityState::new);
+        ast.cli_suppress_until = Instant::now() + CLI_ATTACH_SUPPRESS;
+        ast.cli_stream = false;
+        // Unread: the daemon rewrote this terminal's world — the stale
+        // baseline names dead content. Drop it; the fresh serialized Replay
+        // re-seeds it, so the restore never marks unread (post-update boots
+        // come up with zero dots).
+        ast.unread_base = None;
+        ast.unread_pending = false;
+        ast.unread_adopt = false;
+        // Bug A: a fresh session may alert once (respawn is a deliberate user
+        // act, like boot).
+        ast.armed = true;
+    }
+
     fn apply_snapshot(&mut self, state: SharedState) {
         self.state = state;
         self.state_gen += 1;
@@ -3574,6 +3650,8 @@ impl App {
         // has left the snapshot (its id is never reused).
         let present: HashSet<Uuid> = self.state.terminals.iter().map(|t| t.id).collect();
         self.deleting.retain(|id| present.contains(id));
+        // R16-E: nothing more is awaited for a terminal that is gone.
+        self.awaited.retain(|id, _| present.contains(id));
         // Sandbox verification only (an isolated TC_DATA_DIR): open the
         // session list of terminal TC_GUI_OPEN_SESSIONS once, so the dialog
         // can be screenshot-checked without driving the mouse.
@@ -3662,7 +3740,7 @@ impl App {
             }
         }
         for &(id, cols, rows) in &to_attach {
-            self.send(C2D::Attach { id, cols, rows });
+            self.send_attach(id, cols, rows);
         }
         if let Some(p) = &mut self.perf3 {
             if !to_attach.is_empty() {
