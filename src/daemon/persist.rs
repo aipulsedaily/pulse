@@ -2517,6 +2517,11 @@ impl Core {
     pub fn on_holder_event(&self, id: Uuid, gen: u64, at: HolderAt, ev: &blocks::BlockEvent) -> i64 {
         let blocks::HookVerb::Holder { verb, json } = &ev.verb else { return 0 };
         let (verb, json, token, abs, alt) = (verb.as_str(), json.as_slice(), ev.token.as_str(), at.abs, at.alt);
+        // R13 (Opus A R12-1, B2): a nested reader's "no hooks here" note,
+        // under its injection's own token (agreed with Section A).
+        if verb == verbs::HNOTE && self.nesthook_nohook_note(id, gen, token, json) {
+            return 0;
+        }
         if verb == verbs::HNOTE && self.inband_note(id, token, json) {
             return 0;
         }
@@ -3512,6 +3517,9 @@ impl Core {
             self.persist_history_adopt(id, scratch.flatten());
             return closed;
         };
+        // R13 (Astra lock table): what is logged under the writer is written
+        // after it (declared before the writer guard: dropped after it).
+        let defer = super::nesthook::LogDefer::new();
         let mut w = writer.lock();
         // Under the writer: is the session the one selected — still the
         // runtime's spawn?
@@ -3520,7 +3528,7 @@ impl Core {
             let mut map = self.persist.lock();
             let Some(rt) = map.get_mut(&id) else { return false };
             if rt.epoch != epoch {
-                log::info!("terminal {id}: a release for a replaced session runtime ignored ({why})");
+                super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: a release for a replaced session runtime ignored ({why})"));
                 return false;
             }
             if !is_open(rt) {
@@ -3538,7 +3546,7 @@ impl Core {
                 rt.typed_transport.clone(),
             )
         };
-        log::debug!("terminal {id}: held-session input released ({why})");
+        super::nesthook::emit_log(log::Level::Debug, format!("terminal {id}: held-session input released ({why})"));
         let same_spawn = rt_gen != 0 && Some(rt_gen) == now_gen && writer_is(&writer, &self.sessions.lock(), id);
         let episode = match &typed {
             None => true,
@@ -3548,16 +3556,18 @@ impl Core {
                 ours && self.nested_open.lock().contains(&id) && transport.proves(now_gen)
             }
         };
-        let owned = confirmed && same_spawn && episode;
+        // R13 (Astra 9): never into a nested reader whose write failed
+        // part-way (it may still be parked in its reads).
+        let owned = confirmed && same_spawn && episode && !self.nesthook_quarantined(id);
         if !held.is_empty() && !owned {
             #[cfg(test)]
             TEST_RELEASE_DISCARDED.lock().get_or_insert_with(HashMap::new).insert(id, held.len());
             // R12 (Opus A N4): said on the tab, not only in the log.
-            super::nesthook::note_undelivered(id, held.len());
-            log::info!(
+            super::nesthook::note_undelivered(id, &held);
+            super::nesthook::emit_log(log::Level::Info, format!(
                 "terminal {id}: {} byte(s) of input typed while (re)attaching DISCARDED ({why}) — the shell they were typed for is not established in front",
                 held.len()
-            );
+            ));
         } else if !held.is_empty() {
             // The user typed while the connection came up: that is the user
             // driving the shell — no chain re-establish may type after it
@@ -3569,17 +3579,18 @@ impl Core {
             #[cfg(test)]
             TEST_RELEASE_WRITTEN.lock().get_or_insert_with(HashMap::new).insert(id, delivered.is_ok());
             match delivered {
-                Ok(()) => log::info!("terminal {id}: {} byte(s) of input typed while (re)attaching delivered ({why})", held.len()),
+                Ok(()) => super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: {} byte(s) of input typed while (re)attaching delivered ({why})", held.len())),
                 Err(e) => {
-                    super::nesthook::note_undelivered(id, held.len());
-                    log::warn!(
+                    super::nesthook::note_undelivered(id, &held);
+                    super::nesthook::emit_log(log::Level::Warn, format!(
                         "terminal {id}: {} byte(s) of input typed while (re)attaching could NOT be delivered ({why}): {e}",
                         held.len()
-                    )
+                    ))
                 }
             }
         }
         drop(w);
+        drop(defer);
         self.flush_undelivered_notice(id);
         self.persist_history_adopt(id, scratch);
         true
@@ -6211,6 +6222,15 @@ pub(super) fn test_end_upload(id: Uuid) {
     uploads().remove(&id);
 }
 
+/// TEST ONLY (R13 B2): terminal `id`'s upload started past `INBAND_MAX`
+/// (the persist tick's overdue check ends it).
+#[cfg(test)]
+pub(super) fn test_upload_overdue(id: Uuid) {
+    if let Some(u) = uploads().get_mut(&id) {
+        u.started = Instant::now().checked_sub(INBAND_MAX + Duration::from_secs(1)).expect("an instant past the upload bound");
+    }
+}
+
 /// TEST ONLY (R11): terminal `id`'s upload in flight as the step its
 /// current phase waits for.
 #[cfg(test)]
@@ -7511,6 +7531,9 @@ impl Core {
         // re-check the upload table under their writer, so its removal
         // below stops them either way.
         let mut waited = false;
+        // R13 (Astra lock table): what is logged under the writer is written
+        // after it (declared before the writer guard: dropped after it).
+        let defer = super::nesthook::LogDefer::new();
         let mut guard = if unblock || deliver {
             writer.as_ref().map(|w| {
                 w.try_lock().unwrap_or_else(|| {
@@ -7525,7 +7548,7 @@ impl Core {
         };
         let fresh = |proven: Option<Instant>| proven.is_some_and(|at| !waited && proof_now(id).saturating_duration_since(at) <= PROOF_TTL);
         if proven.is_some() && !fresh(proven) {
-            log::info!("terminal {id}: the remote shell's reply no longer vouches for it — the writer was busy since (held input needs process evidence now)");
+            super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: the remote shell's reply no longer vouches for it — the writer was busy since (held input needs process evidence now)"));
         }
         // Only the upload this was called for: one that replaced it while
         // the writer was awaited is not ended by it.
@@ -7560,7 +7583,10 @@ impl Core {
             // reading for the stream too (its `ready` not yet observed):
             // its end line releases that read; at a prompt it is an inert
             // comment-plus-syntax-error line (`INBAND_TAIL`).
-            if unblock && matches!(u.phase, UpPhase::Sending(_) | UpPhase::Ready(_)) {
+            // R13 (Astra 9): never after a reader whose completion failed
+            // (`step_done` false: it is quarantined, its reads may still be
+            // taking lines) — the end line's `\r` would be one of them.
+            if unblock && step_done && matches!(u.phase, UpPhase::Sending(_) | UpPhase::Ready(_)) {
                 terminated = w
                     .write_all(format!("\r{}{}\r", bootstrap::INBAND_END, bootstrap::INBAND_TAIL).as_bytes())
                     .and_then(|_| w.flush())
@@ -7577,10 +7603,10 @@ impl Core {
             if !u.held.is_empty() && deliver && still && terminated && step_done {
                 delivered = w.write_all(&u.held).and_then(|_| w.flush()).is_ok();
                 if delivered {
-                    log::info!("terminal {id}: {} byte(s) typed during the holder install delivered", u.held.len());
+                    super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: {} byte(s) typed during the holder install delivered", u.held.len()));
                 }
             } else if !terminated || !step_done {
-                log::info!("terminal {id}: the holder stream's end line could not be written — nothing held is released after it");
+                super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: the holder stream's end line could not be written (or a nested reader is quarantined) — nothing held is released after it"));
             }
             let _ = w.flush();
         }
@@ -7590,14 +7616,15 @@ impl Core {
         }
         if !u.held.is_empty() && !delivered {
             if owner != UpOwner::SpawnGone {
-                super::nesthook::note_undelivered(id, u.held.len());
+                super::nesthook::note_undelivered(id, &u.held);
             }
-            log::info!(
+            super::nesthook::emit_log(log::Level::Info, format!(
                 "terminal {id}: {} byte(s) typed for the remote shell during the holder install dropped — that shell is not in front ({owner:?})",
                 u.held.len()
-            );
+            ));
         }
         drop(guard);
+        drop(defer);
         if owner == UpOwner::SpawnGone {
             // Its spawn is gone: the id's flags, status and injection (if
             // any) are a successor's now — none of them is touched.
@@ -7669,7 +7696,12 @@ impl Core {
     ///
     /// R10: `upload` = the token of the upload the failed payload was a step
     /// of (None: not an upload step) — that upload only.
-    pub(super) fn inband_guard_failed(&self, id: Uuid, upload: Option<&str>, why: &str) {
+    ///
+    /// R13 (Neon 1 F5): split at the writer. `inband_guard_failed_locked`
+    /// ends the upload under the caller's writer hold (nothing logged, no
+    /// status); `inband_guard_failed_after` says it and stands the payload
+    /// down once no writer is held (`nesthook::AfterWriter::GuardFailed`).
+    pub(super) fn inband_guard_failed_locked(&self, id: Uuid, upload: Option<&str>) -> Option<usize> {
         let u = {
             let mut map = uploads();
             if map.get(&id).is_some_and(|u| upload == Some(u.tok.as_str()) && matches!(u.phase, UpPhase::Arch | UpPhase::Ready(_))) {
@@ -7678,13 +7710,19 @@ impl Core {
                 None
             }
         };
-        if let Some(u) = u {
+        u.map(|u| {
             // (Said once the caller released the writer.)
-            super::nesthook::note_undelivered(id, u.held.len());
-            log::info!(
-                "terminal {id}: in-band holder install stopped: {why} ({} held byte(s) discarded)",
-                u.held.len()
-            );
+            super::nesthook::note_undelivered(id, &u.held);
+            u.held.len()
+        })
+    }
+
+    /// R13 (Neon 1 F5): the rest of a failed guard, with NO writer held
+    /// (`removed`: the held bytes of the upload `inband_guard_failed_locked`
+    /// ended, if it ended one).
+    pub(super) fn inband_guard_failed_after(&self, id: Uuid, removed: Option<usize>, why: &str) {
+        if let Some(n) = removed {
+            log::info!("terminal {id}: in-band holder install stopped: {why} ({n} held byte(s) discarded)");
             typed_promotion_done(id);
             let why = why.to_string();
             self.persist_status(id, |s| s.note = format!("not persistent: {why}"));
@@ -7699,16 +7737,27 @@ impl Core {
     ///
     /// R10: `upload` = the token of the upload the abandoned payload was a
     /// step of (None: not an upload step) — that upload only.
-    pub(super) fn inband_abandoned_by_input(&self, id: Uuid, upload: Option<&str>) {
-        let u = {
-            let mut map = uploads();
-            if map.get(&id).is_some_and(|u| upload == Some(u.tok.as_str()) && matches!(u.phase, UpPhase::Arch | UpPhase::Ready(_)) && u.held.is_empty()) {
-                map.remove(&id)
-            } else {
-                None
-            }
-        };
-        if u.is_some() {
+    ///
+    /// R13 (Neon 1 F5): split at the writer — this part ends the upload
+    /// under the caller's writer hold and returns whether it did;
+    /// `inband_abandoned_after` says it and stands the payload down once
+    /// no writer is held (`nesthook::AfterWriter::Abandoned`). R12 ran
+    /// `persist_payload_stopped` → a status broadcast under the writer.
+    pub(super) fn inband_abandoned_locked(&self, id: Uuid, upload: Option<&str>) -> bool {
+        let mut map = uploads();
+        if map.get(&id).is_some_and(|u| upload == Some(u.tok.as_str()) && matches!(u.phase, UpPhase::Arch | UpPhase::Ready(_)) && u.held.is_empty()) {
+            map.remove(&id).is_some()
+        } else {
+            false
+        }
+    }
+
+    /// R13 (Neon 1 F5): the rest of `inband_abandoned_locked`, with NO
+    /// writer held.
+    pub(super) fn inband_abandoned_after(&self, id: Uuid, removed: bool) {
+        #[cfg(test)]
+        super::testpoint::hit_for("abandoned-after", id);
+        if removed {
             log::info!("terminal {id}: in-band holder install stopped: you typed at the prompt before it started");
             self.persist_status(id, |s| s.note = "not persistent: you typed at the prompt before the install started".into());
         }

@@ -1782,7 +1782,9 @@ impl Core {
                 if !replaying {
                     self.typed_promotion_precheck(id, depth, shell);
                 }
-                self.nesthook_on_init(id, depth);
+                // R13 (Astra 8): an acknowledgement only when EXACT and LIVE
+                // — this hook's own token, its spawn, not a re-delivery.
+                self.nesthook_init_ack(id, depth, &ev.token, gen.or_else(|| self.sessions.lock().get(&id).map(|s| s.gen)), replaying);
                 if !replaying {
                     self.typed_on_nested_init(id, depth, shell);
                 }

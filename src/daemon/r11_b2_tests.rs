@@ -315,8 +315,8 @@ fn an_enclosing_transport_vouches_only_after_the_injections_own_payload() {
             // R12: the payload alone is not enough — the injected shell's
             // own acknowledgement (its `init`) releases the bytes.
             core.test_send_payload(id);
-            let depth = core.blocks.lock().get(&id).map_or(0, |s| s.nested_depth());
-            core.nesthook_on_init(id, depth);
+            // R13: its EXACT, LIVE acknowledgement (its token, its depth).
+            core.test_ack_init(id);
             core.test_release_acknowledged(id);
         } else {
             core.cancel_nesthook(id, "test stand-down");
