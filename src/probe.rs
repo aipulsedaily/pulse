@@ -14808,6 +14808,11 @@ fn case_generated_scripts() -> anyhow::Result<()> {
         let (_, out, _) = run_lines(shell, "", &hooks.reader, &stray, "echo END", None)?;
         check(!any_note(&out), format!("{shell}: lines that are not ours: nothing said ({:?})", out.trim()));
     }
+    // A body that is evaluated (and here sets no token and says no init):
+    // the eval path never says it — whatever the body does.
+    let quiet_body = bs::NestedInjection { ack_tok: Some(tok.to_string()), ..bs::nested_injection_with("echo BODY-RAN") };
+    let (_, out, _) = reader_run("bash", "", &quiet_body, "echo END")?;
+    check(out.contains("BODY-RAN") && !any_note(&out), format!("bash: an evaluated body never says it ({:?})", out.trim()));
     for shell in ["bash", "zsh"] {
         let (_, out, _) = reader_run(shell, "", &hooks, "echo END")?;
         check(inited(&out) && !any_note(&out), format!("{shell}: hooked — its init is the answer, no note"));

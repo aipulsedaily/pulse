@@ -1537,15 +1537,17 @@ pub const NESTED_LINE_MAX: usize = 3800;
 /// after `stty echo`: `ESC]7717;<tok>;hnote;<hex>BEL` with the hex of
 /// `NOHOOK_NOTE_FAMILY_JSON` (no family) or `NOHOOK_NOTE_DECODE_JSON`
 /// (nothing decoded), where `<tok>` is the injection's own hook token
-/// (`NestedInjection::ack_tok`, the erase line's last field). Only when
-/// all four tags matched (the lines are ours, whole), nothing was
-/// evaluated (`__pulse_v`: the eval path's own `init` is its answer), the
-/// token is lowercase hex, and — like the hook body — only in a shell that
+/// (`NestedInjection::ack_tok`, the erase line's last field, taken into
+/// `__pulse_t`). Only when all four tags matched (`__pulse_t` is assigned
+/// only inside their gate: the lines are ours, whole), nothing was
+/// evaluated (the eval path unsets `__pulse_t` before its eval: its own
+/// `init` is its answer), the token is lowercase hex, and — like the hook
+/// body — only in a shell that
 /// carries NO Pulse token (`[ -z "${__TC_TOK-}" ]`): a parent shell that
 /// is back in front (the nested one already exited) can never send it.
 /// fish cannot parse the reader at all: it never answers (the daemon's
 /// timeout stays its backstop).
-const NESTED_READER_TEMPLATE: &str = " unset __pulse_a __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_o __pulse_t __pulse_v __pulse_x;stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in \" : ' #pb:'\"*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in \" : ' #pb:'\"*)case $__pulse_c in \" : ' #pc:'\"*)case $__pulse_z in \" : ' #pz:'\"*)case $__pulse_e in \" : ' #pe:\"*)__pulse_e=${__pulse_e#\" : ' #pe:\"};__pulse_e=${__pulse_e%\"'\"};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;__pulse_o=1;__pulse_t=${__pulse_e##*|};__pulse_e=${__pulse_e%|*};[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#\" : ' #pb:'\"}${__pulse_c#\" : ' #pc:'\"}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#\" : ' #pz:'\"}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_o __pulse_t;__pulse_v=1;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;[ -z \"${__pulse_v-}\" ]&&[ -n \"${__pulse_o-}\" ]&&[ -z \"${__TC_TOK-}\" ]&&case ${__pulse_t-} in ''|*[^0-9a-f]*);;*)case $__pulse_k in '')__pulse_x={NOHOOK_FAMILY_HEX};;*)__pulse_x={NOHOOK_DECODE_HEX};;esac;printf '\\033]7717;%s;hnote;%s\\007' \"$__pulse_t\" \"$__pulse_x\";;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_o __pulse_t __pulse_v __pulse_x;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
+const NESTED_READER_TEMPLATE: &str = " unset __pulse_a __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_t __pulse_x;stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in \" : ' #pb:'\"*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in \" : ' #pb:'\"*)case $__pulse_c in \" : ' #pc:'\"*)case $__pulse_z in \" : ' #pz:'\"*)case $__pulse_e in \" : ' #pe:\"*)__pulse_e=${__pulse_e#\" : ' #pe:\"};__pulse_e=${__pulse_e%\"'\"};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;__pulse_t=${__pulse_e##*|};__pulse_e=${__pulse_e%|*};[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#\" : ' #pb:'\"}${__pulse_c#\" : ' #pc:'\"}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#\" : ' #pz:'\"}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_t;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;[ -z \"${__TC_TOK-}\" ]&&case ${__pulse_t-} in ''|*[^0-9a-f]*);;*)case $__pulse_k in '')__pulse_x={NOHOOK_FAMILY_HEX};;*)__pulse_x={NOHOOK_DECODE_HEX};;esac;printf '\\033]7717;%s;hnote;%s\\007' \"$__pulse_t\" \"$__pulse_x\";;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_t __pulse_x;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
 /// The reader line itself: `NESTED_READER_TEMPLATE` with the hex of the two
 /// "no hooks here" notes (`NOHOOK_NOTE_FAMILY_JSON`, `NOHOOK_NOTE_DECODE_JSON`).
 static NESTED_READER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -2184,7 +2186,7 @@ mod tests {
         let r = NESTED_READER.as_str();
         let off = r.find("case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;").expect("allexport off first");
         assert!(off < r.find("read -r").unwrap(), "before anything is read");
-        let unset = r.find("{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_o __pulse_t;").expect("staging gone before the body");
+        let unset = r.find("{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_t;").expect("staging gone before the body");
         let restore = r.find("[ -n \"$__pulse_a\" ]&&set -a;eval").expect("restored for the body only");
         assert!(unset < restore);
         assert!(r.ends_with("[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a"), "restored on every path");

@@ -19,8 +19,9 @@ fn decoded(json: &str) -> (String, serde_json::Value) {
 
 /// The two notes are the agreed JSON, decode as `hnote` kind `nohook`, and
 /// the reader prints exactly their hex — after `stty echo`, after the
-/// family's eval, guarded by: all four tags ours (`__pulse_o`), nothing
-/// evaluated (`__pulse_v`), no Pulse token in the shell, a hex token.
+/// family's eval, guarded by: all four tags ours (the token is assigned only inside their gate), nothing
+/// evaluated (the eval path unsets the token first), no Pulse token in the
+/// shell, a hex token.
 #[test]
 fn the_reader_says_no_hooks_here_only_where_nothing_was_evaluated() {
     for (json, why) in [(NOHOOK_NOTE_FAMILY_JSON, "family"), (NOHOOK_NOTE_DECODE_JSON, "decode")] {
@@ -35,22 +36,22 @@ fn the_reader_says_no_hooks_here_only_where_nothing_was_evaluated() {
     let note = r.find(r#"printf '\033]7717;%s;hnote;%s\007' "$__pulse_t" "$__pulse_x""#).expect("the note is printed");
     assert_eq!(r.matches("hnote").count(), 1, "once");
     let guard = r
-        .find(r#"[ -z "${__pulse_v-}" ]&&[ -n "${__pulse_o-}" ]&&[ -z "${__TC_TOK-}" ]&&case ${__pulse_t-} in ''|*[^0-9a-f]*);;*)case $__pulse_k in '')__pulse_x="#)
+        .find(r#"[ -z "${__TC_TOK-}" ]&&case ${__pulse_t-} in ''|*[^0-9a-f]*);;*)case $__pulse_k in '')__pulse_x="#)
         .expect("nothing evaluated, all four tags ours, no token in this shell, a hex token");
     assert!(r[guard..note].contains(&format!("__pulse_x={fam};;*)__pulse_x={dec};;esac;")), "no family (no sum to check) → family; else decode");
     assert!(r.find("stty echo").unwrap() < guard, "after the echo is back");
     assert!(r.find("eval").unwrap() < guard, "after the family's eval");
-    let ok = r.find("__pulse_o=1;").expect("set when the four tags matched");
+    let ok = r.find("__pulse_t=").expect("the token is assigned");
     let gate = r.find(&format!("case $__pulse_e in \"{}\"*)", NESTED_TAGS[3])).unwrap();
-    assert!(gate < ok, "inside the innermost tag case");
-    let v = r.find("__pulse_v=1;").expect("set on the eval path");
+    assert!(gate < ok && r.matches("__pulse_t=").count() == 1, "only inside the innermost tag case: no line of the user's can be taken for one");
+    let v = r.find("{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_t;").expect("the eval path drops the note's token");
     assert!(v < r.find("eval \"$__pulse_d\"").unwrap() && r[..v].contains("base64 -d"), "just before the eval, after a decode");
     // The token is the erase line's last field, split off before either
     // family takes its sum (`${__pulse_e#*|}` is zsh's).
     let t = r.find("__pulse_t=${__pulse_e##*|};__pulse_e=${__pulse_e%|*};").expect("the token is split off");
     assert!(t < r.find("[ -n \"${BASH_VERSION-}\" ]").unwrap());
     // Every staging name is reset first and unset last.
-    for n in ["__pulse_o", "__pulse_t", "__pulse_v", "__pulse_x"] {
+    for n in ["__pulse_t", "__pulse_x"] {
         assert!(r.starts_with(" unset ") && r[..r.find(';').unwrap()].contains(n), "{n} reset first");
         assert!(r.rsplit("unset ").nth(1).is_some_and(|last| last.contains(n)), "{n} unset at the end");
     }
