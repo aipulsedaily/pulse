@@ -14592,7 +14592,7 @@ fn case_typed_lane_off() -> anyhow::Result<()> {
 }
 
 /// R13 (integration: A4's reader note × B2's dispatch, end to end). In a
-/// Pulse ssh terminal, `sudo su -s /bin/dash` opens a nested shell Pulse's
+/// Pulse ssh terminal, `sudo su -s <dash>` opens a nested shell Pulse's
 /// hook bodies do not fit (dash is neither bash nor zsh). Its injection's
 /// REAL reader runs in that dash and says "no hooks here" (`hnote`
 /// `{"kind":"nohook"}` under the injection's own token); the daemon takes it
@@ -14605,8 +14605,12 @@ fn case_nohook_after_sudo_su() -> anyhow::Result<()> {
     let Some(rig) = persist_rig() else {
         return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with sudo and dash)".into()));
     };
-    let dash = rig_run(&rig, "command -v dash; sudo -n true && echo SUDO-OK", b"")?;
-    anyhow::ensure!(dash.contains("/dash") && dash.contains("SUDO-OK"), "premise: the rig has dash and passwordless sudo: {dash:?}");
+    let probe = rig_run(&rig, "command -v dash; sudo -n true && echo SUDO-OK", b"")?;
+    anyhow::ensure!(probe.contains("SUDO-OK"), "premise: the rig has passwordless sudo: {probe:?}");
+    // (Alpine installs it as /usr/bin/dash — no /bin/dash.)
+    let dash = probe.lines().map(str::trim).find(|l| l.starts_with('/') && l.ends_with("/dash")).map(str::to_string);
+    let Some(dash) = dash else { anyhow::bail!("premise: the rig has dash: {probe:?}") };
+    let opener = format!("sudo su -s {dash}");
     let log0 = daemon_log_len();
     let mut c = Conn::open()?;
     let _ = c.first_snapshot()?;
@@ -14617,11 +14621,11 @@ fn case_nohook_after_sudo_su() -> anyhow::Result<()> {
     let mut rid = 13700u64;
     await_hooked_prompt(&mut ctl, &mut rid, id, 120)?;
     std::thread::sleep(Duration::from_millis(500));
-    c.send(&C2D::Input { id, bytes: b"sudo su -s /bin/dash\r".to_vec() })?;
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
     await_log(log0, 30, &format!("terminal {id}: nested hook injection armed (depth 1"))?;
     let armed = Instant::now();
     c.send(&C2D::Input { id, bytes: b"echo NOHOOK$((6*7))\r".to_vec() })?;
-    await_log(log0, 30, &format!("terminal {id}: the nested shell at depth 1 (opener sudo su -s /bin/dash) has no Pulse hooks"))?;
+    await_log(log0, 30, &format!("terminal {id}: the nested shell at depth 1 (opener {opener}) has no Pulse hooks"))?;
     let acked = armed.elapsed();
     anyhow::ensure!(acked < Duration::from_secs(8), "the no-hooks note came {acked:?} after the arm — not before INIT_TIMEOUT's backstop");
     await_screen(&mut ctl, &mut rid, id, 15, "NOHOOK42", |l| l.iter().any(|x| x.trim_start().starts_with("NOHOOK42")))?;
