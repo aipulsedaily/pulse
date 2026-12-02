@@ -316,11 +316,24 @@ pub(super) struct NestHook {
     /// (`Core::ingest_drained`), and is discarded if it never does within
     /// `RELEASE_DRAIN_MAX` of the acknowledgement.
     acked_at: Option<Instant>,
+    /// R15 (Opus A L2, Neon 1/2): the ingest WATERMARK the next delayed
+    /// piece waits for — the reader's cumulative read count taken at the
+    /// verdict that found the ingest behind, and when (see
+    /// `Core::ingest_reached`). R14 waited for `in_flight == 0`, which a
+    /// sustained stream may never show: the release starved and was
+    /// discarded although its shell was plainly in front.
+    drain_mark: Option<(u64, Instant)>,
+    /// R15 (Astra 2a): why input is discarded while `waiting` is
+    /// `AckWait::Discard` (an overflow, or evidence that can never release
+    /// it) — the discard event's reason.
+    discard_why: &'static str,
 }
 
 /// R14 (Astra 4a): how long input waiting for an acknowledged shell may
 /// wait for the ingest to catch up (an exit already read off the PTY must
-/// be seen before the release) before it is discarded instead.
+/// be seen before the release) before it is discarded instead. R15: counted
+/// from the watermark the piece waits for (the ingest's lag), not from the
+/// acknowledgement — a long release under sustained output is not stalled.
 const RELEASE_DRAIN_MAX: Duration = Duration::from_secs(2);
 
 /// R13 (Astra 8): input waiting for an injection's acknowledgement.
@@ -509,6 +522,9 @@ enum Routed {
     Held,
     /// Written here, after the injection's payload and held bytes.
     Written,
+    /// R15 (Astra 2b): the terminal is being deleted — nothing is written
+    /// (the caller writes nothing either).
+    Closed,
 }
 
 /// R14 (Astra 14): what became of an overflowing chunk handed to the
@@ -900,6 +916,8 @@ impl NestHook {
             waiting: AckWait::No,
             ack: None,
             acked_at: None,
+            drain_mark: None,
+            discard_why: reason::OVERFLOW,
         }
     }
 
@@ -945,8 +963,9 @@ impl NestHook {
                 // (The caller takes what was held: it is said.)
                 // The wait outlives its discarded bytes: what follows them
                 // is discarded until it ends.
-                if self.waiting != AckWait::No {
+                if self.waiting == AckWait::Hold {
                     self.waiting = AckWait::Discard;
+                    self.discard_why = reason::OVERFLOW;
                 }
             }
             InputRoute::Deliver | InputRoute::DeliverAbandon | InputRoute::FlushThenDeliver => {}
@@ -1233,7 +1252,23 @@ struct PublishedDiscard {
     live: bool,
 }
 
-static PUBLISHED: parking_lot::Mutex<std::collections::BTreeMap<Uuid, PublishedDiscard>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+/// R15 (Astra 11, Neon 1 F6): per terminal, its PUBLICATION SLOT: the last
+/// event published, behind a lock held from the serial's allocation through
+/// the status publication and its broadcast (`Core::flush_undelivered_notice`)
+/// — so events reach the state, and every client, in serial order. R14
+/// allocated the serial in one hold and published after it: a newer episode
+/// could publish first, and the older one was then never published at all
+/// (a late flush never publishes over a newer serial). The outer map is a
+/// leaf; a slot is taken with NO other lock held (it is held across
+/// `persist_status`: `state`, then the snapshot broadcast).
+type PubSlot = std::sync::Arc<parking_lot::Mutex<Option<PublishedDiscard>>>;
+
+static PUBLISHED: parking_lot::Mutex<std::collections::BTreeMap<Uuid, PubSlot>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// Terminal `id`'s publication slot (created on first use).
+fn pub_slot(id: Uuid) -> PubSlot {
+    PUBLISHED.lock().entry(id).or_default().clone()
+}
 
 /// R14: the source of `DiscardEvent::episode` (never reused in a run).
 static NEXT_EPISODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1260,10 +1295,135 @@ pub(super) fn note_discard(id: Uuid, bytes: &[u8], ep: DiscardEp, why: &'static 
     let mut map = UNDELIVERED.lock();
     let v = map.entry(id).or_default();
     match v.last_mut() {
-        // Same episode: one event (its first reason).
-        Some(last) if last.ep == ep => last.keys += n,
+        // Same episode AND same reason: one event. R15 (Astra 11): another
+        // reason is its own event — never merged under the first one (a
+        // write failure is not "its shell was not confirmed").
+        Some(last) if last.ep == ep && last.reason == why => last.keys += n,
         _ => v.push(PendingDiscard { ep, reason: why, keys: n }),
     }
+}
+
+/// R15 (Astra 11): what a write of user bytes did (`write_counted`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wrote {
+    /// Every byte taken and flushed.
+    All,
+    /// The writer failed after taking `accepted` bytes: the rest is KNOWN
+    /// unsent (only that is counted as discarded).
+    Failed { accepted: usize },
+    /// Every byte was taken but the flush failed: delivery is UNCERTAIN —
+    /// never counted as discarded (a user would retype a command that may
+    /// have run), only logged.
+    Unflushed,
+}
+
+impl Wrote {
+    pub(super) fn ok(self) -> bool {
+        self == Wrote::All
+    }
+
+    /// The part of `bytes` known not to have reached the PTY.
+    pub(super) fn unsent(self, bytes: &[u8]) -> &[u8] {
+        match self {
+            Wrote::Failed { accepted } => bytes.get(accepted..).unwrap_or_default(),
+            Wrote::All | Wrote::Unflushed => &[],
+        }
+    }
+}
+
+/// R15 (Astra 11): write `bytes` to a PTY writer, counting what it took
+/// (`write_all` loses the count of a partial write: R14 counted the whole
+/// chunk as undelivered although a prefix may have reached the shell).
+pub(super) fn write_counted(w: &mut (dyn Write + Send), bytes: &[u8]) -> Wrote {
+    let mut accepted = 0;
+    while accepted < bytes.len() {
+        match w.write(&bytes[accepted..]) {
+            Ok(0) => return Wrote::Failed { accepted },
+            Ok(n) => accepted += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Wrote::Failed { accepted },
+        }
+    }
+    if w.flush().is_ok() {
+        Wrote::All
+    } else {
+        Wrote::Unflushed
+    }
+}
+
+/// R15 (Opus A L2, Neon 1/2): one spawn's INGEST WATERMARK — the reader's
+/// cumulative count of bytes read off the PTY, and the ingest's cumulative
+/// count of bytes it has fully processed (parsed, hooks applied, journaled,
+/// fanned out). `done >= m` for a read count `m` taken at a verdict proves
+/// that everything read up to that verdict was processed — whatever was
+/// read since. R14 asked `in_flight == 0`, which a sustained stream never
+/// shows. Both counters are monotonic; the increments are `Release` and the
+/// verdict's loads `Acquire`, so the ingest's state changes for the bytes
+/// a mark covers (the blocks' tokens, the nested world) happen-before a
+/// verdict that sees the mark reached.
+#[derive(Debug, Default)]
+pub(crate) struct IngestMarks {
+    read: std::sync::atomic::AtomicU64,
+    done: std::sync::atomic::AtomicU64,
+}
+
+impl IngestMarks {
+    /// The reader read `n` bytes (BEFORE it hands them to the ingest).
+    pub(crate) fn note_read(&self, n: u64) {
+        self.read.fetch_add(n, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The ingest finished processing `n` bytes (AFTER their effects).
+    pub(crate) fn note_done(&self, n: u64) {
+        self.done.fetch_add(n, std::sync::atomic::Ordering::Release);
+    }
+
+    /// (read, done) — read FIRST: `done >= read` then proves everything
+    /// read by this moment processed.
+    fn now(&self) -> (u64, u64) {
+        let read = self.read.load(std::sync::atomic::Ordering::Acquire);
+        let done = self.done.load(std::sync::atomic::Ordering::Acquire);
+        (read, done)
+    }
+}
+
+/// R15: the watermarks of live spawns, by (terminal, spawn generation). A
+/// leaf. Weak: a spawn's reader and ingest threads own its marks (they are
+/// gone once both threads ended — everything read was then processed, or
+/// the pipeline died with its exit).
+static INGEST_MARKS: parking_lot::Mutex<std::collections::BTreeMap<(Uuid, u64), std::sync::Weak<IngestMarks>>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// R15: the watermark of spawn `gen` of terminal `id` — created by the
+/// spawn (`session::spawn_with`, before its reader can read a byte) and
+/// shared by its reader and ingest threads.
+pub(crate) fn ingest_marks(id: Uuid, gen: u64) -> std::sync::Arc<IngestMarks> {
+    let mut map = INGEST_MARKS.lock();
+    if let Some(m) = map.get(&(id, gen)).and_then(std::sync::Weak::upgrade) {
+        return m;
+    }
+    map.retain(|_, w| w.strong_count() > 0);
+    let m = std::sync::Arc::new(IngestMarks::default());
+    map.insert((id, gen), std::sync::Arc::downgrade(&m));
+    m
+}
+
+/// R15 (Astra 2b): terminals being DELETED. Marked first thing in the
+/// deletion (`Core::nesthook_mark_closing`), before any protection (a
+/// reattach hold, the nested injection) is removed: a producer that already
+/// captured the terminal's writer, and gets it after the deletion removed
+/// the injection, writes nothing (R14 removed the injection first: the
+/// queued input then found no entry and went straight into a reader still
+/// parked in its reads). A leaf; ids are never reused, so an entry stays
+/// (a few bytes per deleted terminal per daemon run).
+static CLOSING: parking_lot::Mutex<std::collections::BTreeSet<Uuid>> = parking_lot::Mutex::new(std::collections::BTreeSet::new());
+
+/// R15 (Astra 2b): is terminal `id` being deleted? The cross-section
+/// contract: every producer of input that captured the terminal's writer
+/// asks this AFTER taking it, and writes nothing when true (B2's own
+/// producers ask it inside the router's map hold, `nesthook_route_locked`).
+pub(super) fn closing(id: Uuid) -> bool {
+    CLOSING.lock().contains(&id)
 }
 
 /// R14, pure: the next event for a terminal whose last publication was
@@ -1343,15 +1503,28 @@ impl Core {
         // episode recorded since the last flush — its delta what THIS flush
         // discarded, its total the episode's so far (the hover note says
         // the total: R13 replaced the count, so it shrank and a repeated
-        // count was no news). Serial and total are assigned in ONE leaf
-        // hold, so two flushes never share a serial.
+        // count was no news). R15 (Astra 11): and per REASON.
+        //
+        // R15 (Astra 11): serial allocation AND publication (the status
+        // and its snapshot broadcast) in ONE hold of the terminal's
+        // publication slot: events are published in serial order, each in
+        // a snapshot of its own — a newer episode never publishes first and
+        // so suppresses an older one (R14 allocated, released, then
+        // published).
+        let slot = pub_slot(id);
         for p in pending {
-            let ev = {
-                let mut pubs = PUBLISHED.lock();
-                let (rec, ev) = next_discard(pubs.get(&id).copied(), p, Instant::now());
-                pubs.insert(id, rec);
-                ev
-            };
+            #[cfg(test)]
+            {
+                super::testpoint::hit_for("discard-publish-enter", id);
+                if slot.is_locked() {
+                    super::testpoint::hit_for("discard-publish-waits", id);
+                }
+            }
+            let mut last = slot.lock();
+            let (rec, ev) = next_discard(*last, p, Instant::now());
+            *last = Some(rec);
+            #[cfg(test)]
+            super::testpoint::hit_for("discard-allocated", id);
             log::info!(
                 "terminal {id}: {} typed keystroke(s) were not delivered ({}; episode {}, {} so far) — said on the tab's status line",
                 ev.delta,
@@ -1359,32 +1532,33 @@ impl Core {
                 ev.episode,
                 ev.total
             );
-            // A flush that raced past a later one never publishes over it.
+            // (Belt and braces: in serial order, an older event is never
+            // published over a newer one.)
             self.persist_status(id, |s| {
                 if s.discard.as_ref().is_none_or(|d| d.serial < ev.serial) {
                     s.note = with_undelivered(&s.note, ev.total as usize);
                     s.discard = Some(ev);
                 }
             });
+            drop(last);
+            #[cfg(test)]
+            super::testpoint::hit_for("discard-published", id);
         }
     }
 
     /// R14 (Opus A low): the hover note's undelivered segment, and the
     /// discard event with it, age out after `DISCARD_TTL` (R13's never
     /// did: a tab that once dropped type-ahead said so indefinitely).
-    /// Shared upkeep of the io tick; no lock is held across the publish.
+    /// Shared upkeep of the io tick. R15: each in its terminal's
+    /// publication slot (never between a newer event's allocation and its
+    /// publication); no other lock is held.
     pub(super) fn expire_discards(&self, now: Instant) {
-        let due: Vec<(Uuid, u64)> = {
-            let mut pubs = PUBLISHED.lock();
-            pubs.iter_mut()
-                .filter(|(_, p)| p.live && now.saturating_duration_since(p.at) >= DISCARD_TTL)
-                .map(|(id, p)| {
-                    p.live = false;
-                    (*id, p.serial)
-                })
-                .collect()
-        };
-        for (id, serial) in due {
+        let slots: Vec<(Uuid, PubSlot)> = PUBLISHED.lock().iter().map(|(id, s)| (*id, s.clone())).collect();
+        for (id, slot) in slots {
+            let mut last = slot.lock();
+            let Some(p) = last.as_mut().filter(|p| p.live && now.saturating_duration_since(p.at) >= DISCARD_TTL) else { continue };
+            p.live = false;
+            let serial = p.serial;
             self.persist_status(id, |s| {
                 // Only the event that aged (a newer one keeps its note).
                 if s.discard.as_ref().is_some_and(|d| d.serial == serial) {
@@ -1392,13 +1566,14 @@ impl Core {
                     s.note = super::persist::note_reason(&s.note);
                 }
             });
+            drop(last);
         }
     }
 
     /// TEST ONLY (R14): terminal `id`'s published discard is `by` older.
     #[cfg(test)]
     pub(super) fn test_age_discard(&self, id: Uuid, by: Duration) {
-        if let Some(p) = PUBLISHED.lock().get_mut(&id) {
+        if let Some(p) = pub_slot(id).lock().as_mut() {
             if let Some(at) = p.at.checked_sub(by) {
                 p.at = at;
             }
@@ -1861,7 +2036,8 @@ impl Core {
     /// or an enclosing hop's ssh, only right after the injection's own
     /// payload.
     fn held_owner(&self, id: Uuid, o: &HeldOwner, at: Release) -> bool {
-        if o.token.is_empty() || o.depth == 0 {
+        // R15 (Astra 2b): a terminal being deleted owns nothing.
+        if o.token.is_empty() || o.depth == 0 || closing(id) {
             return false;
         }
         let in_front = self.blocks.lock().get(&id).is_some_and(|s| {
@@ -1891,39 +2067,80 @@ impl Core {
         }
     }
 
-    /// R14 (Astra 4a): has the ingest consumed everything read off terminal
-    /// `id`'s PTY (`Session::in_flight`)? A shell's exit that Pulse has
-    /// already READ (its parent's prompt hook in the ingest's queue) is then
-    /// seen by the ownership verdict that follows. No session: false.
-    fn ingest_drained(&self, id: Uuid) -> bool {
-        self.sessions.lock().get(&id).is_some_and(|s| s.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0)
+    /// R14 (Astra 4a): has the ingest processed what was read off terminal
+    /// `id`'s PTY, so a shell's exit Pulse has already READ (its parent's
+    /// prompt hook in the ingest's queue) is seen by the ownership verdict
+    /// that follows?
+    ///
+    /// R15 (Opus A L2, Neon 1/2): judged on the spawn's WATERMARK
+    /// (`IngestMarks`), not on `in_flight == 0` (which a sustained stream
+    /// never shows: the release starved for `RELEASE_DRAIN_MAX` and was then
+    /// discarded, its shell plainly in front). Reached when the ingest has
+    /// processed everything read by NOW, or everything read by the verdict
+    /// that last found it behind (`mark`, the reader's cumulative count
+    /// then). Behind: `mark` is set (if it was not) and `Err(since)` says
+    /// since when the piece waits. Reached clears `mark` (it is consumed by
+    /// the piece it was taken for). No marks (no session, a spawn whose
+    /// reader has not started or whose pipeline has ended): reached — the
+    /// ownership verdict judges the rest.
+    fn ingest_reached(&self, id: Uuid, mark: &mut Option<(u64, Instant)>) -> Result<(), Instant> {
+        let gen = self.sessions.lock().get(&id).map(|s| s.gen);
+        let marks = gen.and_then(|g| INGEST_MARKS.lock().get(&(id, g)).and_then(std::sync::Weak::upgrade));
+        let Some(marks) = marks else {
+            *mark = None;
+            return Ok(());
+        };
+        let (read, done) = marks.now();
+        if done >= read || mark.is_some_and(|(m, _)| done >= m) {
+            *mark = None;
+            return Ok(());
+        }
+        Err(mark.get_or_insert((read, Instant::now())).1)
     }
 
     /// R14 (Astra 4a): deliver input that waited for injection `serial`'s
-    /// acknowledgement (`acked`: what acknowledged, and when) — DELAYED
+    /// acknowledgement (`acked`: None when there was none; R15: its ingest
+    /// watermark, see `ingest_reached`) — DELAYED
     /// input, written well after the reads that took the payload — under
     /// the writer `w`. It reaches only the shell that acknowledged, as
     /// established at the moment of each write; otherwise it is discarded
     /// (and said):
     ///   * no acknowledgement: nothing proves a reader — discarded;
     ///   * before EACH piece (one submitted line, or the unsubmitted tail)
-    ///     the verdict is taken again: that shell still in front at its
-    ///     depth with its token, the nested world open, its spawn the same
-    ///     (`held_owner` at `Release::Acknowledged`) — and the ingest
-    ///     caught up with the PTY, so an exit already read is seen. A write
-    ///     that BLOCKED (backpressure) is followed by a fresh verdict: a
-    ///     shell that left while it blocked never gets the next line;
+    ///     the verdict is taken again: the ingest caught up with the PTY
+    ///     (R15: up to its watermark, `ingest_reached`), so an exit already
+    ///     read is seen — and then that shell still in front at its depth
+    ///     with its token, the nested world open, its spawn the same
+    ///     (`held_owner` at `Release::Acknowledged`). A write that BLOCKED
+    ///     (backpressure) is followed by a fresh verdict: a shell that left
+    ///     while it blocked never gets the next line;
     ///   * the ingest behind: `may_defer` keeps the rest for the next tick
-    ///     (returned) — for at most `RELEASE_DRAIN_MAX` after the
-    ///     acknowledgement — else it is discarded.
+    ///     (returned; `mark` is the watermark it waits for) — for at most
+    ///     `RELEASE_DRAIN_MAX` after that mark was taken — else it is
+    ///     discarded.
     ///
     /// R13 wrote the whole buffer on one verdict taken up to a pump tick
     /// after the acknowledgement, whatever the ingest had not yet read.
+    ///
+    /// THE ACCEPTED RESIDUAL (LEAD DECISION on Astra 1, R14): a write to a
+    /// shared PTY cannot be bound to the process that will read it. A piece
+    /// handed to the writer on a verdict that held is delivered to whatever
+    /// reads the tty when the bytes get there: if the shell exits while that
+    /// write is blocked (or its exit is still on the wire), that ONE piece —
+    /// at most one submitted line — can reach its parent. Every later piece
+    /// is judged again first, so after the parent's prompt is processed
+    /// nothing more is delivered (pinned: r15_b2 `at_most_the_one_admitted_line`).
+    /// The bytes are ordinary keystrokes the user typed for that shell,
+    /// never a credential; v0.1.22 shipped the same held-release model.
+    ///
+    /// R15 (Astra 11): a failed write counts only what is KNOWN unsent (the
+    /// piece's untaken rest and every later piece); a failed flush counts
+    /// nothing of the piece (uncertain), only the pieces never written.
     fn deliver_delayed_locked(
         &self,
         id: Uuid,
         owner: &HeldOwner,
-        acked: Option<Instant>,
+        acked: Option<&mut Option<(u64, Instant)>>,
         held: Vec<u8>,
         mut w: Option<&mut (dyn Write + Send)>,
         may_defer: bool,
@@ -1940,18 +2157,19 @@ impl Core {
                 rest.len()
             );
         };
+        let mut acked = acked;
         while !rest.is_empty() {
-            let Some(at) = acked else {
+            let Some(mark) = acked.as_deref_mut() else {
                 drop_rest(rest, reason::UNOWNED);
                 return None;
             };
-            let drained = self.ingest_drained(id);
+            let reached = self.ingest_reached(id, mark);
             if !self.held_owner(id, owner, Release::Acknowledged) {
                 drop_rest(rest, reason::OWNER_LEFT);
                 return None;
             }
-            if !drained {
-                if may_defer && at.elapsed() < RELEASE_DRAIN_MAX {
+            if let Err(since) = reached {
+                if may_defer && since.elapsed() < RELEASE_DRAIN_MAX {
                     return Some(rest.to_vec());
                 }
                 drop_rest(rest, reason::UNOWNED);
@@ -1963,9 +2181,17 @@ impl Core {
                 drop_rest(rest, reason::NO_WRITER);
                 return None;
             };
-            if !(w.write_all(piece).is_ok() && w.flush().is_ok()) {
-                note_discard(id, rest, ep, reason::WRITE_FAILED);
-                nwarn!("terminal {id}: {} byte(s) of input held during the hook injection could NOT be delivered (the PTY write failed)", rest.len());
+            let wrote = write_counted(w, piece);
+            if !wrote.ok() {
+                let mut unsent = wrote.unsent(piece).to_vec();
+                unsent.extend_from_slice(tail);
+                note_discard(id, &unsent, ep, reason::WRITE_FAILED);
+                nwarn!(
+                    "terminal {id}: {} byte(s) of input held during the hook injection could NOT be delivered (the PTY write failed; {:?}) — {} byte(s) known unsent",
+                    rest.len(),
+                    wrote,
+                    unsent.len()
+                );
                 return None;
             }
             #[cfg(test)]
@@ -2107,6 +2333,17 @@ impl Core {
             }
         };
         !matches!(self.retire_entry_locked(id, serial, Some(w), &|| true), Retired::Quarantined)
+    }
+
+    /// R15 (Astra 2b): terminal `id` is being DELETED — marked in the
+    /// nested-hook map's hold, FIRST thing in the deletion, before any of
+    /// its input protection (a reattach hold, the injection) is removed.
+    /// From here, input that captured its writer writes nothing (the
+    /// router answers `Closed` in the same map hold that would find the
+    /// entry gone), and no held input is owned (`held_owner`).
+    pub(super) fn nesthook_mark_closing(&self, id: Uuid) {
+        let _map = self.nesthooks.lock();
+        CLOSING.lock().insert(id);
     }
 
     /// R13 (Astra 9): is a reader of terminal `id` quarantined (a write
@@ -2330,7 +2567,8 @@ impl Core {
             return;
         }
         if e.ack.is_some() {
-            self.deliver_delayed_locked(id, &HeldOwner::of(e), e.acked_at, e.held.clone(), w, false);
+            let mut mark = e.drain_mark;
+            self.deliver_delayed_locked(id, &HeldOwner::of(e), Some(&mut mark), e.held.clone(), w, false);
             return;
         }
         let ep = DiscardEp::Inject(e.serial);
@@ -2344,16 +2582,23 @@ impl Core {
             );
             return;
         }
-        let had_writer = w.is_some();
-        let delivered = w.is_some_and(|w| w.write_all(&e.held).is_ok() && w.flush().is_ok());
-        if delivered {
-            ninfo!("terminal {id}: {} byte(s) of input held during the hook injection delivered", e.held.len());
-        } else {
-            note_discard(id, &e.held, ep, if had_writer { reason::WRITE_FAILED } else { reason::NO_WRITER });
-            ninfo!(
-                "terminal {id}: {} byte(s) of input held during the hook injection could not be delivered — the session is gone",
-                e.held.len()
-            );
+        match w.map(|w| write_counted(w, &e.held)) {
+            Some(Wrote::All) => ninfo!("terminal {id}: {} byte(s) of input held during the hook injection delivered", e.held.len()),
+            // R15 (Astra 11): only what is known unsent is counted.
+            Some(wrote) => {
+                note_discard(id, wrote.unsent(&e.held), ep, reason::WRITE_FAILED);
+                nwarn!(
+                    "terminal {id}: {} byte(s) of input held during the hook injection could not be delivered (the PTY write failed; {wrote:?})",
+                    e.held.len()
+                );
+            }
+            None => {
+                note_discard(id, &e.held, ep, reason::NO_WRITER);
+                ninfo!(
+                    "terminal {id}: {} byte(s) of input held during the hook injection could not be delivered — the session is gone",
+                    e.held.len()
+                );
+            }
         }
     }
 
@@ -2363,7 +2608,7 @@ impl Core {
     /// have ended? (Where a parked reader's neutral completion may go: four
     /// `:` no-op lines in any POSIX shell.) Called under the writer.
     fn endpoint_open(&self, id: Uuid, o: &HeldOwner) -> bool {
-        if o.token.is_empty() || o.depth == 0 {
+        if o.token.is_empty() || o.depth == 0 || closing(id) {
             return false;
         }
         let in_front = self.blocks.lock().get(&id).is_some_and(|s| {
@@ -2419,6 +2664,9 @@ impl Core {
             super::persist::note_typed_while_down(id);
             return Ok(Delivery::NoSession);
         };
+        // R15 (Astra, writer table): a cold journal is opened HERE, before
+        // the writer — the router under it reads an open journal only.
+        self.warm_journal(id);
         #[cfg(test)]
         super::testpoint::hit_for("input-writer", id);
         // R13: lines logged under the writer are written after it (taken
@@ -2435,6 +2683,12 @@ impl Core {
             return Ok(Delivery::Held);
         }
         let routed = self.nesthook_route_locked(id, bytes, submitted, &mut **w);
+        if matches!(routed, Routed::Closed) {
+            drop(w);
+            drop(defer);
+            ninfo!("terminal {id}: input for a terminal being deleted was not written");
+            return Ok(Delivery::NoSession);
+        }
         if matches!(routed, Routed::Held) {
             drop(w);
             drop(defer);
@@ -2490,25 +2744,42 @@ impl Core {
         let now = Instant::now();
         // Read before the map lock (the journal lock is its own leaf): the
         // length at the moment of a submit is what the answer must exceed.
-        let len = self.journal_len(id);
+        // R15 (Astra, writer table): of a journal ALREADY open only — a
+        // cold open (`Journal::open`, the sidecar rehydrate) never runs
+        // under the writer; `write_user_input` warms it before taking it.
+        let len = self.journal_len_open(id);
         let mut late_abandoned: Option<Option<String>> = None;
         // R10: an overflow is judged for THIS entry and on THIS owner, both
         // captured under the same lock that decided the route (R9 looked
         // the entry up again later: removed meanwhile, its chunk went raw).
         let mut overflow: Option<(u64, HeldOwner)> = None;
-        let mut discarded: Option<(Vec<u8>, bool, u64)> = None;
+        let mut discarded: Option<(Vec<u8>, &'static str, u64)> = None;
         let first_hold: bool;
         let route = {
             let mut map = self.nesthooks.lock();
+            // R15 (Astra 2b): judged in the SAME map hold as the entry: the
+            // deletion marks the terminal closing BEFORE it removes the
+            // entry, so input that finds the entry gone because of it finds
+            // the mark (and writes nothing).
+            if closing(id) {
+                return Routed::Closed;
+            }
             let Some(e) = map.get_mut(&id) else {
                 return Routed::Caller;
             };
             first_hold = e.held.is_empty() && e.waiting == AckWait::No;
+            // R15 (Astra 2a): the reason of a discard is the wait's (an
+            // overflow, or evidence that can never release it).
+            let why = match (e.phase, e.waiting) {
+                (Phase::Quarantined, _) => reason::QUARANTINED,
+                (_, AckWait::Discard) => e.discard_why,
+                _ => reason::OVERFLOW,
+            };
             let route = e.route_input(bytes, submitted, len, now);
             if route == InputRoute::DiscardHeld {
                 let mut gone = std::mem::take(&mut e.held);
                 gone.extend_from_slice(bytes);
-                discarded = Some((gone, matches!(e.phase, Phase::Quarantined), e.serial));
+                discarded = Some((gone, why, e.serial));
             }
             match route {
                 InputRoute::DeliverAbandon => {
@@ -2521,10 +2792,15 @@ impl Core {
         };
         // R13 (Astra lock table): what is said about the route is logged
         // with the map released (and, under the writer, at its release).
-        if let Some((gone, quarantined, serial)) = &discarded {
-            note_discard(id, gone, DiscardEp::Inject(*serial), if *quarantined { reason::QUARANTINED } else { reason::OVERFLOW });
-            if *quarantined {
+        if let Some((gone, why, serial)) = &discarded {
+            note_discard(id, gone, DiscardEp::Inject(*serial), why);
+            if *why == reason::QUARANTINED {
                 ninfo!("terminal {id}: {} byte(s) typed while a reader of the injection may still be parked in its reads (a write into it failed) — DISCARDED", gone.len());
+            } else if *why == reason::UNOWNED {
+                ninfo!(
+                    "terminal {id}: {} byte(s) typed before the injected shell acknowledged its payload — DISCARDED (no evidence could ever release them to it)",
+                    gone.len()
+                );
             } else {
                 ninfo!(
                     "terminal {id}: {} byte(s) typed while the injected shell's acknowledgement was awaited — DISCARDED with the hold they outgrew (no evidence to write them on)",
@@ -2798,8 +3074,7 @@ impl Core {
         let ours = |e: &NestHook| serial.is_none_or(|s| e.serial == s);
         let alone = |w: &mut (dyn Write + Send)| match overflow {
             None => ChunkFate::None,
-            Some((o, chunk)) if self.deliver_overflow_alone(id, w, o, chunk) => ChunkFate::Written,
-            Some(_) => ChunkFate::Untouched,
+            Some((o, chunk)) => self.deliver_overflow_alone(id, w, o, chunk),
         };
         let found = {
             let map = self.nesthooks.lock();
@@ -2932,25 +3207,50 @@ impl Core {
         // before the acknowledgement went through `Open`).
         // (A typed ssh's own hop vouches by itself only with the typed lane
         // on — R14, Neon 1 R13-3: off, it waits like every other shell.)
+        //
+        // R15 (Astra 2a): the wait ENDS here only where the evidence needs
+        // no acknowledgement — the bytes go out now on this verdict
+        // (`owned`: a hop's own ssh, lane on) — or there is no shell to
+        // acknowledge (a stale step's empty body). Anywhere else it stays
+        // until the injected shell's exact, live acknowledgement (or its
+        // "no hooks here" note) and the delivery decision that follows, or
+        // until the entry's removal (a stand-down, INIT_TIMEOUT): held when
+        // that acknowledgement can release it (`Release::Acknowledged`),
+        // DISCARDING when nothing ever could (`Evidence::Unknown`: a second
+        // hop inside a Pulse ssh terminal; a hop's own ssh already gone).
+        // R14 tested whether the evidence COULD release and, when it could
+        // not, ended the wait: `AwaitInit` is `Open`, and the first chunk
+        // typed after the payload went raw, before any acknowledgement, to
+        // whatever shell had taken the no-op lines.
         let own_hop = owner.evidence_for_release().own_hop(owner.depth) && super::persist::typed_lane_on(id);
-        let awaits_ack = !owned && !stale_step && !own_hop && self.held_owner(id, &owner, Release::Acknowledged);
+        let can_ack = !owned && !stale_step && !own_hop && self.held_owner(id, &owner, Release::Acknowledged);
+        let wait = if owned || stale_step {
+            AckWait::No
+        } else if can_ack {
+            AckWait::Hold
+        } else {
+            AckWait::Discard
+        };
         let retained = {
             let mut map = self.nesthooks.lock();
             match map.get_mut(&id).filter(|e| ours(e)) {
                 Some(e) => {
                     // The reader is no longer exposed: every line is in.
                     e.payload_written(Instant::now());
+                    e.waiting = wait;
                     if stale_step {
                         // Its empty body was the reads' completion: the
                         // entry ends now that it was written (R12 removed
                         // it before the write).
                         map.remove(&id);
                         false
-                    } else if awaits_ack {
+                    } else if wait == AckWait::Hold {
                         e.held = std::mem::take(&mut held);
                         true
                     } else {
-                        e.waiting = AckWait::No;
+                        if wait == AckWait::Discard {
+                            e.discard_why = reason::UNOWNED;
+                        }
                         false
                     }
                 }
@@ -2968,7 +3268,8 @@ impl Core {
                 fate = ChunkFate::Counted;
             }
             if owned {
-                let written = w.write_all(&held).is_ok() && w.flush().is_ok();
+                let wrote = write_counted(w, &held);
+                let written = wrote.ok();
                 ok = written;
                 if written && overflow.is_some() {
                     fate = ChunkFate::Written;
@@ -2982,9 +3283,10 @@ impl Core {
                         held.len()
                     );
                 } else {
-                    note_discard(id, &held, ep, reason::WRITE_FAILED);
+                    // R15 (Astra 11): only what is known unsent is counted.
+                    note_discard(id, wrote.unsent(&held), ep, reason::WRITE_FAILED);
                     nwarn!(
-                        "terminal {id}: {} byte(s) of input held during the hook injection could NOT be delivered after the payload (the PTY write failed)",
+                        "terminal {id}: {} byte(s) of input held during the hook injection could NOT be delivered after the payload (the PTY write failed; {wrote:?})",
                         held.len()
                     );
                 }
@@ -3012,9 +3314,22 @@ impl Core {
     /// R10: an overflowing chunk whose injection is gone (removed or
     /// replaced since its route was decided — nothing of it is left to
     /// write before it): judged now, under the writer, on the owner
-    /// captured with its route. True = written.
-    fn deliver_overflow_alone(&self, id: Uuid, w: &mut (dyn Write + Send), owner: &HeldOwner, chunk: &[u8]) -> bool {
-        self.held_owner(id, owner, Release::Elsewhere) && w.write_all(chunk).is_ok() && w.flush().is_ok()
+    /// captured with its route.
+    ///
+    /// R15 (Astra 11): a write that fails part-way counts what is known
+    /// unsent HERE (`Counted`); not written at all: `Untouched` (the caller
+    /// counts the chunk).
+    fn deliver_overflow_alone(&self, id: Uuid, w: &mut (dyn Write + Send), owner: &HeldOwner, chunk: &[u8]) -> ChunkFate {
+        if !self.held_owner(id, owner, Release::Elsewhere) {
+            return ChunkFate::Untouched;
+        }
+        match write_counted(w, chunk) {
+            Wrote::All => ChunkFate::Written,
+            wrote => {
+                note_discard(id, wrote.unsent(chunk), DiscardEp::Inject(owner.serial), reason::WRITE_FAILED);
+                ChunkFate::Counted
+            }
+        }
     }
 
     /// The injection engine, riding the 250ms flush tick beside
@@ -3216,29 +3531,31 @@ impl Core {
             let map = self.nesthooks.lock();
             map.get(&id)
                 .filter(|e| e.serial == serial && (e.ack.is_some() || matches!(e.phase, Phase::Hooked)))
-                .map(|e| (HeldOwner::of(e), e.ack, e.acked_at, e.ack == Some(Ack::NoHooks)))
+                .map(|e| (HeldOwner::of(e), e.ack.is_some() && e.acked_at.is_some(), e.drain_mark, e.ack == Some(Ack::NoHooks)))
         };
-        let Some((owner, ack, acked_at, stand_down)) = taken else { return };
+        let Some((owner, acked, mut mark, stand_down)) = taken else { return };
         // R14 (Astra 4a): the entry (and its wait) stays while its input is
         // written: what is not written yet is still its, and later input
         // still queues behind it. A shell's acknowledgement with no time
         // never happens; none at all (a typed reattach's marker) releases
         // nothing.
         let held = self.nesthooks.lock().get_mut(&id).filter(|e| e.serial == serial).map(|e| std::mem::take(&mut e.held)).unwrap_or_default();
-        let rest = self.deliver_delayed_locked(id, &owner, ack.and(acked_at), held, Some(&mut **w), true);
+        let rest = self.deliver_delayed_locked(id, &owner, acked.then_some(&mut mark), held, Some(&mut **w), true);
         let stood_down = {
             let mut map = self.nesthooks.lock();
             match (map.get_mut(&id).filter(|e| e.serial == serial), rest) {
                 // The ingest is behind: the rest waits for the next tick,
                 // AHEAD of anything (nothing could be typed meanwhile: the
-                // writer is held).
+                // writer is held) — R15: for the watermark it waits for.
                 (Some(e), Some(mut r)) => {
                     r.extend_from_slice(&e.held);
                     e.held = r;
+                    e.drain_mark = mark;
                     false
                 }
                 (Some(e), None) => {
                     e.waiting = AckWait::No;
+                    e.drain_mark = None;
                     if stand_down {
                         map.remove(&id);
                     }
@@ -3298,6 +3615,24 @@ impl Core {
         if let Some(serial) = serial {
             self.release_acknowledged(id, serial);
         }
+    }
+
+    /// R15 (Astra, writer table): the length of terminal `id`'s journal
+    /// only if it is ALREADY open — no file is opened (for a caller holding
+    /// the terminal's writer; see `warm_journal`).
+    pub(super) fn journal_len_open(&self, id: Uuid) -> Option<u64> {
+        let j = self.journals.lock().get(&id).cloned()?;
+        let len = j.lock().absolute_len();
+        Some(len)
+    }
+
+    /// R15 (Astra, writer table): open terminal `id`'s journal now, if it
+    /// is cold (no lock held) — so a path about to take the writer never
+    /// opens it under it.
+    pub(super) fn warm_journal(&self, id: Uuid) {
+        let _ = self.journal(id);
+        #[cfg(test)]
+        super::testpoint::hit_for("journal", id);
     }
 
     /// Journal length helper (the quiescence clock both phases read).
@@ -3426,9 +3761,12 @@ impl Core {
         let typed = {
             // (Declared before the writer guard: dropped after it.)
             let _defer = LogDefer::new();
+            self.warm_journal(id);
             let mut w = writer.lock();
             // Measured BEFORE the write: every byte after this is the echo.
-            let len = self.journal_len(id).unwrap_or(seen);
+            // R15: of the journal warmed above (never opened under the
+            // writer).
+            let len = self.journal_len_open(id).unwrap_or(seen);
             let now = Instant::now();
             // A late payload's episode must still be the one on screen —
             // checked HERE, under the writer lock, right before typing.
@@ -3497,6 +3835,10 @@ mod r13_b2_tests;
 #[cfg(test)]
 #[path = "r14_b2_tests.rs"]
 mod r14_b2_tests;
+
+#[cfg(test)]
+#[path = "r15_b2_tests.rs"]
+mod r15_b2_tests;
 
 #[cfg(test)]
 mod tests {
