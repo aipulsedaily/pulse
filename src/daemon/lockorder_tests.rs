@@ -1478,7 +1478,8 @@ fn held_input_is_never_flushed_into_the_shell_left_behind() {
     let id = Uuid::new_v4();
     let written = nested_injection_holding(&core, id);
     core.cancel_nesthook(id, "test stand-down");
-    assert_eq!(&written.lock()[..], b"rm -rf build\r", "control: delivered to the shell it was typed for");
+    // R12 (Astra 5): the parked reads get their neutral completion first.
+    assert!(written.lock().ends_with(b"rm -rf build\r"), "control: delivered to the shell it was typed for");
 }
 
 /// M1: a SUCCESSFUL payload's held input is judged again after the
@@ -1723,8 +1724,9 @@ fn held_input_of_a_guarded_episode_needs_transport_evidence() {
         core.test_guarded_injection_holding(id, 3, "ssh u@h", &key, ssh, b"ls\r");
         let written = capture_writes(&core, id);
         core.cancel_nesthook(id, "test stand-down");
-        let got = written.lock().clone();
-        assert_eq!(got.is_empty(), !evidence, "evidence {evidence}: delivered exactly with positive transport evidence ({:?})", String::from_utf8_lossy(&got));
+        let got = String::from_utf8_lossy(&written.lock()).into_owned();
+        // (R12, Astra 5: the parked reads get a neutral completion either way.)
+        assert_eq!(got.contains("ls\r"), evidence, "evidence {evidence}: delivered exactly with positive transport evidence ({got:?})");
     }
 }
 

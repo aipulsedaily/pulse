@@ -3552,6 +3552,8 @@ impl Core {
         if !held.is_empty() && !owned {
             #[cfg(test)]
             TEST_RELEASE_DISCARDED.lock().get_or_insert_with(HashMap::new).insert(id, held.len());
+            // R12 (Opus A N4): said on the tab, not only in the log.
+            super::nesthook::note_undelivered(id, held.len());
             log::info!(
                 "terminal {id}: {} byte(s) of input typed while (re)attaching DISCARDED ({why}) — the shell they were typed for is not established in front",
                 held.len()
@@ -3568,13 +3570,17 @@ impl Core {
             TEST_RELEASE_WRITTEN.lock().get_or_insert_with(HashMap::new).insert(id, delivered.is_ok());
             match delivered {
                 Ok(()) => log::info!("terminal {id}: {} byte(s) of input typed while (re)attaching delivered ({why})", held.len()),
-                Err(e) => log::warn!(
-                    "terminal {id}: {} byte(s) of input typed while (re)attaching could NOT be delivered ({why}): {e}",
-                    held.len()
-                ),
+                Err(e) => {
+                    super::nesthook::note_undelivered(id, held.len());
+                    log::warn!(
+                        "terminal {id}: {} byte(s) of input typed while (re)attaching could NOT be delivered ({why}): {e}",
+                        held.len()
+                    )
+                }
             }
         }
         drop(w);
+        self.flush_undelivered_notice(id);
         self.persist_history_adopt(id, scratch);
         true
     }
@@ -4250,8 +4256,11 @@ impl Core {
         // one it is — the episode is not identifiable, nothing is armed.
         // (Elsewhere — a WSL tab, or a shell whose process is not known —
         // none is observable: not judged.)
-        let ssh = episode_ssh_watch(root, opener, since).unwrap_or_default();
+        let ssh = episode_ssh_watch(id, root, opener, since).unwrap_or_default();
         if win32 && root.is_some() && ssh.len() != 1 {
+            // R12 (Opus A N4): never silent — the tab says why this typed
+            // ssh is not kept running.
+            self.persist_status(id, |s| s.note = UNIDENTIFIED_SSH_NOTE.into());
             return None;
         }
         Some(super::nesthook::PayloadGuard {
@@ -4983,7 +4992,11 @@ impl Core {
                     return nesthook::Evidence::Unknown;
                 };
                 // R11 (Astra 4): the episode's OWN ssh — ambiguous: Unknown.
-                match episode_ssh_watch(root, &opener, since) {
+                // R12: a binding that is not final, or whose process ended,
+                // is an empty watch (`proves` nothing); ambiguity and a
+                // first look too late to bind are Unknown. Neither ever
+                // authorizes a credential or a raw-input release.
+                match episode_ssh_watch(id, root, &opener, since) {
                     Some(w) => nesthook::Evidence::Watched(gen, w),
                     None => nesthook::Evidence::Unknown,
                 }
@@ -6097,7 +6110,7 @@ pub(crate) fn inband_window_open(next: usize, acked: usize) -> bool {
     next < acked + INBAND_WINDOW
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpPhase {
     /// Waiting for `uname`/tools.
     Arch,
@@ -6547,6 +6560,25 @@ const INBAND_MAX: Duration = Duration::from_secs(150);
 /// front stands (see `inband_finish_as`).
 const PROOF_TTL: Duration = Duration::from_secs(2);
 
+/// TEST ONLY: how far terminal `id`'s proof clock runs ahead of real time.
+#[cfg(test)]
+pub(super) static TEST_PROOF_SKEW: Mutex<Option<HashMap<Uuid, Duration>>> = Mutex::new(None);
+
+/// R12: the clock an upload reply's proof is judged on (an injectable skew
+/// in tests: a delayed continuation without a sleep).
+fn proof_now(id: Uuid) -> Instant {
+    #[cfg(test)]
+    if let Some(d) = TEST_PROOF_SKEW.lock().as_ref().and_then(|m| m.get(&id).copied()) {
+        return Instant::now() + d;
+    }
+    let _ = id;
+    Instant::now()
+}
+
+/// R12 (Opus A N4): the status note of a typed ssh whose own ssh.exe could
+/// not be identified — no promotion, upload or credential is armed on it.
+pub(crate) const UNIDENTIFIED_SSH_NOTE: &str = "not persistent: Pulse couldn't identify this ssh connection (another ssh with the same arguments, or one it could not read)";
+
 /// The status note of a held session whose exit could not be classified.
 /// R12 (B1-3): the status of a typed episode whose credential was withheld.
 pub(crate) const AUTH_WITHHELD_NOTE: &str =
@@ -6574,6 +6606,21 @@ pub(super) fn ssh_transport_pids(root: u32) -> Vec<u32> {
 /// to an earlier command — never to this hop.
 const EPISODE_SSH_SLACK_MS: u64 = 3_000;
 
+/// R12 (Astra 4): how long AFTER the opener was witnessed its ssh.exe may
+/// still be created. Measured against real OpenSSH in pwsh tabs: the
+/// process is created at most ~26 ms after the witness (and at most ~86 ms
+/// before it); a ten-fold margin. A same-argv ssh.exe created later than
+/// this was started by something else — it is never this hop's.
+const EPISODE_SSH_AFTER_MS: u64 = 250;
+
+/// R12 (Astra 4): the FIRST look at an episode's processes must come this
+/// soon after its creation window closed. Its own ssh.exe could have ended
+/// before a later first look — and a same-argv survivor would then be the
+/// sole match, vouching for a shell that is gone. A first look after it
+/// binds nothing (Unidentified). The census at the sighting
+/// (`episode_census_start`) is that first look in production.
+const EPISODE_FIRST_LOOK_MS: u64 = 2_000;
+
 /// One ssh.exe of a tab's process subtree, as the binding judges it.
 #[derive(Debug, Clone)]
 pub(crate) struct SshRow {
@@ -6600,18 +6647,21 @@ pub(crate) enum SshPick {
 
 /// R11 (Astra 4), pure: the episode's own ssh among `rows` (every ssh.exe
 /// in the tab's subtree) — the one whose argv is the typed opener's
-/// (`want`, after the program), created no earlier than the episode's
-/// opener (`since_ms`, less `EPISODE_SSH_SLACK_MS`). A background tunnel
-/// (other arguments, or older) is never it; a wrapper's own ssh.exe child
-/// (a shim) collapses into the wrapper. Two candidates, or an ssh.exe that
-/// could be the one but cannot be read: ambiguous.
+/// (`want`, after the program), created inside the window around the
+/// opener's sighting (`since_ms`): no earlier than `EPISODE_SSH_SLACK_MS`
+/// before it and (R12, Astra 4) no later than `EPISODE_SSH_AFTER_MS` after
+/// it. A background tunnel (other arguments, older or younger) is never it;
+/// a wrapper's own ssh.exe child (a shim) collapses into the wrapper. Two
+/// candidates, or an ssh.exe that could be the one but cannot be read:
+/// ambiguous.
 pub(crate) fn pick_episode_ssh(rows: &[SshRow], want: &[String], since_ms: u64) -> SshPick {
     let floor = since_ms.saturating_sub(EPISODE_SSH_SLACK_MS);
+    let ceil = since_ms.saturating_add(EPISODE_SSH_AFTER_MS);
     let mut unknown = false;
     let mut cands: Vec<&SshRow> = Vec::new();
     for r in rows {
         match (r.created_ms, &r.argv) {
-            (Some(c), _) if c < floor => {}
+            (Some(c), _) if c < floor || c > ceil => {}
             (Some(_), Some(argv)) => {
                 if argv.get(1..).is_some_and(|a| a == want) {
                     cands.push(r);
@@ -6646,11 +6696,106 @@ pub(crate) fn pick_episode_ssh(rows: &[SshRow], want: &[String], since_ms: u64) 
     }
 }
 
+/// R12 (Astra 4): what an episode's own ssh.exe is bound to — ONE record
+/// per episode (terminal, opener, sighting), shared by every evidence
+/// taker, so no taker can bind a process another one would not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EpisodeBind {
+    /// The creation window is still open: the one candidate seen so far
+    /// (pid, creation time), if any. Nothing is evidence yet.
+    Watching(Option<(u32, u64)>),
+    /// Final: this process, and no other, is the episode's transport. When
+    /// it ends, the evidence ends with it — never handed to a survivor.
+    Bound(u32, u64),
+    /// Final: two different candidates were seen (together or one after
+    /// another), or one could not be read.
+    Ambiguous,
+    /// Final: no candidate was seen while the window was open, or the first
+    /// look came too late to know that the hop's own process had not
+    /// already ended (Astra 4: "vanished before the first lookup").
+    Unidentified,
+}
+
+/// R12 (Astra 4), pure: one look (`pick`, at episode time `now`) applied
+/// to an episode's binding `b` (`first`: no look was taken before).
+///
+/// The binding is decided over the whole creation window, not by the
+/// last look: a candidate seen once stays seen (a second, different one is
+/// ambiguity — the B-then-A and A-ended-then-B shapes); the window's close
+/// makes it final, and nothing changes a final binding (R11 re-picked at
+/// every take: once the foreground ended, a same-argv survivor became the
+/// "only" one).
+pub(crate) fn episode_bind_step(b: EpisodeBind, first: bool, pick: SshPick, now: u64, since: u64) -> EpisodeBind {
+    let close = since.saturating_add(EPISODE_SSH_AFTER_MS);
+    let EpisodeBind::Watching(seen) = b else { return b };
+    if first && now > close.saturating_add(EPISODE_FIRST_LOOK_MS) {
+        return EpisodeBind::Unidentified;
+    }
+    let seen = match pick {
+        SshPick::Ambiguous => return EpisodeBind::Ambiguous,
+        SshPick::One(p, c) => match seen {
+            Some(s) if s != (p, c) => return EpisodeBind::Ambiguous,
+            _ => Some((p, c)),
+        },
+        SshPick::Pending => seen,
+    };
+    if now > close {
+        seen.map_or(EpisodeBind::Unidentified, |(p, c)| EpisodeBind::Bound(p, c))
+    } else {
+        EpisodeBind::Watching(seen)
+    }
+}
+
+/// One episode's binding record (see `EpisodeBind`).
+struct BindRec {
+    opener: String,
+    since: u64,
+    looked: bool,
+    state: EpisodeBind,
+}
+
+/// R12 (Astra 4): the binding of each terminal's current typed episode. A
+/// leaf: nothing is taken under it, and it is never held across a process
+/// walk or an I/O.
+static EPISODE_BINDS: Mutex<Option<HashMap<Uuid, BindRec>>> = Mutex::new(None);
+
+/// TEST ONLY: the episode clock of a terminal (Unix ms), pinned by a test.
+#[cfg(test)]
+pub(super) static TEST_EPISODE_NOW: Mutex<Option<HashMap<Uuid, u64>>> = Mutex::new(None);
+
+/// The clock an episode's creation window is judged on (Unix ms).
+fn episode_now_ms(id: Uuid) -> u64 {
+    #[cfg(test)]
+    if let Some(t) = TEST_EPISODE_NOW.lock().as_ref().and_then(|m| m.get(&id).copied()) {
+        return t;
+    }
+    let _ = id;
+    now_ms()
+}
+
+/// TEST ONLY: terminal `id`'s episode binding now.
+#[cfg(test)]
+pub(super) fn test_episode_bind(id: Uuid) -> Option<EpisodeBind> {
+    EPISODE_BINDS.lock().as_ref().and_then(|m| m.get(&id).map(|r| r.state))
+}
+
+/// The terminal is going: its binding record goes with it.
+fn episode_bind_forget(id: Uuid) {
+    if let Some(m) = EPISODE_BINDS.lock().as_mut() {
+        m.remove(&id);
+    }
+}
+
 // R11 section B2's production-path tests (a child of `persist`, as
 // `r10_b_tests`: the upload table and the runtime are reached directly).
 #[cfg(test)]
 #[path = "r11_b2_tests.rs"]
 mod r11_b2_tests;
+
+// R12 section B2's production-path tests (a child of `persist` too).
+#[cfg(test)]
+#[path = "r12_b2_tests.rs"]
+mod r12_b2_tests;
 
 /// FILETIME (100 ns since 1601) → Unix ms.
 fn filetime_ms(ft: u64) -> u64 {
@@ -6661,7 +6806,11 @@ fn filetime_ms(ft: u64) -> u64 {
 /// shell `root`, the episode opened at `since_ms` (a process-table walk —
 /// call with no lock held). Never "any ssh.exe alive": see
 /// `pick_episode_ssh`. An opener that is not a typed ssh has none to bind.
-pub(super) fn episode_ssh(root: Option<u32>, opener: &str, since_ms: u64) -> SshPick {
+///
+/// R12 (Astra 4): one LOOK at terminal `id`'s episode binding: the walk's
+/// pick is folded into the episode's one record (`episode_bind_step`), and
+/// the answer is that record's — `One` only once the binding is final.
+pub(super) fn episode_ssh(id: Uuid, root: Option<u32>, opener: &str, since_ms: u64) -> SshPick {
     let Some((_, want)) = tracker::typed_ssh_argv(opener) else { return SshPick::Ambiguous };
     let Some(root) = root else { return SshPick::Pending };
     let procs = super::procinfo::snapshot_processes();
@@ -6678,15 +6827,74 @@ pub(super) fn episode_ssh(root: Option<u32>, opener: &str, since_ms: u64) -> Ssh
         // but cannot be read stays — it could be the hop's.
         .filter(|r| (r.argv.is_some() && r.created_ms.is_some()) || super::procinfo::process_image(r.pid) != super::procinfo::ProcImage::Gone)
         .collect();
-    pick_episode_ssh(&rows, &want, since_ms)
+    let pick = pick_episode_ssh(&rows, &want, since_ms);
+    let now = episode_now_ms(id);
+    let state = {
+        let mut g = EPISODE_BINDS.lock();
+        let map = g.get_or_insert_with(HashMap::new);
+        let opener = opener.trim();
+        let rec = map.entry(id).or_insert_with(|| BindRec { opener: String::new(), since: 0, looked: false, state: EpisodeBind::Watching(None) });
+        if rec.opener != opener || rec.since != since_ms {
+            *rec = BindRec { opener: opener.to_string(), since: since_ms, looked: false, state: EpisodeBind::Watching(None) };
+        }
+        rec.state = episode_bind_step(rec.state, !rec.looked, pick, now, since_ms);
+        rec.looked = true;
+        rec.state
+    };
+    match state {
+        EpisodeBind::Bound(p, c) => SshPick::One(p, c),
+        EpisodeBind::Watching(_) => SshPick::Pending,
+        EpisodeBind::Ambiguous | EpisodeBind::Unidentified => SshPick::Ambiguous,
+    }
+}
+
+/// R12 (Astra 4): the census — the episode's FIRST look, taken right at the
+/// opener's sighting and repeated until its creation window closes (a few
+/// short looks, on a thread of its own: no lock is held and nothing waits
+/// on it). Every candidate created in the window and alive at any look is
+/// seen, so a background ssh with the same arguments makes the binding
+/// ambiguous even if the foreground ends before anyone needs the evidence.
+pub(super) fn episode_census_start(id: Uuid, root: Option<u32>, opener: &str, since_ms: u64) {
+    if root.is_none() || tracker::typed_ssh_argv(opener).is_none() {
+        return;
+    }
+    let opener = opener.trim().to_string();
+    let _ = std::thread::Builder::new().name(format!("episode-census-{id}")).spawn(move || {
+        for _ in 0..40 {
+            let _ = episode_ssh(id, root, &opener, since_ms);
+            #[cfg(test)]
+            super::testpoint::hit_for("census-looked", id);
+            let fin = EPISODE_BINDS
+                .lock()
+                .as_ref()
+                .and_then(|m| m.get(&id))
+                .is_none_or(|r| r.opener != opener || r.since != since_ms || !matches!(r.state, EpisodeBind::Watching(_)));
+            if fin || episode_now_ms(id) > since_ms.saturating_add(EPISODE_SSH_AFTER_MS + 200) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
 }
 
 /// `episode_ssh`, watched: the one process (its handle opened, then its
 /// creation time read AGAIN through the pid the open handle pins — a pid
-/// reused in between is not it). Pending: an empty list (no evidence);
-/// ambiguous: None.
-pub(super) fn episode_ssh_watch(root: Option<u32>, opener: &str, since_ms: u64) -> Option<Vec<Arc<super::procinfo::ProcWatch>>> {
-    match episode_ssh(root, opener, since_ms) {
+/// reused in between is not it). Pending (or a bound process that ended):
+/// an empty list (no evidence); ambiguous: None.
+///
+/// R12: a look inside the creation window waits for it to close (at most
+/// `EPISODE_SSH_AFTER_MS`, no lock held) — only a final binding is ever
+/// evidence.
+pub(super) fn episode_ssh_watch(id: Uuid, root: Option<u32>, opener: &str, since_ms: u64) -> Option<Vec<Arc<super::procinfo::ProcWatch>>> {
+    let mut pick = episode_ssh(id, root, opener, since_ms);
+    let close = since_ms.saturating_add(EPISODE_SSH_AFTER_MS);
+    let mut waits = (close.saturating_sub(episode_now_ms(id)) / 25 + 2).min(20);
+    while pick == SshPick::Pending && root.is_some() && waits > 0 && episode_now_ms(id) <= close + 50 {
+        waits -= 1;
+        std::thread::sleep(Duration::from_millis(25));
+        pick = episode_ssh(id, root, opener, since_ms);
+    }
+    match pick {
         SshPick::One(pid, created) => {
             let w = super::procinfo::ProcWatch::new(pid);
             let same = super::procinfo::process_start_filetime(pid).map(filetime_ms) == Some(created);
@@ -6874,9 +7082,26 @@ impl Core {
         // The transport evidence (a process-table walk) is taken with NO
         // lock held — never under the upload table (J1).
         let root = self.sessions.lock().get(&id).and_then(|s| s.root_pid);
-        let since = self.state.lock().terminal(id).and_then(episode_opener).map_or(0, |(_, at)| at);
+        let (since, win32) = {
+            let state = self.state.lock();
+            let t = state.terminal(id);
+            (
+                t.and_then(episode_opener).map_or(0, |(_, at)| at),
+                t.is_some_and(|t| matches!(crate::state::shell_family(&t.kind, &t.program, &t.args), crate::state::ShellFamily::Pwsh | crate::state::ShellFamily::Cmd)),
+            )
+        };
         // R11 (Astra 4): the episode's OWN ssh (ambiguous: no evidence).
-        let ssh_pids = episode_ssh_watch(root, &ep.opener, since).unwrap_or_default();
+        // R12 (Astra 4, Opus A N4): a pwsh/cmd tab reaches the host only
+        // through it — none bound (ambiguous, ended, or never identified)
+        // starts nothing, and the tab says why (an upload without it would
+        // be judged by the shell token alone).
+        let ssh_pids = episode_ssh_watch(id, root, &ep.opener, since).unwrap_or_default();
+        if win32 && root.is_some() && ssh_pids.len() != 1 {
+            log::info!("terminal {id}: in-band holder install not started — the episode's ssh client could not be identified");
+            typed_promotion_done(id);
+            self.persist_status(id, |s| s.note = UNIDENTIFIED_SSH_NOTE.into());
+            return;
+        }
         {
             let mut map = uploads();
             if map.contains_key(&id) {
@@ -6986,6 +7211,12 @@ impl Core {
 
     /// An `hnote` arrived: true when it was this terminal's upload talking.
     fn inband_note(&self, id: Uuid, token: &str, json: &[u8]) -> bool {
+        // R12 (Astra medium): the moment the reply was OBSERVED — its proof
+        // that the shell is in front is about this instant, and every
+        // continuation carries it (R11 started the clock in the finisher,
+        // after the decode and the phase change: a delayed continuation
+        // got a fresh two seconds for an old reply).
+        let seen = proof_now(id);
         let Some(Verb::Note(note)) = verbs::decode(verbs::HNOTE, json) else { return false };
         let step = {
             let mut map = uploads();
@@ -7027,9 +7258,9 @@ impl Core {
         match step {
             Ok(Some((depth, script, shell_token))) => self.inband_inject_for(id, token, UpStep::Script, depth, &script, shell_token),
             Ok(None) => self.inband_stream(id, token),
-            Err(why) if why.is_empty() => self.inband_done(id, token),
+            Err(why) if why.is_empty() => self.inband_done(id, token, seen),
             Err(why) => {
-                self.inband_finish_as(id, token, &why, false, true, true);
+                self.inband_finish_as(id, token, &why, false, true, Some(seen));
             }
         }
         true
@@ -7142,9 +7373,9 @@ impl Core {
     ///
     /// R10: of upload `tok` only — its verification never ends (or grants
     /// its `proven` verdict to) an upload that replaced it.
-    fn inband_done(&self, id: Uuid, tok: &str) {
+    fn inband_done(&self, id: Uuid, tok: &str, seen: Instant) {
         let Some((ep, phase)) = uploads().get(&id).filter(|u| u.tok == tok).map(|u| (u.ep.clone(), u.phase)) else { return };
-        if !self.inband_finish_as(id, tok, "", false, true, true) {
+        if !self.inband_finish_as(id, tok, "", false, true, Some(seen)) {
             return;
         }
         if let UpPhase::Sending(arch) = phase {
@@ -7238,7 +7469,7 @@ impl Core {
     /// for (an overdue upload, a refused line, a note): an upload that
     /// replaced it meanwhile is never ended, written for, or credited.
     fn inband_finish(&self, id: Uuid, tok: &str, why: &str, unblock: bool, deliver: bool) {
-        self.inband_finish_as(id, tok, why, unblock, deliver, false);
+        self.inband_finish_as(id, tok, why, unblock, deliver, None);
     }
 
     /// `inband_finish`; `proven`: the remote shell itself just answered this
@@ -7259,8 +7490,18 @@ impl Core {
     /// blocked write — and the shell in front may have changed) or when
     /// more than `PROOF_TTL` passed before the held bytes are written; the
     /// release then needs positive process evidence like any other.
-    fn inband_finish_as(&self, id: Uuid, tok: &str, why: &str, unblock: bool, deliver: bool, proven: bool) -> bool {
-        let proof_at = Instant::now();
+    ///
+    /// R12 (Astra medium): `proven` is the instant the reply was observed
+    /// at ingest (`inband_note`), carried here — the proof's age counts
+    /// from THEN.
+    ///
+    /// R12 (Astra 5): the upload's step injection is retired in the SAME
+    /// writer hold, before anything held is written: a reader already typed
+    /// (the shell parked in its reads, waiting for a payload this upload
+    /// will never send) gets its neutral completion first — after a timeout
+    /// in `Arch`/`Ready` too, not only a `Sending` terminator (R11 wrote the
+    /// held bytes into the parked reads, then removed the entry).
+    fn inband_finish_as(&self, id: Uuid, tok: &str, why: &str, unblock: bool, deliver: bool, proven: Option<Instant>) -> bool {
         let Some(gen) = uploads().get(&id).filter(|u| u.tok == tok).map(|u| u.ep.gen) else { return false };
         let writer = self.sessions.lock().get(&id).filter(|s| s.gen == gen).map(|s| s.writer.clone());
         let spawn_live = writer.is_some();
@@ -7282,8 +7523,8 @@ impl Core {
         } else {
             None
         };
-        let fresh = |proven: bool| proven && !waited && proof_at.elapsed() <= PROOF_TTL;
-        if proven && !fresh(proven) {
+        let fresh = |proven: Option<Instant>| proven.is_some_and(|at| !waited && proof_now(id).saturating_duration_since(at) <= PROOF_TTL);
+        if proven.is_some() && !fresh(proven) {
             log::info!("terminal {id}: the remote shell's reply no longer vouches for it — the writer was busy since (held input needs process evidence now)");
         }
         // Only the upload this was called for: one that replaced it while
@@ -7297,7 +7538,16 @@ impl Core {
             }
         };
         let Some(u) = u else { return false };
+        #[cfg(test)]
+        super::testpoint::hit_for("finish-upload-removed", id);
         let owner = if spawn_live { self.inband_owner_locked(id, &u) } else { UpOwner::SpawnGone };
+        // R12 (Astra 5): the step goes first, in this writer hold (its
+        // parked reader completed neutrally): nothing written after it can
+        // be read as a payload line.
+        let mut step_done = true;
+        if let (Some(w), true) = (guard.as_mut(), owner != UpOwner::SpawnGone) {
+            step_done = self.complete_upload_step_locked(id, tok, &mut ***w);
+        }
 
         let evidenced = fresh(proven) || transport_proven(&u.ssh_pids);
         let deliver = deliver && evidenced;
@@ -7306,7 +7556,11 @@ impl Core {
             // The remote `sed` is released by the end line; a failed write
             // of it means the stream may still be reading the tty.
             let mut terminated = true;
-            if unblock && matches!(u.phase, UpPhase::Sending(_)) {
+            // R12 (Astra 5): in `Ready` the upload script may already be
+            // reading for the stream too (its `ready` not yet observed):
+            // its end line releases that read; at a prompt it is an inert
+            // comment-plus-syntax-error line (`INBAND_TAIL`).
+            if unblock && matches!(u.phase, UpPhase::Sending(_) | UpPhase::Ready(_)) {
                 terminated = w
                     .write_all(format!("\r{}{}\r", bootstrap::INBAND_END, bootstrap::INBAND_TAIL).as_bytes())
                     .and_then(|_| w.flush())
@@ -7320,12 +7574,12 @@ impl Core {
             // N2: judged AGAIN after the terminator's (blocking) write: the
             // held bytes go only to a shell still established in front.
             let still = self.inband_owner_locked(id, &u) == UpOwner::Owns && (fresh(proven) || transport_proven(&u.ssh_pids));
-            if !u.held.is_empty() && deliver && still && terminated {
+            if !u.held.is_empty() && deliver && still && terminated && step_done {
                 delivered = w.write_all(&u.held).and_then(|_| w.flush()).is_ok();
                 if delivered {
                     log::info!("terminal {id}: {} byte(s) typed during the holder install delivered", u.held.len());
                 }
-            } else if !terminated {
+            } else if !terminated || !step_done {
                 log::info!("terminal {id}: the holder stream's end line could not be written — nothing held is released after it");
             }
             let _ = w.flush();
@@ -7335,6 +7589,9 @@ impl Core {
             TEST_LAST_FINISH.lock().get_or_insert_with(HashMap::new).insert(id, (owner, u.held.len(), delivered));
         }
         if !u.held.is_empty() && !delivered {
+            if owner != UpOwner::SpawnGone {
+                super::nesthook::note_undelivered(id, u.held.len());
+            }
             log::info!(
                 "terminal {id}: {} byte(s) typed for the remote shell during the holder install dropped — that shell is not in front ({owner:?})",
                 u.held.len()
@@ -7355,6 +7612,9 @@ impl Core {
             // Its own step's injection only (R10: never another one in flight).
             self.remove_upload_step(id, tok);
         }
+        // R12 (Opus A N4): what was not delivered is said — after the
+        // stop's own status line, which it joins.
+        self.flush_undelivered_notice(id);
         true
     }
 
@@ -7369,6 +7629,10 @@ impl Core {
         // on_exit returns first): its kill phase, pending promotion and
         // open question.
         let current = self.sessions.lock().get(&id).map(|s| s.gen);
+        if gen.is_none() {
+            // The terminal itself is going: its episode binding with it.
+            episode_bind_forget(id);
+        }
         if gen.is_none() || current.is_none() || current == gen {
             self.persist_payload_stopped(id);
             self.persist_ask_forget(id);
@@ -7415,6 +7679,8 @@ impl Core {
             }
         };
         if let Some(u) = u {
+            // (Said once the caller released the writer.)
+            super::nesthook::note_undelivered(id, u.held.len());
             log::info!(
                 "terminal {id}: in-band holder install stopped: {why} ({} held byte(s) discarded)",
                 u.held.len()

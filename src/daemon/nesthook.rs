@@ -221,9 +221,20 @@ impl Evidence {
     /// of a shell opened inside it. Those vouch only for the bytes that
     /// follow the injection's OWN payload under the same writer hold — the
     /// shell then demonstrably parked in its reads.
+    ///
+    /// R12 (Astra 4): not even those — writing the payload proves only that
+    /// SOME shell took the tagged no-op lines (a parent shell accepts them
+    /// just as well after `sudo su` exited). The bytes wait for the child
+    /// reader's own acknowledgement — the injected shell's `init`, carrying
+    /// its token at its depth (`Release::Acknowledged`) — or are discarded.
     pub(super) fn vouches(&self, gen_now: Option<u64>, depth: usize, at: Release) -> bool {
-        let own_hop = depth == 1 && matches!(self, Evidence::Watched(..));
-        self.proves(gen_now) && (own_hop || at == Release::AfterOwnPayload)
+        self.proves(gen_now) && (self.own_hop(depth) || at == Release::Acknowledged)
+    }
+
+    /// R12: does this evidence vouch for the shell ITSELF at any moment (a
+    /// hop's own ssh) — or only once that shell acknowledged its payload?
+    fn own_hop(&self, depth: usize) -> bool {
+        depth == 1 && matches!(self, Evidence::Watched(..))
     }
 
     /// A watched transport whose process was not found yet.
@@ -237,6 +248,9 @@ impl Evidence {
 pub(super) enum Release {
     /// Right after the injection's own payload, under the same writer hold.
     AfterOwnPayload,
+    /// R12 (Astra 4): after the injected shell acknowledged its payload —
+    /// its own `init` hook (its token, at its depth) came back.
+    Acknowledged,
     /// Anywhere else: a stand-down, a supersede, an overflow whose
     /// injection is gone.
     Elsewhere,
@@ -296,6 +310,15 @@ pub(super) struct HeldOwner {
 }
 
 impl HeldOwner {
+    /// The evidence a release of this owner's bytes is judged on (a
+    /// guarded payload: its episode's watched ssh; otherwise the entry's).
+    fn evidence_for_release(&self) -> Evidence {
+        match &self.guard {
+            Some(pg) => Evidence::Watched(pg.gen, pg.ssh.clone()),
+            None => self.evidence.clone(),
+        }
+    }
+
     fn of(e: &NestHook) -> Self {
         let token = e.guard.as_ref().map_or_else(|| e.token.clone(), |g| g.token.clone());
         HeldOwner { depth: e.depth, token, guard: e.guard.clone(), evidence: e.evidence.clone() }
@@ -548,6 +571,10 @@ pub(crate) enum InputWindow {
     /// Phase 2: the reader is typed and the payload is not — the shell is
     /// (or is about to be) parked in our `read`s.
     InReads,
+    /// R12 (Astra 4): the payload is out and input held during the reads
+    /// waits for the injected shell's acknowledgement (its `init`): later
+    /// input queues behind it, never overtaking it.
+    AwaitAck,
 }
 
 /// What to do with user input that arrives now (pure).
@@ -581,6 +608,10 @@ pub(crate) enum InputRoute {
     /// (its proof is forfeit — the old flush), then everything held, then
     /// these bytes.
     FlushThenDeliver,
+    /// R12: waiting for the acknowledgement, and the hold would outgrow
+    /// `HOLD_CAP`: everything held and these bytes are discarded (and said)
+    /// — there is no payload left to flush, and no evidence to write on.
+    DiscardHeld,
 }
 
 /// The input router (pure). `held_after` = how many bytes would be held if
@@ -592,6 +623,8 @@ pub(crate) fn input_route(window: InputWindow, submitted: bool, held_after: usiz
         InputWindow::BeforeReader => InputRoute::DeliverAbandon,
         InputWindow::InReads if held_after > HOLD_CAP => InputRoute::FlushThenDeliver,
         InputWindow::InReads => InputRoute::Hold,
+        InputWindow::AwaitAck if held_after > HOLD_CAP => InputRoute::DiscardHeld,
+        InputWindow::AwaitAck => InputRoute::Hold,
     }
 }
 
@@ -633,7 +666,13 @@ impl NestHook {
     /// the route's effect on this entry and returns it; `DeliverAbandon`
     /// tells the caller to drop the entry. `len` = the journal length now.
     fn route_input(&mut self, bytes: &[u8], submitted: bool, len: Option<u64>, now: Instant) -> InputRoute {
-        let route = input_route(self.phase.input_window(), submitted, self.held.len() + bytes.len());
+        // R12: bytes retained past the payload for the shell's
+        // acknowledgement are still in the queue — what follows them waits.
+        let window = match self.phase {
+            Phase::AwaitInit { .. } | Phase::Hooked if !self.held.is_empty() => InputWindow::AwaitAck,
+            p => p.input_window(),
+        };
+        let route = input_route(window, submitted, self.held.len() + bytes.len());
         match route {
             InputRoute::DeliverAwaitAnswer => {
                 if let Phase::AwaitQuiet {
@@ -648,6 +687,7 @@ impl NestHook {
                 }
             }
             InputRoute::Hold => self.held.extend_from_slice(bytes),
+            InputRoute::DiscardHeld => self.held.clear(),
             InputRoute::Deliver | InputRoute::DeliverAbandon | InputRoute::FlushThenDeliver => {}
         }
         route
@@ -842,18 +882,72 @@ pub(crate) enum NestState {
 #[cfg(test)]
 pub(super) static TEST_OVERFLOW_DISCARDED: parking_lot::Mutex<std::collections::BTreeMap<Uuid, usize>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
+/// TEST ONLY (R12): whether the held input written right after a payload
+/// was actually written (terminal -> outcome).
+#[cfg(test)]
+pub(super) static TEST_PAYLOAD_HELD_WRITTEN: parking_lot::Mutex<std::collections::BTreeMap<Uuid, bool>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
 /// TEST ONLY: held input an injection's removal discarded (terminal -> bytes).
 #[cfg(test)]
 pub(super) static TEST_HELD_DISCARDED: parking_lot::Mutex<std::collections::BTreeMap<Uuid, usize>> =
     parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
+/// R12 (Opus A N4): typed bytes Pulse held for a shell and then did NOT
+/// deliver (discarded on missing or ambiguous evidence, a stand-down, a
+/// failed write), per terminal, not yet said. A leaf: recorded wherever the
+/// discard is decided (under the writer included); said by
+/// `Core::flush_undelivered_notice` once no writer is held.
+static UNDELIVERED: parking_lot::Mutex<std::collections::BTreeMap<Uuid, usize>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// R12 (Opus A N4): `n` bytes typed for terminal `id` were not delivered.
+pub(super) fn note_undelivered(id: Uuid, n: usize) {
+    if n > 0 {
+        *UNDELIVERED.lock().entry(id).or_insert(0) += n;
+    }
+}
+
+/// R12 (Opus A N4), pure: the status line for `n` undelivered keystrokes.
+pub(crate) fn undelivered_note(n: usize) -> String {
+    if n == 1 {
+        "1 keystroke typed during setup was not delivered — Pulse could not confirm the shell it was typed for".into()
+    } else {
+        format!("{n} keystrokes typed during setup were not delivered — Pulse could not confirm the shell they were typed for")
+    }
+}
+
+/// R12, pure: `note` with its undelivered-keystrokes part (if any) replaced
+/// by the one for `n` — any other status it carries is kept in front.
+pub(crate) fn with_undelivered(note: &str, n: usize) -> String {
+    let mark = |s: &str| s.contains("typed during setup w");
+    let rest: Vec<&str> = note.split(" · ").filter(|p| !p.is_empty() && !mark(p)).collect();
+    let mut out = rest.join(" · ");
+    if !out.is_empty() {
+        out.push_str(" · ");
+    }
+    out.push_str(&undelivered_note(n));
+    out
+}
+
 impl Core {
+    /// R12 (Opus A N4): say what was not delivered for terminal `id`, on its
+    /// status line (the existing hover note — `PersistStatus.note`). Must be
+    /// called with NO writer, map or upload lock held (it takes `state`).
+    pub(super) fn flush_undelivered_notice(&self, id: Uuid) {
+        let Some(n) = UNDELIVERED.lock().remove(&id) else { return };
+        log::info!("terminal {id}: {n} typed byte(s) were not delivered — said on the tab's status line");
+        self.persist_status(id, |s| s.note = with_undelivered(&s.note, n));
+    }
+
     /// Arm an injection for a WITNESSED nested-shell episode. The single
     /// call site is `open_nested_chain`, which fires only from a
     /// token-checked exec hook classified by `tracker::nested_shell_cmd` —
     /// so an injection can never be armed for a shell Pulse did not watch
     /// being opened.
     pub(super) fn arm_nesthook(&self, id: Uuid, opener: &str) {
+        // R12 (Astra 4): the episode's first look at its processes is taken
+        // HERE, at the opener's sighting, whatever the injection's verdict —
+        // every evidence taker later reads that one binding.
+        self.episode_census(id, opener);
         // typed-ssh-nested: the episode marker is read BEFORE the state lock
         // (`hook_fed_family_ids` orders them this way; one order, no
         // deadlock).
@@ -1034,11 +1128,14 @@ impl Core {
                 .is_none_or(|(tok, step)| super::persist::inband_step_current(id, tok, *step, e.guard.as_ref().map(|g| g.gen)))
         };
         for _ in 0..8 {
-            if !current(&e) {
+            // R12 (Astra 5): the step's currency is judged in the SAME map
+            // hold as the supersede's removal (R11 checked, then removed:
+            // an upload that expired in between still had its successor's
+            // injection removed).
+            if !self.remove_nesthook_cond(id, None, None, &|| current(&e)) {
                 log::info!("terminal {id}: an install step not armed — its upload ended or moved on");
                 return false;
             }
-            self.remove_nesthook(id, None);
             #[cfg(test)]
             super::testpoint::hit_for("install-vacated", id);
             let mut map = self.nesthooks.lock();
@@ -1098,7 +1195,7 @@ impl Core {
         }
         let root = self.sessions.lock().get(&id).and_then(|s| s.root_pid);
         let Some((opener, since)) = self.state.lock().terminal(id).and_then(super::persist::episode_opener) else { return };
-        let found = super::persist::episode_ssh_watch(root, &opener, since);
+        let found = super::persist::episode_ssh_watch(id, root, &opener, since);
         if let Some(e) = self.nesthooks.lock().get_mut(&id).filter(|e| e.serial == serial && e.evidence.pending()) {
             match found {
                 Some(w) => {
@@ -1111,6 +1208,27 @@ impl Core {
                     e.evidence = Evidence::Unknown;
                 }
             }
+        }
+    }
+
+    /// R12 (Astra 4): start the census of a pwsh/cmd tab's typed-ssh episode
+    /// whose opener (`opener`, the chain's first command) was just sighted.
+    /// Elsewhere (a WSL tab, a hook-fed family, a deeper hop) there is no
+    /// Win32 ssh.exe of the hop's own to look for.
+    fn episode_census(&self, id: Uuid, opener: &str) {
+        let root = self.sessions.lock().get(&id).and_then(|s| s.root_pid);
+        let found = {
+            let state = self.state.lock();
+            state.terminal(id).and_then(|t| {
+                let win32 = matches!(
+                    crate::state::shell_family(&t.kind, &t.program, &t.args),
+                    crate::state::ShellFamily::Pwsh | crate::state::ShellFamily::Cmd
+                );
+                super::persist::episode_opener(t).filter(|(o, _)| win32 && o.trim() == opener.trim())
+            })
+        };
+        if let Some((o, since)) = found {
+            super::persist::episode_census_start(id, root, &o, since);
         }
     }
 
@@ -1207,7 +1325,10 @@ impl Core {
     /// K5: does the shell an injection's held input was typed for still own
     /// it? (Called under the terminal's writer, like every release.)
     fn held_input_owned(&self, id: Uuid, e: &NestHook) -> bool {
-        self.held_owner(id, &HeldOwner::of(e), Release::Elsewhere)
+        // R12: an entry whose shell acknowledged its payload (`Hooked`)
+        // releases on that acknowledgement; any other, elsewhere.
+        let at = if matches!(e.phase, Phase::Hooked) { Release::Acknowledged } else { Release::Elsewhere };
+        self.held_owner(id, &HeldOwner::of(e), at)
     }
 
     /// M1: THE ownership policy for held input, for every release path: the
@@ -1348,11 +1469,37 @@ impl Core {
 
     /// R10: the in-band upload `tok` ended — remove ITS step's injection,
     /// if one is in flight (silently), and never another one.
+    ///
+    /// R12 (Astra 5): a step whose reader was already typed is never just
+    /// dropped — its shell is parked in the reads (`remove_nesthook_cond`
+    /// gives them a neutral completion first).
     pub(super) fn remove_upload_step(&self, id: Uuid, tok: &str) {
         let serial = self.nesthooks.lock().get(&id).filter(|e| e.upload.as_ref().is_some_and(|(t, _)| t == tok)).map(|e| e.serial);
         if let Some(serial) = serial {
             self.remove_nesthook_as(id, Some(serial), None);
         }
+    }
+
+    /// R12 (Astra 5): upload `tok` ended, and its finisher holds terminal
+    /// `id`'s writer (`w`): its step's injection goes NOW, in this writer
+    /// hold and before anything held for the upload is written — compared
+    /// by the upload's token and the entry's serial in the removal's own
+    /// map hold. A reader already typed gets its neutral completion (an
+    /// empty payload) first: the user's bytes that follow can never be
+    /// read as payload lines, and the shell is never left parked. Returns
+    /// false only when that completion's write failed (nothing more may be
+    /// written after it: the reads may still be consuming).
+    pub(super) fn complete_upload_step_locked(&self, id: Uuid, tok: &str, w: &mut (dyn Write + Send)) -> bool {
+        let e = {
+            let mut map = self.nesthooks.lock();
+            if map.get(&id).is_some_and(|e| e.upload.as_ref().is_some_and(|(t, _)| t == tok)) {
+                map.remove(&id)
+            } else {
+                None
+            }
+        };
+        let Some(e) = e else { return true };
+        self.retire_removed_locked(id, &e, Some(w))
     }
 
     /// Drop the injection entry, delivering anything it was holding for the
@@ -1375,13 +1522,31 @@ impl Core {
     /// that entry only (R9 looked the id up again and could remove, and
     /// release the held bytes of, an injection armed meanwhile).
     pub(super) fn remove_nesthook_as(&self, id: Uuid, serial: Option<u64>, why: Option<&str>) {
-        let target = self
-            .nesthooks
-            .lock()
-            .get(&id)
-            .filter(|e| serial.is_none_or(|s| e.serial == s))
-            .map(|e| (e.serial, e.upload.as_ref().map(|(t, _)| t.clone())));
-        let Some((serial, upload)) = target else { return };
+        self.remove_nesthook_cond(id, serial, why, &|| true);
+    }
+
+    /// `remove_nesthook_as`, only while `pre` holds — judged in the SAME
+    /// map hold as each removal (R12, Astra 5: an installer whose upload
+    /// expired between its check and its supersede removed a successor).
+    /// `pre` may read the upload table (a leaf under the map). Returns
+    /// false when `pre` failed (nothing was removed).
+    ///
+    /// R12 (Astra 5): an entry whose reader is typed and whose payload is
+    /// not (`AwaitEcho`) is removed under the writer, and its parked reads
+    /// get a neutral completion before anything else is written.
+    fn remove_nesthook_cond(&self, id: Uuid, serial: Option<u64>, why: Option<&str>, pre: &dyn Fn() -> bool) -> bool {
+        // (A caller that judged its precondition BEFORE this call would be
+        // judging it here, before the hold.)
+        #[cfg(test)]
+        super::testpoint::hit_for("remove-judging", id);
+        let target = {
+            let map = self.nesthooks.lock();
+            if !pre() {
+                return false;
+            }
+            map.get(&id).filter(|e| serial.is_none_or(|s| e.serial == s)).map(|e| (e.serial, e.upload.as_ref().map(|(t, _)| t.clone())))
+        };
+        let Some((serial, upload)) = target else { return true };
         // An in-band upload step whose injection stood down will never
         // answer: end THAT upload now (its input hold must not last to the
         // timeout).
@@ -1402,10 +1567,13 @@ impl Core {
         };
         {
             let mut map = self.nesthooks.lock();
+            if !pre() {
+                return false;
+            }
             match map.get(&id) {
-                Some(e) if e.serial != serial => return,
-                None => return,
-                Some(e) if e.held.is_empty() => {
+                Some(e) if e.serial != serial => return true,
+                None => return true,
+                Some(e) if e.held.is_empty() && !matches!(e.phase, Phase::AwaitEcho { .. }) => {
                     let removed = map.remove(&id);
                     drop(map);
                     if let Some(e) = removed {
@@ -1414,7 +1582,7 @@ impl Core {
                             self.persist_payload_stopped(id);
                         }
                     }
-                    return;
+                    return true;
                 }
                 Some(_) => {}
             }
@@ -1427,6 +1595,9 @@ impl Core {
         // waited for the writer is another injection's).
         let e = {
             let mut map = self.nesthooks.lock();
+            if !pre() {
+                return false;
+            }
             if map.get(&id).is_some_and(|e| e.serial == serial) {
                 map.remove(&id)
             } else {
@@ -1434,14 +1605,54 @@ impl Core {
             }
         };
         let Some(e) = e else {
-            return;
+            return true;
         };
         log_stop(&e);
         if why.is_some() && e.guard.is_some() {
             self.persist_payload_stopped(id);
         }
+        match guard.as_mut() {
+            Some(w) => {
+                self.retire_removed_locked(id, &e, Some(&mut ***w));
+            }
+            None => {
+                self.retire_removed_locked(id, &e, None);
+            }
+        }
+        drop(guard);
+        self.flush_undelivered_notice(id);
+        true
+    }
+
+    /// R12 (Astra 5): what a removed entry leaves behind, decided under the
+    /// terminal's writer (`w`; None: no session — nothing can be written):
+    /// a typed reader whose payload never went out gets its NEUTRAL
+    /// completion (four tagged lines with an empty body: the reads return,
+    /// nothing runs) while its shell is still the one in front — it is
+    /// never left parked, swallowing the user's next lines; then its held
+    /// input goes where the ownership verdict says, or is discarded (and
+    /// said). Returns false when the completion's write failed.
+    fn retire_removed_locked(&self, id: Uuid, e: &NestHook, w: Option<&mut (dyn Write + Send)>) -> bool {
+        let owner = HeldOwner::of(e);
+        let mut ok = true;
+        let mut w = w;
+        if matches!(e.phase, Phase::AwaitEcho { .. }) {
+            if let Some(w) = w.as_deref_mut() {
+                if self.endpoint_open(id, &owner) {
+                    let lines = bootstrap::nested_injection_with("").payload_lines();
+                    ok = lines.iter().all(|l| write_line(w, l));
+                    #[cfg(test)]
+                    super::testpoint::hit_for("neutral-completion", id);
+                    if ok {
+                        log::info!("terminal {id}: the injection's typed reader got an empty payload — its shell is not left parked in the reads");
+                    } else {
+                        log::warn!("terminal {id}: the injection's typed reader could not be given its empty payload (the PTY write failed)");
+                    }
+                }
+            }
+        }
         if e.held.is_empty() {
-            return;
+            return ok;
         }
         // K5: what the user typed while the injection waited was typed FOR
         // the injected shell. It is released only on the same verdict as
@@ -1451,29 +1662,57 @@ impl Core {
         // guarded episode its transport is positively alive and the episode
         // current. Otherwise it is discarded — never typed into whatever
         // shell is in front now.
-        if !self.held_input_owned(id, &e) {
+        if !ok || !self.held_input_owned(id, e) {
             #[cfg(test)]
             TEST_HELD_DISCARDED.lock().insert(id, e.held.len());
+            note_undelivered(id, e.held.len());
             log::info!(
                 "terminal {id}: {} byte(s) of input typed while the hook injection waited were DISCARDED — the shell they were typed for is gone (or its ownership is unknown); they are never typed into another shell",
                 e.held.len()
             );
-            return;
+            return ok;
         }
-        let delivered = guard
-            .as_mut()
-            .is_some_and(|w| w.write_all(&e.held).is_ok() && w.flush().is_ok());
+        let delivered = w.is_some_and(|w| w.write_all(&e.held).is_ok() && w.flush().is_ok());
         if delivered {
             log::info!(
                 "terminal {id}: {} byte(s) of input held during the hook injection delivered",
                 e.held.len()
             );
         } else {
+            note_undelivered(id, e.held.len());
             log::info!(
                 "terminal {id}: {} byte(s) of input held during the hook injection could not be \
                  delivered — the session is gone",
                 e.held.len()
             );
+        }
+        ok
+    }
+
+    /// R12 (Astra 5): is the shell an entry was for still at the other end
+    /// of the tty — registered in front at its depth with its token, the
+    /// nested world open, its spawn the same and its transport not known to
+    /// have ended? (Where a parked reader's neutral completion may go: four
+    /// `:` no-op lines in any POSIX shell.) Called under the writer.
+    fn endpoint_open(&self, id: Uuid, o: &HeldOwner) -> bool {
+        if o.token.is_empty() || o.depth == 0 {
+            return false;
+        }
+        let in_front = self.blocks.lock().get(&id).is_some_and(|s| {
+            let (_, nested) = s.tokens();
+            nested.len() == o.depth && nested.get(o.depth - 1).is_some_and(|t| *t == o.token)
+        });
+        if !in_front || !self.nested_open.lock().contains(&id) {
+            return false;
+        }
+        let gen_now = self.sessions.lock().get(&id).map(|s| s.gen);
+        match &o.guard {
+            Some(g) => gen_now == Some(g.gen) && super::persist::transport_alive(&g.ssh),
+            None => match &o.evidence {
+                Evidence::Spawn(g) => gen_now == Some(*g),
+                Evidence::Watched(g, w) => gen_now == Some(*g) && super::persist::transport_alive(w),
+                Evidence::Unknown => gen_now.is_some(),
+            },
         }
     }
 
@@ -1512,6 +1751,8 @@ impl Core {
             super::persist::note_typed_while_down(id);
             return Ok(Delivery::NoSession);
         };
+        #[cfg(test)]
+        super::testpoint::hit_for("input-writer", id);
         let mut w = writer.lock();
         // F2: the user typing takes the shell back — any in-flight chain
         // re-establish stops, under the lock its typing takes too.
@@ -1522,15 +1763,19 @@ impl Core {
         if self.persist_hold_locked(id, bytes) {
             return Ok(Delivery::Held);
         }
-        match self.nesthook_route_locked(id, bytes, submitted, &mut **w) {
-            Routed::Held => return Ok(Delivery::Held),
-            Routed::Written => {}
-            Routed::Caller => {
-                w.write_all(bytes)?;
-                w.flush()?;
-            }
+        let routed = self.nesthook_route_locked(id, bytes, submitted, &mut **w);
+        if matches!(routed, Routed::Held) {
+            drop(w);
+            // R12: a discard decided under the writer is said after it.
+            self.flush_undelivered_notice(id);
+            return Ok(Delivery::Held);
+        }
+        if matches!(routed, Routed::Caller) {
+            w.write_all(bytes)?;
+            w.flush()?;
         }
         drop(w);
+        self.flush_undelivered_notice(id);
         if submitted || super::persist::win32_enter_down(bytes) {
             // remote-persistence Phase 2 (consented hosts only): a typed
             // ssh's hook injection that stood down for a password prompt
@@ -1564,7 +1809,15 @@ impl Core {
                 return Routed::Caller;
             };
             let first_hold = e.held.is_empty();
+            let had = e.held.len();
             let route = e.route_input(bytes, submitted, len, now);
+            if route == InputRoute::DiscardHeld {
+                note_undelivered(id, had + bytes.len());
+                log::info!(
+                    "terminal {id}: {} byte(s) typed while the injected shell's acknowledgement was awaited outgrew the hold — DISCARDED (no evidence to write them on)",
+                    had + bytes.len()
+                );
+            }
             match route {
                 InputRoute::DeliverAbandon => {
                     late_abandoned = map.remove(&id).filter(|e| e.guard.is_some()).map(|e| e.upload.map(|(t, _)| t));
@@ -1591,7 +1844,7 @@ impl Core {
             super::testpoint::hit_for("overflow-routed", id);
         }
         match (route, overflow) {
-            (InputRoute::Hold, _) => Routed::Held,
+            (InputRoute::Hold | InputRoute::DiscardHeld, _) => Routed::Held,
             (InputRoute::FlushThenDeliver, Some((serial, owner))) => {
                 // N2/R10: the chunk that overflowed the hold is the same
                 // user's input for the same shell: it and the held bytes are
@@ -1609,6 +1862,7 @@ impl Core {
                 } else {
                     #[cfg(test)]
                     TEST_OVERFLOW_DISCARDED.lock().insert(id, bytes.len());
+                    note_undelivered(id, bytes.len());
                     log::info!(
                         "terminal {id}: {} byte(s) that overflowed the injection's hold DISCARDED with it — the shell they were typed for is not established in front",
                         bytes.len()
@@ -1681,6 +1935,7 @@ impl Core {
             let mut w = writer.lock();
             self.write_nesthook_payload_as(id, serial, &mut **w, why, None).0
         };
+        self.flush_undelivered_notice(id);
         if !ok {
             log::warn!(
                 "terminal {id}: the PTY write failed mid-payload — the nested hook injection is abandoned"
@@ -1758,6 +2013,7 @@ impl Core {
                         0
                     }
                 };
+                note_undelivered(id, dropped + overflow.map_or(0, |(_, c)| c.len()));
                 log::info!("terminal {id}: late payload not typed — its shell is not in front any more ({why}); {dropped} held byte(s) discarded");
                 // J7: an upload step's episode is gone — THAT upload ends
                 // NOW, held input or not (its input hold must not last 150 s).
@@ -1816,17 +2072,57 @@ impl Core {
         // then one write of both.
         let owned = ok && self.held_owner(id, &owner, Release::AfterOwnPayload);
         let mut chunk_written = false;
-        if ok && !held.is_empty() {
+        // R12 (Astra 4): evidence that vouches only for an ACKNOWLEDGED
+        // shell (the tab's spawn, an enclosing hop's ssh): the bytes stay
+        // with the entry — later input queues behind them — until the
+        // injected shell's own `init` says its reader took the payload
+        // (`nesthook_on_init`, then the pump's release); a parent shell that
+        // took the no-op lines instead never sends it, and the entry's end
+        // discards them. A step with an empty body never announces itself:
+        // nothing to wait for.
+        let awaits_ack = ok
+            && !owned
+            && !stale_step
+            && !held.is_empty()
+            && !owner.evidence_for_release().own_hop(owner.depth)
+            && self.held_owner(id, &owner, Release::Acknowledged);
+        let retained = awaits_ack && {
+            let mut map = self.nesthooks.lock();
+            match map.get_mut(&id).filter(|e| ours(e)) {
+                Some(e) => {
+                    e.held = std::mem::take(&mut held);
+                    true
+                }
+                None => false,
+            }
+        };
+        if retained {
+            chunk_written = overflow.is_some();
+            log::info!("terminal {id}: input held during the hook injection waits for the injected shell to acknowledge its payload");
+        } else if ok && !held.is_empty() {
             if owned {
-                ok = w.write_all(&held).is_ok() && w.flush().is_ok();
-                chunk_written = ok && overflow.is_some();
-                log::info!(
-                    "terminal {id}: {} byte(s) of input held during the hook injection delivered after the payload",
-                    held.len()
-                );
+                let written = w.write_all(&held).is_ok() && w.flush().is_ok();
+                ok = written;
+                chunk_written = written && overflow.is_some();
+                #[cfg(test)]
+                TEST_PAYLOAD_HELD_WRITTEN.lock().insert(id, written);
+                // R12 (Astra medium): the log says what the write did.
+                if written {
+                    log::info!(
+                        "terminal {id}: {} byte(s) of input held during the hook injection delivered after the payload",
+                        held.len()
+                    );
+                } else {
+                    note_undelivered(id, held.len());
+                    log::warn!(
+                        "terminal {id}: {} byte(s) of input held during the hook injection could NOT be delivered after the payload (the PTY write failed)",
+                        held.len()
+                    );
+                }
             } else {
                 #[cfg(test)]
                 TEST_HELD_DISCARDED.lock().insert(id, held_len);
+                note_undelivered(id, held.len());
                 log::info!(
                     "terminal {id}: {held_len} byte(s) of input held during the hook injection (and {} that overflowed it) DISCARDED after the payload — the shell they were typed for is gone (or its ownership is unknown)",
                     held.len() - held_len
@@ -1867,6 +2163,9 @@ impl Core {
             map.iter().filter(|(id, _)| super::io_mine(**id)).map(|(id, e)| (*id, e.serial, e.phase)).collect()
         };
         for (id, serial, phase) in rows {
+            // R12: a discard decided where no notice could be published
+            // (under a writer) is said here at the latest, nothing held.
+            self.flush_undelivered_notice(id);
             // A dead/asleep terminal ends the injection; its own relaunch
             // path re-arms from the re-established chain if one survives.
             let running = {
@@ -1998,8 +2297,59 @@ impl Core {
                         );
                     }
                 }
-                Phase::Hooked => {}
+                Phase::Hooked => self.release_acknowledged(id, serial),
             }
+        }
+    }
+
+    /// R12 (Astra 4): the injected shell acknowledged its payload (its
+    /// `init` came back — `nesthook_on_init` made the entry `Hooked`):
+    /// input retained for it since the payload goes now, under the writer,
+    /// on the ownership verdict at `Release::Acknowledged` (its token still
+    /// in front at its depth, its spawn and transport). Otherwise it is
+    /// discarded and said.
+    fn release_acknowledged(&self, id: Uuid, serial: u64) {
+        let pending = self.nesthooks.lock().get(&id).is_some_and(|e| e.serial == serial && !e.held.is_empty());
+        if !pending {
+            return;
+        }
+        let Some(writer) = self.sessions.lock().get(&id).map(|s| s.writer.clone()) else { return };
+        let mut w = writer.lock();
+        let taken = self
+            .nesthooks
+            .lock()
+            .get_mut(&id)
+            .filter(|e| e.serial == serial && matches!(e.phase, Phase::Hooked))
+            .map(|e| (HeldOwner::of(e), std::mem::take(&mut e.held)));
+        let Some((owner, held)) = taken else { return };
+        if held.is_empty() {
+            return;
+        }
+        if self.held_owner(id, &owner, Release::Acknowledged) {
+            let written = w.write_all(&held).is_ok() && w.flush().is_ok();
+            if written {
+                log::info!("terminal {id}: {} byte(s) of input held during the hook injection delivered — the injected shell acknowledged its payload", held.len());
+            } else {
+                note_undelivered(id, held.len());
+                log::warn!("terminal {id}: {} byte(s) of input held during the hook injection could NOT be delivered (the PTY write failed)", held.len());
+            }
+        } else {
+            #[cfg(test)]
+            TEST_HELD_DISCARDED.lock().insert(id, held.len());
+            note_undelivered(id, held.len());
+            log::info!("terminal {id}: {} byte(s) of input held during the hook injection DISCARDED — the shell that acknowledged is no longer established in front", held.len());
+        }
+        drop(w);
+        self.flush_undelivered_notice(id);
+    }
+
+    /// TEST ONLY (R12): the pump's release of input an acknowledged
+    /// injection retained.
+    #[cfg(test)]
+    pub(super) fn test_release_acknowledged(&self, id: Uuid) {
+        let serial = self.nesthooks.lock().get(&id).map(|e| e.serial);
+        if let Some(serial) = serial {
+            self.release_acknowledged(id, serial);
         }
     }
 
