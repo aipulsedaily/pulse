@@ -90,7 +90,9 @@ fn excerpt(l: &str, c: char) -> String {
 /// the reader runs. Nothing is read, assigned or run before that.
 #[test]
 fn the_reader_clears_inherited_staging_first() {
-    let r = bootstrap::nested_injection("cafebabe12345678").reader;
+    let full = bootstrap::nested_injection("cafebabe12345678").reader;
+    // (R14, A4: the POSIX reader follows fish's head — inert in POSIX.)
+    let r = full[full.find(";#';").expect("the fish head") + 4..].to_string();
     // (R13, A4: and the "no hooks here" note's t, x.)
     let names = ["a", "b", "c", "z", "e", "h", "r", "k", "s", "d", "t", "x"];
     let clear = format!(" unset {};", names.iter().map(|n| format!("__pulse_{n}")).collect::<Vec<_>>().join(" "));
