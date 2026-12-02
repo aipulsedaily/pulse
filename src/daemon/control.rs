@@ -164,16 +164,9 @@ impl Core {
                     self.ctl_err(client, req_id, "not_found", format!("no terminal {id}"));
                     return;
                 }
-                let recs = {
-                    let map = self.blocks.lock();
-                    map.get(&id)
-                        .map(|s| {
-                            let n = (last as usize).min(s.recs.len());
-                            s.recs[s.recs.len() - n..].to_vec()
-                        })
-                        .unwrap_or_default()
-                };
-                self.ctl_reply(client, req_id, CtlBody::Blocks { recs });
+                // R15 (CD-5): read and replied in the block publication
+                // boundary, ordered against every P5 event.
+                self.ctl_read_blocks(client, req_id, id, last);
             }
             CtlRequest::ReadBlockText { id, start_off } => {
                 let rec = self

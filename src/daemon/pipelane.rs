@@ -158,6 +158,10 @@ pub(crate) fn connect(
 ) -> Result<PipeConn, PipeFail> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let early = |why: String| PipeFail::Fallback { why, hello_sent: false };
+    // R15 (CD-4, Astra integration): the pipe lane's spawn point refuses
+    // a network client in a test build (`session::test_no_network`).
+    #[cfg(test)]
+    super::session::test_no_network(&[program], args).map_err(|e| early(format!("ssh: {e}")))?;
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
