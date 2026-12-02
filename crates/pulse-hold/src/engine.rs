@@ -163,6 +163,13 @@ pub struct Engine {
     /// The attached client reads this stream directly (the pipe lane): no
     /// re-rendering ConPTY between us, so a mark needs only VT ground.
     direct: bool,
+    /// R16 (A5, Astra 10): the queries the mirror does not answer itself
+    /// (DA3, DECRQSS), found in the output stream.
+    queries: crate::replies::QueryScan,
+    /// The answers owed so far, in the order the queries came (the mirror's
+    /// own, drained from its events, and `queries`' interleaved at their
+    /// offsets) — `take_reply_list` hands them on.
+    answers: Vec<Vec<u8>>,
     /// Scratch replays performed (tests: an image parses the ring once).
     #[cfg(test)]
     replays: std::cell::Cell<u32>,
@@ -417,6 +424,8 @@ impl Engine {
             rows,
             inst,
             direct: false,
+            queries: crate::replies::QueryScan::default(),
+            answers: Vec::new(),
             #[cfg(test)]
             replays: std::cell::Cell::new(0),
         };
@@ -518,14 +527,30 @@ impl Engine {
         // receives — nothing is ever injected into one and not the others.
         let alts = self.ground.feed(bytes);
         let skips = self.ground.skips().to_vec();
+        // R16 (A5, Astra 10): the parse is also cut right after every query
+        // the mirror does not answer (DA3, DECRQSS): the mirror's own
+        // answers to what came before it are taken first, then its answer —
+        // one list, in the order the program asked.
+        let owed = self.queries.feed(bytes);
+        let mut cuts: Vec<(usize, Option<&'static [u8]>)> = alts.into_iter().map(|i| (i, None)).chain(owed.into_iter().map(|(i, a)| (i, Some(a)))).collect();
+        cuts.sort_by_key(|c| c.0);
         let mut pos = 0;
-        for idx in alts {
+        for (idx, answer) in cuts {
             advance_skipping(&mut self.parser, &mut self.mirror, bytes, pos, idx, &skips);
             pos = idx;
-            if !self.is_alt() {
-                // Everything before the switch's final byte still renders
-                // on the primary grid; snapshot it right before it goes.
-                self.underlay = (self.cols, self.rows, screen_state(&self.mirror, self.ground.margins()));
+            match answer {
+                Some(a) => {
+                    self.drain_events();
+                    self.answers.push(a.to_vec());
+                }
+                None => {
+                    if !self.is_alt() {
+                        // Everything before the switch's final byte still
+                        // renders on the primary grid; snapshot it right
+                        // before it goes.
+                        self.underlay = (self.cols, self.rows, screen_state(&self.mirror, self.ground.margins()));
+                    }
+                }
             }
         }
         advance_skipping(&mut self.parser, &mut self.mirror, bytes, pos, bytes.len(), &skips);
@@ -627,16 +652,24 @@ impl Engine {
     /// The same answers, one entry per query, in order (the holder tracks
     /// each query until the attached terminal's matching reply retires it).
     pub fn take_reply_list(&mut self) -> Vec<Vec<u8>> {
-        let mut replies = Vec::new();
+        self.drain_events();
+        let mut replies = std::mem::take(&mut self.answers);
+        replies.retain(|r| !r.is_empty());
+        replies
+    }
+
+    /// The mirror's answers to the queries parsed so far, appended to
+    /// `answers` in order.
+    fn drain_events(&mut self) {
         while let Ok(ev) = self.events.try_recv() {
             match ev {
-                Event::PtyWrite(s) => replies.push(s.into_bytes()),
+                Event::PtyWrite(s) => self.answers.push(s.into_bytes()),
                 Event::ColorRequest(index, fmt) => {
                     let (r, g, b) = crate::palette::query_rgb(index);
-                    replies.push(fmt(Rgb { r, g, b }).into_bytes());
+                    self.answers.push(fmt(Rgb { r, g, b }).into_bytes());
                 }
                 Event::TextAreaSizeRequest(fmt) => {
-                    replies.push(
+                    self.answers.push(
                         fmt(WindowSize {
                             num_cols: self.cols,
                             num_lines: self.rows,
@@ -649,8 +682,6 @@ impl Engine {
                 _ => {}
             }
         }
-        replies.retain(|r| !r.is_empty());
-        replies
     }
 
     /// Bytes that put a client's parser into the state the stream is in
@@ -1482,6 +1513,27 @@ mod tests {
         assert_eq!(list.len(), 2, "{list:?}");
         assert_eq!(list[0], b"\x1b[1;4R");
         assert!(list[1].starts_with(b"\x1b[?") && list[1].ends_with(b"c"));
+    }
+
+    /// R16 (A5, Astra 10): the mirror owes DA3 and DECRQSS too — answered in
+    /// the order the program asked, between the alacritty mirror's own
+    /// answers (a CPR before, a DA1 between, a DSR after), also when a query
+    /// is split across output chunks. R15's engine produced neither: a
+    /// program waiting on one across a disconnect waited forever.
+    #[test]
+    fn da3_and_decrqss_are_answered_in_query_order() {
+        let mut e = Engine::new(80, 24, "q3".into(), Config::default());
+        e.ingest(b"abc\x1b[6n\x1b[=c\x1b[c\x1bP$q");
+        e.ingest(b"m\x1b\\\x1b[5n");
+        let list = e.take_reply_list();
+        assert_eq!(list.len(), 5, "{list:?}");
+        assert_eq!(list[0], b"\x1b[1;4R");
+        assert_eq!(list[1], crate::replies::DA3_ANSWER);
+        assert!(list[2].starts_with(b"\x1b[?") && list[2].ends_with(b"c"), "{:?}", list[2]);
+        assert_eq!(list[3], crate::replies::DECRQSS_ANSWER);
+        assert_eq!(list[4], b"\x1b[0n");
+        assert!(list.iter().all(|r| crate::replies::key_of(r).is_some_and(|k| k.required())), "every one of them is required");
+        assert!(e.take_reply_list().is_empty(), "each owed once");
     }
 
     /// Round 1 (#24): margins, origin mode and the pen survive both a

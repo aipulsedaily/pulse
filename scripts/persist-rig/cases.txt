@@ -32,3 +32,6 @@ nohook_after_sudo_su
 nohook_fish
 # Review round 15: plain `sudo su` into root's own busybox ash (Alpine) — the reader line fits its line editor (R14's wedged it).
 nohook_ash
+# Review round 16: the Pulse lane's attach-only command for a known session id, against the REAL holder (attaches; absent → its distinct exit, no shell).
+held_attach_only
+# (update_keeps_sessions — a Pulse update never ends a remote session — needs a NEXT build: run it through update-probe.ps1, which builds one.)

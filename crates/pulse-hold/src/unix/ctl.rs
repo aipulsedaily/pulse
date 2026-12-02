@@ -121,7 +121,18 @@ pub fn scan_ids(run: &Path) -> (Vec<String>, Vec<String>) {
                         let n = e.file_name().to_string_lossy().into_owned();
                         // (L) a session is found through its socket too: a
                         // socket whose sidecar is missing is never invisible.
-                        if let Some(id) = n.strip_suffix(".json").or_else(|| n.strip_suffix(".sock")).filter(|id| sys::valid_id(id)) {
+                        // R16 (A1, Neon 1 F1 / Astra 2a): and through its
+                        // creation reservation: a holder being created
+                        // (forked, not yet bound) has ONLY `<id>.lock` —
+                        // R15 listed nothing for it, a COMPLETE empty
+                        // listing, and Pulse settled its End as absent with
+                        // no kill (see `ls_at`'s lock-only arm).
+                        if let Some(id) = n
+                            .strip_suffix(".json")
+                            .or_else(|| n.strip_suffix(".sock"))
+                            .or_else(|| n.strip_suffix(".lock"))
+                            .filter(|id| sys::valid_id(id))
+                        {
                             ids.push(id.to_string());
                         }
                     }
@@ -193,6 +204,9 @@ pub(super) fn ls_at(run: &Path, out: &mut impl Write) {
     // absence: the reader must not prune anything on an incomplete listing.
     let (ids, mut incomplete) = scan_ids(&run);
     for id in ids {
+        if listed_lock_only(&run, &id, out, &mut incomplete) {
+            continue;
+        }
         let sc = match sidecar_read(&run, &id) {
             Ok(Some(sc)) => sc,
             Ok(None) => {
@@ -267,6 +281,55 @@ pub(super) fn ls_at(run: &Path, out: &mut impl Write) {
     }
     if !incomplete.is_empty() {
         let _ = writeln!(out, "{}", serde_json::json!({ "incomplete": incomplete.join("; ") }));
+    }
+}
+
+/// Is `name` in `run` provably absent (`lstat` says no such file)? Any other
+/// outcome — present, or the check failed — is not a proven absence.
+fn absent(run: &Path, name: &str) -> bool {
+    matches!(std::fs::symlink_metadata(run.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// R16 (A1, Neon 1 F1 / Astra 2a): an id found through its creation
+/// reservation ALONE (`<id>.lock`, no sidecar, no socket) — `ls_at`'s
+/// decision for it; true when decided here (listed, or swept and omitted),
+/// false when the id has more than its lock (the ordinary listing decides).
+///  - the reservation is HELD (a creator, or a holder it started that has
+///    neither bound nor published yet) or cannot be checked: the id is listed
+///    `unknown` and the listing is incomplete — a holder may be starting
+///    under it; never an absence a reader could settle an End on;
+///  - the reservation is free (taken here, without waiting) and, under it,
+///    there is still neither sidecar nor socket: a creation that ended before
+///    its holder bound (it failed, or was refused) left its lock behind —
+///    nothing runs under the id: the lock is swept (unlinked while held, as
+///    every lock is) and the id omitted.
+fn listed_lock_only(run: &Path, id: &str, out: &mut impl Write, incomplete: &mut Vec<String>) -> bool {
+    let lock_only = |run: &Path| absent(run, &format!("{id}.json")) && absent(run, &format!("{id}.sock"));
+    if !lock_only(run) {
+        return false;
+    }
+    match super::attach::reserve_creation(run, id, Duration::ZERO) {
+        Ok(fd) => {
+            let swept = lock_only(run);
+            if swept {
+                let _ = std::fs::remove_file(run.join(format!("{id}.lock")));
+            }
+            // SAFETY: our reservation's descriptor (released as it closes).
+            unsafe { libc::close(fd) };
+            // Published meanwhile (a holder bound, published and released
+            // between the scan and the reservation): the ordinary listing.
+            swept
+        }
+        Err(super::attach::Reserve::Busy) => {
+            let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unknown": true }));
+            incomplete.push(format!("{id}: a holder may be starting under this id"));
+            true
+        }
+        Err(super::attach::Reserve::Failed(e)) => {
+            let _ = writeln!(out, "{}", serde_json::json!({ "id": id, "unknown": true }));
+            incomplete.push(format!("{id}: its creation reservation could not be checked ({e})"));
+            true
+        }
     }
 }
 
@@ -446,15 +509,21 @@ pub const KILL_UNSUPPORTED_RC: i32 = 7;
 /// R15 (A5): does the installed build `sha` advertise `cap` in its
 /// `version` line? Run (bounded) and read — Err says why not.
 fn build_has_cap(sha: &str, cap: &str) -> Result<(), String> {
-    let Some(bin) = sys::verified_build(sha) else {
-        return Err(format!("build {} is not installed", sys::build_label(sha)));
-    };
-    let out = run_bounded(&bin, &["version"], Duration::from_secs(5))?;
-    if version_caps(&out).any(|c| c == cap) {
+    if build_caps(sha)?.iter().any(|c| c == cap) {
         Ok(())
     } else {
         Err(format!("build {} does not advertise {cap}", sys::build_label(sha)))
     }
+}
+
+/// The capability words the installed build `sha` advertises (its
+/// `version` line, run bounded) — Err says why they could not be read.
+pub(super) fn build_caps(sha: &str) -> Result<Vec<String>, String> {
+    let Some(bin) = sys::verified_build(sha) else {
+        return Err(format!("build {} is not installed", sys::build_label(sha)));
+    };
+    let out = run_bounded(&bin, &["version"], Duration::from_secs(5))?;
+    Ok(version_caps(&out).map(str::to_string).collect())
 }
 
 /// (pure) The capability words of a `version` line (the words after `caps`).
@@ -805,9 +874,13 @@ pub(super) fn gc_at(root: &Path, run: &Path, rt: &Path, me: Option<PathBuf>) -> 
     if let Ok(rd) = std::fs::read_dir(run) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
+            // R16 (A1): a creation reservation left alone (`<id>.lock`, its
+            // creation ended before a holder bound) is collected too — under
+            // that reservation, never while a creator holds it.
             let id = n
                 .strip_suffix(".json")
                 .or_else(|| n.strip_suffix(".sock"))
+                .or_else(|| n.strip_suffix(".lock"))
                 .or_else(|| n.strip_suffix(".log"))
                 .or_else(|| n.strip_suffix(".log.1"));
             if let Some(id) = id.filter(|id| sys::valid_id(id)) {
@@ -1219,7 +1292,15 @@ pub fn cmd_version() -> i32 {
 /// the word after `caps`.
 pub fn version_line() -> String {
     let sha = sys::self_sha();
-    format!("pulse-hold {} proto {PROTO} build {} caps {QUALIFIED_KILL_CAP}", env!("CARGO_PKG_VERSION"), &sha[..sha.len().min(12)])
+    // R16 (A4): `attach-only` — an attach without `--create` never runs its
+    // command (what a skewed attach of a newer build requires before it
+    // hands this build an existing session's attach).
+    format!(
+        "pulse-hold {} proto {PROTO} build {} caps {QUALIFIED_KILL_CAP} {}",
+        env!("CARGO_PKG_VERSION"),
+        &sha[..sha.len().min(12)],
+        super::attach::ATTACH_ONLY_CAP
+    )
 }
 
 pub fn cmd_render(args: &[String]) -> i32 {

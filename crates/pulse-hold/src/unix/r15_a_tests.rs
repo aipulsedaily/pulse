@@ -241,6 +241,11 @@ fn end_before_bind_is_uncertain() {
     ctl::ls_at(&run, &mut ls);
     let ls = String::from_utf8(ls).unwrap();
     assert!(!ls.contains("\"stale\""), "never listed stale while it is being created: {ls}");
+    // R16 (A1, Neon 1 F1 / Astra 2a): and LISTED — `unknown`, the listing
+    // incomplete. R15's assertion above held on an EMPTY listing (the id had
+    // only its lock), which Pulse read as a complete absence.
+    assert!(ls.contains(&format!("{{\"id\":\"{ID}\",\"unknown\":true}}")), "the id being created is listed unknown: {ls:?}");
+    assert!(ls.lines().any(|l| l.starts_with("{\"incomplete\":") && l.contains(ID)), "and the listing says it is incomplete: {ls:?}");
     // SAFETY: the paused holder this test started.
     unsafe { libc::kill(pid, libc::SIGCONT) };
     until("the continued holder's sidecar", Duration::from_secs(30), || sidecar_json(&run).is_some_and(|s| s["pid"].as_i64() == Some(pid as i64)));
@@ -587,7 +592,8 @@ fn a_qualified_kill_is_never_handed_to_a_build_without_the_check() {
     let (line, code) = ctl::kill_at(&run, ID, Some("aa11"));
     assert_eq!(code, ctl::KILL_UNSUPPORTED_RC, "{line}");
     assert!(line.starts_with(&format!("unsupported {ID} aa11")), "{line}");
-    assert_eq!(ctl::version_caps(&ctl::version_line()).collect::<Vec<_>>(), vec![ctl::QUALIFIED_KILL_CAP], "this build advertises it");
+    // (R16, A4: and `attach-only`.)
+    assert_eq!(ctl::version_caps(&ctl::version_line()).collect::<Vec<_>>(), vec![ctl::QUALIFIED_KILL_CAP, attach::ATTACH_ONLY_CAP], "this build advertises it");
     let capable = fake_build(&d, Some(&format!("other {}", ctl::QUALIFIED_KILL_CAP)));
     std::fs::write(run.join(format!("{ID}.json")), side(&capable)).unwrap();
     let r = ctl::kill_at(&run, ID, Some("aa11"));

@@ -32,6 +32,8 @@ mod r13_a_tests;
 mod r14_a_tests;
 #[cfg(test)]
 mod r15_a_tests;
+#[cfg(test)]
+mod r16_a_tests;
 
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().collect();

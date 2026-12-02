@@ -447,8 +447,15 @@ pub fn own_build_from(exe: io::Result<PathBuf>, rt: io::Result<PathBuf>, home: i
         Err(e) => {
             // No usable build root: a standalone binary needs none; one that
             // may live under it cannot be held.
+            //
+            // R16 (A6, Neon 2 N15-4 / Astra 11a): the same fail-closed proof
+            // as `hold_own_build_at`'s: `NotABuild` only when `~/.pulse`
+            // RESOLVES and `exe` lies outside both its logical and its
+            // physical path. R15 fell back to the logical path when it did
+            // not resolve — under a symlinked home (`/home -> /var/home`) a
+            // physical installed path was then "outside" and went unheld.
             let pulse = home.ok().map(|h| h.join(".pulse"));
-            let canon = pulse.as_ref().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+            let canon = pulse.as_ref().and_then(|p| std::fs::canonicalize(p).ok());
             match (pulse, canon) {
                 (Some(p), Some(c)) if !exe.starts_with(&p) && !exe.starts_with(&c) => OwnBuild::NotABuild,
                 _ => OwnBuild::Unheld(format!("its build directory could not be used ({e})")),

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use pulse_hold::wire::{self, pipe, AttachReq, C2H, H2C};
 use pulse_hold::PROTO;
 
-use super::attach::{connect_bounded, peer_label, spawn_holder, AttachArgs, HANDSHAKE_WAIT};
+use super::attach::{connect_until, handshake_on, peer_label, spawn_holder, AttachArgs, Handshake, HANDSHAKE_WAIT};
 
 /// How long the client waits for pulse.exe's HELLO.
 const HELLO_WAIT: Duration = Duration::from_secs(20);
@@ -29,14 +29,18 @@ fn send(out: &Out, kind: u8, payload: &[u8]) -> bool {
     o.write_all(&pipe::frame(kind, payload)).and_then(|_| o.flush()).is_ok()
 }
 
-fn refuse(out: &Out, why: &str) -> i32 {
-    // The rc prepared for a fresh shell (it holds the hook token) is ours
-    // to remove when no shell will ever read it.
+/// The rc prepared for a fresh shell (it holds the hook token) is ours to
+/// remove when no shell will ever read it.
+fn drop_rc_file() {
     if let Ok(rc) = std::env::var("TC_RC") {
         if !rc.is_empty() && Path::new(&rc).is_file() {
             let _ = std::fs::remove_file(&rc);
         }
     }
+}
+
+fn refuse(out: &Out, why: &str) -> i32 {
+    drop_rc_file();
     let body = serde_json::json!({ "reason": why }).to_string();
     send(out, pipe::REFUSED, body.as_bytes());
     5
@@ -78,6 +82,12 @@ fn read_hello(stdin: &mut io::Stdin, dec: &mut pipe::Decoder) -> Result<pipe::Pi
 }
 
 pub fn run(run: &Path, a: AttachArgs) -> i32 {
+    run_with(run, a, HANDSHAKE_WAIT)
+}
+
+/// `run`, its handshake bounded by `handshake` (`HANDSHAKE_WAIT` in
+/// production; tests shorten it).
+pub(super) fn run_with(run: &Path, a: AttachArgs, handshake: Duration) -> i32 {
     let out: Out = Arc::new(Mutex::new(io::stdout()));
     // The secret will sit in this process's memory.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
@@ -113,7 +123,9 @@ pub fn run(run: &Path, a: AttachArgs) -> i32 {
     }
     let sock = run.join(format!("{}.sock", a.id));
     let mut created_here = false;
-    let stream = match connect_bounded(&sock, HANDSHAKE_WAIT) {
+    // R16 (A7, Astra 11b): ONE deadline per handshake (see `attach_tty`).
+    let mut until = Instant::now() + handshake;
+    let stream = match connect_until(&sock, until) {
         Ok(s) => s,
         // R15 (A10): only a PROVEN absence creates (see `attach_tty`).
         Err(e) if super::ctl::connect_verdict(&Err(io::Error::new(e.kind(), ""))) != super::ctl::Liveness::Stale => {
@@ -124,12 +136,26 @@ pub fn run(run: &Path, a: AttachArgs) -> i32 {
                 Ok(c) => created_here = c,
                 Err(e) => return refuse(&out, &format!("could not start the session holder: {e}")),
             }
-            match connect_bounded(&sock, HANDSHAKE_WAIT) {
+            until = Instant::now() + handshake;
+            match connect_until(&sock, until) {
                 Ok(s) => s,
                 Err(e) => return refuse(&out, &format!("holder socket: {e}")),
             }
         }
-        Err(e) => return refuse(&out, &format!("no session {}: {e}", a.id)),
+        // R16 (A10): attach-only (see `attach_tty`): absent only when
+        // proven under the reservation — REFUSED with `"absent":true` and
+        // `ATTACH_ABSENT_RC`; otherwise an ordinary refusal.
+        Err(e) => {
+            return match super::attach::proven_absent(run, &a.id) {
+                Ok(()) => {
+                    drop_rc_file();
+                    let body = serde_json::json!({ "reason": format!("no session {} on this host ({e})", a.id), "absent": true }).to_string();
+                    send(&out, pipe::REFUSED, body.as_bytes());
+                    pulse_hold::verbs::ATTACH_ABSENT_RC
+                }
+                Err(why) => refuse(&out, &format!("session {} not reachable and not proven gone ({why})", a.id)),
+            };
+        }
     };
     let req = AttachReq {
         proto: PROTO,
@@ -145,23 +171,15 @@ pub fn run(run: &Path, a: AttachArgs) -> i32 {
     let (Ok(mut w), Ok(mut rd)) = (stream.try_clone(), stream.try_clone()) else {
         return refuse(&out, "socket clone failed");
     };
-    // R15 (A10): the handshake is bounded (a wedged holder never answers).
-    if stream.set_read_timeout(Some(HANDSHAKE_WAIT)).is_err() || stream.set_write_timeout(Some(HANDSHAKE_WAIT)).is_err() {
-        return refuse(&out, "the holder connection's timeouts could not be set");
-    }
-    if wire::write_frame(&mut w, &C2H::Attach(req)).is_err() {
-        return refuse(&out, "holder went away");
-    }
-    match wire::read_frame::<H2C>(&mut rd) {
+    // R15 (A10): the handshake is bounded (a wedged holder never answers);
+    // R16 (A7): by the one deadline its connect counted against.
+    match handshake_on(&stream, req, until) {
         Ok(H2C::Output(b)) => {
-            if stream.set_read_timeout(None).is_err() || stream.set_write_timeout(None).is_err() {
-                return refuse(&out, "the holder connection's timeouts could not be cleared");
-            }
             if !send_output(&out, &b) {
                 return 255;
             }
         }
-        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+        Err(Handshake::TimedOut) => {
             return refuse(&out, "the session holder did not answer in time (alive but not answering — not known gone)");
         }
         Ok(H2C::Refused(r)) => return refuse(&out, &format!("holder refused: {r}")),

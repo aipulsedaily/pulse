@@ -16,7 +16,22 @@
 pub enum ReplyKey {
     Csi { marker: u8, inter: Vec<u8>, fin: u8, sel: Option<u32> },
     Osc(String),
+    /// R16 (A5, Astra 10): a DCS reply, keyed by its shape (private marker,
+    /// intermediates, final byte) — DA3's `DCS ! | … ST`, DECRQSS's
+    /// `DCS Ps $ r … ST` (valid or not: the same key), XTVERSION's
+    /// `DCS > | … ST`. R15 keyed no DCS: the attached terminal's DA3 and
+    /// DECRQSS replies could settle nothing, and the mirror owed neither.
+    Dcs { marker: u8, inter: Vec<u8>, fin: u8 },
 }
+
+/// R16 (A5): the mirror's answer to DA3 (`CSI = c`): the unit id xterm and
+/// the attached terminal (measured on the R15 integration run) give.
+pub const DA3_ANSWER: &[u8] = b"\x1bP!|00000000\x1b\\";
+
+/// R16 (A5): the mirror's answer to DECRQSS (`DCS $ q Pt ST`): "invalid
+/// request" — honest (the mirror does not report the settings it would be
+/// asked for), and keyed like the terminal's valid replies (`DCS 1 $ r`).
+pub const DECRQSS_ANSWER: &[u8] = b"\x1bP0$r\x1b\\";
 
 const SEQ_MAX: usize = 512;
 
@@ -42,6 +57,13 @@ fn csi_key(body: &[u8], fin: u8) -> ReplyKey {
     ReplyKey::Csi { marker, inter, fin, sel }
 }
 
+fn dcs_key(head: &[u8], fin: u8) -> ReplyKey {
+    match csi_key(head, fin) {
+        ReplyKey::Csi { marker, inter, fin, .. } => ReplyKey::Dcs { marker, inter, fin },
+        other => other,
+    }
+}
+
 fn osc_key(body: &[u8]) -> ReplyKey {
     let s = String::from_utf8_lossy(body);
     let mut it = s.splitn(3, ';');
@@ -58,8 +80,11 @@ impl ReplyKey {
     /// R15 integration run (`vtq.py` over the loopback rig):
     ///   DA1 `CSI ? … c`, DA2 `CSI > … c`, DSR `CSI 0 n`, CPR `CSI … R`,
     ///   DECRQM (`CSI ? Ps ; Pm $ y` and `CSI Ps ; Pm $ y`), XTWINOPS 14t
-    ///   (`CSI 4 ; … t`) and 18t (`CSI 8 ; … t`) — plus DA3 and DECRQSS,
-    ///   which the mirror never answers (DCS replies: no key here);
+    ///   (`CSI 4 ; … t`) and 18t (`CSI 8 ; … t`), DA3 (`DCS ! | … ST`) and
+    ///   DECRQSS (`DCS Ps $ r … ST`) — R16 (A5, Astra 10): the mirror
+    ///   answers the last two as well now (`QueryScan`; R15's mirror owed
+    ///   neither, so a program waiting on one across a disconnect waited
+    ///   forever);
     /// and left UNANSWERED: OSC 4/10/11/12 (colours), XTWINOPS 13t/19t, the
     /// kitty keyboard query and XTVERSION. Only a required query may hold
     /// a client to the reply (vim asks DA2 and DECRQM at every start: they
@@ -76,6 +101,7 @@ impl ReplyKey {
                 (0, b"", b't') => matches!(sel, Some(4 | 8)), // XTWINOPS 14t, 18t
                 _ => false,
             },
+            ReplyKey::Dcs { marker, inter, fin } => matches!((*marker, inter.as_slice(), *fin), (0, b"!", b'|') | (0, b"$", b'r')), // DA3, DECRQSS
             ReplyKey::Osc(_) => false,
         }
     }
@@ -102,16 +128,24 @@ enum St {
     Csi,
     Osc,
     OscEsc,
+    /// R16 (A5): a DCS's parameters and intermediates (`ESC P` …).
+    Dcs,
+    /// R16 (A5): a DCS's data string, up to its ST (`ESC \`).
+    DcsBody,
+    DcsEsc,
 }
 
 /// Streaming scanner over a client's input: reports the key of every
-/// complete CSI/OSC sequence it carries, across frame boundaries, and
+/// complete CSI/OSC/DCS sequence it carries, across frame boundaries, and
 /// nothing while a bracketed paste is open (pasted text is not a reply).
 #[derive(Debug, Default, Clone)]
 pub struct ReplyScan {
     st: St,
     buf: Vec<u8>,
     paste: bool,
+    /// The key of the DCS whose data string is being read (reported at
+    /// its ST).
+    dcs: Option<ReplyKey>,
 }
 
 impl ReplyScan {
@@ -128,10 +162,51 @@ impl ReplyScan {
                     self.st = match b {
                         b'[' => St::Csi,
                         b']' => St::Osc,
+                        b'P' => St::Dcs,
                         0x1b => St::Esc,
                         // Alt+key, SS3 keys (ESC O A): not a reply.
                         _ => St::Ground,
                     };
+                }
+                St::Dcs => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.dcs = Some(dcs_key(&self.buf, b));
+                        self.st = St::DcsBody;
+                    } else if b == 0x1b {
+                        self.st = St::Esc;
+                    } else if (0x20..=0x3f).contains(&b) && self.buf.len() < SEQ_MAX {
+                        self.buf.push(b);
+                    } else if b == 0x18 || b == 0x1a || self.buf.len() >= SEQ_MAX {
+                        self.st = St::Ground;
+                    }
+                }
+                St::DcsBody => match b {
+                    0x1b => self.st = St::DcsEsc,
+                    0x18 | 0x1a => {
+                        self.dcs = None;
+                        self.st = St::Ground;
+                    }
+                    _ => {}
+                },
+                St::DcsEsc => {
+                    let key = self.dcs.take();
+                    if b == b'\\' {
+                        self.st = St::Ground;
+                        if let Some(k) = key.filter(|_| !self.paste) {
+                            found(k);
+                        }
+                    } else {
+                        // The ESC ended the string and opened something new
+                        // (this byte is its first, as in St::Esc).
+                        self.buf.clear();
+                        self.st = match b {
+                            b'[' => St::Csi,
+                            b']' => St::Osc,
+                            b'P' => St::Dcs,
+                            0x1b => St::Esc,
+                            _ => St::Ground,
+                        };
+                    }
                 }
                 St::Csi => {
                     if (0x40..=0x7e).contains(&b) {
@@ -185,6 +260,7 @@ impl ReplyScan {
                         self.st = match b {
                             b'[' => St::Csi,
                             b']' => St::Osc,
+                            b'P' => St::Dcs,
                             0x1b => St::Esc,
                             _ => St::Ground,
                         };
@@ -192,6 +268,100 @@ impl ReplyScan {
                 }
             }
         }
+    }
+}
+
+/// R16 (A5, Astra 10): the queries in the PTY output the mirror (alacritty)
+/// does not answer and the attached terminal does — DA3 (`CSI = c`,
+/// `CSI = 0 c`) and DECRQSS (`DCS $ q Pt ST`) — found across chunk
+/// boundaries, so the engine owes their answers (`DA3_ANSWER`,
+/// `DECRQSS_ANSWER`) in stream order with every other reply.
+#[derive(Debug, Default, Clone)]
+pub struct QueryScan {
+    st: St,
+    buf: Vec<u8>,
+    decrqss: bool,
+}
+
+impl QueryScan {
+    /// The queries completed in `bytes`: (the offset just past each one's
+    /// last byte, the answer it is owed), in order.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<(usize, &'static [u8])> {
+        let mut owed = Vec::new();
+        for (i, &b) in bytes.iter().enumerate() {
+            match self.st {
+                St::Ground => {
+                    if b == 0x1b {
+                        self.st = St::Esc;
+                    }
+                }
+                St::Esc | St::OscEsc => self.open(b),
+                St::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        if b == b'c' && (self.buf == b"=" || self.buf == b"=0") {
+                            owed.push((i + 1, DA3_ANSWER));
+                        }
+                        self.st = St::Ground;
+                    } else if b == 0x1b {
+                        self.st = St::Esc;
+                    } else if (0x20..=0x3f).contains(&b) && self.buf.len() < SEQ_MAX {
+                        self.buf.push(b);
+                    } else if b == 0x18 || b == 0x1a || self.buf.len() >= SEQ_MAX {
+                        self.st = St::Ground;
+                    }
+                }
+                St::Dcs => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.decrqss = b == b'q' && self.buf == b"$";
+                        self.st = St::DcsBody;
+                    } else if b == 0x1b {
+                        self.st = St::Esc;
+                    } else if (0x20..=0x3f).contains(&b) && self.buf.len() < SEQ_MAX {
+                        self.buf.push(b);
+                    } else if b == 0x18 || b == 0x1a || self.buf.len() >= SEQ_MAX {
+                        self.st = St::Ground;
+                    }
+                }
+                St::DcsBody => match b {
+                    0x1b => self.st = St::DcsEsc,
+                    0x18 | 0x1a => {
+                        self.decrqss = false;
+                        self.st = St::Ground;
+                    }
+                    _ => {}
+                },
+                St::DcsEsc => {
+                    if b == b'\\' {
+                        if std::mem::take(&mut self.decrqss) {
+                            owed.push((i + 1, DECRQSS_ANSWER));
+                        }
+                        self.st = St::Ground;
+                    } else {
+                        self.decrqss = false;
+                        self.open(b);
+                    }
+                }
+                // An OSC string: only its end matters here (BEL, or ST).
+                St::Osc => match b {
+                    0x07 | 0x18 | 0x1a => self.st = St::Ground,
+                    0x1b => self.st = St::OscEsc,
+                    _ => {}
+                },
+            }
+        }
+        owed
+    }
+
+    /// The byte after an ESC: what it opens.
+    fn open(&mut self, b: u8) {
+        self.buf.clear();
+        self.st = match b {
+            b'[' => St::Csi,
+            b']' => St::Osc,
+            b'P' => St::Dcs,
+            0x1b => St::Esc,
+            _ => St::Ground,
+        };
     }
 }
 
@@ -299,7 +469,10 @@ mod tests {
     /// the scanner cannot key (a DCS).
     #[test]
     fn required_queries_are_exactly_those_the_attached_terminal_answers() {
-        let answered: [(&str, &[u8], &[u8]); 9] = [
+        let answered: [(&str, &[u8], &[u8]); 11] = [
+            // R16 (A5, Astra 10): the two DCS families, keyed now.
+            ("DA3", DA3_ANSWER, b"\x1bP!|00000000\x1b\\"),
+            ("DECRQSS", DECRQSS_ANSWER, b"\x1bP1$r0m\x1b\\"),
             ("DA1", b"\x1b[?6c", b"\x1b[?61;6;7;21;22;23;24;28;32;42c"),
             ("DA2", b"\x1b[>0;2600;1c", b"\x1b[>0;10;1c"),
             ("DSR", b"\x1b[0n", b"\x1b[0n"),
@@ -329,7 +502,9 @@ mod tests {
             let k = key_of(mirror).unwrap_or_else(|| panic!("{name}: keyed"));
             assert!(k.optional() && !k.required(), "{name}: not answered by the attached terminal: optional");
         }
-        assert_eq!(key_of(b"\x1bP>|xterm(1)\x1b\\"), None, "premise: a DCS reply (XTVERSION) has no key");
+        // R16 (A5): a DCS reply is keyed by its shape; XTVERSION's (`DCS >
+        // |`), which the attached terminal does not give, is optional.
+        assert!(key_of(b"\x1bP>|xterm(1)\x1b\\").is_some_and(|k| k.optional()), "an unanswered DCS (XTVERSION) is optional");
         let mut p: Pending<u8> = Pending::default();
         p.push(1, b"\x1bP>|xterm(1)\x1b\\".to_vec());
         p.push(2, b"\x1b[9;50;200t".to_vec());
@@ -394,5 +569,45 @@ mod tests {
         assert_eq!(p.len(), 1, "only the DA query is settled");
         assert_eq!(p.drain_answers(), (1, b"\x1b[1;1R".to_vec()), "the CPR is still owed, once");
         assert!(p.is_empty());
+    }
+
+    /// R16 (A5, Astra 10): the attached terminal's DA3 and DECRQSS replies
+    /// — DCS strings, split across frames anywhere — settle exactly the
+    /// mirror's DA3 and DECRQSS queries (both required); a DCS-lookalike
+    /// keystroke (Alt+Shift+P, then typing) settles nothing and does not
+    /// swallow the reply after it.
+    #[test]
+    fn dcs_replies_settle_their_own_queries() {
+        let mut p: Pending<u8> = Pending::default();
+        p.push(1, DA3_ANSWER.to_vec());
+        p.push(2, DECRQSS_ANSWER.to_vec());
+        p.push(3, b"\x1b[1;1R".to_vec());
+        assert!(key_of(DA3_ANSWER).is_some_and(|k| k.required()) && key_of(DECRQSS_ANSWER).is_some_and(|k| k.required()));
+        let mut s = ReplyScan::default();
+        let input: &[&[u8]] = &[b"\x1bPls -l\x1b[A", b"\x1bP!|0000", b"0000\x1b", b"\\\x1bP1$r", b"0m\x1b\\"];
+        for c in input {
+            s.feed(c, |k| {
+                p.settle(&k);
+            });
+        }
+        assert_eq!(p.drain_answers(), (1, b"\x1b[1;1R".to_vec()), "both DCS queries settled by their own replies, the CPR still owed");
+    }
+
+    /// R16 (A5, Astra 10): the queries the mirror cannot answer are found in
+    /// the program's output — whole or split across chunks — each with the
+    /// offset just past it; lookalikes owe nothing (DA1, DA2, a DECRQSS-shaped
+    /// DCS with another intermediate, one aborted by CAN, one never
+    /// terminated, `CSI = 1 c`).
+    #[test]
+    fn da3_and_decrqss_queries_are_found_in_the_stream() {
+        let mut q = QueryScan::default();
+        let s = b"a\x1b[=cb\x1bP$qm\x1b\\c";
+        assert_eq!(q.feed(s), vec![(5, DA3_ANSWER), (13, DECRQSS_ANSWER)]);
+        let mut q = QueryScan::default();
+        assert_eq!(q.feed(b"\x1b[=0"), vec![]);
+        assert_eq!(q.feed(b"c\x1bP$q\"p\x1b"), vec![(1, DA3_ANSWER)]);
+        assert_eq!(q.feed(b"\\"), vec![(1, DECRQSS_ANSWER)], "split across chunks");
+        let mut q = QueryScan::default();
+        assert!(q.feed(b"\x1b[c\x1b[>c\x1b[?1c\x1bP+qm\x1b\\\x1bP$qm\x18\x1b]2;\x1bP$qm\x07\x1b[=1c").is_empty());
     }
 }

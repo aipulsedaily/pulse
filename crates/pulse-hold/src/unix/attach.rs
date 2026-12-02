@@ -251,22 +251,57 @@ fn exec_fallback(tty: &RawTty, a: &AttachArgs, why: &str) -> i32 {
     127
 }
 
+/// R16 (A4, Astra 7a): the capability word in `pulse-hold version`'s `caps`
+/// list that says: an attach WITHOUT `--create` never runs its command — no
+/// fallback shell on any failure (it ends, `NO_SHELL_RC`, its rc removed).
+/// A skewed attach hands an existing session's attach only to a build that
+/// is known to keep that promise (see `maybe_reexec`).
+pub const ATTACH_ONLY_CAP: &str = "attach-only";
+
+/// The `version` capabilities that prove a build keeps `ATTACH_ONLY_CAP`'s
+/// promise: the word itself (R16 on), or R15's `kill-inst` — every build
+/// that advertises it already ended a non-creating attach without a shell
+/// (R12's `exec_fallback` rule, R15's refused-bridge rule).
+const ATTACH_ONLY_PROOF: [&str; 2] = [ATTACH_ONLY_CAP, super::ctl::QUALIFIED_KILL_CAP];
+
+/// The arguments of `pulse-hold attach` (`args`: everything after `attach`)
+/// for a build that only ATTACHES: `--create` removed from the options
+/// (never from the command after `--`). Pure.
+pub(super) fn attach_only_args(args: &[String]) -> Vec<String> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    args.iter().enumerate().filter(|(i, a)| *i >= end || a.as_str() != "--create").map(|(_, a)| a.clone()).collect()
+}
+
 /// Version skew: a holder started by another Pulse version keeps running its
 /// own binary. Attach through THAT binary, so client and holder always speak
-/// one protocol.
-pub(super) fn maybe_reexec(run: &Path, id: &str) {
+/// one protocol. `args` are this attach's arguments (after `attach`).
+///
+/// R16 (A4, Astra 7a): the session EXISTS (its holder answers): the other
+/// build is handed a NON-CREATING attach — `--create` dropped — and only
+/// when it advertises that such an attach never runs its command
+/// (`ATTACH_ONLY_PROOF`). R15 passed the original argv, `--create` included,
+/// to an older build whose refused bridge ran its fallback shell: the
+/// session token's rc a second time, beside the live session. A build that
+/// cannot be shown to keep the promise is not handed the attach: the
+/// connection ends here (`Some(NO_SHELL_RC)`, its rc removed — nothing will
+/// source it; the session runs on). After a Pulse update EVERY reattach to
+/// a session the previous build started comes through here.
+///
+/// Returns `None` when this build attaches itself (same build, no live
+/// skewed holder, its build not installed, or the exec failed).
+pub(super) fn maybe_reexec(run: &Path, id: &str, args: &[String]) -> Option<i32> {
     if std::env::var_os("PULSE_HOLD_REEXEC").is_some() {
-        return;
+        return None;
     }
-    let Some(sc) = super::ctl::sidecar(run, id) else { return };
+    let sc = super::ctl::sidecar(run, id)?;
     let mine = sys::self_sha();
     if sc.proto == PROTO && (sc.build.is_empty() || sc.build == mine) {
-        return;
+        return None;
     }
     // Only a holder that is running NOW (same boot, socket answering): a
     // stale sidecar's pid may belong to anything after a reboot.
     if !super::ctl::sidecar_live(run, id, &sc) {
-        return;
+        return None;
     }
     // The holder's own build, found by its hash under ~/.pulse/rt and
     // verified before it runs (`/proc/<pid>/exe` of a non-dumpable holder
@@ -277,21 +312,38 @@ pub(super) fn maybe_reexec(run: &Path, id: &str) {
             sc.pid,
             sys::build_label(&sc.build)
         );
-        return;
+        return None;
     };
+    let caps = super::ctl::build_caps(&sc.build);
+    if !caps.as_ref().is_ok_and(|c| c.iter().any(|w| ATTACH_ONLY_PROOF.contains(&w.as_str()))) {
+        let why = match caps {
+            Ok(_) => format!("build {} does not advertise {ATTACH_ONLY_CAP}", sys::build_label(&sc.build)),
+            Err(e) => e,
+        };
+        drop_rc();
+        eprintln!(
+            "pulse-hold: holder {} runs another build that cannot be handed a non-creating attach ({why}); ending this connection (no shell started — the session runs on)",
+            sc.pid
+        );
+        return Some(NO_SHELL_RC);
+    }
     eprintln!(
-        "pulse-hold: holder {} runs another build (proto {}) — attaching through its own binary {}",
+        "pulse-hold: holder {} runs another build (proto {}) — attaching (never creating) through its own binary {}",
         sc.pid,
         sc.proto,
         bin.display()
     );
     std::env::set_var("PULSE_HOLD_REEXEC", "1");
     let exe = sys::cstr(&bin.to_string_lossy());
-    let all: Vec<std::ffi::CString> = std::env::args().map(|a| sys::cstr(&a)).collect();
+    let mut argv = vec![bin.to_string_lossy().into_owned(), "attach".to_string()];
+    argv.extend(attach_only_args(args));
+    let all: Vec<std::ffi::CString> = argv.iter().map(|a| sys::cstr(a)).collect();
     let mut p: Vec<*const libc::c_char> = all.iter().map(|a| a.as_ptr()).collect();
     p.push(std::ptr::null());
     unsafe { libc::execv(exe.as_ptr(), p.as_ptr()) };
     eprintln!("pulse-hold: re-exec failed ({}); attaching with this build", sys::errno());
+    std::env::remove_var("PULSE_HOLD_REEXEC");
+    None
 }
 
 /// What `hauth` brings back: the session secret, this connection's holder
@@ -487,6 +539,23 @@ pub(super) const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
 /// `connect` WAIT for room — up to the socket's send timeout, set to
 /// `limit` here; then `WouldBlock`: unknown, never "gone".
 pub(super) fn connect_bounded(path: &Path, limit: Duration) -> io::Result<UnixStream> {
+    connect_until(path, Instant::now() + limit)
+}
+
+/// The time left until `until` — `TimedOut` once it has passed.
+fn left_until(until: Instant) -> io::Result<Duration> {
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "the handshake's deadline passed"));
+    }
+    Ok(left)
+}
+
+/// `connect_bounded` against one monotonic DEADLINE. R16 (A7, Astra 11b):
+/// each attempt waits only for the time still left — R15 set the full
+/// limit once and retried an interrupted connect with it again, so a signal
+/// arriving more often than the limit kept a wedged connect waiting forever.
+pub(super) fn connect_until(path: &Path, until: Instant) -> io::Result<UnixStream> {
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: a fresh socket, owned by the stream from here on.
@@ -496,7 +565,6 @@ pub(super) fn connect_bounded(path: &Path, limit: Duration) -> io::Result<UnixSt
     }
     // SAFETY: `fd` is a valid socket nothing else owns.
     let s = unsafe { UnixStream::from_raw_fd(fd) };
-    s.set_write_timeout(Some(limit.max(Duration::from_millis(1))))?;
     // SAFETY: plain old data, zeroed.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
@@ -509,6 +577,9 @@ pub(super) fn connect_bounded(path: &Path, limit: Duration) -> io::Result<UnixSt
     }
     let len = (std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1) as libc::socklen_t;
     loop {
+        // A full backlog makes a unix `connect` wait up to the socket's send
+        // timeout: the time still left, recomputed for every attempt.
+        s.set_write_timeout(Some(left_until(until)?.max(Duration::from_millis(1))))?;
         // SAFETY: a sockaddr_un of the given length, on our socket.
         if unsafe { libc::connect(fd, &addr as *const libc::sockaddr_un as *const libc::sockaddr, len) } == 0 {
             break;
@@ -520,6 +591,70 @@ pub(super) fn connect_bounded(path: &Path, limit: Duration) -> io::Result<UnixSt
     }
     s.set_write_timeout(None)?;
     Ok(s)
+}
+
+/// R16 (A7, Astra 11b): a stream whose every read and write waits at most
+/// for the time left until ONE deadline (`until`) — the attach handshake's:
+/// its request, the first frame's header and its body. R15 set a socket
+/// timeout, which bounds each system call: a holder that trickled the frame
+/// a byte at a time restarted the wait with every byte. An interrupted call
+/// is retried with the time still left; a call that times out before the
+/// deadline (a spurious early wake) is retried too; past the deadline every
+/// call fails `TimedOut`.
+pub(super) struct Until<'a> {
+    pub s: &'a UnixStream,
+    pub until: Instant,
+}
+
+impl Read for Until<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        loop {
+            self.s.set_read_timeout(Some(left_until(self.until)?.max(Duration::from_millis(1))))?;
+            match (&*self.s).read(b) {
+                Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
+                r => return r,
+            }
+        }
+    }
+}
+
+impl Write for Until<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        loop {
+            self.s.set_write_timeout(Some(left_until(self.until)?.max(Duration::from_millis(1))))?;
+            match (&*self.s).write(b) {
+                Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
+                r => return r,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// How an attach handshake (`handshake`) failed.
+#[derive(Debug)]
+pub(super) enum Handshake {
+    /// The deadline passed (the holder is alive but not answering — it may
+    /// be stopped, wedged or trickling: never taken for gone).
+    TimedOut,
+    /// The connection failed or closed (the holder went away).
+    Failed(io::Error),
+}
+
+/// R16 (A7): the attach handshake on `stream` — the request written, the
+/// first frame read whole — within ONE deadline `until` (the one its connect
+/// already counted against); the stream's timeouts are cleared after (an
+/// attached, idle session is silent). Shared by the tty and the pipe lanes.
+pub(super) fn handshake_on(stream: &UnixStream, req: AttachReq, until: Instant) -> Result<H2C, Handshake> {
+    let judge = |e: io::Error| if e.kind() == io::ErrorKind::TimedOut || Instant::now() >= until { Handshake::TimedOut } else { Handshake::Failed(e) };
+    let mut u = Until { s: stream, until };
+    wire::write_frame(&mut u, &C2H::Attach(req)).map_err(judge)?;
+    let first = wire::read_frame::<H2C>(&mut u).map_err(judge)?;
+    stream.set_read_timeout(None).and_then(|()| stream.set_write_timeout(None)).map_err(Handshake::Failed)?;
+    Ok(first)
 }
 
 /// Read the secret line Pulse types after `hauth`, keeping everything else
@@ -823,10 +958,15 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
     let result = (|| {
         // K10: only a PROVEN absence starts a holder under this id — one
         // whose socket could not be checked may be running.
+        // R16 (A3, Neon 1 F5 / Neon 2 N15-3): and that is UNCERTAIN, never
+        // "not started": the session may be live behind a socket that could
+        // not be judged (a wedged holder's full backlog, a holder some other
+        // creator bound meanwhile) — the caller must not run its command
+        // beside it. R15 said `NotStarted` and the tty lane ran the fallback.
         match super::ctl::path_verdict(&sock) {
             super::ctl::Liveness::Live => return Ok(false), // another attach created it meanwhile
             super::ctl::Liveness::Stale => {}
-            super::ctl::Liveness::Unknown(why) => return Err(SpawnError::NotStarted(format!("the session's socket could not be checked: {why}"))),
+            super::ctl::Liveness::Unknown(why) => return Err(SpawnError::Uncertain(format!("the session's socket could not be checked: {why}"))),
         }
         let lg = logind::verdict();
         let mut persist = lg.verdict.clone();
@@ -920,8 +1060,15 @@ pub(super) fn spawn_holder(run: &Path, a: &AttachArgs, cols: u16, rows: u16, sec
     close_fd(lock);
     // A holder that ended before starting anything because the session
     // came up meanwhile (`holder_main`'s staleness proof): it is up.
+    // R16 (A3): a socket that cannot be judged here is UNCERTAIN — the
+    // holder that ended may have ended exactly because it met a live (or
+    // unverifiable) endpoint; R15 kept `NotStarted` and fell back beside it.
     match result {
-        Err(SpawnError::NotStarted(_)) if super::ctl::path_verdict(&sock) == super::ctl::Liveness::Live => Ok(false),
+        Err(SpawnError::NotStarted(why)) => match super::ctl::path_verdict(&sock) {
+            super::ctl::Liveness::Live => Ok(false),
+            super::ctl::Liveness::Stale => Err(SpawnError::NotStarted(why)),
+            super::ctl::Liveness::Unknown(e) => Err(SpawnError::Uncertain(format!("{why}; and the session's socket could not be checked afterwards: {e}"))),
+        },
         r => r,
     }
 }
@@ -1241,7 +1388,9 @@ pub fn cmd_attach(args: &[String]) -> i32 {
     let _use = own_build_into(&mut a, own);
     let run = sys::run_dir();
     if let Ok(run) = &run {
-        maybe_reexec(run, &a.id);
+        if let Some(rc) = maybe_reexec(run, &a.id, args) {
+            return rc;
+        }
         if a.pipe {
             return super::pipe::run(run, a);
         }
@@ -1314,7 +1463,10 @@ pub(super) fn attach_tty(a: &AttachArgs, run: io::Result<PathBuf>, fd: i32, out:
     let (cols, rows) = a.size.or_else(|| sys::get_winsize(fd)).unwrap_or((80, 24));
     let sock = run.join(format!("{}.sock", a.id));
     let mut created_here = false;
-    let stream = match connect_bounded(&sock, waits.handshake) {
+    // R16 (A7, Astra 11b): ONE deadline for the handshake with an existing
+    // session — its connect, the request, the first frame's header and body.
+    let mut until = Instant::now() + waits.handshake;
+    let stream = match connect_until(&sock, until) {
         Ok(s) => s,
         // R15 (A10): only a PROVEN absence (no socket, nobody listening)
         // creates; a connect that could not be judged (a wedged holder's
@@ -1330,20 +1482,59 @@ pub(super) fn attach_tty(a: &AttachArgs, run: io::Result<PathBuf>, fd: i32, out:
                 // rc) is as good as one this attach created: no second shell.
                 Err(SpawnError::Uncertain(e)) => return fallback_after_spawn(&tty, a, true, &e),
             }
-            match connect_bounded(&sock, waits.handshake) {
+            // The session's own handshake starts now (the holder's start
+            // had its own wait, `waits.spawn`).
+            until = Instant::now() + waits.handshake;
+            match connect_until(&sock, until) {
                 Ok(s) => s,
                 Err(e) => return fallback_after_spawn(&tty, a, created_here, &format!("holder socket: {e}")),
             }
         }
+        // R16 (A10): attach-only, and no socket answers: "absent" only when
+        // PROVEN under the id's creation reservation (no holder starting
+        // either) — said in-band (`hnote` absent, stamped with this read's
+        // nonce) and by `ATTACH_ABSENT_RC`; otherwise uncertain (rc 8). No
+        // shell either way, the rc removed. (R15: exit 3, unproven.)
         Err(e) => {
             tty.restore();
             drop_rc();
-            eprintln!("pulse-hold: no session {}: {e}", a.id);
-            return 3;
+            return match proven_absent(&run, &a.id) {
+                Ok(()) => {
+                    let json = serde_json::json!({ "kind": verbs::NOTE_ABSENT, "text": format!("no session {} on this host", a.id) }).to_string();
+                    let _ = out.write_all(&verbs::osc(nonce, verbs::HNOTE, &json));
+                    let _ = out.flush();
+                    eprintln!("pulse-hold: no session {} runs on this host ({e}); this connection only attaches — nothing started", a.id);
+                    verbs::ATTACH_ABSENT_RC
+                }
+                Err(why) => {
+                    eprintln!("pulse-hold: session {} not reachable and not proven gone ({why}); this connection only attaches — nothing started", a.id);
+                    NO_SHELL_RC
+                }
+            };
         }
     };
-    let link = Link { secret, htok, cols, rows, created_here, early: rest, handshake: waits.handshake };
+    let link = Link { secret, htok, cols, rows, created_here, early: rest, handshake: waits.handshake, until };
     bridge(stream, a, &tty, link)
+}
+
+/// R16 (A10): is session `id` PROVEN absent from `run`? Decided under its
+/// creation reservation (taken without waiting): with it held nothing can be
+/// starting under the id, and the socket must provably not answer (none, or
+/// nobody listening). A held (or unusable) reservation, or a socket that
+/// answers or cannot be judged, is not a proof: Err says why.
+pub(super) fn proven_absent(run: &Path, id: &str) -> Result<(), String> {
+    let lock = match reserve_creation(run, id, Duration::ZERO) {
+        Ok(fd) => fd,
+        Err(Reserve::Busy) => return Err("a holder may be starting under this id".into()),
+        Err(Reserve::Failed(e)) => return Err(format!("its creation reservation could not be checked ({e})")),
+    };
+    let v = super::ctl::sock_verdict(run, id);
+    close_fd(lock);
+    match v {
+        super::ctl::Liveness::Stale => Ok(()),
+        super::ctl::Liveness::Live => Err("its holder answers now".into()),
+        super::ctl::Liveness::Unknown(why) => Err(format!("its socket could not be checked ({why})")),
+    }
 }
 
 /// The end of an attach whose link to a holder failed AFTER that holder
@@ -1381,10 +1572,12 @@ struct Link {
     early: Vec<u8>,
     /// R15 (A10): how long the holder may take to answer the request.
     handshake: Duration,
+    /// R16 (A7): the handshake's one deadline (its connect counted).
+    until: Instant,
 }
 
 fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
-    let Link { secret, htok, cols, rows, created_here, early, handshake } = link;
+    let Link { secret, htok, cols, rows, created_here, early, handshake, until } = link;
     let fail = |why: &str| -> i32 { fallback_after_spawn(tty, a, created_here, why) };
     let req = AttachReq {
         proto: PROTO,
@@ -1416,29 +1609,21 @@ fn bridge(stream: UnixStream, a: &AttachArgs, tty: &RawTty, link: Link) -> i32 {
         std::thread::sleep(std::time::Duration::from_millis(ms.min(10_000)));
     }
     // R15 (A10): the handshake is bounded — a holder that is alive but
-    // wedged never answers (see `HANDSHAKE_WAIT`).
-    if stream.set_read_timeout(Some(handshake.max(Duration::from_millis(1)))).is_err() || stream.set_write_timeout(Some(handshake.max(Duration::from_millis(1)))).is_err() {
-        return fail("the holder connection's timeouts could not be set");
-    }
-    if !send(&w, &C2H::Attach(req)) {
-        return fail("holder went away");
-    }
+    // wedged never answers (see `HANDSHAKE_WAIT`). R16 (A7): by ONE deadline
+    // (`until`, its connect counted): the request, and the first frame —
+    // output (attached) or a refusal — header and body; the stream is
+    // unbounded again after it (an idle session is silent).
+    let first = match handshake_on(&stream, req, until) {
+        Ok(f) => f,
+        Err(Handshake::TimedOut) => {
+            return fail(&format!("the session holder did not answer within {}s (alive but not answering: it may be stopped, busy or trickling — not known gone)", handshake.as_secs()))
+        }
+        Err(Handshake::Failed(e)) => return fail(&format!("holder closed the connection ({e})")),
+    };
     let mut rd = match stream.try_clone() {
         Ok(r) => r,
         Err(e) => return fail(&e.to_string()),
     };
-    // The first frame decides: output (attached) or a refusal.
-    let first = match wire::read_frame::<H2C>(&mut rd) {
-        Ok(f) => f,
-        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-            return fail(&format!("the session holder did not answer within {}s (alive but not answering: it may be stopped or busy — not known gone)", handshake.as_secs()))
-        }
-        Err(_) => return fail("holder closed the connection"),
-    };
-    // Attached: the stream is unbounded again (an idle session is silent).
-    if stream.set_read_timeout(None).is_err() || stream.set_write_timeout(None).is_err() {
-        return fail("the holder connection's timeouts could not be cleared");
-    }
     let mut out = io::stdout().lock();
     match first {
         H2C::Output(b) => {
