@@ -472,9 +472,42 @@ pub fn shell_id(token: &str) -> u64 {
     h.max(1)
 }
 
+/// R12 (CD-4): process-wide snapshot serials (`SnapSeq`).
+static NEXT_SNAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// R12 (CD-4): a store SNAPSHOT's place in its terminal's sequence. Every
+/// `BlockStore::clone()` — the one way a store is snapshotted out of the
+/// `blocks` lock for its sidecar write — stamps the copy with a fresh
+/// serial, minted inside that clone and so inside the hold that made the
+/// mutation it carries: for one terminal, a greater serial is a newer (or
+/// the same) store state. The source records it too (`snap_seq`: the newest
+/// snapshot taken of it). 0 = never snapshotted (a store built in place).
+#[derive(Default)]
+pub struct SnapSeq(std::sync::atomic::AtomicU64);
+
+impl Clone for SnapSeq {
+    fn clone(&self) -> Self {
+        let n = NEXT_SNAP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.store(n, std::sync::atomic::Ordering::SeqCst);
+        SnapSeq(std::sync::atomic::AtomicU64::new(n))
+    }
+}
+
+/// R12 (CD-4): each sidecar's save sequence — the serial of the newest
+/// snapshot written to it (or fenced off by its deletion). Per file: a save
+/// holds ONLY its own file's entry across its write and rename (a leaf;
+/// nothing is taken under it; the map itself is held for the lookup only).
+type SaveSeq = std::sync::Arc<parking_lot::Mutex<u64>>;
+static SIDECAR_SAVES: parking_lot::Mutex<Option<std::collections::HashMap<Uuid, SaveSeq>>> = parking_lot::Mutex::new(None);
+
+fn sidecar_save_seq(id: Uuid) -> SaveSeq {
+    SIDECAR_SAVES.lock().get_or_insert_with(Default::default).entry(id).or_default().clone()
+}
+
 /// Per-terminal block state, living in `Core.blocks` (a LEAF lock: nothing
 /// else is ever locked while it is held). Clone is used to snapshot the
-/// store out of the lock before sidecar file IO.
+/// store out of the lock before sidecar file IO — R12: and every clone is
+/// sequenced (`SnapSeq`), so the sidecar only ever moves forward.
 #[derive(Clone)]
 pub struct BlockStore {
     /// Expected hook token for the current spawn; events carrying anything
@@ -552,6 +585,8 @@ pub struct BlockStore {
     /// replay starts mid-stream, and a counter it did not see is not its
     /// own); history adoption merges the scratch's (counters only grow).
     prompt_n: std::collections::HashMap<u64, u32>,
+    /// R12 (CD-4): this store's snapshot serial (see `SnapSeq`).
+    snap_seq: SnapSeq,
 }
 
 /// nested-shell-hooks: cap on registered nested tokens for one spawn — the
@@ -683,7 +718,16 @@ impl BlockStore {
             nested_tokens: Vec::new(),
             opened: Default::default(),
             prompt_n: Default::default(),
+            snap_seq: SnapSeq::default(),
         }
+    }
+
+    /// R12 (CD-4): the serial of this store's newest snapshot (for a
+    /// snapshot: its own place in the sequence) — 0 if never snapshotted.
+    /// A snapshot whose serial is below its live store's is no longer the
+    /// newest state of that store.
+    pub fn snap_seq(&self) -> u64 {
+        self.snap_seq.0.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// R10-D: an open identity only lives as long as the record it names
@@ -901,7 +945,15 @@ impl BlockStore {
         }
         let hist = &scratch.recs;
         if hist.is_empty() {
-            return (0, Vec::new());
+            // R12 (CD-3, Astra medium): an EMPTY replay (an idle markless
+            // reattach) still leaves one command in front. A store loaded
+            // from an R10-era sidecar can hold several open records (R10's
+            // adoption left them); R11 returned here before step 4, and
+            // `restore_open` picks one — the others stayed open for good.
+            // Closed here, returned (the caller persists them and runs
+            // their close effects).
+            let closed = self.one_open_in_front();
+            return (closed.len(), closed);
         }
         // Where the past ends and the present begins: a record the store
         // opened at or after the history's first one is live (opened after
@@ -1024,6 +1076,19 @@ impl BlockStore {
         //    exec closes only `open`, which adoption pointed at the LAST
         //    one pushed: the others stayed open for good (a CLI block
         //    stuck, the terminal busy forever).
+        let dangling = self.one_open_in_front();
+        changed += dangling.len();
+        closed.extend(dangling);
+        (changed, closed)
+    }
+
+    /// Step 4 of `adopt_history` (R11), shared with its empty-history path
+    /// (R12 CD-3): ONE command runs in front — the newest open record (by
+    /// stream position) becomes `open`; every other open record ended where
+    /// the next command began (the live dangling-exec rule: exit unknown, no
+    /// counter) and is returned.
+    fn one_open_in_front(&mut self) -> Vec<BlockRec> {
+        let mut closed = Vec::new();
         let newest = self
             .recs
             .iter()
@@ -1048,12 +1113,11 @@ impl BlockStore {
                 r.ended_ms = Some(at);
                 r.exit = None;
                 r.n = 0;
-                changed += 1;
                 closed.push(r.clone());
             }
         }
         self.open = newest;
-        (changed, closed)
+        closed
     }
 
     /// Register a freshly minted token for a nested shell about to be
@@ -1250,6 +1314,16 @@ impl BlockStore {
 
     /// Atomic tmp+rename write (same pattern as SharedState::save), so a
     /// power cut can never leave a truncated sidecar.
+    ///
+    /// R12 (CD-4, Astra): SEQUENCED per file. Every save wrote the one
+    /// `{id}.blocks.json.tmp`: two concurrent saves of a terminal (its
+    /// ingest's block close, an exit's dangling close, a launch's rotation,
+    /// a reattach's history adoption) truncated each other's temp file and
+    /// renamed whichever bytes were there, and a snapshot taken earlier but
+    /// written later replaced a newer sidecar. Now each write has its own
+    /// temp file (named by its serial), the writes of one file are
+    /// serialized on that file's save sequence, and a snapshot older than
+    /// the newest one written (or than the file's deletion) is dropped.
     pub fn save(&self, id: Uuid) {
         // Serialize from BORROWED recs — this runs per block close on the
         // pty-ingest thread, and cloning up to 500 records just to feed
@@ -1270,8 +1344,22 @@ impl BlockStore {
             opened,
         };
         let Ok(data) = serde_json::to_vec(&side) else { return };
+        // A store saved in place (never snapshotted) takes its place now.
+        let seq = match self.snap_seq() {
+            0 => NEXT_SNAP.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            n => n,
+        };
         let path = sidecar_path(id);
-        let tmp = journals_dir().join(format!("{id}.blocks.json.tmp"));
+        let tmp = journals_dir().join(format!("{id}.blocks.json.{seq}.tmp"));
+        let file = sidecar_save_seq(id);
+        let mut written = file.lock();
+        #[cfg(test)]
+        super::testpoint::hit_gen("sidecar-save", id, seq);
+        if seq <= *written {
+            drop(written);
+            log::debug!("terminal {id}: a block sidecar snapshot older than the one already written is dropped");
+            return;
+        }
         let write_tmp = || -> std::io::Result<()> {
             use std::io::Write;
             std::fs::create_dir_all(journals_dir())?;
@@ -1283,17 +1371,44 @@ impl BlockStore {
         // C2 honesty: a failing save means block records quietly stop
         // persisting across restarts — log it (the append path owns the
         // user-facing disk-full banner).
-        match write_tmp() {
-            Ok(()) => {
-                if let Err(e) = std::fs::rename(&tmp, &path) {
-                    log::error!("block sidecar rename failed for {path:?}: {e}");
+        let failed = match write_tmp() {
+            Ok(()) => match std::fs::rename(&tmp, &path) {
+                Ok(()) => {
+                    *written = seq;
+                    None
                 }
-            }
-            Err(e) => log::error!("block sidecar write failed for {tmp:?}: {e}"),
+                Err(e) => Some(format!("block sidecar rename failed for {path:?}: {e}")),
+            },
+            Err(e) => Some(format!("block sidecar write failed for {tmp:?}: {e}")),
+        };
+        if failed.is_some() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        drop(written);
+        if let Some(e) = failed {
+            log::error!("{e}");
         }
     }
 
+    /// R12 (CD-4): a crash between a save's temp write and its rename leaves
+    /// that save's own temp file (`{id}.blocks.json.{serial}.tmp`) — never
+    /// overwritten by a later save any more. Boot-time only (no save is in
+    /// flight): returns how many were removed.
+    pub fn sweep_save_temps() -> usize {
+        let Ok(rd) = std::fs::read_dir(journals_dir()) else { return 0 };
+        rd.flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.contains(".blocks.json.") && n.ends_with(".tmp")))
+            .filter(|e| std::fs::remove_file(e.path()).is_ok())
+            .count()
+    }
+
+    /// R12 (CD-4): the sidecar is removed in its file's save sequence, and
+    /// every snapshot taken before now is fenced off — a save still in
+    /// flight for the deleted terminal can never write it back.
     pub fn delete_sidecar(id: Uuid) {
+        let file = sidecar_save_seq(id);
+        let mut written = file.lock();
+        *written = NEXT_SNAP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = std::fs::remove_file(sidecar_path(id));
     }
 
@@ -2366,6 +2481,7 @@ mod tests {
             nested_tokens: Vec::new(),
             opened: Default::default(),
             prompt_n: Default::default(),
+            snap_seq: Default::default(),
         };
         st.evict(100);
         assert_eq!(st.base, 100);
@@ -2398,6 +2514,7 @@ mod tests {
             nested_tokens: Vec::new(),
             opened: Default::default(),
             prompt_n: Default::default(),
+            snap_seq: Default::default(),
         };
         st.open_block("first".into(), 10, 1);
         let changed = st.open_block("second".into(), 90, 2);
@@ -2556,6 +2673,7 @@ mod tests {
             nested_tokens: Vec::new(),
             opened: Default::default(),
             prompt_n: Default::default(),
+            snap_seq: Default::default(),
         };
         st.open_block("ok".into(), 100, 1);
         st.on_pre(Some(0), 1, String::new(), 900, 2);

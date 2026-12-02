@@ -1751,9 +1751,32 @@ impl Core {
 
     /// The held spawn is live: install its runtime (keyed to the session's
     /// generation, so a stale exit can never consume a successor's state).
-    pub(super) fn persist_install(&self, id: Uuid, gen: u64, plan: PersistPlan, launch_off: u64) {
-        self.persist.lock().insert(id, PersistRt::from_plan(id, gen, plan, launch_off));
+    /// Returns the installed runtime's epoch (R12 CD-1: a launch that gives
+    /// the spawn up removes exactly this runtime, `persist_uninstall_launch`).
+    pub(super) fn persist_install(&self, id: Uuid, gen: u64, plan: PersistPlan, launch_off: u64) -> u64 {
+        let rt = PersistRt::from_plan(id, gen, plan, launch_off);
+        let epoch = rt.epoch;
+        self.persist.lock().insert(id, rt);
         self.persist_installed_status(id);
+        epoch
+    }
+
+    /// R12 (CD-1): a launch gave its held spawn up before publishing it (the
+    /// spawn failed, the terminal was deleted, a reconnect reservation was
+    /// revoked) — the runtime IT installed goes, compared by epoch (never a
+    /// runtime installed since by anyone else), and what installing it
+    /// consumed is put back: the "typed while the link was down" note.
+    pub(super) fn persist_uninstall_launch(&self, id: Uuid, epoch: u64) {
+        let removed = {
+            let mut map = self.persist.lock();
+            match map.get(&id) {
+                Some(rt) if rt.epoch == epoch => map.remove(&id),
+                _ => None,
+            }
+        };
+        if removed.is_some_and(|rt| rt.typed_ahead) {
+            note_typed_while_down(id);
+        }
     }
 
     /// The GUI status of a newly installed held runtime.
@@ -4782,10 +4805,13 @@ impl Core {
         // runs, the same runtime may have moved on to another window (the
         // attach that ends the connect window opens the replay window),
         // which this timeout does not close.
+        // R12 (CD-5): this lane's terminals only (`io_mine`); the shared
+        // upkeep below on the dispatcher (`io_shared`).
         let stale: Vec<(Uuid, u64, Instant)> = self
             .persist
             .lock()
             .iter()
+            .filter(|(id, _)| super::io_mine(**id))
             .filter_map(|(id, r)| r.replaying.filter(|t| t.elapsed() >= REPLAY_MAX).map(|t| (*id, r.epoch, t)))
             .collect();
         for (id, epoch, opened) in stale {
@@ -4795,6 +4821,7 @@ impl Core {
             .persist
             .lock()
             .iter()
+            .filter(|(id, _)| super::io_mine(**id))
             .filter_map(|(id, r)| r.connecting.filter(|t| t.elapsed() >= CONNECT_HOLD_MAX).map(|t| (*id, r.epoch, t)))
             .collect();
         for (id, epoch, opened) in slow {
@@ -4807,14 +4834,16 @@ impl Core {
         // that replaced it meanwhile.
         let late: Vec<(Uuid, String)> = uploads()
             .iter()
-            .filter(|(_, u)| u.started.elapsed() >= INBAND_MAX)
+            .filter(|(id, u)| super::io_mine(**id) && u.started.elapsed() >= INBAND_MAX)
             .map(|(id, u)| (*id, u.tok.clone()))
             .collect();
         for (id, tok) in late {
             self.inband_finish(id, &tok, "the upload took too long", true, true);
         }
-        typed_promotion_expire();
-        pending_kill_pump();
+        if super::io_shared() {
+            typed_promotion_expire();
+            pending_kill_pump();
+        }
     }
 }
 
@@ -5979,6 +6008,12 @@ fn uploads() -> UploadsGuard {
     let mut g = UPLOADS.lock();
     g.get_or_insert_with(HashMap::new);
     UploadsGuard(g)
+}
+
+/// R12 (CD-5): the terminals with an in-band upload in flight (the
+/// terminal-io dispatch gives each its own lane).
+pub(super) fn upload_ids() -> Vec<Uuid> {
+    uploads().keys().copied().collect()
 }
 
 /// The whole exchange (two injections + ~0.6 MB through the tty, measured

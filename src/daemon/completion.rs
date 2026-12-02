@@ -1008,7 +1008,7 @@ impl Core {
             .completion
             .lock()
             .iter()
-            .filter(|(_, s)| s.parked.is_some())
+            .filter(|(id, s)| super::io_mine(**id) && s.parked.is_some())
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -1184,8 +1184,9 @@ impl Core {
             }
             (
                 map.keys().copied().collect(),
+                // R12 (CD-5): this lane's terminals only.
                 map.iter()
-                    .filter(|(_, s)| s.req.is_some())
+                    .filter(|(id, s)| super::io_mine(**id) && s.req.is_some())
                     .map(|(id, _)| *id)
                     .collect(),
             )
@@ -1194,10 +1195,14 @@ impl Core {
         // terminal, so the gate's answer is a measurement rather than a
         // first-sample guess (see `comp_quiet_for`). One in-memory journal
         // length read each, on the 250ms tick `pump_nesthook` already rides.
-        for id in &tracked {
+        for id in tracked.iter().filter(|id| super::io_mine(**id)) {
             let _ = self.comp_quiet_for(*id, now);
         }
-        self.comp_quiet.lock().retain(|id, _| tracked.contains(id));
+        // (Shared upkeep: pruned against EVERY tracked terminal, on the
+        // dispatcher — a lane sees only its own.)
+        if super::io_shared() {
+            self.comp_quiet.lock().retain(|id, _| tracked.contains(id));
+        }
         self.pump_parked(now);
         for id in ids {
             let running = {

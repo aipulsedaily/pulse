@@ -2396,7 +2396,8 @@ fn a_spawn_is_published_only_after_launch_has_finished_with_it() {
 /// K7: a HELD spawn whose terminal is deleted while it spawns, its child
 /// already exited (the exit deferred): launch's guard resolves EVERY gate
 /// before anything is finalized — the held ingest is released (it drains,
-/// deciding nothing) — finalizes the exit once, off the launching thread,
+/// deciding nothing) — R12: claims the exit of the spawn it gave up (never
+/// finalized, like any spawn never published: no `on_exit` on any thread),
 /// and the held runtime the launch installed leaves with it (R6: a 10 s
 /// self-stall on the drain, the ingest acting on a cancelled spawn, a
 /// leaked runtime).
@@ -2424,11 +2425,15 @@ fn a_held_spawn_deleted_mid_spawn_releases_everything() {
     go.send(()).expect("go");
     join_within(launcher, 20, "launch");
     ingest_released.recv_timeout(Duration::from_secs(20)).expect("the held ingest was released and drained, deciding nothing");
-    finalized.recv_timeout(Duration::from_secs(20)).expect("the deferred exit was finalized");
-    let on = Core::test_finalized_on(id).unwrap_or_default();
-    assert!(on.starts_with("exit-final-"), "finalized off the launching thread (on {on:?})");
+    // R12 (CD-1): a spawn given up before publication is never FINALIZED
+    // (exactly `SpawnGuard`'s rule): launch claims its exit before its gates
+    // resolve, so the deferred report runs no `on_exit` at all — on no
+    // thread, the launching one included.
+    assert!(testpoint::trace_for(id).contains(&"launch-gave-up"), "premise: launch gave the spawn up");
+    assert!(finalized.try_recv().is_err(), "nothing finalizes a spawn that was never published");
+    assert!(!testpoint::trace_for(id).contains(&"exit-claimed"), "no on_exit claimed it");
     assert!(!core.persist.lock().contains_key(&id), "the held runtime left with the deleted spawn");
-    assert!(session::exit_drain(id).is_none(), "the exit was finalized once");
+    assert!(session::exit_drain(id).is_none(), "the exit's registration was withdrawn (claimed by the give-up)");
     TEST_FAKE_HELD.lock().remove(&id);
 }
 
@@ -3648,3 +3653,6 @@ mod r11_cd_tests;
 
 #[path = "r11_int_tests.rs"]
 mod r11_int_tests;
+
+#[path = "r12_cd_tests.rs"]
+mod r12_cd_tests;

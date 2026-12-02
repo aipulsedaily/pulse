@@ -42,15 +42,49 @@ pub(super) struct Reconnect {
     /// finalized late, advanced — or, on its own auth tail, stopped — a new
     /// supervision whose launch was still waiting).
     spawn: Option<u64>,
+    /// R12 (CD-2, Astra medium): the serial of the FIRE whose launch
+    /// reservation this in-flight rung is — minted at every fire, never
+    /// reused. A reservation that expired and was re-queued fires again at
+    /// the SAME `(sup, attempt)`; R11 compared only those, so the expired
+    /// fire's delayed worker (or its outcome callback) satisfied the new
+    /// fire's reservation: it launched for it, bound its spawn to it,
+    /// advanced or re-queued it.
+    fire: u64,
 }
 
-/// N4: which supervision and which rung an in-flight attempt belongs to.
-pub(super) type Rung = (u64, u32);
+/// N4/R12: exactly which reservation an in-flight attempt is — its
+/// supervision, its rung (the displayed attempt), and the fire that made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Rung {
+    sup: u64,
+    attempt: u32,
+    fire: u64,
+}
+
+impl Rung {
+    /// The displayed attempt number.
+    pub(super) fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    /// Is `rc` still exactly this reservation: in flight, unbound, at this
+    /// supervision, rung and fire?
+    fn reserved_by(&self, rc: &Reconnect) -> bool {
+        rc.watching && rc.spawn.is_none() && rc.sup == self.sup && rc.attempt == self.attempt && rc.fire == self.fire
+    }
+}
 
 static NEXT_SUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn new_sup() -> u64 {
     NEXT_SUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// R12 (CD-2): fire serials (unique per fire, process-wide).
+static NEXT_FIRE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn new_fire() -> u64 {
+    NEXT_FIRE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// R10: what the GUI is shown of a terminal's ladder (the Snapshot's
@@ -302,9 +336,9 @@ pub(super) fn test_waiting(core: &Core, id: uuid::Uuid) -> bool {
 /// TEST ONLY: terminal `id`'s current spawn is a watched reconnect attempt.
 #[cfg(test)]
 pub(super) fn test_watch(core: &Core, id: uuid::Uuid) -> Rung {
-    let sup = new_sup();
-    core.reconnects.lock().insert(id, Reconnect { attempt: 1, at: Instant::now(), watching: true, manual: false, sup, spawn: None });
-    (sup, 1)
+    let (sup, fire) = (new_sup(), new_fire());
+    core.reconnects.lock().insert(id, Reconnect { attempt: 1, at: Instant::now(), watching: true, manual: false, sup, spawn: None, fire });
+    Rung { sup, attempt: 1, fire }
 }
 
 /// TEST ONLY: the spawn terminal `id`'s watched rung is bound to.
@@ -323,8 +357,8 @@ pub(super) fn test_rung(core: &Core, id: uuid::Uuid) -> Option<(u32, bool)> {
 #[cfg(test)]
 pub(super) fn test_wait_due(core: &Core, id: uuid::Uuid) -> Rung {
     let sup = new_sup();
-    core.reconnects.lock().insert(id, Reconnect { attempt: 0, at: Instant::now(), watching: false, manual: true, sup, spawn: None });
-    (sup, 0)
+    core.reconnects.lock().insert(id, Reconnect { attempt: 0, at: Instant::now(), watching: false, manual: true, sup, spawn: None, fire: 0 });
+    Rung { sup, attempt: 0, fire: 0 }
 }
 
 /// TEST ONLY (R11): whether terminal `id`'s ladder is a manual one.
@@ -338,7 +372,7 @@ pub(super) fn test_manual(core: &Core, id: uuid::Uuid) -> Option<bool> {
 #[cfg(test)]
 pub(super) fn test_manual_bound(core: &Core, id: uuid::Uuid, gen: u64) {
     let sup = new_sup();
-    core.reconnects.lock().insert(id, Reconnect { attempt: 1, at: Instant::now(), watching: true, manual: true, sup, spawn: Some(gen) });
+    core.reconnects.lock().insert(id, Reconnect { attempt: 1, at: Instant::now(), watching: true, manual: true, sup, spawn: Some(gen), fire: new_fire() });
 }
 
 /// TEST ONLY (R11): terminal `id`'s ladder entry was last stamped `ago` ago.
@@ -516,6 +550,7 @@ impl Core {
                     manual,
                     sup: new_sup(),
                     spawn: None,
+                    fire: 0,
                 },
             );
             Shown::of(true, 0, 0)
@@ -567,9 +602,6 @@ impl Core {
                 });
             }
             let first = reconnect_backoff_after(0, true).unwrap_or(RECONNECT_BACKOFF[0]);
-            log::info!(
-                "terminal {id}: manual ssh reconnect requested — first attempt in {first:?}, unlimited attempts until success or cancel"
-            );
             map.insert(
                 id,
                 Reconnect {
@@ -579,10 +611,16 @@ impl Core {
                     manual: true,
                     sup: new_sup(),
                     spawn: None,
+                    fire: 0,
                 },
             );
-            Shown::of(true, 0, first.as_secs() as u32)
+            (Shown::of(true, 0, first.as_secs() as u32), first)
         };
+        let (shown, first) = shown;
+        // (R12 CD-6: logged with the map released.)
+        log::info!(
+            "terminal {id}: manual ssh reconnect requested — first attempt in {first:?}, unlimited attempts until success or cancel"
+        );
         self.publish_shown(id, shown);
         Ok(())
     }
@@ -636,7 +674,7 @@ impl Core {
             // compared and written in one hold. A Cancel, a success or a new
             // supervision in between is never overwritten or resurrected.
             let same = |x: &Reconnect| {
-                x.sup == rc.sup && x.attempt == rc.attempt && x.watching == rc.watching && x.spawn == rc.spawn
+                x.sup == rc.sup && x.attempt == rc.attempt && x.watching == rc.watching && x.spawn == rc.spawn && x.fire == rc.fire
             };
             // Remove the selected entry (if still it): what to show then.
             let remove_same = || {
@@ -652,7 +690,7 @@ impl Core {
                 // (its worker died): back to waiting at the same rung — the
                 // ladder stays in charge (an auth wall is a SPAWN's verdict).
                 log::warn!("terminal {id}: reconnect attempt {}'s launch never reported — re-queued", rc.attempt);
-                self.requeue_reconnect(id, (rc.sup, rc.attempt));
+                self.requeue_reconnect(id, Rung { sup: rc.sup, attempt: rc.attempt, fire: rc.fire });
                 continue;
             }
             if rc.watching {
@@ -714,6 +752,9 @@ impl Core {
                 }
                 Some((TermStatus::Dead, _)) => {
                     let attempt = rc.attempt + 1;
+                    // R12 (CD-2): this fire's own serial — its reservation
+                    // is never another fire's, even at the same rung.
+                    let fire = new_fire();
                     let claimed = {
                         let mut map = self.reconnects.lock();
                         map.get_mut(&id).filter(|x| same(x)).map(|x| {
@@ -721,6 +762,7 @@ impl Core {
                             x.at = now;
                             x.watching = true;
                             x.spawn = None;
+                            x.fire = fire;
                             // In flight: `retrying — attempt N…` (next_s = 0).
                             Shown::of(true, attempt, 0)
                         })
@@ -746,7 +788,7 @@ impl Core {
                     // EVERY terminal's flush for the whole connect timeout,
                     // so a probe-due launch moves to the probe-launch worker;
                     // the still-dead accounting travels with it.
-                    self.probe_aware_launch(id, Some((rc.sup, attempt)));
+                    self.probe_aware_launch(id, Some(Rung { sup: rc.sup, attempt, fire }));
                 }
             }
         }
@@ -763,10 +805,9 @@ impl Core {
     /// retirement and a probe could be stopped as "interactive auth?" before
     /// its shell had a chance to speak).
     pub(super) fn bind_reconnect_spawn(&self, id: Uuid, rung: Rung, gen: u64) -> bool {
-        let (sup, attempt) = rung;
         let mut map = self.reconnects.lock();
         match map.get_mut(&id) {
-            Some(rc) if rc.watching && rc.sup == sup && rc.attempt == attempt && rc.spawn.is_none() => {
+            Some(rc) if rung.reserved_by(rc) => {
                 rc.spawn = Some(gen);
                 rc.at = Instant::now();
                 true
@@ -779,11 +820,7 @@ impl Core {
     /// at that rung, in flight, no spawn bound)? A queued launch asks at
     /// admission; its publication binds (`bind_reconnect_spawn`) instead.
     pub(super) fn rung_reserved(&self, id: Uuid, rung: Rung) -> bool {
-        let (sup, attempt) = rung;
-        self.reconnects
-            .lock()
-            .get(&id)
-            .is_some_and(|rc| rc.watching && rc.sup == sup && rc.attempt == attempt && rc.spawn.is_none())
+        self.reconnects.lock().get(&id).is_some_and(|rc| rung.reserved_by(rc))
     }
 
     /// R11 (Opus A low 1): the launch of `rung` launched nothing — the
@@ -795,13 +832,13 @@ impl Core {
     /// it ended at the hook window ("interactive auth?") instead of
     /// advancing. A reservation no longer standing is left alone.
     pub(super) fn adopt_or_requeue(&self, id: Uuid, rung: Rung) {
-        let (sup, attempt) = rung;
+        let attempt = rung.attempt;
         let adopted = {
             let sessions = self.sessions.lock();
             let live = sessions.get(&id).map(|s| s.gen);
             let mut map = self.reconnects.lock();
             match (map.get_mut(&id), live) {
-                (Some(rc), Some(gen)) if rc.watching && rc.sup == sup && rc.attempt == attempt && rc.spawn.is_none() => {
+                (Some(rc), Some(gen)) if rung.reserved_by(rc) => {
                     rc.spawn = Some(gen);
                     rc.at = Instant::now();
                     Some((gen, Shown::of(true, attempt, 0)))
@@ -828,22 +865,24 @@ impl Core {
     pub(super) fn advance_reconnect_current(&self, id: Uuid, rung: Rung) -> bool {
         #[cfg(test)]
         testpoint::hit_for("reconnect-transition", id);
-        let (sup, attempt) = rung;
-        let (delay, shown) = {
+        let attempt = rung.attempt;
+        let advanced = {
             let mut map = self.reconnects.lock();
             match map.get_mut(&id) {
-                Some(rc) if rc.watching && rc.sup == sup && rc.attempt == attempt && rc.spawn.is_none() => {
+                Some(rc) if rung.reserved_by(rc) => {
                     let delay = advance_entry(rc, attempt, Instant::now());
                     if delay.is_none() {
                         map.remove(&id);
                     }
-                    (delay, shown_advance(attempt, delay))
+                    Some((delay, shown_advance(attempt, delay)))
                 }
-                _ => {
-                    log::info!("terminal {id}: reconnect attempt {attempt} is no longer current — not advanced");
-                    return false;
-                }
+                _ => None,
             }
+        };
+        // (R12 CD-6: logged with the map released.)
+        let Some((delay, shown)) = advanced else {
+            log::info!("terminal {id}: reconnect attempt {attempt} is no longer current — not advanced");
+            return false;
         };
         match delay {
             Some(d) => log::info!("terminal {id}: ssh reconnect attempt {attempt} failed — next in {d:?}"),
@@ -863,11 +902,11 @@ impl Core {
     /// if it was manually restored but hookless, the pump's Running arm
     /// re-adopts it.
     pub(super) fn requeue_reconnect(&self, id: Uuid, rung: Rung) {
-        let (sup, attempt) = rung;
+        let attempt = rung.attempt;
         let shown = {
             let mut map = self.reconnects.lock();
             map.get_mut(&id)
-                .filter(|rc| rc.watching && rc.sup == sup && rc.attempt == attempt && rc.spawn.is_none())
+                .filter(|rc| rung.reserved_by(rc))
                 .map(|rc| {
                     let attempts_done = attempt.saturating_sub(1);
                     let delay = reconnect_backoff_after(attempts_done, rc.manual).unwrap_or(RECONNECT_BACKOFF[0]);
@@ -898,13 +937,21 @@ impl Core {
     /// just before its link fell, a drained hook) never resolves the
     /// supervision its own death started, nor a successor's rung.
     pub(super) fn resolve_reconnect_for(&self, id: Uuid, gen: u64) {
+        // R12 (CD-6, Astra lock table): judged under `sessions →
+        // reconnects`, LOGGED after both are released (the logger writes a
+        // file; R11 wrote it with both held).
+        enum Proof {
+            Resolved(u32, Shown),
+            Elsewhere,
+            None,
+        }
         let resolved = {
             let sessions = self.sessions.lock();
             let live = sessions.get(&id).map(|s| s.gen);
             let mut map = self.reconnects.lock();
             match map.get(&id) {
-                Some(rc) if rc.spawn == Some(gen) || (rc.spawn.is_none() && live == Some(gen)) => {
-                    map.remove(&id).map(|rc| {
+                Some(rc) if rc.spawn == Some(gen) || (rc.spawn.is_none() && live == Some(gen)) => match map.remove(&id) {
+                    Some(rc) => {
                         // R11: the user's ladder succeeded through THIS
                         // spawn — if it dies, the next ladder is manual too.
                         let mut g = MANUAL_SUCCESS.lock();
@@ -914,15 +961,23 @@ impl Core {
                         } else {
                             m.remove(&id);
                         }
-                        (rc.attempt, Shown::off())
-                    })
-                }
-                Some(_) => {
-                    log::info!("terminal {id}: a link proof of spawn {gen} left another spawn's reconnect supervision alone");
-                    None
-                }
-                None => None,
+                        Proof::Resolved(rc.attempt, Shown::off())
+                    }
+                    None => Proof::None,
+                },
+                Some(_) => Proof::Elsewhere,
+                None => Proof::None,
             }
+        };
+        let resolved = match resolved {
+            Proof::Resolved(attempt, shown) => Some((attempt, shown)),
+            Proof::Elsewhere => {
+                #[cfg(test)]
+                testpoint::hit_for("reconnect-proof-elsewhere", id);
+                log::info!("terminal {id}: a link proof of spawn {gen} left another spawn's reconnect supervision alone");
+                None
+            }
+            Proof::None => None,
         };
         if let Some((attempt, shown)) = resolved {
             log::info!("terminal {id}: ssh reconnected (attempt {})", attempt.max(1));
