@@ -101,8 +101,8 @@ fn stray_payload_lines_are_a_no_op_in_every_shell() {
 #[test]
 fn the_promotion_clears_its_names_before_assigning_them() {
     let s = bootstrap::typed_promotion_script("feedfacecafebeef", "c0ffee00c0ffee00", &worst_spawn(), &bootstrap::TypedExtras::default());
-    let unset = s.find("unset __pra __pr __h __PH __ph_ __pa_;").expect("the names are cleared");
-    for first_use in ["__pra=", "__phome; ", "__pr=$(mktemp", "for __h in"] {
+    let unset = s.find("unset __pra __pr __h __PH __ph_ __pa_ __pn;").expect("the names are cleared");
+    for first_use in ["__pra=", "__phome; ", "__pn=", "__pr=$(mktemp", "for __h in"] {
         assert!(unset < s.find(first_use).unwrap(), "cleared before `{first_use}`");
     }
     assert!(s.starts_with("if [ \"${__TC_TOK-}\" = feedfacecafebeef ]; then __tc_hscrub()"), "inside the guard, after the scrub");

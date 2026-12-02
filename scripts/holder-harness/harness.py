@@ -171,6 +171,9 @@ class Local:
         # Bytes typed into the terminal right away, before the attach
         # client has even asked for the secret (B2).
         self.typeahead = b""
+        # R12 (A1): False — an ATTACH-ONLY client (no `--create`), as a
+        # typed promotion that may only reattach.
+        self.create = True
 
     def journal(self):
         with self.lock:
@@ -191,7 +194,7 @@ class Local:
         # carries a one-shot nonce — exactly as Pulse does.
         self.tok = f"{TOK}{self.n:04x}{secrets.token_hex(4)}"
         self.nonce = f"feed{self.n:04x}{secrets.token_hex(4)}"
-        args = f"--id {self.sid} --create --size {size}{self.extra}"
+        args = f"--id {self.sid}{' --create' if self.create else ''} --size {size}{self.extra}"
         mid = None
         if since and self.proc is not None and self.inst:
             j = self.journal()
@@ -1682,6 +1685,83 @@ def s34_auth_read_owns_the_tty():
     check(got == "NONE", "S34C no plain shell ever ran")
 
 
+def s35_refusal_edges():
+    """Round 12 (A1, A2; Astra 1 and medium), with the REAL reader and the
+    raw-tty RECORDER of S34 as the session's command (so as its fallback):
+      D: Pulse's refusal and the user's next keystrokes arrive in ONE write:
+         the reader takes the refusal only; every byte behind it reaches the
+         fallback — and nothing else does (R11 read 4 KiB: they were lost).
+      E: an ATTACH-ONLY client (no `--create`; a typed promotion's
+         reattach, whose rc may carry a live shell's token) refused by
+         Pulse: it ends (rc 8), runs NO shell, and removes its rc (`TC_RC`).
+      F: an attach-only client the HOLDER refuses (a live session, the wrong
+         secret): rc 8, no shell. (S6 is the creating client's control: it
+         degrades to a plain shell.)"""
+    rec_cmd = ("sh -c 'stty raw -echo; echo FB-$((40+2))-${PULSE_HOLD_ID:-plain}-ready; "
+               "exec cat > /tmp/s35-${PULSE_HOLD_ID:-plain}.bytes'")
+    plain = "/tmp/s35-plain.bytes"
+    rcf = "/tmp/s35-rc"
+
+    def fb_ran(L):
+        return b"FB-42-plain-ready" in bytes(L.stream)
+
+    def asked(L):
+        return any(m.group(1).decode() == L.nonce for m in HAUTH_ALL.finditer(bytes(L.stream)))
+
+    def start(sid, create=True, answer=False, env=""):
+        rsh(f"rm -f {plain} {rcf}")
+        on_cleanup(f"{BIN} kill --id {sid} >/dev/null 2>&1; rm -f {plain} {rcf} /tmp/s35-{sid}.bytes")
+        L = Local(sid)
+        L.answer_auth = answer
+        L.cmd = rec_cmd
+        L.create = create
+        L.env = env
+        L.connect(expect=False)
+        on_cleanup_fn(L.kill)
+        L.wait(lambda: asked(L), 20, "S35 the reader asks (hauth)", proc_must_live=True)
+        return L
+
+    def ended(L, what):
+        L.wait(lambda: L.proc.poll() is not None or fb_ran(L), 30, what)
+        L.drain_pumps(5)
+        return bytes(L.stream).decode(errors="replace")
+
+    # D: the refusal coalesced with the next keystrokes.
+    D = start("a0000000-0000-0000-0000-000000000351")
+    D.send(f"PULSE-NOAUTH:{D.nonce}\x15AFTER-REFUSAL\r".encode())
+    D.wait(lambda: fb_ran(D), 20, "S35D the fallback runs after the refusal", proc_must_live=True)
+    seen = ""
+    t0 = time.time()
+    while time.time() - t0 < 10 and "AFTER-REFUSAL" not in seen:
+        seen = rsh(f"cat {plain} 2>/dev/null")
+    check(seen == "AFTER-REFUSAL\r", f"S35D the keystrokes written WITH the refusal reach the fallback, exactly: {seen!r}")
+    D.kill()
+
+    # E: attach-only, Pulse refuses.
+    rsh_ok(f"rm -f {plain}")
+    E = start("a0000000-0000-0000-0000-000000000352", create=False, env=f"TC_RC={rcf} ")
+    rsh_ok(f"echo '__TC_TOK=live' > {rcf}")
+    E.send(f"PULSE-NOAUTH:{E.nonce}\x15AFTER\r".encode())
+    tail = ended(E, "S35E the attach-only client ends")
+    got = rsh(f"test -e {plain} && echo RAN || echo NONE; test -e {rcf} && echo RC-LEFT || echo RC-GONE").split()
+    check(E.proc.returncode == 8 and not fb_ran(E) and "only reattaches" in tail and got == ["NONE", "RC-GONE"],
+          f"S35E an attach-only client Pulse refused runs no shell (rc {E.proc.returncode}, {got}): {tail.strip()[-200:]!r}")
+
+    # F: attach-only, the holder refuses (a live session, the wrong secret).
+    sid = "a0000000-0000-0000-0000-000000000353"
+    live = Local(sid)
+    rsh(f"{BIN} kill --id {sid} >/dev/null 2>&1")
+    on_cleanup(f"{BIN} kill --id {sid} >/dev/null 2>&1")
+    live.connect()
+    live.kill()
+    check(sid in rsh(f"{BIN} ls"), "S35F premise: the session lives on detached")
+    F = start(sid, create=False, answer=True)
+    tail = ended(F, "S35F the attach-only client ends")
+    check(F.proc.returncode == 8 and not fb_ran(F) and "holder refused" in tail and F.info is None,
+          f"S35F an attach-only client the holder refused runs no shell (rc {F.proc.returncode}): {tail.strip()[-200:]!r}")
+    check(sid in rsh(f"{BIN} ls"), "S35F the live session is untouched")
+
+
 def h0_harness_self():
     """R11 (A5, Astra): the harness's exit diagnosis establishes whether each
     output pump reached EOF, within ONE bounded deadline — an undrained pump
@@ -1710,6 +1790,7 @@ SCEN = {"h0": h0_harness_self, "s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_b
         "s32": s32_an_unchecked_session_is_never_gone,
         "s33": s33_a_running_build_is_held,
         "s34": s34_auth_read_owns_the_tty,
+        "s35": s35_refusal_edges,
         "exit": exit_kill}
 
 if __name__ == "__main__":

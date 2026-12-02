@@ -131,7 +131,7 @@ fn a_payload_runs_nothing_before_its_guard() {
     // The promotion keeps its own variables out of the holder's
     // environment under allexport (off while it runs, restored after).
     assert!(promo.contains("case $- in *a*)set +a;__pra=1;;*)__pra=;;esac;"), "allexport off for the promotion");
-    assert!(promo.contains("\nfi\n[ -n \"$__pra\" ]&&set -a; unset __pra; unset __pr __h; "), "restored when it does not exec");
+    assert!(promo.contains("\"$__pn\"\n[ -n \"$__pra\" ]&&set -a; unset __pra __pn; unset __pr __h; "), "restored when it does not exec (R12: after its note)");
 }
 
 /// R10 (Astra): the hook bodies run under `set -u` — every expansion of a

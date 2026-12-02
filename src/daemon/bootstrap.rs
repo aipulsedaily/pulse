@@ -1130,22 +1130,46 @@ pub fn typed_promotion_script(token: &str, created: &str, held: &HeldSpawn, extr
     // attribute they arrived with BEFORE it assigns them (as the reader
     // does): `set +a` alone keeps a name the user exported exported, and
     // the holder — so the held shell — inherited it.
+    //
+    // R12 (A4, Astra medium): a promotion that does NOT exec the attach
+    // client says so, and why (`__pn`, the hex of one of
+    // `PROMO_NOT_EXECED`): one `hnote` {"kind":"promo","text":<why>}
+    // stamped with this spawn's nonce (`held.htok` — Pulse's `rt.nonce`),
+    // so Pulse retires exactly the runtime it installed for it instead of
+    // leaving it waiting for an attach that never comes. `undecoded`: the
+    // packed rc failed to unpack (gzip's CRC/length check, a missing gzip);
+    // `no-holder`: no holder binary passed its checks (or none could be
+    // exec'd); `not-run`: inside a held session, a shell that became root,
+    // no temp file. A shell without the episode's token prints nothing.
+    let [not_run, undecoded, no_holder] = PROMO_NOT_EXECED.map(|w| pulse_hold::hex(w.as_bytes()));
+    let note_pre = pulse_hold::hex(format!(r#"{{"kind":"{PROMO_NOTE_KIND}","text":""#).as_bytes());
+    let note_end = pulse_hold::hex(br#""}"#);
     format!(
-        "if [ \"${{__TC_TOK-}}\" = {token} ]; then {BASH_HIST_SCRUB}unset {PROMO_NAMES}; case $- in *a*)set +a;__pra=1;;*)__pra=;;esac; {SH_TRUST}if [ -z \"${{PULSE_HOLD_ID-}}\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }} && __pr=$(mktemp 2>/dev/null); then\n\
+        "if [ \"${{__TC_TOK-}}\" = {token} ]; then {BASH_HIST_SCRUB}unset {PROMO_NAMES}; case $- in *a*)set +a;__pra=1;;*)__pra=;;esac; {SH_TRUST}__pn={not_run}; if [ -z \"${{PULSE_HOLD_ID-}}\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }} && __pr=$(mktemp 2>/dev/null); then\n\
          cat > \"$__pr\" <<'__PULSE_RC_EOF__'\n{rc_head}__PULSE_RC_EOF__\n\
-         printf %s {packed} | base64 -d 2>/dev/null | gzip -dc >> \"$__pr\" 2>/dev/null && \
+         __pn={undecoded}; printf %s {packed} | base64 -d 2>/dev/null | gzip -dc >> \"$__pr\" 2>/dev/null && __pn={no_holder} && \
          for __h in {}; do if [ -x \"$__h\" ] && __phok \"$__h\" && {runs}; then export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
          exec \"$__h\" attach --id {}{create} --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
-         rm -f -- \"$__pr\"\nfi\n[ -n \"$__pra\" ]&&set -a; unset __pra; unset __pr __h; {SH_TRUST_END}\nfi\n",
+         rm -f -- \"$__pr\"\nfi\nprintf '\\033]7717;{htok};hnote;{note_pre}%s{note_end}\\007' \"$__pn\"\n\
+         [ -n \"$__pra\" ]&&set -a; unset __pra __pn; unset __pr __h; {SH_TRUST_END}\nfi\n",
         hashes.join(" "),
         held.id,
         held.reap_days
     )
 }
 
+/// R12 (A4): why a promotion did not exec the attach client — the `text`
+/// of its `{"kind":"promo"}` note, in this order: `not-run`, `undecoded`,
+/// `no-holder` (see `typed_promotion_script`). Agreed with B1, which
+/// retires the unconfirmed runtime on any of them.
+pub const PROMO_NOT_EXECED: [&str; 3] = ["not-run", "undecoded", "no-holder"];
+
+/// R12 (A4): the `kind` of the note a promotion that did not exec prints.
+pub const PROMO_NOTE_KIND: &str = "promo";
+
 /// R11 (A2): every scratch name the promotion (and the `SH_TRUST` helpers
 /// it defines) assigns — cleared, export attribute and all, first.
-const PROMO_NAMES: &str = "__pra __pr __h __PH __ph_ __pa_";
+const PROMO_NAMES: &str = "__pra __pr __h __PH __ph_ __pa_ __pn";
 
 /// R11 (A5): gzip (best, no name, mtime 0: deterministic) then base64.
 fn gzip_b64(data: &[u8]) -> String {
