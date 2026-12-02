@@ -679,10 +679,10 @@ fn a_late_splice_never_cuts_a_successors_journal() {
     }
     let abs = j.lock().absolute_len();
     let before = (j.lock().tail(), abs);
-    let (at, go) = testpoint::pause_for("splice-journal", id);
+    let (at, go) = testpoint::pause_for("splice-enter", id);
     let c2 = core.clone();
     let job = std::thread::spawn(move || holder_at(&c2, id, 3, abs, "hattach", &attach_json(false, "i1")));
-    at.recv_timeout(Duration::from_secs(10)).expect("premise: A's splice holds the journal");
+    at.recv_timeout(Duration::from_secs(10)).expect("premise: A's splice is about to take the terminal's runtime ownership (R13: no successor installs inside it)");
     add_session(&core, id, 4);
     test_install_held(&core, id, 4);
     go.send(()).expect("go");
@@ -781,8 +781,8 @@ fn a_remote_end_hits_only_its_own_incarnations_runtime() {
     let killed = Uuid::new_v4();
     let map = core.persist.lock();
     let rt = map.get(&id).expect("runtime");
-    assert!(!remote_end_hits(rt, rt.file_id, killed), "a successor incarnation (another remote id) is not the one ended");
-    assert!(remote_end_hits(rt, rt.file_id, rt.file.hold_id_or(rt.file_id)), "control: its own incarnation is");
+    assert!(!remote_end_hits(rt, rt.file_id, killed, "i1"), "a successor incarnation (another remote id) is not the one ended");
+    assert!(remote_end_hits(rt, rt.file_id, rt.file.hold_id_or(rt.file_id), "i1"), "control: its own incarnation is");
 }
 
 // ───────────────────── B1-5: a failed drain with no verdict ─────────────────────
