@@ -30,6 +30,30 @@ mod r12_a_tests;
 mod r13_a_tests;
 #[cfg(test)]
 mod r14_a_tests;
+
+pub fn main() -> i32 {
+    let args: Vec<String> = std::env::args().collect();
+    let sub = args.get(1).map(String::as_str).unwrap_or("");
+    let rest = &args[2.min(args.len())..];
+    let flag = |k: &str| rest.iter().position(|a| a == k).and_then(|i| rest.get(i + 1)).cloned();
+    match sub {
+        "attach" => attach::cmd_attach(rest),
+        "ls" => ctl::cmd_ls(),
+        "kill" => ctl::cmd_kill(&flag("--id").unwrap_or_default(), flag("--inst").as_deref()),
+        "gc" => ctl::cmd_gc(),
+        "screen" => ctl::cmd_screen(&flag("--id").unwrap_or_default()),
+        "self-check" => ctl::cmd_self_check(rest.first().map(String::as_str).unwrap_or("")),
+        "publish" => ctl::cmd_publish(rest),
+        "version" | "--version" => ctl::cmd_version(),
+        "logind" => ctl::cmd_logind(),
+        "render" => ctl::cmd_render(rest),
+        "__hold" => ctl::cmd_hold(rest),
+        _ => {
+            eprintln!("usage: pulse-hold attach|ls|kill|gc|self-check|publish|version|logind|screen|render");
+            2
+        }
+    }
+}
 
 /// TEST ONLY (R14 integration): a spawn copies this test process's whole
 /// descriptor table into the child until its `exec`. For that instant a
@@ -53,29 +77,5 @@ pub(crate) mod test_quiet {
     pub(crate) fn spawning<R>(f: impl FnOnce() -> R) -> R {
         let _g = SPAWN_QUIET.write().unwrap_or_else(|e| e.into_inner());
         f()
-    }
-}
-
-pub fn main() -> i32 {
-    let args: Vec<String> = std::env::args().collect();
-    let sub = args.get(1).map(String::as_str).unwrap_or("");
-    let rest = &args[2.min(args.len())..];
-    let flag = |k: &str| rest.iter().position(|a| a == k).and_then(|i| rest.get(i + 1)).cloned();
-    match sub {
-        "attach" => attach::cmd_attach(rest),
-        "ls" => ctl::cmd_ls(),
-        "kill" => ctl::cmd_kill(&flag("--id").unwrap_or_default(), flag("--inst").as_deref()),
-        "gc" => ctl::cmd_gc(),
-        "screen" => ctl::cmd_screen(&flag("--id").unwrap_or_default()),
-        "self-check" => ctl::cmd_self_check(rest.first().map(String::as_str).unwrap_or("")),
-        "publish" => ctl::cmd_publish(rest),
-        "version" | "--version" => ctl::cmd_version(),
-        "logind" => ctl::cmd_logind(),
-        "render" => ctl::cmd_render(rest),
-        "__hold" => ctl::cmd_hold(rest),
-        _ => {
-            eprintln!("usage: pulse-hold attach|ls|kill|gc|self-check|publish|version|logind|screen|render");
-            2
-        }
     }
 }
