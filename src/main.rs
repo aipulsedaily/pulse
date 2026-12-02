@@ -175,8 +175,19 @@ fn deploy_copies(copies: &[DeployCopy]) -> std::io::Result<()> {
 /// over exactly the files this deploy supplies: `bin\.version` names
 /// `version` and every target holds its source's bytes.
 pub(crate) fn deployed_as(dir: &std::path::Path, version: &str, copies: &[DeployCopy]) -> bool {
-    let files: Vec<(&std::path::Path, Option<&std::path::Path>)> = copies.iter().map(|c| (c.dst.as_path(), Some(c.src.as_path()))).collect();
-    gui::daemon_gate::is_deployed(&dir.join("bin"), version, &files)
+    gui::daemon_gate::is_deployed(&dir.join("bin"), version, &deploy_files(copies))
+}
+
+/// `(target, source)` of every file a deploy supplies.
+fn deploy_files(copies: &[DeployCopy]) -> Vec<(&std::path::Path, Option<&std::path::Path>)> {
+    copies.iter().map(|c| (c.dst.as_path(), Some(c.src.as_path()))).collect()
+}
+
+/// R15-E (Astra 14): after the copies, before the commit: every target
+/// holds its source's bytes (a full comparison, recorded in bin's
+/// deployment manifest so the next boot's check reads no content).
+fn verify_deploy(dir: &std::path::Path, copies: &[DeployCopy]) -> Result<(), String> {
+    gui::daemon_gate::verify_copies(&dir.join("bin"), &deploy_files(copies))
 }
 
 /// What `install_in` did.
@@ -239,6 +250,7 @@ pub(crate) fn install_in(
     let sidecar = dir.join("bin").join(".version");
     withdraw_sidecar(&sidecar).map_err(|e| anyhow::anyhow!("{e}: nothing was replaced"))?;
     deploy_copies(copies).map_err(|e| anyhow::anyhow!("{e}: the deployment is incomplete and not recorded; run --install again"))?;
+    verify_deploy(dir, copies).map_err(|e| anyhow::anyhow!("{e}: the deployment is not recorded; run --install again"))?;
     commit_sidecar(&sidecar, version).map_err(|e| anyhow::anyhow!("{e}"))?;
     deploy.deployed();
     Ok(Installed::Deployed(spawn_acked(&gate, daemon, ACK_WAIT)?))
@@ -346,6 +358,7 @@ pub(crate) fn bin_sync_in_with(
     quiesce_held(&gate, deadline, on_blocked).map_err(|e| format!("bin-sync: {e:#}; nothing copied, will retry next boot"))?;
     withdraw_sidecar(&sidecar).map_err(|e| format!("bin-sync: {e}; nothing copied, will retry next boot"))?;
     deploy_copies(&copies).map_err(|e| format!("bin-sync: copy failed ({e}); will retry next boot"))?;
+    verify_deploy(dir, &copies).map_err(|e| format!("bin-sync: {e}; not recorded, will retry next boot"))?;
     // Sidecar written LAST, only after a successful copy — a failed sync
     // must retry next boot, never lie about the deployed version.
     commit_sidecar(&sidecar, version).map_err(|e| format!("bin-sync: {e}"))?;

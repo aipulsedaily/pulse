@@ -42,6 +42,27 @@ fn dialog_input(ui: &mut egui::Ui, text: &mut String, hint: &str) -> bool {
     ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
+/// R15-E (Astra 5, with B1): the holder instance a session row shows: the
+/// `inst` of the holder's own `ls` record the row was built from (`raw`).
+/// None when the record names none (or does not parse).
+pub(crate) fn row_instance(s: &crate::protocol::CtlRemoteSession) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(&s.raw).ok()?;
+    v["inst"].as_str().filter(|i| !i.is_empty()).map(str::to_string)
+}
+
+/// R15-E (Astra 5): the End request for the row the user confirmed: it
+/// names that row's session AND the holder instance the row showed, so the
+/// daemon ends that very holder (R14 sent the session alone, and the daemon
+/// chose an instance from whatever was listed last).
+pub(crate) fn remote_end_for(tab: Uuid, s: &crate::protocol::CtlRemoteSession) -> C2D {
+    C2D::RemoteEnd { id: tab, session: s.session.clone(), inst: row_instance(s) }
+}
+
+/// The "End it" confirmation key of a row: its session and instance.
+fn confirm_key(s: &crate::protocol::CtlRemoteSession) -> String {
+    format!("{} {}", s.session, row_instance(s).unwrap_or_default())
+}
+
 // The NewTerminal form modal and the Import modal are DELETED (selector spec
 // §4.7/D3): creation is the split-+ instant spawn or the launcher palette;
 // claude-session import is a launcher section.
@@ -163,7 +184,9 @@ impl App {
                                     let busy = if s.idle_prompt { "at a prompt" } else { "running something" };
                                     let (row, _) = ui.allocate_exact_size(egui::vec2(SESSIONS_W, 30.0), egui::Sense::hover());
                                     let hovered = ui.rect_contains_pointer(row);
-                                    let sure = confirm_end.as_deref() == Some(s.session.as_str());
+                                    // R15-E: the confirmation is of THIS row: its
+                                    // session AND the instance it showed.
+                                    let sure = confirm_end.as_deref() == Some(confirm_key(s).as_str());
                                     let actions_w = if hovered || sure { 150.0 } else { 0.0 };
                                     let text_rect = egui::Rect::from_min_max(row.min, egui::pos2(row.max.x - actions_w, row.max.y));
                                     let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::left_to_right(Align::Center)));
@@ -177,10 +200,10 @@ impl App {
                                         let end_col = if sure { DANGER_HOVER } else { TEXT_MUTED };
                                         if ghost_button_auto(&mut actions_ui, end_label, end_col).clicked() {
                                             if sure {
-                                                actions.push(C2D::RemoteEnd { id: tab, session: s.session.clone(), inst: remote_row_inst(&s.raw) });
+                                                actions.push(remote_end_for(tab, s));
                                                 *confirm_end = None;
                                             } else {
-                                                *confirm_end = Some(s.session.clone());
+                                                *confirm_end = Some(confirm_key(s));
                                             }
                                         }
                                         match s.owner {
@@ -835,6 +858,11 @@ impl App {
                 C2D::SleepFolder { folder } => {
                     self.prepare_sleep_geometry_folder(*folder)
                 }
+                // R15-E (Astra 13): this window no longer wants the
+                // terminal it deletes (a Reset of it changes nothing here).
+                C2D::DeleteTerminal { id } => {
+                    self.deleting.insert(*id);
+                }
                 _ => {}
             }
             self.send(a);
@@ -843,10 +871,4 @@ impl App {
             self.modal = Some(modal);
         }
     }
-}
-
-/// R15 (B1): the holder instance a listed row showed (`inst` in the
-/// holder's own `ls` JSON) — what a Remote End of that row is for.
-fn remote_row_inst(raw: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(raw).ok()?.get("inst")?.as_str().map(str::to_string)
 }

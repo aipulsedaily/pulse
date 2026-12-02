@@ -351,8 +351,17 @@ impl GateHeld {
         // R14-E (Astra 12): the target is deployed by THE deployed predicate
         // (its `.version` committed AND its executable there), never by the
         // version string alone.
+        //
+        // R15-E (Astra 14): over the WHOLE file set an update supplies:
+        // every Velopack package carries pulse-ctl.exe beside pulse.exe
+        // (installer/publish.ps1), and the deploy that ends a handoff copies
+        // both (R14 checked pulse.exe alone, so a missing controller
+        // released the hold). The sources are not known here (the update's
+        // GUI has exited): each target must exist; their bytes were checked
+        // by that deploy before it committed `.version` (`verify_copies`).
         let bin = self.dir.join("bin");
-        let deployed = is_deployed(&bin, &m.to, &[(&bin.join("pulse.exe"), None)]);
+        let (exe, ctl) = (bin.join("pulse.exe"), bin.join("pulse-ctl.exe"));
+        let deployed = is_deployed(&bin, &m.to, &[(&exe, None), (&ctl, None)]);
         match hold_verdict(&m, deployed.then_some(m.to.as_str()), unix_now()) {
             UpdateHold::Holds => Holding::Update(m),
             other => {
@@ -405,15 +414,172 @@ pub(crate) fn corrupt_marker_holds(modified: Option<SystemTime>, now: SystemTime
 /// is deployed"). True only when `bin\.version` names `version` (committed
 /// last by every deploy, after every file it supplied succeeded) AND every
 /// file in `files` is there: `(target, intended source)`, where a source
-/// means the target must hold exactly its bytes (same-version repair), and
-/// None that it must exist. Anything that cannot be read is NOT deployed
-/// (the deploy runs; the hold keeps holding).
+/// means the target must hold exactly its source's bytes (same-version
+/// repair), and None that it must exist as a file.
+///
+/// R15-E (Astra 14, Neon 1 F5, Neon 2 R14-5): "holds its source's bytes" is
+/// decided by CONTENT, never by length and write time (R14's shortcut took
+/// two same-length files with the same write time for one, so a same-
+/// version repair, or an archive that keeps timestamps, could leave other
+/// bytes installed for good). Two ways only:
+/// - the deployment manifest (`bin\.deployed.json`) vouches for the pair:
+///   a byte-for-byte comparison of THIS source and THIS target succeeded
+///   while both had exactly the identities they have now (`FileKey`: volume,
+///   128-bit file ID, length, write time AND change time). Any difference in
+///   any of them, on either side, is no vouching. Reading that identity
+///   opens each file for its attributes only and reads no content, so a GUI
+///   boot over an unchanged deployment reads nothing (R14 measured 696 ms
+///   for the cold read of 2 x 28.6 MB);
+/// - otherwise the files are compared byte for byte (lengths first), with
+///   both identities read before and after: equal bytes under unchanged
+///   identities are deployed, and the pair is recorded in the manifest.
+///
+/// A target or source whose identity cannot be read, or which cannot be
+/// read when it must be compared, is NOT deployed (the deploy runs; the
+/// hold keeps holding). A target vouched for by the manifest is not opened
+/// for its content, so a target whose identity is unchanged but whose data
+/// became unreadable (an ACL changed — which itself changes the change time
+/// on NTFS) is judged by the comparison that vouched for it.
 pub(crate) fn is_deployed(bin: &Path, version: &str, files: &[(&Path, Option<&Path>)]) -> bool {
     std::fs::read_to_string(bin.join(".version")).is_ok_and(|v| v.trim() == version)
-        && files.iter().all(|(dst, src)| dst.is_file() && src.is_none_or(|s| s == *dst || same_bytes(s, dst)))
+        && files.iter().all(|(dst, src)| match src {
+            Some(s) if s != dst => same_content(bin, s, dst),
+            _ => dst.is_file(),
+        })
 }
 
-/// Do two files hold the same bytes (lengths first, then streamed)?
+/// R15-E: after a deploy's copies, BEFORE its `.version` is committed: every
+/// copied target must hold its source's bytes (compared in full under
+/// unchanged identities, and then recorded in the manifest, so the next
+/// boot decides it without a read). Err names the first target that does
+/// not.
+pub(crate) fn verify_copies(bin: &Path, files: &[(&Path, Option<&Path>)]) -> Result<(), String> {
+    for (dst, src) in files {
+        if let Some(s) = src.filter(|s| s != dst) {
+            if !same_content(bin, s, dst) {
+                return Err(format!("{} does not hold the bytes of {} after its copy", dst.display(), s.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// R15-E: the deployment manifest in bin\: pairs whose bytes were compared
+/// equal, each under the identities both files had around the comparison.
+pub(crate) const DEPLOY_MANIFEST: &str = ".deployed.json";
+/// At most this many pairs are kept (one per target and source path).
+const MANIFEST_PAIRS: usize = 8;
+
+/// R15-E: a file's identity, read from its handle without reading content:
+/// the volume, the 128-bit file ID, the length, the last-write time and the
+/// change time (FILETIME units). Rewriting the bytes in place changes the
+/// change time even when the write time is set back; a replacement by
+/// rename or copy-over changes the file ID or the change time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FileKey {
+    pub vol: u64,
+    pub id: String,
+    pub len: u64,
+    pub write: i64,
+    pub change: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VerifiedPair {
+    dst: String,
+    dst_key: FileKey,
+    src: String,
+    src_key: FileKey,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct DeployManifest {
+    pairs: Vec<VerifiedPair>,
+}
+
+/// R15-E: `p`'s identity (`FileKey`), or None when it is not a regular file
+/// or its identity cannot be read. The handle asks for FILE_READ_ATTRIBUTES
+/// only (no data access: no content is read, and no sharing mode of another
+/// opener can refuse it).
+pub(crate) fn file_key(p: &Path) -> Option<FileKey> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandleEx, FileBasicInfo, FileIdInfo, FileStandardInfo, FILE_BASIC_INFO, FILE_ID_INFO, FILE_STANDARD_INFO,
+    };
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(0x1 | 0x2 | 0x4).open(p).ok()?;
+    let h = HANDLE(f.as_raw_handle());
+    let mut basic = FILE_BASIC_INFO::default();
+    let mut std_info = FILE_STANDARD_INFO::default();
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: a valid handle `f` owns for this frame; each buffer is the
+    // class's own struct, sized by `size_of` of that struct.
+    unsafe {
+        GetFileInformationByHandleEx(h, FileBasicInfo, std::ptr::from_mut(&mut basic).cast(), std::mem::size_of::<FILE_BASIC_INFO>() as u32).ok()?;
+        GetFileInformationByHandleEx(h, FileStandardInfo, std::ptr::from_mut(&mut std_info).cast(), std::mem::size_of::<FILE_STANDARD_INFO>() as u32).ok()?;
+        GetFileInformationByHandleEx(h, FileIdInfo, std::ptr::from_mut(&mut id).cast(), std::mem::size_of::<FILE_ID_INFO>() as u32).ok()?;
+    }
+    if std_info.Directory || std_info.DeletePending {
+        return None;
+    }
+    let hex: String = id.FileId.Identifier.iter().map(|b| format!("{b:02x}")).collect();
+    Some(FileKey { vol: id.VolumeSerialNumber, id: hex, len: u64::try_from(std_info.EndOfFile).ok()?, write: basic.LastWriteTime, change: basic.ChangeTime })
+}
+
+fn read_manifest(bin: &Path) -> DeployManifest {
+    std::fs::read(bin.join(DEPLOY_MANIFEST)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Does the manifest vouch for `src` (as `ks`) and `dst` (as `kd`)?
+fn vouched(bin: &Path, src: &Path, ks: &FileKey, dst: &Path, kd: &FileKey) -> bool {
+    let (s, d) = (src.to_string_lossy(), dst.to_string_lossy());
+    read_manifest(bin).pairs.iter().any(|p| p.src == s && p.dst == d && p.src_key == *ks && p.dst_key == *kd)
+}
+
+/// Record that `src` (as `ks`) and `dst` (as `kd`) were compared equal. A
+/// cache of facts that are each true on their own (any reader re-checks
+/// both identities), so a lost concurrent update costs only a later
+/// comparison; a write that fails is logged and costs the same.
+fn record_pair(bin: &Path, src: &Path, ks: &FileKey, dst: &Path, kd: &FileKey) {
+    let (s, d) = (src.to_string_lossy().into_owned(), dst.to_string_lossy().into_owned());
+    let mut m = read_manifest(bin);
+    m.pairs.retain(|p| !(p.src == s && p.dst == d));
+    m.pairs.push(VerifiedPair { dst: d, dst_key: kd.clone(), src: s, src_key: ks.clone() });
+    let excess = m.pairs.len().saturating_sub(MANIFEST_PAIRS);
+    m.pairs.drain(..excess);
+    let written = serde_json::to_vec(&m).map_err(std::io::Error::other).and_then(|b| crate::daemon::privfile::write_durable(&bin.join(DEPLOY_MANIFEST), &b, false));
+    if let Err(e) = written {
+        log::warn!("deploy manifest {} not written ({e}): the next check compares the bytes again", bin.join(DEPLOY_MANIFEST).display());
+    }
+}
+
+/// R15-E: does `dst` hold exactly `src`'s bytes? Vouched for by the
+/// manifest under both current identities, or compared in full while both
+/// identities stayed the same (then recorded).
+fn same_content(bin: &Path, src: &Path, dst: &Path) -> bool {
+    let (Some(ks), Some(kd)) = (file_key(src), file_key(dst)) else {
+        return false;
+    };
+    if ks.len != kd.len {
+        return false;
+    }
+    if vouched(bin, src, &ks, dst, &kd) {
+        return true;
+    }
+    if !same_bytes(src, dst) {
+        return false;
+    }
+    // Either file changed while it was compared: the bytes read prove
+    // nothing about either one now.
+    if file_key(src).as_ref() != Some(&ks) || file_key(dst).as_ref() != Some(&kd) {
+        return false;
+    }
+    record_pair(bin, src, &ks, dst, &kd);
+    true
+}
+
+/// Do two files hold the same bytes (lengths first, then streamed)? Always
+/// a full read: identity is `same_content`'s, never this one's.
 fn same_bytes(a: &Path, b: &Path) -> bool {
     use std::io::Read as _;
     let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
@@ -421,18 +587,6 @@ fn same_bytes(a: &Path, b: &Path) -> bool {
     };
     if ma.len() != mb.len() {
         return false;
-    }
-    // R14 (integration): a deployment's copy keeps its source's last-write
-    // time (CopyFileEx), so the same length AND the same write time is the
-    // deployed copy — decided from the metadata alone. Measured at GUI boot
-    // scale (pulse.exe + pulse-ctl.exe, 28.6 MB each side): the streamed
-    // compare took 696 ms on its first read of freshly written executables
-    // (8 ms warm); this check takes no read at all. Anything else is
-    // compared byte for byte, as before.
-    if let (Ok(ta), Ok(tb)) = (ma.modified(), mb.modified()) {
-        if ta == tb {
-            return true;
-        }
     }
     let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
         return false;
@@ -1356,6 +1510,14 @@ pub(crate) mod tests {
         pub(crate) fn exited(&self) -> bool {
             // SAFETY: valid handle.
             unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+        }
+        /// End the child by this handle (R15-E: a start that exits under
+        /// a test's hook).
+        pub(crate) fn kill(&self) {
+            // SAFETY: valid handle with PROCESS_TERMINATE.
+            unsafe {
+                let _ = windows::Win32::System::Threading::TerminateProcess(self.0, 1);
+            }
         }
         pub(crate) fn wait_exit(&self, d: Duration) -> bool {
             // SAFETY: valid handle.
