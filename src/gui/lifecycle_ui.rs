@@ -69,6 +69,12 @@ fn schedule_self_delete() {
         .spawn();
 }
 
+/// The update window's line while the update runs. R16-E (update safety):
+/// sessions reconnect; an update never closes one.
+pub(crate) fn updating_line(from: &str, to: &str) -> String {
+    format!("v{from} \u{2192} v{to} \u{2014} your sessions reconnect in a moment.")
+}
+
 /// The real app mark (Logo A), rendered from the committed 48x48 RGBA blob
 /// (assets/window-icon-48.rgba — the full frame+chevron+spark mark on its
 /// rounded near-black plate, transparent corners). The texture is memoized
@@ -246,10 +252,7 @@ impl eframe::App for UpdatingUi {
         } else {
             (
                 "Updating Pulse".to_string(),
-                format!(
-                    "v{} \u{2192} v{} \u{2014} your terminals will be right back.",
-                    self.from, self.to
-                ),
+                updating_line(&self.from, &self.to),
                 true,
             )
         };

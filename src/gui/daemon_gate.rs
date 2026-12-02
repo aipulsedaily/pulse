@@ -1505,6 +1505,12 @@ pub(crate) mod tests {
             let dir = dir.clone();
             std::thread::spawn(move || {
                 while let Ok(msg) = crate::protocol::read_frame::<_, crate::protocol::C2D>(&mut s) {
+                    // R16-E (update safety): every request this service is
+                    // sent, by its variant, one per line.
+                    let kind: String = format!("{msg:?}").chars().take_while(|c| c.is_alphanumeric()).collect();
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(RECEIVED_LOG)) {
+                        let _ = writeln!(f, "{kind}");
+                    }
                     if matches!(msg, crate::protocol::C2D::Shutdown) {
                         std::fs::write(dir.join("shutdown-received"), b"1").unwrap();
                         std::process::exit(0);
@@ -1513,6 +1519,9 @@ pub(crate) mod tests {
             });
         }
     }
+
+    /// R16-E: the fake service's log of the requests it was sent.
+    pub(crate) const RECEIVED_LOG: &str = "fake-received.log";
 
     /// The fake service as a command (this test binary, that one test).
     pub(crate) fn fake_daemon(dir: &Path) -> Command {

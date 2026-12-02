@@ -319,6 +319,87 @@ fn a_deploy_without_the_controller_keeps_the_update_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ─────────────── Update safety: an update never ends a session ───────────────
+
+/// The user's rule: updating Pulse never ends a remote session; it only
+/// restarts the service, and held sessions reattach afterwards. The whole
+/// production update path, against a real (fake) service process that logs
+/// every request it is sent: the old GUI's handoff (`hand_off_update`), the
+/// new GUI's bin-sync deploy (which ends the hold), the next connect's
+/// start, and an `--install` over a running service. The service is told
+/// NOTHING but `Hello` and `Shutdown` (no delete, end, sleep or kill of any
+/// terminal), and nothing the sessions live on (state, journals, the
+/// persistence records) is touched.
+#[test]
+fn an_update_tells_the_service_nothing_but_shutdown_and_forgets_nothing() {
+    use crate::gui::daemon_gate::{spawn_acked, Ack, ACK_WAIT};
+    let dir = temp_dir("r16-update-safety");
+    let v1 = pkg(&dir, b"exe-v1", Some(b"ctl-v1"));
+    assert_eq!(crate::bin_sync_in(&dir, &v1, "1.0.0"), Ok(true), "premise: v1 deployed");
+    let data = [
+        dir.join("state.json"),
+        dir.join("journals").join("0b8f.log"),
+        dir.join("persist").join("0b8f.json"),
+        dir.join("persist").join("secrets").join("0b8f.key"),
+    ];
+    for (k, p) in data.iter().enumerate() {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, format!("session record {k}")).unwrap();
+    }
+    let start = |dir: &Path| {
+        let g = acquire(dir, Duration::from_secs(10)).unwrap();
+        assert_eq!(spawn_acked(&g, &mut fake_daemon_now(dir), ACK_WAIT).unwrap(), Ack::Ready, "the service starts");
+    };
+    start(&dir);
+
+    // The old GUI hands off to the updater (the service is stopped).
+    let handoff = daemon_gate::hand_off_update(&dir, "1.0.0", "2.0.0").expect("handoff");
+    assert!(dir.join("shutdown-received").exists(), "witness: the handoff reached the service");
+    // The GUI exits for the updater and its marker stays (dropping the
+    // handoff here removes it: written back as the exit leaves it).
+    drop(handoff);
+    marker(&dir, "2.0.0");
+    // The new GUI's bin-sync deploys v2 and ends the hold; its connect
+    // starts the service again.
+    let v2 = pkg(&dir, b"exe-v2", Some(b"ctl-v2"));
+    assert_eq!(crate::bin_sync_in(&dir, &v2, "2.0.0"), Ok(true));
+    assert!(!dir.join(daemon_gate::UPDATE_MARKER).exists(), "premise: the hold is over");
+    start(&dir);
+    // `--install` of v3 over the running service.
+    let v3 = pkg(&dir, b"exe-v3", Some(b"ctl-v3"));
+    let bin = dir.join("bin");
+    let copies = vec![
+        crate::DeployCopy { src: v3.clone(), dst: bin.join("pulse.exe") },
+        crate::DeployCopy { src: v3.with_file_name("pulse-ctl.exe"), dst: bin.join("pulse-ctl.exe") },
+    ];
+    let installed = crate::install_in(&dir, "3.0.0", &copies, &mut fake_daemon_now(&dir), &|| {}).unwrap();
+    assert_eq!(installed, crate::Installed::Deployed(Ack::Ready));
+    stop_fake(&dir);
+
+    let log = std::fs::read_to_string(dir.join(daemon_gate::tests::RECEIVED_LOG)).unwrap();
+    let kinds: Vec<&str> = log.lines().collect();
+    assert!(kinds.iter().filter(|k| **k == "Shutdown").count() >= 3, "witness: every service in the path was asked to stop: {kinds:?}");
+    assert!(kinds.iter().all(|k| matches!(*k, "Hello" | "Shutdown")), "the update path told the service only to stop: {kinds:?}");
+    for (k, p) in data.iter().enumerate() {
+        assert_eq!(std::fs::read_to_string(p).ok(), Some(format!("session record {k}")), "{} is untouched", p.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The user's rule, in what the GUI shows during an update: sessions
+/// reconnect; nothing says they close, end or are lost.
+#[test]
+fn the_update_copy_says_sessions_reconnect() {
+    for text in [crate::gui::update::UPDATE_CONFIRM_COPY.to_string(), crate::gui::lifecycle_ui::updating_line("1.0.0", "2.0.0")] {
+        let lower = text.to_lowercase();
+        assert!(lower.contains("reconnect"), "{text}");
+        let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+        for bad in ["close", "closed", "closes", "end", "ends", "ended", "kill", "killed", "lost", "lose", "terminate", "terminated", "stop", "stopped", "quit"] {
+            assert!(!words.contains(&bad), "{text:?} says {bad:?}");
+        }
+    }
+}
+
 // ─────────────── E4: a Reset's effects wait for its accepted Replay ───────────────
 
 fn app() -> (crate::gui::App, TestPeer, egui::Context) {
@@ -426,6 +507,21 @@ fn a_reset_applies_at_its_accepted_replay_and_a_superseded_one_never() {
     drain(&mut app, &ctx, 3);
     assert!(shows(&app, t, "WORLD THREE"), "the newer Attach's world");
     assert!(app.search.is_some(), "still no Reset effect: the search is kept");
+    assert_eq!(app.composers[&t].mode, ComposerMode::Compose, "and the latches");
+
+    // Nor later: the superseded Reset left nothing waiting that a later
+    // answer would apply. The next sleep wake's Attach is answered with no
+    // Reset effect either.
+    peer.deliver(D2C::Exited { id: t, code: None });
+    drain(&mut app, &ctx, 2);
+    let msgs = sent(&app, &mut peer);
+    assert!(msgs.iter().any(|m| matches!(m, C2D::Attach { id, .. } if *id == t)), "premise: another plain Attach: {msgs:?}");
+    app.search = Some(crate::gui::SearchState::new());
+    app.composers.get_mut(&t).unwrap().mode = ComposerMode::Compose;
+    answer(&peer, t, "WORLD FOUR");
+    drain(&mut app, &ctx, 3);
+    assert!(shows(&app, t, "WORLD FOUR"), "premise: the later Attach's world");
+    assert!(app.search.is_some(), "no Reset effect at a later answer: the search is kept");
     assert_eq!(app.composers[&t].mode, ComposerMode::Compose, "and the latches");
 }
 

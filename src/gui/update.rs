@@ -570,6 +570,15 @@ fn apply(um: &UpdateManager, shared: &Arc<Mutex<EngineShared>>, ctx: &egui::Cont
     }
 }
 
+/// The update confirmation's line about sessions. R16-E (update safety, the
+/// user's rule): an update only restarts the service; every session
+/// reconnects afterwards, and nothing in the update ends one, so the copy
+/// says they reconnect and never that they close. Still honest (Axis 5):
+/// a local program running in a terminal starts again, and remote sessions
+/// keep running throughout.
+pub(super) const UPDATE_CONFIRM_COPY: &str =
+    "Your sessions reconnect after the restart, with their history. Remote sessions keep running; a local command that was running starts again.";
+
 fn release_notes_url_for(version: &str) -> Option<String> {
     if RELEASES_REPO_URL.contains("TODO") {
         return None;
@@ -1026,15 +1035,7 @@ impl App {
                             .color(TEXT),
                     );
                     ui.add_space(3.0);
-                    // Honest copy (Axis 5 overrule of spec §3): the daemon
-                    // restart DOES kill live foreground processes.
-                    ui.label(
-                        RichText::new(
-                            "Terminals restore with their history; running commands restart.",
-                        )
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                    );
+                    ui.label(RichText::new(UPDATE_CONFIRM_COPY).size(11.0).color(TEXT_MUTED));
                     ui.add_space(8.0);
                     // Backup checkbox — a quiet painter checkbox, seeded from
                     // update_backup_default at open time.
