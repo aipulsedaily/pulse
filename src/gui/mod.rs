@@ -3383,12 +3383,9 @@ impl App {
                 let name = self.state.terminal(id).map(|t| t.name.clone()).unwrap_or_default();
                 self.toasts.push(toast::Toast {
                     kind: toast::ToastKind::Info,
-                    title: if n == 1 {
-                        format!("1 keystroke typed in {name} during setup was not delivered")
-                    } else {
-                        format!("{n} keystrokes typed in {name} during setup were not delivered")
-                    },
-                    detail: vec!["Pulse could not confirm the shell they were typed for; hover the tab for details".into()],
+                    // Short lines: the toast ellipsizes each one.
+                    title: if n == 1 { "1 keystroke was not delivered".into() } else { format!("{n} keystrokes were not delivered") },
+                    detail: vec![format!("typed in {name} during setup"), "its shell was not confirmed \u{b7} hover the tab".into()],
                     ttl: Some(Duration::from_secs(6)),
                     action: None,
                 });

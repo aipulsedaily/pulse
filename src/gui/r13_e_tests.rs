@@ -561,6 +561,12 @@ fn a_discard_is_toasted_once_per_growth() {
     assert_eq!(newly_undelivered(&seen, &now), vec![(b, 2)], "a first count is news; an unchanged one is not");
     let now2: HashMap<_, _> = [(a, 5), (b, 2)].into();
     assert_eq!(newly_undelivered(&now, &now2), vec![(a, 2)], "growth by how much");
+    // A new episode drops the segment, then a SMALLER count comes back: the
+    // absence resets what was seen (the GUI keeps only the latest counts).
+    let gone: HashMap<_, _> = [(b, 2)].into();
+    assert_eq!(newly_undelivered(&now2, &gone), vec![], "the segment went: nothing to say");
+    let back: HashMap<_, _> = [(a, 1), (b, 2)].into();
+    assert_eq!(newly_undelivered(&gone, &back), vec![(a, 1)], "the next episode's discard is said");
     let mut grown = newly_undelivered(&HashMap::new(), &now2);
     grown.sort();
     let mut want = vec![(a, 5), (b, 2)];
