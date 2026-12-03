@@ -3,7 +3,7 @@
 All notable changes to Pulse are listed here, newest first. Versions follow the
 tags on GitHub; each release is built and published by GitHub Actions from its tag.
 
-## [0.1.23] — unreleased
+## [0.1.23] — 2026-12-02
 
 ### Added
 - **Remote sessions that survive.** Pulse ssh terminals now keep running on the server when your PC sleeps, reboots, loses the network, or when Pulse restarts or updates.
