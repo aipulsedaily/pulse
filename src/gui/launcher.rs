@@ -1865,6 +1865,7 @@ mod tests {
             nested_chain: None,
             retry_attempt: 0,
             retry_next_s: 0,
+            persist: None,
         }
     }
 
@@ -1880,6 +1881,7 @@ mod tests {
             start_off: started_ms,
             end_off: Some(started_ms + 10),
             truncated: false,
+            shell: 0,
         }
     }
 

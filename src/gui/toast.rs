@@ -91,6 +91,12 @@ pub struct Toasts {
 }
 
 impl Toasts {
+    /// Tests: each live toast's title and detail lines, oldest first.
+    #[cfg(test)]
+    pub(crate) fn texts(&self) -> Vec<(String, Vec<String>)> {
+        self.items.iter().map(|i| (i.t.title.clone(), i.t.detail.clone())).collect()
+    }
+
     pub fn push(&mut self, t: Toast) -> ToastId {
         while self.items.iter().filter(|i| !i.closing).count() >= CAP {
             let victim = self

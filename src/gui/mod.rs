@@ -20,6 +20,21 @@ mod highlight;
 /// Blocks lists through the same build_index/filter the popup uses.
 pub mod history;
 mod import;
+mod legacy_snapshot;
+pub mod daemon_gate;
+pub mod portowner;
+#[cfg(test)]
+mod r11_e_tests;
+#[cfg(test)]
+mod r12_e_tests;
+#[cfg(test)]
+mod r13_e_tests;
+#[cfg(test)]
+mod r14_e_tests;
+#[cfg(test)]
+mod r15_e_tests;
+#[cfg(test)]
+mod r16_e_tests;
 /// Public within the crate: the launcher_claude_cwd probe composes its
 /// Claude-kind create through the REAL `claude_dir_spec` path.
 pub mod launcher;
@@ -33,6 +48,121 @@ mod term_view;
 mod theme;
 /// The app's first toast surface (#26; the #25 attention toast reuses it).
 pub mod toast;
+
+/// R14-E: the discard events this GUI has seen, for ONE daemon run (its
+/// pid: serials restart with each run). Per terminal, the latest event.
+pub(crate) type DiscardsSeen = (u32, HashMap<Uuid, crate::state::DiscardEvent>);
+
+/// R14-E (pure): how many keystrokes event `ev` newly reports, given the
+/// latest event this GUI saw on that terminal in the same daemon run
+/// (Astra 14, Neon 1 R13-2, Neon 2 F1). Every amount is one of the event's
+/// own counts (no subtraction that can underflow; R13 computed
+/// `n - before` eagerly, which panicked on `3, 3, 1` in a checked build and
+/// reported `3, 5` as two). An event no newer than the seen one is not news.
+pub(crate) fn discard_amount(seen: Option<&crate::state::DiscardEvent>, ev: &crate::state::DiscardEvent) -> Option<u64> {
+    let n = match seen {
+        Some(s) if ev.serial <= s.serial => return None,
+        // The next event of the same episode: exactly its own discard.
+        Some(s) if ev.episode == s.episode && ev.serial == s.serial + 1 => ev.delta,
+        // Events were missed in between (published between two snapshots):
+        // everything the episode discarded since the seen one.
+        Some(s) if ev.episode == s.episode => ev.total.checked_sub(s.total).filter(|&d| d > 0).unwrap_or(ev.delta),
+        // A new episode (or a first event): all of this episode's discards.
+        _ => ev.total.max(ev.delta),
+    };
+    (n > 0).then_some(n)
+}
+
+/// R14-E (pure): the discards to toast for the snapshot `terms` of the
+/// daemon run `pid`, as (terminal, keystrokes, reason), updating `seen`.
+/// The FIRST snapshot of this GUI is seeded silently (a discard from before
+/// this GUI is not news); a new daemon run starts from nothing seen (its
+/// discards happened while this GUI ran). An event that disappears (expired
+/// with its hover note) is not news, and forgets nothing.
+pub(crate) fn discard_news(seen: &mut Option<DiscardsSeen>, pid: u32, terms: &[crate::state::TerminalMeta]) -> Vec<(Uuid, u64, String)> {
+    let first = seen.is_none();
+    let (seen_pid, map) = seen.get_or_insert_with(|| (pid, HashMap::new()));
+    if *seen_pid != pid {
+        *seen_pid = pid;
+        map.clear();
+    }
+    let mut news = Vec::new();
+    for t in terms {
+        let Some(ev) = t.persist.as_ref().and_then(|p| p.discard.as_ref()) else {
+            continue;
+        };
+        let before = map.get(&t.id);
+        if !first {
+            if let Some(n) = discard_amount(before, ev) {
+                news.push((t.id, n, ev.reason.clone()));
+            }
+        }
+        if before.is_none_or(|s| ev.serial > s.serial) {
+            map.insert(t.id, ev.clone());
+        }
+    }
+    news
+}
+
+/// R15-E (Astra 11, with B2 item 5): what one discard reason says in the
+/// toast: each reason its own text, and only `unowned` claims the shell
+/// was not confirmed (R14 said so for every reason, `write-failed`
+/// included). A reason this GUI does not know (a newer daemon) gets a line
+/// that claims nothing about the shell.
+pub(crate) fn discard_reason_text(reason: &str) -> &'static str {
+    match reason {
+        "unowned" => "its shell was not confirmed",
+        "reattach-unowned" => "the reconnected shell was not confirmed",
+        "owner-left" => "the shell it was typed for had exited",
+        "overflow" => "more was typed than Pulse holds",
+        "quarantined" => "an earlier write may still be pending",
+        "write-failed" => "writing it to the terminal failed",
+        "no-writer" => "the terminal's session was not running",
+        _ => "it could not be delivered safely",
+    }
+}
+
+/// R15-E: the reasons an event carries, each once, in order. The wire shape
+/// (R15 integration, B2 item 5): `DiscardEvent.reason` is exactly ONE
+/// reason — each reason of an episode is its own event. The split on ','
+/// (also '+' or ';', whitespace trimmed) is defensive only: a joined value
+/// never comes from this daemon.
+pub(crate) fn discard_reasons(reason: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for r in reason.split([',', '+', ';']).map(str::trim).filter(|r| !r.is_empty()) {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// R15-E: the toast for `n` keystrokes of terminal `name` discarded for
+/// `reason` (one or several, `discard_reasons`): one line per distinct
+/// text, then where the lasting account is.
+pub(crate) fn undelivered_toast(n: u64, name: &str, reason: &str) -> toast::Toast {
+    let mut why: Vec<&'static str> = Vec::new();
+    for r in discard_reasons(reason) {
+        let t = discard_reason_text(r);
+        if !why.contains(&t) {
+            why.push(t);
+        }
+    }
+    if why.is_empty() {
+        why.push(discard_reason_text(""));
+    }
+    let mut detail = vec![format!("typed in {name} during setup")];
+    detail.extend(why.iter().map(|w| (*w).to_string()));
+    detail.push("hover the tab for details".into());
+    toast::Toast {
+        kind: toast::ToastKind::Info,
+        // Short lines: the toast ellipsizes each one.
+        title: if n == 1 { "1 keystroke was not delivered".into() } else { format!("{n} keystrokes were not delivered") },
+        detail,
+        ttl: Some(Duration::from_secs(6)),
+        action: None,
+    }
+}
 
 // Zero-behavior splits of this file (round-3 cleanup): same `gui` scope,
 // `pub(super)` items, glob-reimported below so sibling modules and tests keep
@@ -693,6 +823,16 @@ fn preview_key(backend: &TermBackend, max_chars: usize) -> (u64, u16, u16, usize
         backend.size.rows,
         max_chars,
     )
+}
+
+/// R16-E (Astra 15): an attach answer this window awaits (`App::awaited`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Awaited {
+    /// Its plain `C2D::Attach`.
+    Attach,
+    /// The re-attach of a Reset whose effects wait for its Replay
+    /// (`applied` once they have been).
+    Reset { applied: bool },
 }
 
 /// Derived per-terminal activity, recomputed every frame from `ActivityState`
@@ -1508,6 +1648,20 @@ pub struct App {
     last_daemon_pid: Option<u32>,
     /// Transient restart notice and throttled error banner (R8a / R4).
     notice: Option<(String, Instant)>,
+    /// M4: a connect in flight on its own thread (`ipc::connect_async`).
+    connecting: Option<std::sync::mpsc::Receiver<anyhow::Result<ipc::IpcClient>>>,
+    /// N8: the startup connect has answered (until then no "unreachable").
+    first_connect_done: bool,
+    /// K1: the last connect found an OLDER running service (R12-E: or an
+    /// update's handoff holding starts, or an unended start). Its notice is
+    /// the explanation; the generic "unreachable — reconnecting" banner
+    /// would contradict it, so it stays down while this holds.
+    skew_refused: bool,
+    /// R14-E: the start under way (not yet published) the last connect
+    /// reported, said in place of the "unreachable" banner by its pid and
+    /// age, and watched by the next connect (`ipc::connect_async`) so its
+    /// cause survives retries and timeouts.
+    starting: Option<daemon_gate::StartUnderWay>,
     last_error: Option<(String, Instant)>,
     state: SharedState,
     terms: HashMap<Uuid, TermBackend>,
@@ -1583,6 +1737,23 @@ pub struct App {
     /// Inline scrollback search state for the selected terminal (V4).
     search: Option<SearchState>,
     modal: Option<Modal>,
+    /// Sandbox verification: the session list was opened (see `apply_snapshot`).
+    sandbox_sessions_opened: bool,
+    /// R14-E: per terminal, the latest discard event (`discard_news`) of the
+    /// daemon run it came from. None until the first snapshot (seeded
+    /// silently: a count from before this GUI is not news).
+    undelivered_seen: Option<DiscardsSeen>,
+    /// R15-E (Astra 13): terminals this window asked the daemon to delete,
+    /// until a snapshot without them arrives (`wants_attached`).
+    deleting: HashSet<Uuid>,
+    /// R16-E (Astra 15): per terminal, the attach answers (Replay, then
+    /// StreamPos) this window still awaits, in the order it asked. One
+    /// connection's Attach/Reattach are served in order, each answered
+    /// with its Replay and StreamPos enqueued together, in the same
+    /// `clients` hold that mints (Attach) or checks (Reattach) the desired-
+    /// subscription generation, and every Reset to a modern client is
+    /// enqueued in a `clients` hold too (`reset_attached`, `while_held`).
+    awaited: HashMap<Uuid, std::collections::VecDeque<Awaited>>,
     /// The launcher palette (selector §4) — overlay when opened from the +
     /// chevron, or the §6.1 empty-state embed (`embedded` flag). None ⇒ zero
     /// cost, no candidate index.
@@ -1764,6 +1935,52 @@ struct GuiPerf {
 }
 
 /// Milliseconds since `gui::run` began (0 if it never marked — tests).
+/// Is the generic "Daemon unreachable — reconnecting…" banner kept down?
+/// While connected; while a connect refusal is being SAID instead (an older
+/// or wedged service, and R12-E: an update's handoff holding starts, "an
+/// update is being applied (vA to vB)…", or an unended start: the
+/// `ipc::skew_notice` of the last connect); and while the very first
+/// connect is still under way.
+pub(crate) fn disconnected_banner_hidden(connected: bool, refusal_said: bool, first_connect_pending: bool) -> bool {
+    connected || refusal_said || first_connect_pending
+}
+
+/// R14-E (pure): the disconnected banner's line, as of `now` (FILETIME
+/// u64), and whether it is a danger: the start under way the last connect
+/// reported, by its pid and how long it has been starting (escalating past
+/// `START_PATIENCE`, `ipc::start_notice`), kept while the connects retry;
+/// otherwise the generic reconnecting line.
+pub(crate) fn disconnected_line(starting: Option<&daemon_gate::StartUnderWay>, now: u64) -> (String, bool) {
+    match starting {
+        Some(s) => ipc::start_notice(s, now),
+        None => ("Daemon unreachable \u{2014} reconnecting\u{2026}".into(), true),
+    }
+}
+
+/// R14-E (pure): what a connect's result leaves as the start under way the
+/// GUI says (and the next connect watches): the one a failed connect
+/// reported, or nothing (a connect that succeeded, or failed otherwise:
+/// the connect thread already kept a watched start that is still under
+/// way).
+pub(crate) fn starting_after<T>(res: &anyhow::Result<T>) -> Option<daemon_gate::StartUnderWay> {
+    res.as_ref().err().and_then(|e| e.downcast_ref::<daemon_gate::StartUnderWay>()).cloned()
+}
+
+/// R14-E (pure; Astra 15, Neon 1 R13-6): does terminal `t` reach an ssh
+/// host the GUI may list the sessions of? A Pulse ssh terminal always; a
+/// tab whose TYPED ssh is in front only when the service's typed-ssh lane
+/// is on (`typed_lane`, advertised in its record): with it off, the typed
+/// lane's session list is never offered.
+pub(crate) fn reaches_ssh_host(t: &crate::state::TerminalMeta, typed_lane: bool) -> bool {
+    matches!(crate::state::shell_family(&t.kind, &t.program, &t.args), crate::state::ShellFamily::Ssh { .. })
+        || (typed_lane
+            && t
+                .nested_chain
+                .as_ref()
+                .and_then(|c| c.cmds.first())
+                .is_some_and(|o| crate::daemon::tracker::typed_ssh_argv(o).is_some()))
+}
+
 fn gui_ms() -> u64 {
     GUI_T0
         .get()
@@ -1866,24 +2083,62 @@ impl App {
             prefs.last_run_version = Some(current_version.to_string());
         }
 
-        let ipc = ipc::connect_or_spawn(cc.egui_ctx.clone()).ok();
-        let last_daemon_pid = ipc.as_ref().map(|c| c.pid);
+        // K1: an older running service is said from the first frame, not
+        // swallowed until the reconnect loop's next pass.
+        // M4: the connect runs OFF this thread (a wedged older service once
+        // held the GUI ~107 s per attempt). A fast answer is waited for
+        // briefly so a normal start shows its terminals in the first frame;
+        // anything slower lands on a later frame (`reconnect_if_needed`).
+        // N8: not even a brief wait here — the first frame polls it (the
+        // GUI thread never waits on a connect).
+        let connecting = Some(ipc::connect_async(cc.egui_ctx.clone(), None));
         if perf3.is_some() {
-            log::info!(
-                "[perf] gui connected ok={} ms={}",
-                ipc.is_some(),
-                gui_ms()
-            );
+            log::info!("[perf] gui connected ok=false ms={}", gui_ms());
         }
+        let updates: Box<dyn UpdateProvider> = Box::new(VelopackUpdateProvider::new(cc.egui_ctx.clone()));
+        let mut app = Self::assemble(&cc.egui_ctx, prefs, connecting, perf3, updates);
+        if version_changed {
+            // Persist immediately: a crash-loop must not re-toast every boot.
+            app.save_prefs();
+            if let Some(from) = updated_from {
+                log::info!("post-update boot: v{from} -> v{current_version}");
+                app.toasts.push(toast::Toast {
+                    kind: toast::ToastKind::Info,
+                    title: format!("Updated to v{current_version}"),
+                    detail: Vec::new(),
+                    ttl: Some(Duration::from_secs(6)),
+                    action: None,
+                });
+                app.update_health_due = Some(Instant::now() + Duration::from_secs(15));
+            }
+        }
+        app
+    }
+
+    /// The window's state, with everything that reaches outside it (the
+    /// prefs read, the connect, the update engine) supplied by the caller:
+    /// `new` in production; R15-E tests drive the real reducers on it.
+    fn assemble(
+        ctx: &egui::Context,
+        prefs: Prefs,
+        connecting: Option<std::sync::mpsc::Receiver<anyhow::Result<ipc::IpcClient>>>,
+        perf3: Option<GuiPerf>,
+        updates: Box<dyn UpdateProvider>,
+    ) -> Self {
+        let (ipc, startup_notice): (Option<ipc::IpcClient>, Option<(String, Instant)>) = (None, None);
+        let last_daemon_pid = ipc.as_ref().map(|c| c.pid);
         let (claude_hook_tx, claude_hook_rx) = std::sync::mpsc::channel();
         let (codex_hook_tx, codex_hook_rx) = std::sync::mpsc::channel();
-
-        let mut app = Self {
+        Self {
             ipc,
             last_connect: Instant::now(),
             last_ping: Instant::now(),
             last_daemon_pid,
-            notice: None,
+            skew_refused: startup_notice.is_some(),
+            starting: None,
+            connecting,
+            first_connect_done: false,
+            notice: startup_notice,
             last_error: None,
             state: SharedState::default(),
             terms: HashMap::new(),
@@ -1896,7 +2151,7 @@ impl App {
             history_btn_rect: None,
             blocks_stamp: 0,
             settings: None,
-            updates: Box::new(VelopackUpdateProvider::new(cc.egui_ctx.clone())),
+            updates,
             update_popover: None,
             update_health_due: None,
             welcome_card: crate::FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed),
@@ -1920,6 +2175,10 @@ impl App {
             },
             search: None,
             modal: None,
+            sandbox_sessions_opened: false,
+            undelivered_seen: None,
+            deleting: HashSet::new(),
+            awaited: HashMap::new(),
             launcher: None,
             launcher_btn_rect: None,
             pending_create: None,
@@ -1953,7 +2212,7 @@ impl App {
             prefs_save_due: None,
             font_last_write: None,
             toasts: toast::Toasts::default(),
-            uploads: ssh_drop::Uploads::new(cc.egui_ctx.clone()),
+            uploads: ssh_drop::Uploads::new(ctx.clone()),
             pending_ssh_drop: None,
             pending_claude_hook: None,
             claude_hook_dismissed: HashSet::new(),
@@ -1967,23 +2226,7 @@ impl App {
             codex_consent_settled: HashSet::new(),
             codex_hook_rx,
             codex_hook_tx,
-        };
-        if version_changed {
-            // Persist immediately: a crash-loop must not re-toast every boot.
-            app.save_prefs();
-            if let Some(from) = updated_from {
-                log::info!("post-update boot: v{from} -> v{current_version}");
-                app.toasts.push(toast::Toast {
-                    kind: toast::ToastKind::Info,
-                    title: format!("Updated to v{current_version}"),
-                    detail: Vec::new(),
-                    ttl: Some(Duration::from_secs(6)),
-                    action: None,
-                });
-                app.update_health_due = Some(Instant::now() + Duration::from_secs(15));
-            }
         }
-        app
     }
 
     /// One explicit font-size step (footer stepper / Ctrl+wheel zoom /
@@ -2080,6 +2323,32 @@ impl App {
     /// C2D::CancelReconnect (same skew-window pattern as sleep).
     fn reconnect_supported(&self) -> bool {
         self.ipc.as_ref().is_some_and(|c| c.proto >= 10)
+    }
+
+    /// remote-persistence: the daemon understands the proto-15 persistence
+    /// verbs (SetRemotePersist / PersistHostConsent).
+    fn persist_supported(&self) -> bool {
+        self.ipc.as_ref().is_some_and(|c| c.proto >= 15)
+    }
+
+    /// remote-persistence R3: the daemon understands proto-16
+    /// `C2D::PersistHostAnswer` (the nonce-carrying answer) and the remote
+    /// session list verbs. A proto-15 daemon would not decode them; the
+    /// legacy answer is never sent (a proto-16 daemon refuses it anyway).
+    /// E1: why terminal `id`'s dead lane offers one restart, if it does.
+    fn held_retry_of(&self, id: Uuid) -> Option<composer::HeldRetry> {
+        let p = self.state.terminal(id)?.persist.as_ref().filter(|p| p.retry)?;
+        Some(if p.elsewhere { composer::HeldRetry::Elsewhere } else { composer::HeldRetry::Unconfirmed })
+    }
+
+    fn persist_answer_supported(&self) -> bool {
+        self.ipc.as_ref().is_some_and(|c| c.proto >= 16)
+    }
+
+    /// The terminal reaches an ssh host: a Pulse ssh terminal, or a tab
+    /// whose typed ssh is in front / was persistent.
+    fn reaches_ssh_host(&self, t: &crate::state::TerminalMeta) -> bool {
+        reaches_ssh_host(t, self.ipc.as_ref().is_some_and(|c| c.typed_lane))
     }
 
     /// Dead-relaunch fix b: the connected daemon understands proto-13
@@ -2666,13 +2935,39 @@ impl App {
         if alive {
             return;
         }
+        // M4: a connect in flight is polled, never waited on.
+        if let Some(rx) = &self.connecting {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.connecting = None;
+                    self.apply_connect(ctx, res);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(200)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.connecting = None,
+            }
+            return;
+        }
         if self.last_connect.elapsed() < Duration::from_secs(2) {
             ctx.request_repaint_after(Duration::from_millis(500));
             return;
         }
         self.last_connect = Instant::now();
-        match ipc::connect_or_spawn(ctx.clone()) {
+        self.connecting = Some(ipc::connect_async(ctx.clone(), self.starting.clone()));
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+
+    /// The result of a connect (see `reconnect_if_needed`).
+    fn apply_connect(&mut self, ctx: &egui::Context, res: anyhow::Result<ipc::IpcClient>) {
+        self.last_connect = Instant::now();
+        self.first_connect_done = true;
+        self.starting = starting_after(&res);
+        match res {
             Ok(client) => {
+                // A refusal's notice is not left up once a service answers.
+                if self.skew_refused {
+                    self.notice = None;
+                }
+                self.skew_refused = false;
                 // A different pid means the daemon was restarted; its terminals
                 // were restored from journals (R8a).
                 if let Some(prev) = self.last_daemon_pid {
@@ -2687,6 +2982,7 @@ impl App {
                 self.ipc = Some(client);
                 // Fresh connection: rebuild every screen from journal replay.
                 self.terms.clear();
+                self.awaited.clear();
                 self.blocks.clear();
                 self.history = None;
                 self.blocks_stamp = self.blocks_stamp.wrapping_add(1);
@@ -2707,7 +3003,27 @@ impl App {
                     log::info!("[perf] gui reconnected ms={}", gui_ms());
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                if let Some(s) = &self.starting {
+                    // R14-E: a start under way is said in the banner itself
+                    // (its pid, how long it has been starting, and past the
+                    // patience bound that it is not responding), for as long
+                    // as the connects keep finding it.
+                    log::info!("connect: {s}");
+                    if self.skew_refused {
+                        self.notice = None;
+                    }
+                    self.skew_refused = false;
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                    return;
+                }
+                // J14: an older running service is said, not retried in
+                // silence (the notice stays up while it is the case).
+                let skew = ipc::skew_notice(&e);
+                self.skew_refused = skew.is_some();
+                if let Some(msg) = skew {
+                    self.notice = Some((msg, Instant::now()));
+                }
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
         }
@@ -2776,10 +3092,33 @@ impl App {
             }
             match msg {
                 D2C::Snapshot { state } => self.apply_snapshot(state),
+                D2C::RemoteSessions { id, host, sessions, error, incomplete } => {
+                    if let Some(Modal::RemoteSessions { id: mid, host: h, list, error: e, incomplete: inc, confirm_end }) = self.modal.as_mut() {
+                        if *mid == id {
+                            if !host.is_empty() {
+                                *h = host;
+                            }
+                            *list = Some(sessions);
+                            *e = error;
+                            *inc = incomplete;
+                            *confirm_end = None;
+                        }
+                    }
+                    ctx.request_repaint();
+                }
                 D2C::Replay { id, bytes } => {
                     // Journal tail: replay it into the grid but don't count it as
                     // live activity (it's historical, delivered on attach).
                     parsed += bytes.len();
+                    // R16-E (Astra 15): the Replay answering a Reset's
+                    // accepted re-attach: the Reset's effects happen NOW,
+                    // just before the new world is parsed into a fresh grid.
+                    if let Some(Awaited::Reset { applied }) = self.awaited.get_mut(&id).and_then(|q| q.front_mut()) {
+                        if !*applied {
+                            *applied = true;
+                            self.apply_reset(id);
+                        }
+                    }
                     if let Some(backend) = self.terms.get_mut(&id) {
                         let t0 = self.perf3.is_some().then(Instant::now);
                         backend.advance(&bytes);
@@ -2872,38 +3211,23 @@ impl App {
                         st.cli_stream = true;
                     }
                 }
-                D2C::Reset { id } => {
-                    // remote-completion: the world this terminal's listings
-                    // describe is being rewritten. Drop them.
-                    self.comp_cache.remove(&id);
+                D2C::Reset { id, sub } => {
+                    // R15-E (Astra 13): a Reset of a terminal this GUI no
+                    // longer wants (its last snapshot no longer has it, it
+                    // holds no grid for it, or this GUI asked to delete it)
+                    // changes NOTHING here and re-attaches nothing: R14
+                    // cleared the grid, the search and the composer and
+                    // created a fresh backend BEFORE the daemon could refuse
+                    // the `Reattach`, which then left a blank (or a ghost)
+                    // terminal behind. Checked before every effect below.
+                    if !self.wants_attached(id) {
+                        log::info!("reset of {id} ignored: this window no longer shows it (deleted, or never attached)");
+                        continue;
+                    }
                     // The daemon rewrote this terminal's world (restore); a
                     // fresh serialized Replay follows — via our own re-Attach
-                    // below (proto ≥ 12), or the legacy daemon push. Start
-                    // from a blank grid sized like the others (per-terminal:
-                    // hooked terminals reserve the composer strip). With no
-                    // committed layout
-                    // (occluded/boot GUI) fall back to the terminal's last
-                    // known PTY size, never the 160×42 default (Bug B: the
-                    // default-size flap resized real PTYs on every boot).
-                    let boot_size = self
-                        .state
-                        .terminals
-                        .iter()
-                        .find(|t| t.id == id)
-                        .filter(|t| t.last_cols >= 2 && t.last_rows >= 2)
-                        .map(|t| GridSize {
-                            cols: t.last_cols.min(1000),
-                            rows: t.last_rows.min(1000),
-                            ..GridSize::default()
-                        })
-                        .unwrap_or_default();
-                    let mut backend =
-                        TermBackend::with_scrollback(boot_size, self.prefs.scrollback_lines);
-                    if let Some((layout, cell)) = self.last_grid {
-                        let _ = backend.resize_to(self.layout_for(id, layout), cell);
-                    }
-                    let (cols, rows) = (backend.size.cols, backend.size.rows);
-                    self.terms.insert(id, backend);
+                    // below (proto ≥ 12), or the legacy daemon push.
+                    //
                     // WIDTH-MISMATCH GARBLE FIX: re-announce OUR real grid by
                     // re-attaching (the sleep-Exited arm's proven pattern) —
                     // a proto ≥ 12 daemon suppressed its blind-size Replay
@@ -2917,34 +3241,46 @@ impl App {
                     // re-attach would then DOUBLE the scrollback, so this
                     // gates on the daemon generation.
                     if self.ipc.as_ref().is_some_and(|c| c.proto >= 12) {
-                        // Search matches indexed the replaced grid — drop
-                        // honestly (the r2-M1 shrink's rule).
-                        if self.selected == Some(id) {
-                            self.search = None;
+                        // R16-E (Astra 15): the Reset's destructive effects
+                        // (a fresh grid, the search, the composer latches,
+                        // the activity baseline, the completion cache) wait
+                        // for the Replay that answers THIS re-attach
+                        // (`apply_reset`, from the Replay arm): a re-attach
+                        // the daemon refuses changes nothing here. R15
+                        // applied them at once, so a refused re-attach left
+                        // the search cleared for good.
+                        //
+                        // A Reset that reaches this window while a plain
+                        // Attach of its own is still unanswered was built
+                        // BEFORE the daemon served that Attach (an Attach's
+                        // Replay is enqueued in the same `clients` hold that
+                        // mints its generation, and a Reset in a `clients`
+                        // hold too): that Attach superseded its `sub`, the
+                        // daemon refuses its re-attach, and the Attach's own
+                        // Replay (into the fresh grid the Attach was sent
+                        // with) brings the new world. Such a Reset is
+                        // superseded: no effect, ever. Its re-attach is still
+                        // sent, so a daemon that served it anyway leaves this
+                        // window subscribed (to a doubled scrollback at
+                        // worst), never unsubscribed.
+                        let (cols, rows) = {
+                            let b = self.fresh_backend(id);
+                            (b.size.cols, b.size.rows)
+                        };
+                        let queue = self.awaited.entry(id).or_default();
+                        if queue.contains(&Awaited::Attach) {
+                            log::info!("reset of {id} (sub {sub}): superseded by this window's newer Attach, no effect");
+                        } else {
+                            queue.push_back(Awaited::Reset { applied: false });
                         }
-                        self.send(C2D::Attach { id, cols, rows });
+                        // R14 (CD-1): echoing the Reset's desired-
+                        // subscription generation — the daemon serves it only
+                        // if this client has not detached (or attached
+                        // again) since the Reset was queued.
+                        self.send(C2D::Reattach { id, cols, rows, sub });
+                    } else {
+                        self.apply_reset(id);
                     }
-                    // Composer: fresh session — draft kept, latches cleared;
-                    // the new session's first live `pre` re-arms (§2.4).
-                    if let Some(st) = self.composers.get_mut(&id) {
-                        st.on_reset();
-                    }
-                    // task #22: the respawn's banner/prompt render is not a
-                    // CLI streaming episode — re-open the suppression window.
-                    let ast = self.activity.entry(id).or_insert_with(ActivityState::new);
-                    ast.cli_suppress_until = Instant::now() + CLI_ATTACH_SUPPRESS;
-                    ast.cli_stream = false;
-                    // Unread: the daemon rewrote this terminal's world — the
-                    // stale baseline names dead content. Drop it; the fresh
-                    // serialized Replay (following this Reset) re-seeds it,
-                    // so the restore never marks unread (post-update boots
-                    // come up with zero dots).
-                    ast.unread_base = None;
-                    ast.unread_pending = false;
-                    ast.unread_adopt = false;
-                    // Bug A: a fresh session may alert once (respawn is a
-                    // deliberate user act, like boot).
-                    ast.armed = true;
                 }
                 D2C::Error { message } => {
                     self.last_error = Some((message, Instant::now()));
@@ -2998,7 +3334,9 @@ impl App {
                             .terminal(id)
                             .map(|t| (t.asleep, t.reconnecting, t.retry_attempt, t.retry_next_s))
                             .unwrap_or((false, false, 0, 0));
+                        let held_retry = self.held_retry_of(id);
                         let st = self.composers.entry(id).or_default();
+                        st.held_retry = held_retry;
                         st.is_cmd = is_cmd;
                         st.is_ssh = is_ssh;
                         st.fam = fam;
@@ -3012,6 +3350,15 @@ impl App {
                 D2C::StreamPos { id, off } => {
                     // Absolute journal offset where live Output resumes:
                     // the base for anchor↔record joins (P2 §3).
+                    //
+                    // R16-E (Astra 15): it ends every attach answer (its
+                    // Replay may have been too large to send): the oldest
+                    // awaited answer is in. A Reset whose Replay never came
+                    // gets its effects now (a blank grid, as R15 had).
+                    let answered = self.awaited.get_mut(&id).and_then(std::collections::VecDeque::pop_front);
+                    if answered == Some(Awaited::Reset { applied: false }) {
+                        self.apply_reset(id);
+                    }
                     if let Some(b) = self.terms.get_mut(&id) {
                         b.set_stream_pos(off);
                     }
@@ -3058,23 +3405,7 @@ impl App {
                     // backend exactly like the D2C::Reset arm (atomic swap);
                     // composer latches were gated by on_exited above.
                     if asleep && self.terms.contains_key(&id) {
-                        let boot_size = self
-                            .state
-                            .terminals
-                            .iter()
-                            .find(|t| t.id == id)
-                            .filter(|t| t.last_cols >= 2 && t.last_rows >= 2)
-                            .map(|t| GridSize {
-                                cols: t.last_cols.min(1000),
-                                rows: t.last_rows.min(1000),
-                                ..GridSize::default()
-                            })
-                            .unwrap_or_default();
-                        let mut backend =
-                            TermBackend::with_scrollback(boot_size, self.prefs.scrollback_lines);
-                        if let Some((layout, cell)) = self.last_grid {
-                            let _ = backend.resize_to(self.layout_for(id, layout), cell);
-                        }
+                        let backend = self.fresh_backend(id);
                         let (cols, rows) = (backend.size.cols, backend.size.rows);
                         self.terms.insert(id, backend);
                         // Search matches indexed the replaced grid — drop
@@ -3082,7 +3413,7 @@ impl App {
                         if self.selected == Some(id) {
                             self.search = None;
                         }
-                        self.send(C2D::Attach { id, cols, rows });
+                        self.send_attach(id, cols, rows);
                     }
                 }
                 // remote-completion: the answer to a Tab's question about a
@@ -3216,9 +3547,124 @@ impl App {
         }
     }
 
+    /// R13-E (Opus A): a short transient toast when a terminal's status note
+    /// says MORE keystrokes were discarded than it last did (the existing
+    /// note plumbing: `PersistStatus.note`, B/B2's undelivered segment). The
+    /// hover line still carries the lasting account.
+    ///
+    /// R14-E: from the daemon's STRUCTURED discard event
+    /// (`PersistStatus.discard`, R14-B2), never from the note's text.
+    fn toast_undelivered(&mut self) {
+        let Some(pid) = self.ipc.as_ref().map(|c| c.pid) else {
+            return;
+        };
+        for (id, n, reason) in discard_news(&mut self.undelivered_seen, pid, &self.state.terminals) {
+            let name = self.state.terminal(id).map(|t| t.name.clone()).unwrap_or_default();
+            self.toasts.push(undelivered_toast(n, &name, &reason));
+            log::info!("undelivered keystrokes on {id}: {n} more ({reason})");
+        }
+    }
+
+    /// R15-E (Astra 13): does this window still want terminal `id`'s
+    /// stream? Only a terminal of its last snapshot that it holds a grid for
+    /// and has not itself asked to delete.
+    fn wants_attached(&self, id: Uuid) -> bool {
+        self.terms.contains_key(&id) && self.state.terminal(id).is_some() && !self.deleting.contains(&id)
+    }
+
+    /// A blank grid for terminal `id`, sized like the others (per-terminal:
+    /// hooked terminals reserve the composer strip). With no committed
+    /// layout (occluded/boot GUI) it falls back to the terminal's last known
+    /// PTY size, never the 160×42 default (Bug B: the default-size flap
+    /// resized real PTYs on every boot).
+    fn fresh_backend(&self, id: Uuid) -> TermBackend {
+        let boot_size = self
+            .state
+            .terminals
+            .iter()
+            .find(|t| t.id == id)
+            .filter(|t| t.last_cols >= 2 && t.last_rows >= 2)
+            .map(|t| GridSize { cols: t.last_cols.min(1000), rows: t.last_rows.min(1000), ..GridSize::default() })
+            .unwrap_or_default();
+        let mut backend = TermBackend::with_scrollback(boot_size, self.prefs.scrollback_lines);
+        if let Some((layout, cell)) = self.last_grid {
+            let _ = backend.resize_to(self.layout_for(id, layout), cell);
+        }
+        backend
+    }
+
+    /// R16-E (Astra 15): a plain Attach, whose answer is then awaited (a
+    /// Reset that arrives before it is superseded by it).
+    fn send_attach(&mut self, id: Uuid, cols: u16, rows: u16) {
+        self.awaited.entry(id).or_default().push_back(Awaited::Attach);
+        self.send(C2D::Attach { id, cols, rows });
+    }
+
+    /// The effects of a `D2C::Reset` (the daemon rewrote this terminal's
+    /// world), applied when the new world arrives (R16-E: the Replay that
+    /// answers the Reset's accepted re-attach), and only while this window
+    /// still wants the terminal (R15-E). A fresh blank grid; the search over
+    /// the replaced one dropped; the composer's latches cleared; the
+    /// activity state of a fresh session; the remote listings dropped.
+    fn apply_reset(&mut self, id: Uuid) {
+        if !self.wants_attached(id) {
+            log::info!("reset of {id} not applied: this window no longer shows it");
+            return;
+        }
+        // remote-completion: the world this terminal's listings describe was
+        // rewritten. Drop them.
+        self.comp_cache.remove(&id);
+        let backend = self.fresh_backend(id);
+        self.terms.insert(id, backend);
+        // Search matches indexed the replaced grid — drop honestly (the
+        // r2-M1 shrink's rule).
+        if self.selected == Some(id) {
+            self.search = None;
+        }
+        // Composer: fresh session — draft kept, latches cleared; the new
+        // session's first live `pre` re-arms (§2.4).
+        if let Some(st) = self.composers.get_mut(&id) {
+            st.on_reset();
+        }
+        // task #22: the respawn's banner/prompt render is not a CLI
+        // streaming episode — re-open the suppression window.
+        let ast = self.activity.entry(id).or_insert_with(ActivityState::new);
+        ast.cli_suppress_until = Instant::now() + CLI_ATTACH_SUPPRESS;
+        ast.cli_stream = false;
+        // Unread: the daemon rewrote this terminal's world — the stale
+        // baseline names dead content. Drop it; the fresh serialized Replay
+        // re-seeds it, so the restore never marks unread (post-update boots
+        // come up with zero dots).
+        ast.unread_base = None;
+        ast.unread_pending = false;
+        ast.unread_adopt = false;
+        // Bug A: a fresh session may alert once (respawn is a deliberate user
+        // act, like boot).
+        ast.armed = true;
+    }
+
     fn apply_snapshot(&mut self, state: SharedState) {
         self.state = state;
         self.state_gen += 1;
+        // R15-E: a delete this window asked for is over once the terminal
+        // has left the snapshot (its id is never reused).
+        let present: HashSet<Uuid> = self.state.terminals.iter().map(|t| t.id).collect();
+        self.deleting.retain(|id| present.contains(id));
+        // R16-E: nothing more is awaited for a terminal that is gone.
+        self.awaited.retain(|id, _| present.contains(id));
+        // Sandbox verification only (an isolated TC_DATA_DIR): open the
+        // session list of terminal TC_GUI_OPEN_SESSIONS once, so the dialog
+        // can be screenshot-checked without driving the mouse.
+        if crate::state::data_dir_overridden() && self.modal.is_none() && self.persist_answer_supported() {
+            if let Some(id) = std::env::var("TC_GUI_OPEN_SESSIONS").ok().and_then(|v| Uuid::parse_str(&v).ok()) {
+                if self.state.terminal(id).is_some() && !self.sandbox_sessions_opened {
+                    self.sandbox_sessions_opened = true;
+                    self.modal = Some(Modal::RemoteSessions { id, host: String::new(), list: None, error: String::new(), incomplete: String::new(), confirm_end: None });
+                    self.send(C2D::RemoteSessions { id });
+                }
+            }
+        }
+        self.toast_undelivered();
         let ids: HashSet<Uuid> = self.state.terminals.iter().map(|t| t.id).collect();
 
         // Attach anything new, announcing our grid size so the daemon brings
@@ -3294,7 +3740,7 @@ impl App {
             }
         }
         for &(id, cols, rows) in &to_attach {
-            self.send(C2D::Attach { id, cols, rows });
+            self.send_attach(id, cols, rows);
         }
         if let Some(p) = &mut self.perf3 {
             if !to_attach.is_empty() {
@@ -3375,9 +3821,19 @@ impl App {
                 .filter(|t| t.retry_attempt != 0 || t.retry_next_s != 0)
                 .map(|t| (t.id, (t.retry_attempt, t.retry_next_s)))
                 .collect();
+            let held_retry: HashMap<Uuid, composer::HeldRetry> = self
+                .state
+                .terminals
+                .iter()
+                .filter_map(|t| {
+                    let p = t.persist.as_ref().filter(|p| p.retry)?;
+                    Some((t.id, if p.elsewhere { composer::HeldRetry::Elsewhere } else { composer::HeldRetry::Unconfirmed }))
+                })
+                .collect();
             for (id, st) in self.composers.iter_mut() {
                 st.asleep = asleep_ids.contains(id);
                 st.reconnecting = reconnecting_ids.contains(id);
+                st.held_retry = held_retry.get(id).copied();
                 let (a, s) = retry_progress.get(id).copied().unwrap_or((0, 0));
                 st.retry_attempt = a;
                 st.retry_next_s = s;
@@ -4095,7 +4551,9 @@ impl App {
             .terminal(id)
             .map(|t| (t.asleep, t.reconnecting, t.retry_attempt, t.retry_next_s))
             .unwrap_or((false, false, 0, 0));
+        let held_retry = self.held_retry_of(id);
         let st = self.composers.entry(id).or_default();
+        st.held_retry = held_retry;
         st.is_cmd = is_cmd;
         st.is_ssh = is_ssh;
         st.fam = fam;
@@ -5736,8 +6194,15 @@ impl App {
 
     fn disconnected_banner(&mut self, root: &mut egui::Ui) {
         let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
-        if connected {
+        // N8: the very first connect, still under way, is not "unreachable".
+        let first_pending = self.ipc.is_none() && self.connecting.is_some() && self.last_daemon_pid.is_none() && !self.first_connect_done;
+        if disconnected_banner_hidden(connected, self.skew_refused, first_pending) {
             return;
+        }
+        let (line, danger) = disconnected_line(if connected { None } else { self.starting.as_ref() }, daemon_gate::filetime_now());
+        if self.starting.is_some() {
+            // Its seconds count up (and it escalates) while it is shown.
+            root.ctx().request_repaint_after(Duration::from_secs(1));
         }
         egui::Panel::top("disconnected")
             .frame(
@@ -5748,12 +6213,8 @@ impl App {
             .show(root, |ui| {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, DANGER);
-                    ui.label(
-                        RichText::new("Daemon unreachable \u{2014} reconnecting\u{2026}")
-                            .size(13.0)
-                            .color(TEXT_SECONDARY),
-                    );
+                    ui.painter().circle_filled(r.center(), 4.0, if danger { DANGER } else { ACCENT });
+                    ui.label(RichText::new(line).size(13.0).color(TEXT_SECONDARY));
                 });
                 // Danger hairline under the banner.
                 let rect = ui.max_rect();
@@ -5762,7 +6223,7 @@ impl App {
                         Pos2::new(rect.min.x - 12.0, rect.max.y + 8.0),
                         Pos2::new(rect.max.x + 12.0, rect.max.y + 8.0),
                     ],
-                    Stroke::new(1.0, DANGER.gamma_multiply(0.5)),
+                    Stroke::new(1.0, if danger { DANGER } else { ACCENT }.gamma_multiply(0.5)),
                 );
             });
     }
@@ -7611,6 +8072,7 @@ mod tests {
             nested_chain: None,
             retry_attempt: 0,
             retry_next_s: 0,
+            persist: None,
         };
         let mut state = SharedState {
             folders: vec![folder(f_b, "B", 2), folder(f_a, "A", 1)],
@@ -7703,6 +8165,7 @@ mod tests {
             nested_chain: None,
             retry_attempt: 0,
             retry_next_s: 0,
+            persist: None,
         };
         let nt = duplicate_spec(&t, &["claude"]);
         match &nt.kind {
@@ -7786,6 +8249,7 @@ mod tests {
             start_off,
             end_off,
             truncated: false,
+            shell: 0,
         }
     }
 
@@ -8036,6 +8500,7 @@ mod tests {
             nested_chain: None,
             retry_attempt: 0,
             retry_next_s: 0,
+            persist: None,
         };
         let sig = |needs_you: bool, quiet_ms: u64, cli_stream: bool| {
             let mut s = ActivityState::new();

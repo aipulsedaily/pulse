@@ -105,6 +105,14 @@ right remote directory. Everything spawns from one palette: shells, WSL
 distros, SSH hosts, recent directories, and fresh or reattached Claude
 sessions.
 
+**Experimental, off by default: persistence for an `ssh` you type yourself.**
+Remote session persistence covers the SSH terminals Pulse opens. An
+`ssh host` typed inside a PowerShell, cmd or WSL terminal is not persisted
+unless you opt in by setting the user environment variable
+`PULSE_TYPED_LANE=1` (exactly `1`; unset or any other value means off). The
+Pulse service reads it when it starts, so sign out and back in after you change
+it. This opt-in is experimental and may change or go away in any release.
+
 <div align="center">
 <img src="assets/readme/wsl.png" width="820" alt="A WSL Ubuntu terminal: neofetch system info, then a freshly built redis-server started on a custom port and a full redis-benchmark run">
 </div>

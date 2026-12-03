@@ -15,6 +15,8 @@ use uuid::Uuid;
 /// same value for the daemon process and every probe run that should talk to
 /// it; never combine with `--install` (it would install into the override).
 pub fn data_dir() -> PathBuf {
+    #[cfg(test)]
+    test_isolated_data_dir();
     if let Some(dir) = std::env::var_os("TC_DATA_DIR") {
         if !dir.is_empty() {
             return PathBuf::from(dir);
@@ -28,7 +30,33 @@ pub fn data_dir() -> PathBuf {
 /// daemon). Gates side effects that must never leak out of the sandbox —
 /// most importantly the autostart Run key.
 pub fn data_dir_overridden() -> bool {
+    #[cfg(test)]
+    test_isolated_data_dir();
     std::env::var_os("TC_DATA_DIR").is_some_and(|d| !d.is_empty())
+}
+
+/// TEST BUILDS ONLY: a test process NEVER uses the user's data dir. The
+/// first look at the data dir (from any test, any order, any runner)
+/// points `TC_DATA_DIR` at this process's own throwaway directory unless
+/// the process was started with one. R16 CI (nextest: one process per
+/// test): a fixture that wrote its file before the test's core was made
+/// wrote it into `%LOCALAPPDATA%\Pulse` — the user's own data dir on a
+/// developer PC — and the test then read the isolated dir and found
+/// nothing. Under `cargo test` an earlier test had always isolated the
+/// process first, which hid it.
+#[cfg(test)]
+pub(crate) fn test_isolated_data_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Some(dir) = std::env::var_os("TC_DATA_DIR").filter(|d| !d.is_empty()) {
+            return PathBuf::from(dir);
+        }
+        let d = std::env::temp_dir().join(format!("pulse-lockorder-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        std::env::set_var("TC_DATA_DIR", &d);
+        d
+    })
+    .clone()
 }
 
 pub fn journals_dir() -> PathBuf {
@@ -452,6 +480,16 @@ pub struct ShellCfg {
     /// shell stays hookless and the honest preface carries everything.
     #[serde(default = "default_true")]
     pub auto_reestablish: bool,
+    /// remote-persistence: run this ssh terminal's remote shell inside a
+    /// Pulse session holder (`~/.pulse/rt/<hash>/pulse-hold`, uploaded over
+    /// the terminal's own ssh with key auth), so it — and `sudo su` and the
+    /// `claude` in it — keeps running while the PC is off, and a reconnect
+    /// REATTACHES instead of starting over. Default ON (the user's call);
+    /// the opt-out. Only ever acts when `remote_hooks` is on too. Appended
+    /// with serde-default (fields are append-only-with-serde-default
+    /// forever).
+    #[serde(default = "default_true")]
+    pub remote_persist: bool,
 }
 
 impl Default for ShellCfg {
@@ -462,6 +500,7 @@ impl Default for ShellCfg {
             auto_reconnect: true,
             wsl_motd: false,
             auto_reestablish: true,
+            remote_persist: true,
         }
     }
 }
@@ -691,6 +730,81 @@ pub struct TerminalMeta {
     /// wire rules as `retry_attempt`, appended after it.
     #[serde(default)]
     pub retry_next_s: u32,
+    /// remote-persistence: what the session holder says about this ssh
+    /// terminal (None = not a held terminal — every other family, opted-out
+    /// ssh, a build without the holder). Presentation-only, rides the
+    /// Snapshot; runtime truth lives in Core::persist and the per-terminal
+    /// `journals/<id>.remote.json`. APPENDED after `retry_next_s` (bincode
+    /// Snapshot field order is wire order; same-exe rule; no proto bump).
+    #[serde(default)]
+    pub persist: Option<PersistStatus>,
+}
+
+/// remote-persistence: the honest per-terminal state the GUI shows.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PersistStatus {
+    /// The connection runs inside a live remote session holder: closing the
+    /// PC (or losing the link) leaves the remote shell running.
+    #[serde(default)]
+    pub held: bool,
+    /// Another device took this session over: auto-reconnect is off until
+    /// the user reattaches here.
+    #[serde(default)]
+    pub elsewhere: bool,
+    /// One honest line when something is not as it should be ("not
+    /// persistent: …", "attached elsewhere (…)", the logind/linger
+    /// explanation). Empty when all is well.
+    #[serde(default)]
+    pub note: String,
+    /// Phase 2: a typed `ssh host` in this tab could be kept running while
+    /// the PC is off — the host awaiting the user's one-time answer (empty =
+    /// nothing to ask).
+    #[serde(default)]
+    pub ask_host: String,
+    /// Proto 16: the question's nonce. An answer must carry it; the daemon
+    /// binds each nonce to the transport it asked about (program + every
+    /// connection option), so an answer can never land on another
+    /// transport, a later question or a torn-down episode. 0 = none.
+    #[serde(default)]
+    pub ask_nonce: u64,
+    /// Proto 16: automatic reconnect is off for this tab and the user may
+    /// restart it here — another device holds its session ("attached
+    /// elsewhere"), or its exit could not be classified (the output
+    /// pipeline did not drain). The hover-revealed Retry does it.
+    #[serde(default)]
+    pub retry: bool,
+    /// Proto 16: earlier sessions of this PC still running on this tab's
+    /// host that no terminal owns any more (a lost checkpoint) — surfaced
+    /// once, until the user opens the host's session list. 0 = none.
+    #[serde(default)]
+    pub orphans: u32,
+    /// R14 (B2 × E, agreed with r14-e): the LATEST discard of typed input
+    /// on this terminal, as a structured event — the toast consumes this,
+    /// never the note's text. None: none since the daemon started, or the
+    /// last one aged out (the hover note's segment goes with it).
+    /// APPENDED last (bincode wire order; same-exe rule; no proto bump).
+    #[serde(default)]
+    pub discard: Option<DiscardEvent>,
+}
+
+/// R14 (B2 × E): one discard of typed input that Pulse held and could not
+/// deliver to the shell it was typed for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscardEvent {
+    /// The hold episode it belongs to (one nested-hook injection, or one
+    /// reattach hold window) — never reused within one daemon run.
+    pub episode: u64,
+    /// Per terminal, 1, 2, 3, … across ALL episodes within one daemon run:
+    /// +1 per published event.
+    pub serial: u64,
+    /// Keystrokes (`nesthook::keystrokes`) discarded by THIS event — every
+    /// discarded chunk is counted in exactly one event.
+    pub delta: u64,
+    /// Keystrokes discarded so far in this episode, this event included.
+    pub total: u64,
+    /// Why: "unowned" | "owner-left" | "overflow" | "quarantined" |
+    /// "write-failed" | "no-writer" | "reattach-unowned".
+    pub reason: String,
 }
 
 /// Derived presentation of (status, asleep) — NEVER persisted, NEVER on the
@@ -899,6 +1013,14 @@ pub struct BlockRec {
     /// Compaction cut into this block's output (start_off < base < end_off).
     #[serde(default)]
     pub truncated: bool,
+    /// M8/N7: the shell INCARNATION that ran it — `blocks::shell_id` of the
+    /// hook token it spoke with (every shell incarnation gets its own
+    /// token, the typed promotion's new shell included); 0 = unknown (a
+    /// synthetic open, a record from before identities were kept). History
+    /// adoption matches records only within one known incarnation.
+    /// (Appended: wire order.)
+    #[serde(default)]
+    pub shell: u64,
 }
 
 /// Spec for creating a terminal, sent by the client.
@@ -955,6 +1077,9 @@ impl SharedState {
                         t.reconnecting = false;
                         t.retry_attempt = 0;
                         t.retry_next_s = 0;
+                        // remote-persistence status is runtime truth: a
+                        // restarted daemon re-learns it on the next spawn.
+                        t.persist = None;
                     }
                     (s, true)
                 }
@@ -1003,33 +1128,13 @@ impl SharedState {
         let _ = std::fs::rename(path, backup);
     }
 
-    /// Atomic save: write + fsync a temp file, then rename over the old one.
-    /// `rename` maps to MoveFileExW(REPLACE_EXISTING) on Windows, so it swaps
-    /// atomically and there is never a window with no state.json.
-    pub fn save(&self) -> anyhow::Result<()> {
-        use std::io::Write;
-        let dir = data_dir();
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join("state.json.tmp");
-        let data = serde_json::to_vec_pretty(self)?;
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&data)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, state_path())?;
-        Ok(())
-    }
-
-    /// `save()` with the failure LOGGED (C1 honesty doctrine): a silently
-    /// dropped state save loses resume identities, live cwds, claude pins —
-    /// the "come back at any time" promise — with no trace. Call sites that
-    /// need no special handling use this instead of `let _ = save()`; the
-    /// daemon's disk-full banner is owned by the journal append path.
-    pub fn save_logged(&self, what: &str) {
-        if let Err(e) = self.save() {
-            log::error!("state.json save failed ({what}): {e}");
-        }
+    /// K8: the state as it is NOW, for `path`. Call it under the state lock
+    /// that guards `self` — that lock orders the snapshots (each takes the
+    /// next sequence while holding it) — then RELEASE the lock and
+    /// `write()` the result: the disk write never runs under the state
+    /// lock. Only the serialization happens here.
+    pub fn snapshot_to(&self, path: &Path) -> state_file::StateSave {
+        state_file::StateSave::new(path, serde_json::to_vec_pretty(self).map_err(|e| e.to_string()))
     }
 
     pub fn terminal(&self, id: Uuid) -> Option<&TerminalMeta> {
@@ -1186,6 +1291,7 @@ mod shell_family_tests {
             nested_chain: None,
             retry_attempt: 0,
             retry_next_s: 0,
+            persist: None,
         };
         // WSL, pre-first-hook: the `--cd ~` truth.
         assert_eq!(meta.display_cwd(), "~");
@@ -1262,6 +1368,7 @@ mod shell_family_tests {
             nested_chain: None,
             retry_attempt: 0,
             retry_next_s: 0,
+            persist: None,
         };
         meta.nested_chain = Some(NestedChain {
             cmds: vec!["sudo su".into(), "su - deploy".into()],
@@ -1354,6 +1461,7 @@ mod shell_family_tests {
             nested_chain: None,
             retry_attempt: 0,
             retry_next_s: 0,
+            persist: None,
         };
         // Never launched: --session-id regardless of disk state.
         let (_, args) = meta.launch_command();
@@ -1556,5 +1664,139 @@ mod persistence_tests {
             "first bad copy preserved for forensics"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// K8: state.json is written by the thread that changed the state, after
+/// releasing the state lock: no writer thread, no queue, no fallback.
+///
+/// - `SharedState::snapshot_to` serializes under the caller's state lock and
+///   takes the snapshot's sequence there, so sequences follow the order the
+///   state changed in.
+/// - `StateSave::write` runs with the state lock RELEASED. It takes that
+///   file's save mutex — a leaf, held only across this file's own write
+///   (unique temp file, `sync_all`, rename), never while taking any other
+///   lock — and writes only if nothing newer is on disk yet (a newer
+///   snapshot of the same state already contains this one).
+/// - `persisted` advances only when a write SUCCEEDED; a failure is
+///   returned to the caller (its temp file removed), and the next save of
+///   the same state writes again.
+pub mod state_file {
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    /// Snapshot sequence (handed out under the snapshotting state lock).
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    /// Unique temp-file suffix (`<name>.<pid>.<n>.tmp`, the shape the
+    /// startup sweep removes when an earlier run left one behind).
+    static TMP: AtomicU64 = AtomicU64::new(0);
+    /// path -> its save mutex. This map's lock is held only for the lookup.
+    static FILES: Mutex<Option<HashMap<PathBuf, Arc<Mutex<Slot>>>>> = Mutex::new(None);
+
+    /// One file's save mutex: the newest sequence successfully on disk.
+    #[derive(Default)]
+    struct Slot {
+        persisted: u64,
+    }
+
+    /// TEST ONLY: writes to these paths fail.
+    #[cfg(test)]
+    pub static TEST_FAIL: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
+    /// TEST ONLY: a hook run INSIDE the save mutex, before the write, for
+    /// this path (keyed: parallel tests never touch each other's writes).
+    #[cfg(test)]
+    pub static TEST_IN_WRITE: Mutex<Option<HashMap<PathBuf, TestHook>>> = Mutex::new(None);
+    #[cfg(test)]
+    pub type TestHook = Box<dyn FnOnce() + Send>;
+
+    /// A serialized state, not yet on disk. Must be written (or knowingly
+    /// dropped) — with the state lock released.
+    #[must_use = "a state snapshot does nothing until it is written"]
+    pub struct StateSave {
+        path: PathBuf,
+        seq: u64,
+        data: Result<Vec<u8>, String>,
+    }
+
+    impl StateSave {
+        pub(super) fn new(path: &Path, data: Result<Vec<u8>, String>) -> Self {
+            StateSave { path: path.to_path_buf(), seq: SEQ.fetch_add(1, Ordering::SeqCst) + 1, data }
+        }
+
+        /// Its place in the order the state changed in.
+        #[cfg(test)]
+        pub fn seq(&self) -> u64 {
+            self.seq
+        }
+
+        /// Write it (state lock released). Ok: this snapshot, or a newer
+        /// one of the same state, is on disk. Err: it is not.
+        pub fn write(self) -> anyhow::Result<()> {
+            let data = self.data.map_err(|e| anyhow::anyhow!("state.json could not be serialized: {e}"))?;
+            let slot = FILES.lock().get_or_insert_with(HashMap::new).entry(self.path.clone()).or_default().clone();
+            let mut slot = slot.lock();
+            if self.seq <= slot.persisted {
+                return Ok(());
+            }
+            #[cfg(test)]
+            let hook = TEST_IN_WRITE.lock().as_mut().and_then(|m| m.remove(&self.path));
+            #[cfg(test)]
+            if let Some(f) = hook {
+                f();
+            }
+            write_file(&self.path, &data).map_err(|e| anyhow::anyhow!("state.json could not be written: {e}"))?;
+            slot.persisted = self.seq;
+            Ok(())
+        }
+    }
+
+    /// The newest sequence on disk for `path` (0: none this run).
+    #[cfg(test)]
+    pub fn persisted(path: &Path) -> u64 {
+        let slot = FILES.lock().get_or_insert_with(HashMap::new).entry(path.to_path_buf()).or_default().clone();
+        let p = slot.lock().persisted;
+        p
+    }
+
+    /// Atomic replace: a unique temp file is written and fsynced, then
+    /// renamed over the target (MoveFileExW(REPLACE_EXISTING): never a
+    /// moment without a state.json). A failure removes the temp file.
+    fn write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let tmp = path.with_file_name(format!(
+            "{name}.{}.{}.tmp",
+            std::process::id(),
+            TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let res = (|| {
+            let mut f = std::fs::File::create(&tmp)?;
+            // (Injected AFTER the temp file exists: a failure removes it.)
+            #[cfg(test)]
+            if TEST_FAIL.lock().as_ref().is_some_and(|s| s.contains(path)) {
+                return Err(std::io::Error::other("test: injected state write failure"));
+            }
+            f.write_all(data)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
+    }
+
+    /// The temp name a write of `path` uses (for the sweep test).
+    #[cfg(test)]
+    pub fn test_temp_name(path: &Path) -> String {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        format!("{name}.{}.{}.tmp", std::process::id(), 7)
     }
 }

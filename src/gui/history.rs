@@ -145,6 +145,7 @@ mod tests {
             start_off: started_ms, // unique per terminal for these tests
             end_off: (!open).then_some(started_ms + 100),
             truncated: false,
+            shell: 0,
         }
     }
 

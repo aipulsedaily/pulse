@@ -20,7 +20,36 @@ pub const MAX_FRAME: u32 = 32 * 1024 * 1024;
 /// This build's protocol generation — the single source for `DaemonInfo::
 /// proto` and `C2D::Hello2::proto`. History lives at the `proto:` field in
 /// `daemon::run` (src\daemon\mod.rs).
-pub const PROTO: u32 = 14;
+pub const PROTO: u32 = 16;
+
+/// G10: may a GUI speaking protocol `proto` (0 = the legacy Hello) talk to
+/// this daemon? Older ones cannot decode its Snapshot (PersistStatus and
+/// CtlRemoteSession grew in proto 16): refused, honestly, up front.
+pub fn gui_proto_verdict(proto: u32) -> Result<(), String> {
+    if proto < PROTO {
+        Err(format!(
+            "this Pulse window speaks protocol {proto}, the running Pulse service speaks {PROTO}: \
+             restart Pulse (quit it from the tray) so both come from the same version"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// J14: the other direction — a client (window or `pulse-ctl`) talking to an
+/// OLDER running service cannot read what it sends (its Snapshot and its
+/// session listing grew in this generation): refuse to connect, honestly,
+/// instead of failing to decode and retrying forever.
+pub fn daemon_proto_verdict(daemon: u32) -> Result<(), String> {
+    if daemon < PROTO {
+        Err(format!(
+            "the running Pulse service speaks protocol {daemon}, this Pulse speaks {PROTO}: \
+             restart Pulse (quit it from the tray) so both come from the same version"
+        ))
+    } else {
+        Ok(())
+    }
+}
 
 /// Client -> Daemon
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +259,47 @@ pub enum C2D {
     /// APPENDED at the enum's end (the C2D tail; proto 13 → 14): bincode
     /// encodes variants positionally.
     RequestCompletion { id: Uuid, dir: String },
+    /// remote-persistence (proto 15): keep this Pulse ssh terminal's remote
+    /// shell in a session holder (ShellCfg.remote_persist; default ON).
+    /// APPENDED at the enum's end (the C2D tail; proto 14 -> 15).
+    SetRemotePersist { id: Uuid, on: bool },
+    /// remote-persistence Phase 2, proto 15 (the LEGACY answer, as a proto-15
+    /// GUI sends it: no question nonce, so it cannot say which question it
+    /// answers). Kept at its index so such a frame still decodes; the
+    /// daemon REFUSES it — consent is never recorded from it.
+    PersistHostConsent { id: Uuid, allow: bool },
+    /// remote-persistence Phase 2 (proto 16): the user's answer to the
+    /// once-per-transport question for the typed `ssh host` in this tab.
+    /// APPENDED. `nonce` is the question's (the status's `ask_nonce`) and
+    /// `host` the destination it named: the daemon applies the answer only
+    /// to that very question, about the very transport (program + every
+    /// connection option) it asked about — never to a later question, a
+    /// torn-down episode or another transport to the same destination.
+    PersistHostAnswer { id: Uuid, allow: bool, host: String, nonce: u64 },
+    /// remote-persistence R3 (proto 16): list the held sessions on the host
+    /// terminal `id` reaches (orphans included). Answered to this client
+    /// with `D2C::RemoteSessions`. APPENDED.
+    RemoteSessions { id: Uuid },
+    /// End one of them (orphans included); answered with the fresh list.
+    /// APPENDED.
+    ///
+    /// R15 (B1/E4, Astra 5): `inst` is the holder INSTANCE of the row the
+    /// user clicked (the listing's `inst`): the daemon ends exactly that
+    /// instance, never whatever runs under the id by the time the click
+    /// arrives. None: the row named no instance — the daemon resolves it
+    /// from a fresh, complete listing or fails closed.
+    RemoteEnd { id: Uuid, session: String, inst: Option<String> },
+    /// Attach an ORPHAN this PC made (its checkpoint was lost, its secret
+    /// was kept) in a new terminal; answered with the fresh list. APPENDED.
+    RemoteAdopt { id: Uuid, session: String },
+    /// R14 (CD-1, Astra 10a): a proto >= 12 client's re-attach on
+    /// `D2C::Reset { sub }`, echoing that Reset's `sub`. The daemon serves
+    /// it as `Attach` ONLY while `sub` is still this client's desired-
+    /// subscription generation for `id` — no `Detach` (or `Attach`) of
+    /// `id` from it since the Reset was queued. A plain `Attach` here
+    /// would re-subscribe a client that detached after its reset was
+    /// queued. APPENDED (proto 16, unreleased).
+    Reattach { id: Uuid, cols: u16, rows: u16, sub: u64 },
 }
 
 /// remote-completion: one directory entry as the remote shell reported it.
@@ -277,7 +347,14 @@ pub enum D2C {
     Output { id: Uuid, bytes: Vec<u8> },
     /// The client must discard its terminal state for `id`; a fresh Replay
     /// follows. Sent when the daemon rewrites a terminal's world (restore).
-    Reset { id: Uuid },
+    /// R14 (CD-1, Astra 10a): `sub` is the client's desired-subscription
+    /// generation for `id` at the moment the reset unsubscribed it — a
+    /// proto >= 12 client re-attaches with `C2D::Reattach { sub }`, which
+    /// the daemon refuses once the client has detached (or attached
+    /// afresh) since. (Proto 16 is unreleased: the field is not a
+    /// cross-version change — mismatched generations are refused at the
+    /// handshake.)
+    Reset { id: Uuid, sub: u64 },
     /// Terminal process exited.
     Exited { id: Uuid, code: Option<u32> },
     Error { message: String },
@@ -376,6 +453,19 @@ pub enum D2C {
         found: bool,
         trunc: bool,
         entries: Vec<CompEntry>,
+    },
+    /// remote-persistence R3 (proto 16): the held sessions on the host of
+    /// terminal `id` (reply to `C2D::RemoteSessions` / `RemoteEnd` /
+    /// `RemoteAdopt`, to the asking client only). `error` non-empty = the
+    /// list could not be read (or the action failed) and why. APPENDED.
+    RemoteSessions {
+        id: Uuid,
+        host: String,
+        sessions: Vec<CtlRemoteSession>,
+        error: String,
+        /// K10: non-empty = the host's enumeration was incomplete (why):
+        /// `sessions` is not all of them — never "none are running".
+        incomplete: String,
     },
 }
 
@@ -572,6 +662,30 @@ pub enum CtlRequest {
         id: Uuid,
         force_self: bool,
     },
+    /// remote-persistence Phase 3: every held session on the host this ssh
+    /// terminal connects to (a side-lane `pulse-hold ls`), each flagged with
+    /// the local terminal that owns it — or as an ORPHAN no local terminal
+    /// owns. APPENDED at the enum's end: bincode encodes variants
+    /// positionally.
+    RemoteSessions {
+        id: Uuid,
+    },
+    /// remote-persistence Phase 3: end one held session on that host (its
+    /// PTY closes; everything on it is hung up). APPENDED.
+    RemoteEnd {
+        id: Uuid,
+        session: String,
+    },
+    /// remote-persistence Phase 2: answer the once-per-host question for the
+    /// typed ssh in this terminal (allow = promote it now). APPENDED.
+    PersistHost {
+        id: Uuid,
+        allow: bool,
+        /// The host the answer is about (as `ask_host` / the ssh
+        /// destination names it). None = the question this tab is asking
+        /// right now — an error when it is asking none.
+        host: Option<String>,
+    },
 }
 
 /// The scope bits a request needs. Token* need FULL (scoped tokens can never
@@ -581,7 +695,9 @@ pub fn required_scope(req: &CtlRequest) -> u32 {
     use CtlRequest::*;
     match req {
         List | ReadScreen { .. } | ReadTail { .. } | ReadBlocks { .. }
-        | ReadBlockText { .. } | Wait { .. } | Subscribe { .. } | Unsubscribe { .. } => SCOPE_READ,
+        | ReadBlockText { .. } | Wait { .. } | Subscribe { .. } | Unsubscribe { .. }
+        | RemoteSessions { .. } => SCOPE_READ,
+        RemoteEnd { .. } | PersistHost { .. } => SCOPE_MANAGE,
         Run { .. } | SendRaw { .. } | SendChord { .. } => SCOPE_INPUT,
         // Sleep kills processes and Wake spawns them — Kill/Restart's exact
         // class (S6). ReportCliSession mutates restore identity (the claude
@@ -714,6 +830,38 @@ pub enum CtlBody {
     Tokens {
         list: Vec<CtlTokenInfo>,
     },
+    /// Reply to `RemoteSessions`. APPENDED. `incomplete`: see
+    /// `D2C::RemoteSessions`.
+    RemoteSessions {
+        host: String,
+        sessions: Vec<CtlRemoteSession>,
+        incomplete: String,
+    },
+}
+
+/// One held session on a host (remote-persistence Phase 3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CtlRemoteSession {
+    /// The session id (a Pulse terminal uuid on the machine that made it).
+    pub session: String,
+    /// The local terminal that owns it, if any.
+    pub owner: Option<Uuid>,
+    /// No local terminal owns it (made by another device, or by a terminal
+    /// since deleted). It can be ended; attaching needs its secret, which
+    /// only the owning Pulse holds.
+    pub orphan: bool,
+    pub attached: bool,
+    /// Seconds since its last client left (None while attached).
+    pub detached_s: Option<u64>,
+    /// The shell itself owns the terminal: nothing is running.
+    pub idle_prompt: bool,
+    /// The holder's raw `ls` JSON, for scripts.
+    pub raw: String,
+    /// An orphan this PC made (its checkpoint is gone, its secret was
+    /// kept): it can be attached here in a new terminal. Proto 16,
+    /// APPENDED.
+    #[serde(default)]
+    pub adoptable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -750,6 +898,10 @@ pub struct CtlTerm {
     /// window is the install copy-race that already exists).
     #[serde(default)]
     pub nested_chain: Option<crate::state::NestedChain>,
+    /// remote-persistence: held / attached-elsewhere / the honest note.
+    /// APPENDED last.
+    #[serde(default)]
+    pub persist: Option<crate::state::PersistStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -932,5 +1084,132 @@ mod ctl_tests {
         for bits in [SCOPE_READ, SCOPE_INPUT, SCOPE_MANAGE] {
             assert_eq!(SCOPE_FULL & bits, bits);
         }
+    }
+}
+
+
+/// Round 3 (D7): the consent answer across protocol generations. Frames
+/// are positional bincode, so a variant's INDEX is its identity on the
+/// wire: the proto-15 answer must keep decoding as the legacy variant (the
+/// daemon refuses it), whatever trailing fields that GUI generation sent,
+/// and the proto-16 answer must decode as itself.
+#[cfg(test)]
+mod mixed_version_fixture {
+    use super::*;
+
+    /// The proto-15 C2D tail, frozen as those GUIs encoded it.
+    #[derive(Serialize)]
+    enum Proto15Tail {
+        PersistHostConsent { id: Uuid, allow: bool },
+    }
+    #[derive(Serialize)]
+    enum Proto15TailR2 {
+        PersistHostConsent { id: Uuid, allow: bool, host: String },
+    }
+
+    fn index_of(msg: &C2D) -> u32 {
+        let b = bincode::serialize(msg).expect("encode");
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+
+    /// Re-index a one-variant frozen frame at `index` (bincode writes the
+    /// variant as a little-endian u32 first).
+    fn at_index(mut frame: Vec<u8>, index: u32) -> Vec<u8> {
+        frame[..4].copy_from_slice(&index.to_le_bytes());
+        frame
+    }
+
+    #[test]
+    fn a_proto_15_answer_decodes_as_the_refused_legacy_variant() {
+        let id = Uuid::new_v4();
+        let legacy = index_of(&C2D::PersistHostConsent { id, allow: true });
+        let answer = index_of(&C2D::PersistHostAnswer { id, allow: true, host: "h".into(), nonce: 9 });
+        assert_eq!(answer, legacy + 1, "the proto-16 answer is APPENDED right after the legacy one");
+        assert_eq!(legacy, 36, "the legacy answer keeps its proto-15 index");
+        for frame in [
+            at_index(bincode::serialize(&Proto15Tail::PersistHostConsent { id, allow: true }).expect("r1"), legacy),
+            at_index(bincode::serialize(&Proto15TailR2::PersistHostConsent { id, allow: true, host: "h".into() }).expect("r2"), legacy),
+        ] {
+            match bincode::deserialize::<C2D>(&frame) {
+                Ok(C2D::PersistHostConsent { id: got, allow: true }) => assert_eq!(got, id),
+                other => panic!("a proto-15 answer must decode as the legacy variant, got {other:?}"),
+            }
+        }
+        let frame = bincode::serialize(&C2D::PersistHostAnswer { id, allow: false, host: "u@h".into(), nonce: 77 }).expect("v16");
+        match bincode::deserialize::<C2D>(&frame) {
+            Ok(C2D::PersistHostAnswer { id: got, allow: false, host, nonce: 77 }) => assert_eq!((got, host.as_str()), (id, "u@h")),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(PROTO, 16, "the answer's shape changed: the generation moved");
+    }
+
+    /// The proto-15 PersistStatus, frozen.
+    #[derive(Deserialize)]
+    struct Proto15Status {
+        held: bool,
+        elsewhere: bool,
+        note: String,
+        ask_host: String,
+    }
+
+    /// The proto-15 CtlRemoteSession, frozen (no `adoptable`).
+    #[derive(Deserialize)]
+    struct Proto15RemoteSession {
+        session: String,
+        owner: Option<Uuid>,
+        orphan: bool,
+        attached: bool,
+        detached_s: Option<u64>,
+        idle_prompt: bool,
+        raw: String,
+    }
+
+    /// J14: a real proto-16 session listing (the `CtlBody` a `pulse-ctl
+    /// remote` reads) is not what a proto-15 peer decodes — the reason both
+    /// directions are refused at connect time (a newer GUI/ctl against an
+    /// older service: `daemon_proto_verdict`).
+    #[test]
+    fn a_proto_16_listing_is_not_readable_as_proto_15() {
+        let rows: Vec<CtlRemoteSession> = (0..2)
+            .map(|i| CtlRemoteSession {
+                session: format!("s{i}"),
+                owner: None,
+                orphan: true,
+                attached: false,
+                detached_s: Some(5),
+                idle_prompt: true,
+                raw: "{}".into(),
+                adoptable: true,
+            })
+            .collect();
+        let frame = bincode::serialize(&rows).expect("encode");
+        let old: Result<Vec<Proto15RemoteSession>, _> = bincode::deserialize(&frame);
+        let read_right = old.as_ref().is_ok_and(|v| {
+            v.len() == 2
+                && v[1].session == "s1"
+                && v[1].owner.is_none()
+                && v[1].orphan
+                && !v[1].attached
+                && v[1].detached_s == Some(5)
+                && v[1].idle_prompt
+                && v[1].raw == "{}"
+        });
+        assert!(!read_right, "a proto-15 reader cannot read a proto-16 listing");
+        assert!(daemon_proto_verdict(PROTO - 1).is_err(), "a newer client refuses an older service");
+        assert!(daemon_proto_verdict(PROTO).is_ok());
+    }
+
+    /// G10: why an older GUI is refused up front — a proto-16 status is
+    /// not what a proto-15 peer decodes (positional bincode), and the
+    /// handshake verdict refuses exactly the older generations.
+    #[test]
+    fn older_guis_are_refused_before_a_snapshot_they_cannot_read() {
+        let st = crate::state::PersistStatus { held: true, note: "n".into(), ask_nonce: 9, retry: true, orphans: 2, ..Default::default() };
+        let frame = bincode::serialize(&(st, 7u8)).expect("encode");
+        let old: Result<(Proto15Status, u8), _> = bincode::deserialize(&frame);
+        let misread = old.map(|(s, tail)| (s.held, s.elsewhere, s.note.len() + s.ask_host.len(), tail)).map_or(true, |(.., tail)| tail != 7);
+        assert!(misread, "a proto-15 reader misreads a proto-16 status");
+        assert!(gui_proto_verdict(15).is_err() && gui_proto_verdict(12).is_err());
+        assert!(gui_proto_verdict(PROTO).is_ok());
     }
 }

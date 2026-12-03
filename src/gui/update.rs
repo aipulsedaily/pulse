@@ -102,11 +102,48 @@ impl Default for EngineShared {
 }
 
 /// The real update backend (#34): swapped in for `StubUpdateProvider` in
-/// `App::new`. All verbs are non-blocking except `restore_backup` (a rare,
-/// deliberate, bounded settings action — see there).
+/// `App::new`. Every verb is non-blocking (R11-E: `restore_backup` too).
 pub(super) struct VelopackUpdateProvider {
     shared: Arc<Mutex<EngineShared>>,
     tx: Sender<EngineCmd>,
+    /// R11-E: a restore running on its own thread (its outcome).
+    restore: Option<Receiver<Result<(), String>>>,
+    ctx: egui::Context,
+    /// The data dir a restore writes into (`state::data_dir()`; tests: a
+    /// sandbox).
+    data_dir: PathBuf,
+    /// Tests: told when a restore finds the service gate busy.
+    #[cfg(test)]
+    on_blocked: Option<Sender<()>>,
+}
+
+/// R11-E: the restore, on a "restore-backup" thread: parse-verify the backup
+/// FIRST (nothing is touched if it wouldn't restore), then quiesce the
+/// service and copy the small-config set back with the service gate held,
+/// so no process starts a service that loads the old state.json
+/// mid-restore. `on_blocked` is the gate's (tests). The daemon respawns via
+/// the reconnect loop once the gate is released.
+pub(super) fn start_restore(backup: PathBuf, data_dir: PathBuf, on_blocked: Box<dyn Fn() + Send>, ctx: egui::Context) -> Receiver<Result<(), String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run = move || -> Result<(), String> {
+        verify_backup_parses(&backup)?;
+        let _quiesced = crate::gui::daemon_gate::quiesce_with(&data_dir, crate::gui::daemon_gate::QUIESCE_GATE_WAIT, &*on_blocked).map_err(|e| {
+            log::warn!("restore: {e:#}");
+            "the daemon didn't stop — nothing was changed".to_string()
+        })?;
+        copy_backup_into(&backup, &data_dir)
+    };
+    let spawned = std::thread::Builder::new().name("restore-backup".into()).spawn({
+        let tx = tx.clone();
+        move || {
+            let _ = tx.send(run());
+            ctx.request_repaint();
+        }
+    });
+    if let Err(e) = spawned {
+        let _ = tx.send(Err(format!("could not start the restore: {e}")));
+    }
+    rx
 }
 
 impl VelopackUpdateProvider {
@@ -119,8 +156,44 @@ impl VelopackUpdateProvider {
         // behavior (Unsupported) — never a crash path.
         let _ = std::thread::Builder::new()
             .name("update-engine".into())
-            .spawn(move || engine_loop(thread_shared, rx, ctx));
-        Self { shared, tx }
+            .spawn({
+                let ctx = ctx.clone();
+                move || engine_loop(thread_shared, rx, ctx)
+            });
+        Self {
+            shared,
+            tx,
+            restore: None,
+            ctx,
+            data_dir: crate::state::data_dir(),
+            #[cfg(test)]
+            on_blocked: None,
+        }
+    }
+
+    /// Tests: a provider whose restores write into `data_dir` and report a
+    /// busy gate on `on_blocked` (no engine thread).
+    #[cfg(test)]
+    pub(super) fn for_restore_test(data_dir: PathBuf, on_blocked: Sender<()>) -> Self {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        Self {
+            shared: Arc::new(Mutex::new(EngineShared::default())),
+            tx,
+            restore: None,
+            ctx: egui::Context::default(),
+            data_dir,
+            on_blocked: Some(on_blocked),
+        }
+    }
+
+    /// Tests: wait (bounded) for the running restore's outcome.
+    #[cfg(test)]
+    pub(super) fn wait_restore(&mut self, d: Duration) -> Option<Result<(), String>> {
+        let res = self.restore.as_ref()?.recv_timeout(d).ok();
+        if res.is_some() {
+            self.restore = None;
+        }
+        res
     }
 }
 
@@ -133,18 +206,41 @@ impl UpdateProvider for VelopackUpdateProvider {
         let _ = self.tx.send(EngineCmd::CheckNow);
     }
 
-    /// Settings "Restore layout…": parse-verify the backup FIRST (nothing is
-    /// touched if it wouldn't restore), then quiesce the daemon and copy the
-    /// small-config set back. Runs on the paint thread — bounded at the
-    /// quiesce wait (~8s worst case) and only ever triggered by an explicit,
-    /// armed two-click settings action. The daemon respawns from bin\ via
-    /// the existing reconnect loop and reloads the restored state.json.
+    /// Settings "Restore layout…": STARTS the restore on its own thread
+    /// (R11-E: the quiesce can wait for the service gate and the service's
+    /// stop, which the paint thread never does) and returns at once; the
+    /// outcome arrives through `take_restore_result`. Err only when a
+    /// restore is already running.
     fn restore_backup(&mut self, backup_dir: &Path) -> Result<(), String> {
-        verify_backup_parses(backup_dir)?;
-        if !crate::quiesce_daemon() {
-            return Err("the daemon didn't stop — nothing was changed".into());
+        if self.restore.is_some() {
+            return Err("a restore is already in progress".into());
         }
-        copy_backup_into(backup_dir, &crate::state::data_dir())
+        #[cfg(test)]
+        let on_blocked: Box<dyn Fn() + Send> = match self.on_blocked.clone() {
+            Some(tx) => Box::new(move || {
+                let _ = tx.send(());
+            }),
+            None => Box::new(|| {}),
+        };
+        #[cfg(not(test))]
+        let on_blocked: Box<dyn Fn() + Send> = Box::new(|| {});
+        self.restore = Some(start_restore(backup_dir.to_path_buf(), self.data_dir.clone(), on_blocked, self.ctx.clone()));
+        Ok(())
+    }
+
+    fn take_restore_result(&mut self) -> Option<Result<(), String>> {
+        let rx = self.restore.as_ref()?;
+        match rx.try_recv() {
+            Ok(res) => {
+                self.restore = None;
+                Some(res)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.restore = None;
+                Some(Err("the restore stopped unexpectedly — check gui.log".into()))
+            }
+        }
     }
 
     fn release_notes_url(&self) -> Option<String> {
@@ -415,6 +511,10 @@ fn apply(um: &UpdateManager, shared: &Arc<Mutex<EngineShared>>, ctx: &egui::Cont
     }
 
     set_state(shared, ctx, UpdateUiState::Applying { stage: "Restarting\u{2026}".into() });
+    // L: from here no connect starts a service (one under way is waited
+    // out) — the quiesced OLD daemon is never resurrected behind the apply.
+    // Released on every return below (an aborted apply reconnects).
+    let _no_spawns = crate::gui::ipc::block_spawns();
     // Branded transition window (#34 lifecycle UI): covers the gap between
     // this GUI exiting and the new one appearing. v0.1.2: it watches the
     // PACK version in `<root>\current\sq.version` flip (the real swap — the
@@ -433,11 +533,23 @@ fn apply(um: &UpdateManager, shared: &Arc<Mutex<EngineShared>>, ctx: &egui::Cont
     // race: the 2s loop would resurrect the OLD daemon between quiesce and
     // process exit).
     std::thread::sleep(Duration::from_millis(200));
-    if !crate::quiesce_daemon() {
-        push_msg(shared, ctx, true, "Couldn't stop the daemon — update cancelled", "sessions are untouched".into());
-        set_state(shared, ctx, UpdateUiState::Ready { version });
-        return;
-    }
+    // R10-E/R11-E: the quiesce takes the CROSS-PROCESS service gate (it
+    // waits out a start under way in any Pulse process, up to that start's
+    // ready-or-exit, then stops what started), and writes the update-in-
+    // progress marker under it. The gate is held until this process exits
+    // for the handoff; the MARKER holds starts after that, in every process,
+    // until the new GUI's bin-sync has deployed the replacement (or the
+    // handoff's bound passes). An aborted apply drops the handoff: the
+    // marker is removed and the gate released.
+    let handoff = match crate::gui::daemon_gate::hand_off_update(&crate::state::data_dir(), env!("CARGO_PKG_VERSION"), &version) {
+        Ok(h) => h,
+        Err(e) => {
+            log::warn!("update: {e:#}");
+            push_msg(shared, ctx, true, "Couldn't stop the daemon — update cancelled", "sessions are untouched".into());
+            set_state(shared, ctx, UpdateUiState::Ready { version });
+            return;
+        }
+    };
     log::info!("update: daemon quiesced; handing off to Update.exe (target v{version})");
     // v0.1.2 (field bug A/B): SILENT handoff. `apply_updates_and_restart`
     // hardcodes silent=false, which makes Update.exe show its stock
@@ -447,14 +559,25 @@ fn apply(um: &UpdateManager, shared: &Arc<Mutex<EngineShared>>, ctx: &egui::Cont
     // UI; it returns instead of exiting, so we exit ourselves — Update.exe
     // waits for THIS pid, then swaps `current\` and relaunches the new GUI.
     match um.wait_exit_then_apply_updates(&info, true /*silent*/, true /*restart*/, Vec::<String>::new()) {
-        Ok(()) => std::process::exit(0),
+        Ok(()) => handoff.exit(0),
         Err(e) => {
-            // The daemon respawns via the reconnect loop once Applying clears.
+            // The daemon respawns via the reconnect loop once Applying clears
+            // (the handoff drops first: marker removed, gate released).
+            drop(handoff);
             push_msg(shared, ctx, true, "Update failed", e.to_string());
             set_state(shared, ctx, UpdateUiState::Ready { version });
         }
     }
 }
+
+/// The update confirmation's line about sessions. R16-E (update safety, the
+/// user's rule): an update only restarts the service; every session
+/// reconnects afterwards, and nothing in the update ends one, so the copy
+/// says they reconnect and never that they close. Still honest (Axis 5):
+/// a local program running in a terminal starts again, and remote sessions
+/// keep running throughout.
+pub(super) const UPDATE_CONFIRM_COPY: &str =
+    "Your sessions reconnect after the restart, with their history. Remote sessions keep running; a local command that was running starts again.";
 
 fn release_notes_url_for(version: &str) -> Option<String> {
     if RELEASES_REPO_URL.contains("TODO") {
@@ -726,6 +849,9 @@ impl App {
             self.prefs.update_skip_version = None;
             self.save_prefs();
         }
+        if let Some(res) = self.updates.take_restore_result() {
+            self.restore_outcome(res);
+        }
         for (error, title, detail) in self.updates.take_messages() {
             self.toasts.push(toast::Toast {
                 kind: if error { toast::ToastKind::Error } else { toast::ToastKind::Info },
@@ -909,15 +1035,7 @@ impl App {
                             .color(TEXT),
                     );
                     ui.add_space(3.0);
-                    // Honest copy (Axis 5 overrule of spec §3): the daemon
-                    // restart DOES kill live foreground processes.
-                    ui.label(
-                        RichText::new(
-                            "Terminals restore with their history; running commands restart.",
-                        )
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                    );
+                    ui.label(RichText::new(UPDATE_CONFIRM_COPY).size(11.0).color(TEXT_MUTED));
                     ui.add_space(8.0);
                     // Backup checkbox — a quiet painter checkbox, seeded from
                     // update_backup_default at open time.

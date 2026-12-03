@@ -291,34 +291,15 @@ impl Core {
         steps: Vec<String>,
         resume: Option<(String, String)>,
     ) {
-        if steps.is_empty() {
-            return;
-        }
-        let (resume, hint) = match resume {
-            Some((step, hint)) => (Some(step), Some(hint)),
-            None => (None, None),
-        };
-        log::info!(
-            "terminal {id}: nested chain re-establish armed ({} step(s): {}{}) — waiting for the hooked prompt",
-            steps.len(),
-            steps.join("; "),
-            if resume.is_some() { "; then the inner-CLI resume" } else { "" }
-        );
         // `SPAWN_GEN` starts at 1, so 0 is never a live generation: an arm
         // with no session in the map (impossible today — launch inserts
         // first) fails CLOSED, aborting rather than typing blind.
         let spawn_gen = self.sessions.lock().get(&id).map(|s| s.gen).unwrap_or(0);
-        self.reestablish.lock().insert(
-            id,
-            Reestablish {
-                steps,
-                idx: 0,
-                phase: Phase::AwaitPrompt,
-                resume,
-                hint,
-                spawn_gen,
-            },
-        );
+        if let Some(e) = reestablish_entry(id, steps, resume, spawn_gen) {
+            let line = armed_line(id, &e);
+            self.reestablish.lock().insert(id, e);
+            log::info!("{line}");
+        }
     }
 
 
@@ -416,10 +397,15 @@ impl Core {
     /// sequence that still owed an inner-CLI resume leaves the manual hint
     /// in the preface (nested-cli-resume: skipped/aborted ⇒ the hint prints,
     /// exactly as the notice used to carry it).
+    ///
+    /// R14 (Astra lock audit): its lines go through the thread's log
+    /// deferral (`nesthook::emit_log`): the user-input path calls it under
+    /// the terminal's PTY writer, inside a `LogDefer` scope — R13 wrote the
+    /// log file there, so a slow logger delayed the keystrokes.
     pub(super) fn cancel_reestablish(&self, id: Uuid, why: &str) {
         let entry = self.reestablish.lock().remove(&id);
         if let Some(e) = entry {
-            log::info!("terminal {id}: nested chain re-establish stopped — {why}");
+            super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: nested chain re-establish stopped — {why}"));
             self.push_resume_hint(id, &e);
         }
     }
@@ -428,11 +414,21 @@ impl Core {
     /// info line (visible on the next attach/replay — live clients already
     /// have the same command inline in the seam notice) and log it. No-op
     /// for hint-less sequences and dead sessions.
-    fn push_resume_hint(&self, id: Uuid, e: &Reestablish) {
+    ///
+    /// R14 (Astra lock audit): the line is logged after `sessions` and the
+    /// preface are released (R13 logged under both), through the thread's
+    /// log deferral (a caller under a PTY writer writes it after that).
+    pub(super) fn push_resume_hint(&self, id: Uuid, e: &Reestablish) {
         let Some(hint) = &e.hint else { return };
-        if let Some(s) = self.sessions.lock().get(&id) {
-            s.preface.lock().push_info_line(hint);
-            log::info!("terminal {id}: inner-CLI resume skipped — {hint}");
+        let pushed = match self.sessions.lock().get(&id) {
+            Some(s) => {
+                s.preface.lock().push_info_line(hint);
+                true
+            }
+            None => false,
+        };
+        if pushed {
+            super::nesthook::emit_log(log::Level::Info, format!("terminal {id}: inner-CLI resume skipped — {hint}"));
         }
     }
 
@@ -529,7 +525,14 @@ impl Core {
             .lock()
             .get(&id)
             .map(|s| (s.writer.clone(), s.gen));
+        #[cfg(test)]
+        super::testpoint::hit_for("wants-writer", id);
         let mut guard = session.as_ref().map(|(w, _)| w.lock());
+        // R15 integration (B2's closing contract, Astra 2b): nothing is
+        // typed into a terminal being deleted (its entry goes with it).
+        if guard.is_some() && nesthook::closing(id) {
+            return;
+        }
         let e = {
             let mut map = self.reestablish.lock();
             match map.get(&id) {
@@ -575,7 +578,15 @@ impl Core {
     pub(super) fn type_reestablish_line(&self, id: Uuid, cmd: &str) -> bool {
         let writer = self.sessions.lock().get(&id).map(|s| s.writer.clone());
         let Some(w) = writer else { return false };
+        #[cfg(test)]
+        super::testpoint::hit_for("wants-writer", id);
         let mut w = w.lock();
+        // R15 integration (B2's closing contract): a terminal being deleted
+        // gets no line — the completion's reader and payload lines included
+        // (they are sent through here). Not sent: the caller stops.
+        if nesthook::closing(id) {
+            return false;
+        }
         // EVERY leg is load-bearing. Discarding these errors and returning
         // `true` reported a send that never reached the PTY - the caller
         // then advanced the chain (or declared the resume typed) on a write
@@ -610,8 +621,15 @@ impl Core {
             self.cancel_reestablish(id, "session gone before the step could be typed");
             return;
         };
+        #[cfg(test)]
+        super::testpoint::hit_for("wants-writer", id);
         let typed = {
             let mut w = writer.lock();
+            // R15 integration (B2's closing contract): no step is typed into
+            // a terminal being deleted (its entry goes with it).
+            if nesthook::closing(id) {
+                return;
+            }
             let (cmd, total) = match self.reestablish.lock().get(&id) {
                 Some(e) => match e.steps.get(idx) {
                     Some(c) => (c.clone(), e.steps.len()),
@@ -677,8 +695,10 @@ impl Core {
             // "the previous hop is not positively confirmed": stop, and
             // leave the user the manual resume line instead of typing a
             // session-restoring command into a shell of unknown identity.
+            // R12 (CD-5): this lane's terminals only (every row below).
             parked = map
                 .iter()
+                .filter(|(id, _)| super::io_mine(**id))
                 .filter_map(|(id, e)| match e.phase {
                     Phase::AwaitNestedPrompt { since } => Some((*id, since)),
                     _ => None,
@@ -687,6 +707,7 @@ impl Core {
             // typed-ssh-nested: steps held for the previous step's injection.
             step_holds = map
                 .iter()
+                .filter(|(id, _)| super::io_mine(**id))
                 .filter_map(|(id, e)| match e.phase {
                     Phase::AwaitStepHooked { since, next } => Some((*id, next, since)),
                     _ => None,
@@ -694,6 +715,7 @@ impl Core {
                 .collect();
             let sends = map
                 .iter()
+                .filter(|(id, _)| super::io_mine(**id))
                 .filter_map(|(id, e)| match e.phase {
                     Phase::PendingSend { step, at } if now >= at => Some((*id, step)),
                     _ => None,
@@ -701,6 +723,7 @@ impl Core {
                 .collect();
             let watches = map
                 .iter()
+                .filter(|(id, _)| super::io_mine(**id))
                 .filter_map(|(id, e)| match e.phase {
                     Phase::Watch {
                         sent,
@@ -916,6 +939,36 @@ impl Core {
     }
 }
 
+/// A launch-time chain re-establish for spawn `spawn_gen` of terminal `id`
+/// (`arm_reestablish`'s entry; None for no steps). R11 (B1-4,
+/// cross-section): also built by a held attach's continuation, which inserts
+/// it only in the hold that proves its runtime is still the terminal's.
+///
+/// R12 (Astra lock table): it does NOT log — its callers build it under
+/// locks (`sessions → persist`), and the daemon's logger writes a file
+/// synchronously. They emit `armed_line` after releasing them.
+pub(super) fn reestablish_entry(_id: Uuid, steps: Vec<String>, resume: Option<(String, String)>, spawn_gen: u64) -> Option<Reestablish> {
+    if steps.is_empty() {
+        return None;
+    }
+    let (resume, hint) = match resume {
+        Some((step, hint)) => (Some(step), Some(hint)),
+        None => (None, None),
+    };
+    Some(Reestablish { steps, idx: 0, phase: Phase::AwaitPrompt, resume, hint, spawn_gen })
+}
+
+/// The "armed" diagnostic of entry `e` (built under no lock; emitted by the
+/// caller after it released every lock).
+pub(super) fn armed_line(id: Uuid, e: &Reestablish) -> String {
+    format!(
+        "terminal {id}: nested chain re-establish armed ({} step(s): {}{}) — waiting for the hooked prompt",
+        e.steps.len(),
+        e.steps.join("; "),
+        if e.resume.is_some() { "; then the inner-CLI resume" } else { "" }
+    )
+}
+
 /// The last `n` non-blank lines of a mirror screen, oldest first. Free of
 /// `Core` so a session that is being torn down can still be read.
 pub(super) fn term_tail(
@@ -950,6 +1003,19 @@ pub(super) fn term_tail(
     }
     out.reverse();
     out
+}
+
+/// TEST ONLY (R15 integration): the two chain-typing paths, driven directly
+/// (the closing contract's tests: `r15_int_tests`).
+#[cfg(test)]
+impl Core {
+    pub(super) fn test_send_reestablish_step(&self, id: Uuid, idx: usize) {
+        self.send_reestablish_step(id, idx);
+    }
+
+    pub(super) fn test_finish_resume(&self, id: Uuid) {
+        self.finish_resume(id, |_| true, "test");
+    }
 }
 
 #[cfg(test)]

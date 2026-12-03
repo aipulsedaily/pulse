@@ -97,9 +97,15 @@ pub(super) trait UpdateProvider {
     fn state(&self) -> UpdateUiState;
     /// Manual "Check now" (settings). Must never block the paint thread.
     fn check_now(&mut self);
-    /// Daemon-coordinated restore of one backup dir. Err(msg) when this
-    /// build can't (stub) or the restore failed — caller toasts it quietly.
+    /// Daemon-coordinated restore of one backup dir, STARTED off the paint
+    /// thread (R11-E): Ok once it runs; its outcome comes from
+    /// `take_restore_result`. Err(msg) when this build can't (stub) or one
+    /// is already running — caller toasts it quietly.
     fn restore_backup(&mut self, backup_dir: &Path) -> Result<(), String>;
+    /// R11-E: the outcome of the restore `restore_backup` started, once.
+    fn take_restore_result(&mut self) -> Option<Result<(), String>> {
+        None
+    }
     /// #34: true while an apply is in flight — gates `reconnect_if_needed`
     /// so the 2s loop can't resurrect the daemon between quiesce and exit.
     fn applying(&self) -> bool {
@@ -1239,31 +1245,41 @@ impl App {
         if let Some(i) = restore {
             st.restore_armed = None;
             let dir = st.backups[i].dir.clone();
-            let toast = match self.updates.restore_backup(&dir) {
-                Ok(()) => {
-                    // #34: the restored gui.json is the truth now — reload it
-                    // so the in-memory prefs (and this open dialog) match;
-                    // the daemon respawns from the restored state.json via
-                    // the reconnect loop.
-                    self.prefs = load_prefs(&prefs_path());
-                    toast::Toast {
-                        kind: toast::ToastKind::Info,
-                        title: "Layout restored".into(),
-                        detail: vec!["terminals reload from the backup".into()],
-                        ttl: Some(Duration::from_secs(6)),
-                        action: None,
-                    }
-                }
-                Err(e) => toast::Toast {
+            // R11-E: started off the paint thread; `pump_updates` says
+            // the outcome (`restore_outcome`).
+            if let Err(e) = self.updates.restore_backup(&dir) {
+                self.restore_outcome(Err(e));
+            }
+        }
+    }
+
+    /// R11-E: a finished restore, said (and on success the restored gui.json
+    /// reloaded).
+    pub(super) fn restore_outcome(&mut self, res: Result<(), String>) {
+        let toast = match res {
+            Ok(()) => {
+                // #34: the restored gui.json is the truth now — reload it
+                // so the in-memory prefs (and this open dialog) match;
+                // the daemon respawns from the restored state.json via
+                // the reconnect loop.
+                self.prefs = load_prefs(&prefs_path());
+                toast::Toast {
                     kind: toast::ToastKind::Info,
-                    title: "Couldn't restore this backup".into(),
-                    detail: vec![e],
+                    title: "Layout restored".into(),
+                    detail: vec!["terminals reload from the backup".into()],
                     ttl: Some(Duration::from_secs(6)),
                     action: None,
-                },
-            };
-            self.toasts.push(toast);
-        }
+                }
+            }
+            Err(e) => toast::Toast {
+                kind: toast::ToastKind::Info,
+                title: "Couldn't restore this backup".into(),
+                detail: vec![e],
+                ttl: Some(Duration::from_secs(6)),
+                action: None,
+            },
+        };
+        self.toasts.push(toast);
     }
 
     fn settings_about(&mut self, ui: &mut egui::Ui, st: &mut SettingsState) {

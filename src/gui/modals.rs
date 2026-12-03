@@ -42,6 +42,27 @@ fn dialog_input(ui: &mut egui::Ui, text: &mut String, hint: &str) -> bool {
     ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
+/// R15-E (Astra 5, with B1): the holder instance a session row shows: the
+/// `inst` of the holder's own `ls` record the row was built from (`raw`).
+/// None when the record names none (or does not parse).
+pub(crate) fn row_instance(s: &crate::protocol::CtlRemoteSession) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(&s.raw).ok()?;
+    v["inst"].as_str().filter(|i| !i.is_empty()).map(str::to_string)
+}
+
+/// R15-E (Astra 5): the End request for the row the user confirmed: it
+/// names that row's session AND the holder instance the row showed, so the
+/// daemon ends that very holder (R14 sent the session alone, and the daemon
+/// chose an instance from whatever was listed last).
+pub(crate) fn remote_end_for(tab: Uuid, s: &crate::protocol::CtlRemoteSession) -> C2D {
+    C2D::RemoteEnd { id: tab, session: s.session.clone(), inst: row_instance(s) }
+}
+
+/// The "End it" confirmation key of a row: its session and instance.
+fn confirm_key(s: &crate::protocol::CtlRemoteSession) -> String {
+    format!("{} {}", s.session, row_instance(s).unwrap_or_default())
+}
+
 // The NewTerminal form modal and the Import modal are DELETED (selector spec
 // §4.7/D3): creation is the split-+ instant spawn or the launcher palette;
 // claude-session import is a launcher section.
@@ -79,6 +100,32 @@ pub(super) enum Modal {
     /// local (Windows/WSL ~/.codex) or a remote ssh host. The pending lane
     /// waits in `App.pending_codex_hook`.
     CodexHookConsent,
+    /// E2: the held sessions on terminal `id`'s host (orphans included).
+    /// `list` None = asked, not answered yet. `confirm_end` = the session
+    /// whose End was clicked once (the second click ends it).
+    RemoteSessions {
+        id: Uuid,
+        host: String,
+        list: Option<Vec<crate::protocol::CtlRemoteSession>>,
+        error: String,
+        /// K10: the host could not list everything (why).
+        incomplete: String,
+        confirm_end: Option<String>,
+    },
+}
+
+/// The session list's content width: rows are exactly this wide (never
+/// the available width — that would grow the auto-sized dialog).
+const SESSIONS_W: f32 = 460.0;
+
+/// "3h" / "12m" / "40s" — how long ago a session's last client left.
+fn ago(s: u64) -> String {
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m", s / 60),
+        3600..=172_799 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86_400),
+    }
 }
 
 impl App {
@@ -100,6 +147,110 @@ impl App {
         let mut actions: Vec<C2D> = Vec::new();
 
         match &mut modal {
+            Modal::RemoteSessions { id, host, list, error, incomplete, confirm_end } => {
+                let tab = *id;
+                let title = if host.is_empty() { "Sessions on this host".to_string() } else { format!("Sessions on {host}") };
+                let mut select: Option<Uuid> = None;
+                // The list arrives later and changes the dialog's size: keep it
+                // laid out (and centred) on its real size.
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                let mr = show_dialog(ctx, &title, SESSIONS_W, |ui| {
+                    match list.as_ref() {
+                        None => {
+                            ui.label(RichText::new("Asking the host\u{2026}").size(13.0).color(TEXT_MUTED));
+                        }
+                        Some(v) if v.is_empty() && error.is_empty() && incomplete.is_empty() => {
+                            ui.label(RichText::new("No sessions are running there.").size(13.0).color(TEXT_SECONDARY));
+                        }
+                        Some(v) if v.is_empty() => {}
+                        Some(v) => {
+                            egui::ScrollArea::vertical().max_height(320.0).max_width(SESSIONS_W).auto_shrink([true, true]).show(ui, |ui| {
+                                for s in v {
+                                    // One quiet line per session, the full width
+                                    // of the dialog: who it belongs to, its
+                                    // state; the actions show on hover in the
+                                    // row's right end — never over its text.
+                                    let who = match s.owner {
+                                        Some(o) if o == tab => "this terminal".to_string(),
+                                        Some(o) => self.state.terminal(o).map(|t| t.name.clone()).unwrap_or_else(|| "a terminal here".into()),
+                                        None if s.adoptable => "from this PC \u{b7} no terminal".to_string(),
+                                        None => "from another PC".to_string(),
+                                    };
+                                    let state = match (s.attached, s.detached_s) {
+                                        (true, _) => "attached".to_string(),
+                                        (false, Some(d)) => format!("detached {}", ago(d)),
+                                        (false, None) => "detached".to_string(),
+                                    };
+                                    let busy = if s.idle_prompt { "at a prompt" } else { "running something" };
+                                    let (row, _) = ui.allocate_exact_size(egui::vec2(SESSIONS_W, 30.0), egui::Sense::hover());
+                                    let hovered = ui.rect_contains_pointer(row);
+                                    // R15-E: the confirmation is of THIS row: its
+                                    // session AND the instance it showed.
+                                    let sure = confirm_end.as_deref() == Some(confirm_key(s).as_str());
+                                    let actions_w = if hovered || sure { 150.0 } else { 0.0 };
+                                    let text_rect = egui::Rect::from_min_max(row.min, egui::pos2(row.max.x - actions_w, row.max.y));
+                                    let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::left_to_right(Align::Center)));
+                                    text_ui.set_clip_rect(text_rect);
+                                    text_ui.label(RichText::new(&who).size(13.0).color(TEXT));
+                                    text_ui.label(RichText::new(format!("{state} \u{b7} {busy}")).size(12.0).color(TEXT_MUTED));
+                                    if hovered || sure {
+                                        let act_rect = egui::Rect::from_min_max(egui::pos2(row.max.x - actions_w, row.min.y), row.max);
+                                        let mut actions_ui = ui.new_child(egui::UiBuilder::new().max_rect(act_rect).layout(Layout::right_to_left(Align::Center)));
+                                        let end_label = if sure { "End it" } else { "End" };
+                                        let end_col = if sure { DANGER_HOVER } else { TEXT_MUTED };
+                                        if ghost_button_auto(&mut actions_ui, end_label, end_col).clicked() {
+                                            if sure {
+                                                actions.push(remote_end_for(tab, s));
+                                                *confirm_end = None;
+                                            } else {
+                                                *confirm_end = Some(confirm_key(s));
+                                            }
+                                        }
+                                        // (The button is drawn by the guard, after the
+                                        // condition that shows it: exactly when it is.)
+                                        match s.owner {
+                                            Some(o) if o != tab && ghost_button_auto(&mut actions_ui, "Open", TEXT_SECONDARY).clicked() => {
+                                                select = Some(o);
+                                            }
+                                            None if s.adoptable && ghost_button_auto(&mut actions_ui, "Attach", ACCENT).clicked() => {
+                                                actions.push(C2D::RemoteAdopt { id: tab, session: s.session.clone() });
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if !incomplete.is_empty() {
+                        // K10: honest — the list is not all of them.
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(format!("The host could not list every session: {incomplete}")).size(12.0).color(TEXT_SECONDARY));
+                    }
+                    if !error.is_empty() {
+                        // Honest: what failed, not an empty list.
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(format!("Could not read the host's sessions: {error}")).size(12.0).color(TEXT_SECONDARY));
+                    }
+                    ui.add_space(16.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ghost_button_auto(ui, "Close", TEXT_SECONDARY).clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+                if mr.should_close() {
+                    keep = false;
+                }
+                if let Some(o) = select {
+                    self.select_terminal(o);
+                    keep = false;
+                }
+                if actions.iter().any(|a| matches!(a, C2D::RemoteEnd { .. } | C2D::RemoteAdopt { .. })) {
+                    // Busy until the host answers with the fresh list.
+                    *list = None;
+                }
+            }
             Modal::NewFolder(name) => {
                 let mr = show_dialog(ctx, "New folder", 440.0, |ui| {
                     let enter = dialog_input(ui, name, "Folder name");
@@ -704,6 +855,11 @@ impl App {
                 C2D::SleepTerminal { id } => self.prepare_sleep_geometry(*id),
                 C2D::SleepFolder { folder } => {
                     self.prepare_sleep_geometry_folder(*folder)
+                }
+                // R15-E (Astra 13): this window no longer wants the
+                // terminal it deletes (a Reset of it changes nothing here).
+                C2D::DeleteTerminal { id } => {
+                    self.deleting.insert(*id);
                 }
                 _ => {}
             }

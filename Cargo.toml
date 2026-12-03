@@ -16,11 +16,23 @@ categories = ["command-line-utilities", "gui"]
 name = "pulse"
 path = "src/main.rs"
 
+# The remote session holder lives in its own workspace member: a small static
+# Linux binary (musl, x86_64 + aarch64) that pulse.exe embeds and uploads to
+# `~/.pulse/rt/<sha256[..12]>/` on demand. Its library half (engine, wire,
+# in-band verbs) is portable and shared with the daemon.
+[workspace]
+members = [".", "crates/pulse-hold"]
+
 [[bin]]
 name = "pulse-ctl"
 path = "src/bin/pulse_ctl.rs"
 
 [dependencies]
+pulse-hold = { path = "crates/pulse-hold" }
+sha2 = "0.11"
+# remote-persistence in-band upload (hosts without key auth): gzip the
+# holder before it is typed through the tty. Already in the build graph.
+flate2 = "1"
 egui = "0.35"
 eframe = { version = "0.35", default-features = false, features = [
     "default_fonts",
@@ -72,10 +84,20 @@ windows = { version = "0.62", features = [
     # Codex attribution: GetShortPathNameW reduces a space-containing tc.exe
     # path to its 8.3 form so the codex hook command round-trips `cmd /C`.
     "Win32_Storage_FileSystem",
+    # remote-persistence D11: holder secrets are written owner-only (an
+    # explicit protected DACL: the user and SYSTEM).
+    "Win32_Security",
+    "Win32_Security_Authorization",
     # Installer: GetLocalTime stamps pre-update backup dir names
     # (yyyyMMdd-HHmmss, local clock — matches what the settings Backups list
     # displays) without pulling a chrono/time dependency.
     "Win32_System_SystemInformation",
+    # R10-E: GetExtendedTcpTable — an older service's record is believed
+    # only when its pid owns the record's listening port.
+    "Win32_NetworkManagement_IpHelper",
+    # R11-E: the service gate is a byte-range lock on a file in the data dir
+    # (LockFileEx on an overlapped handle, so the wait is bounded).
+    "Win32_System_IO",
 ] }
 # Installer + seamless auto-update: Velopack delivers the package
 # (GUI + updater under %LOCALAPPDATA%\AIPulseDaily.Pulse); the app's own
@@ -86,12 +108,22 @@ velopack = "1.2"
 # Exe icon + FileVersion/ProductVersion resource for both bins.
 # build.rs no-ops gracefully if assets/icon.ico is ever absent.
 winresource = "0.1"
+# The embedded pulse-hold binaries' content addresses (the compiled-in
+# sha256 manifest). Already in the graph — same artifact as the runtime dep.
+sha2 = "0.11"
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# The remote holder: size-optimized (it is uploaded over ssh). Deliberately
+# NOT panic=abort — a panic in one attach-serving path must not take the
+# user's remote shell down with it (the daemon's fault-isolation rule).
+[profile.hold]
+inherits = "release"
+opt-level = "z"
 
 # Attribution: the GUI terminal widget (view/bindings/theme) is adapted from
 # egui_term (MIT) by Ilya Shvyryalkin — https://github.com/Harzu/egui_term

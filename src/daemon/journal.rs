@@ -27,6 +27,14 @@ const REPLAY_MAX: u64 = 2 * 1024 * 1024;
 // pipeline (session.rs) already coalesces appends into ≤64KiB batches, so
 // per-append write() costs ~57ms per 50MB flood — not worth the contract.
 
+/// An out-of-lock sync in flight: the duplicated handle, and the length and
+/// revision it covers.
+pub struct SyncTicket {
+    pub file: File,
+    pub upto: u64,
+    pub rev: u64,
+}
+
 pub struct Journal {
     path: PathBuf,
     file: File,
@@ -49,6 +57,48 @@ pub struct Journal {
     last_append: Instant,
     /// When the journal was last fsync'd (bounds sustained-output exposure).
     last_sync: Instant,
+    /// Bumped whenever the file is REWRITTEN rather than appended to
+    /// (splice, compaction): a durability watermark taken before a rewrite
+    /// says nothing about the bytes after it.
+    revision: u64,
+    /// J6: the absolute length a COMPLETED, successful sync covers, in the
+    /// current revision. `dirty == false` only says no sync needs STARTING
+    /// (one may still be in flight, and may still fail); durability is
+    /// certified from this alone.
+    synced: u64,
+    /// TEST ONLY: the next certify reports its fsync as failed.
+    #[cfg(test)]
+    pub(crate) fail_sync_for_test: bool,
+    /// TEST ONLY: the handle cannot be duplicated (the degraded in-lock
+    /// sync path).
+    #[cfg(test)]
+    pub(crate) fail_clone_for_test: bool,
+    /// TEST ONLY: the next certify's out-of-lock sync announces itself on
+    /// the first channel and waits on the second before it completes.
+    #[cfg(test)]
+    pub(crate) sync_gate_for_test: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    /// TEST ONLY: a rewrite (splice/compaction) lands while the certify's
+    /// fsync runs with no lock held.
+    #[cfg(test)]
+    pub(crate) rewrite_during_sync_for_test: bool,
+    /// TEST ONLY: a splice fails right after the truncation (1) or after
+    /// half of its append (2).
+    #[cfg(test)]
+    pub(crate) fail_splice_for_test: u8,
+}
+
+/// K9: a splice's new journal is built under a name unique to this process
+/// (`<id>.log.<pid>.<n>.tmp`): a crash mid-build leaves a file the startup
+/// sweep (`privfile::sweep_leftover_temps`, another pid's temp) removes, and
+/// `Journal::delete` removes with the journal.
+fn splice_temp_path(path: &std::path::Path) -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    path.with_file_name(format!(
+        "{name}.{}.{}.tmp",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
 }
 
 fn journal_path(id: Uuid) -> PathBuf {
@@ -63,19 +113,32 @@ impl Journal {
 
     /// `open` with an explicit path — the id→path mapping factored out so
     /// unit tests can run against a temp file instead of the data dir.
-    fn open_path(path: PathBuf, base: u64) -> anyhow::Result<Self> {
+    pub(crate) fn open_path(path: PathBuf, base: u64) -> anyhow::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let len = file.metadata()?.len();
         Ok(Self {
             path,
             file,
             len,
+            // What is on disk at open is what survived: the durable start.
+            synced: base + len,
             base,
             dirty: false,
             new_error: false,
             sync_err_logged: false,
             last_append: Instant::now(),
             last_sync: Instant::now(),
+            revision: 0,
+            #[cfg(test)]
+            fail_sync_for_test: false,
+            #[cfg(test)]
+            fail_clone_for_test: false,
+            #[cfg(test)]
+            sync_gate_for_test: None,
+            #[cfg(test)]
+            rewrite_during_sync_for_test: false,
+            #[cfg(test)]
+            fail_splice_for_test: 0,
         })
     }
 
@@ -134,7 +197,24 @@ impl Journal {
     }
 
     /// Force the OS to flush this journal to disk.
-    pub fn sync(&mut self) {
+    /// The rewrite counter (see `revision`).
+    /// TEST ONLY: perform the rewrite `rewrite_during_sync_for_test` asked
+    /// for (as a splice would: the revision moves).
+    #[cfg(test)]
+    pub(crate) fn test_rewrite_now(&mut self) {
+        if std::mem::take(&mut self.rewrite_during_sync_for_test) {
+            self.revision += 1;
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// fsync the journal. True only when the bytes up to `absolute_len()`
+    /// are on disk now — callers certify durability from this, never from
+    /// having merely asked.
+    pub fn sync(&mut self) -> bool {
         // C5: a silently failing fsync is indistinguishable from the
         // crash-atomicity bugs compact_crash exists to prevent — log it
         // (once per failure run), but never toast: the append path already
@@ -142,21 +222,25 @@ impl Journal {
         match self.file.sync_data() {
             Ok(()) => {
                 self.sync_err_logged = false;
+                self.synced = self.base + self.len;
                 // R4-F4: clear dirty ONLY on success, like finish_tick_sync.
                 // on_exit's dying-tail flush is the caller that matters: a
                 // dead terminal appends nothing further, so a cleared-but-
                 // unsynced dirty flag would end retries forever and leave the
                 // tail page-cache-only.
                 self.dirty = false;
+                self.last_sync = Instant::now();
+                true
             }
             Err(e) => {
                 if !self.sync_err_logged {
                     log::warn!("journal fsync failed for {:?}: {e}", self.path);
                     self.sync_err_logged = true;
                 }
+                self.last_sync = Instant::now();
+                false
             }
         }
-        self.last_sync = Instant::now();
     }
 
     /// Power-loss-grade flush policy, first half (flush-tick thread): under
@@ -171,25 +255,54 @@ impl Journal {
     /// swaps `self.file`, leaving the dup pointing at the pre-compaction
     /// file — harmless (compact() sync_all'd the replacement before the
     /// rename). Callers pass the result to `finish_tick_sync`.
-    pub fn begin_tick_sync(&mut self) -> Option<File> {
-        if !self.dirty {
+    #[cfg(test)]
+    pub fn begin_tick_sync(&mut self) -> Option<SyncTicket> {
+        self.begin_sync(false)
+    }
+
+    /// J6: the absolute length the last COMPLETED successful sync covers
+    /// (never a sync still in flight).
+    pub fn synced_len(&self) -> u64 {
+        self.synced
+    }
+
+    /// Is anything appended that no fsync covers yet?
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// `begin_tick_sync`, optionally without the burst/age gate (`now`: the
+    /// caller needs the bytes durable at once — an exit, a link death).
+    ///
+    /// K11: `now_please` also starts a sync when nothing is dirty but bytes
+    /// are not yet COVERED by a completed sync (another certifier's sync is
+    /// still in flight): a shutdown must not certify less than what is on
+    /// the file, nor wait on someone else's fsync — it syncs them itself.
+    pub fn begin_sync(&mut self, now_please: bool) -> Option<SyncTicket> {
+        let covered = self.synced >= self.base + self.len;
+        let wanted = self.dirty || (now_please && !covered);
+        if !wanted {
             return None;
         }
         let now = Instant::now();
         let burst_ended = now.duration_since(self.last_append) >= std::time::Duration::from_millis(500);
         let aged = now.duration_since(self.last_sync) >= std::time::Duration::from_secs(2);
-        if !(burst_ended || aged) {
+        if !(now_please || burst_ended || aged) {
             return None;
         }
-        match self.file.try_clone() {
-            Ok(f) => {
+        #[cfg(test)]
+        let clone = if self.fail_clone_for_test { Err(std::io::Error::other("test: no duplicate handle")) } else { self.file.try_clone() };
+        #[cfg(not(test))]
+        let clone = self.file.try_clone();
+        match clone {
+            Ok(file) => {
                 self.dirty = false;
                 self.last_sync = now;
-                Some(f)
+                Some(SyncTicket { file, upto: self.base + self.len, rev: self.revision })
             }
             Err(_) => {
                 // Degrade: sync under the lock (the pre-r3 behavior).
-                self.sync();
+                let _ = self.sync();
                 None
             }
         }
@@ -199,9 +312,16 @@ impl Journal {
     /// dirty (the next tick retries) and keeps the log-once-per-failure-run
     /// discipline `sync()` uses. Takes the io::Result itself (R4-H4) so the
     /// log line can distinguish disk-full from handle-invalid.
-    pub fn finish_tick_sync(&mut self, res: &std::io::Result<()>) {
+    pub fn finish_tick_sync(&mut self, t: &SyncTicket, res: &std::io::Result<()>) {
         match res {
-            Ok(()) => self.sync_err_logged = false,
+            Ok(()) => {
+                self.sync_err_logged = false;
+                // J6: only now are these bytes durable (the same revision:
+                // a rewrite since covered its own bytes with its own sync).
+                if t.rev == self.revision {
+                    self.synced = self.synced.max(t.upto);
+                }
+            }
             Err(e) => {
                 self.dirty = true;
                 if !self.sync_err_logged {
@@ -259,8 +379,12 @@ impl Journal {
         std::fs::rename(&tmp, &self.path)?;
         self.file = OpenOptions::new().create(true).append(true).open(&self.path)?;
         self.len = self.file.metadata()?.len();
+        self.revision += 1;
         // The cut bytes leave the file but not the stream's coordinate space.
         self.base += skip + start as u64;
+        // The replacement was sync_all'd before the rename; bytes appended
+        // since the last sync (not in it) stay unsynced.
+        self.synced = self.synced.min(self.base + self.len);
         Ok(())
     }
 
@@ -343,6 +467,105 @@ impl Journal {
         Some(out)
     }
 
+    /// remote-persistence SPLICE: replace the absolute range `[cut, from)`
+    /// with `insert`, keeping everything after `from`. The reattach rule:
+    /// `cut` is the end of the last holder mark this journal made durable,
+    /// `from` is just past the new connection's `hattach`, `insert` is the
+    /// local screen erase — so the journal reads `kept history + erase +
+    /// the holder's image + live`, with nothing lost and nothing twice.
+    ///
+    /// J9: TRANSACTIONAL. The new journal (the kept bytes, `insert`, the
+    /// tail after `from`) is written to a file of its own and fsynced; only
+    /// then does an atomic rename put it in place, the very handle it was
+    /// written through becoming the journal's append handle (no reopen that
+    /// could fail after the swap). Any failure before the rename leaves the
+    /// journal EXACTLY as received — file, length, revision, sync state — so
+    /// the caller's "keep the journal as received" is the truth and nothing
+    /// that describes it (blocks, preface, clients) needs reconciling. A
+    /// power cut leaves either journal, whole. Returns the new absolute
+    /// offset of the byte that was at `from`.
+    pub fn splice(&mut self, cut: u64, from: u64, insert: &[u8]) -> std::io::Result<u64> {
+        let end = self.absolute_len();
+        if cut < self.base || cut > from || from > end {
+            return Err(std::io::Error::other(format!(
+                "splice out of range (base {} cut {cut} from {from} end {end})",
+                self.base
+            )));
+        }
+        let tail = if from < end {
+            self.delta_from(from)
+                .ok_or_else(|| std::io::Error::other("splice tail unreadable"))?
+        } else {
+            Vec::new()
+        };
+        let keep = cut - self.base;
+        let tmp = splice_temp_path(&self.path);
+        let built = (|| -> std::io::Result<(File, u64)> {
+            // K9: an APPEND handle (as `open_path`'s): it becomes the
+            // journal's own, positioned by the mode — nothing to seek after
+            // the swap.
+            let mut out = OpenOptions::new().create_new(true).append(true).read(true).open(&tmp)?;
+            let mut src = File::open(&self.path)?;
+            let copied = std::io::copy(&mut (&mut src).take(keep), &mut out)?;
+            if copied != keep {
+                return Err(std::io::Error::other("splice: the kept bytes could not be read back"));
+            }
+            #[cfg(test)]
+            if self.fail_splice_for_test == 1 {
+                return Err(std::io::Error::other("injected failure after the kept bytes were copied"));
+            }
+            #[cfg(test)]
+            if self.fail_splice_for_test == 2 {
+                out.write_all(&insert[..insert.len() / 2])?;
+                return Err(std::io::Error::other("injected failure after a partial write"));
+            }
+            out.write_all(insert)?;
+            out.write_all(&tail)?;
+            out.sync_all()?;
+            let len = keep + insert.len() as u64 + tail.len() as u64;
+            Ok((out, len))
+        })();
+        let (out, new_len) = match built {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        // The swap: the only step that changes the journal.
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+            drop(out);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        // `out` now names the journal; it becomes the append handle. K9:
+        // nothing after the swap can fail — the in-memory state follows it
+        // unconditionally.
+        self.file = out;
+        self.len = new_len;
+        // Offsets after `cut` moved: a watermark of the old revision never
+        // certifies the new bytes.
+        self.revision += 1;
+        self.dirty = false;
+        self.synced = self.base + self.len;
+        self.last_append = Instant::now();
+        self.last_sync = Instant::now();
+        Ok(cut + insert.len() as u64)
+    }
+
+
+    /// The replay-sized tail ENDING at absolute offset `upto` (the splice
+    /// rebuilds the preface from the kept history only), cut to a line
+    /// boundary when it starts mid-file.
+    pub fn tail_upto(&self, upto: u64) -> Vec<u8> {
+        let start = upto.saturating_sub(REPLAY_MAX).max(self.base);
+        let (mut data, _) = self.read_range(start, upto, REPLAY_MAX as usize);
+        if start > self.base {
+            drop_partial_first_line(&mut data);
+        }
+        data
+    }
+
     /// The replay tail for a newly attached client.
     pub fn tail(&self) -> Vec<u8> {
         let mut f = match File::open(&self.path) {
@@ -370,7 +593,18 @@ impl Journal {
     }
 
     pub fn delete(id: Uuid) {
-        let _ = std::fs::remove_file(journal_path(id));
+        let path = journal_path(id);
+        let _ = std::fs::remove_file(&path);
+        // K9: and a splice's leftover build of it (a crash mid-splice).
+        let prefix = format!("{id}.log.");
+        if let Ok(rd) = std::fs::read_dir(journals_dir()) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.starts_with(&prefix) && n.ends_with(".tmp") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
     }
 }
 
@@ -410,22 +644,21 @@ mod tests {
 
         // Sustained output that never idles is still due at the 2s cap.
         j.last_sync = Instant::now() - Duration::from_secs(3);
-        let h = j.begin_tick_sync().expect("aged journal is due");
+        let t = j.begin_tick_sync().expect("aged journal is due");
         assert!(!j.dirty, "dirty clears at begin (racing appends re-mark it)");
-        drop(h);
 
         // Failure RE-MARKS dirty — the retry guarantee — and logs once.
         j.dirty = false;
-        j.finish_tick_sync(&Err(std::io::Error::other("synthetic")));
+        j.finish_tick_sync(&t, &Err(std::io::Error::other("synthetic")));
         assert!(j.dirty, "failed fsync must re-mark dirty");
         assert!(j.sync_err_logged);
 
         // Next tick retries (burst over) and success resets the log-once run.
         j.last_append = Instant::now() - Duration::from_millis(600);
-        let h = j.begin_tick_sync().expect("burst-ended dirty journal is due");
-        let res = h.sync_data();
+        let t = j.begin_tick_sync().expect("burst-ended dirty journal is due");
+        let res = t.file.sync_data();
         assert!(res.is_ok());
-        j.finish_tick_sync(&res);
+        j.finish_tick_sync(&t, &res);
         assert!(!j.dirty);
         assert!(!j.sync_err_logged, "success resets the log-once discipline");
 
@@ -507,6 +740,88 @@ mod tests {
         let off1 = j.absolute_len();
         j.append(b"fresh bytes");
         assert_eq!(j.delta_from(off1).as_deref(), Some(&b"fresh bytes"[..]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// remote-persistence INVARIANT 3 (local half): the splice keeps the
+    /// journal up to the durable mark, drops everything after it — the bytes
+    /// a dying link delivered past the mark AND the reconnect's login noise
+    /// — and continues with the image. Simulated power cut: the journal
+    /// holds garbage past the checkpoint (a half-flushed page), which must
+    /// never survive into the result.
+    #[test]
+    fn a_splice_temp_is_a_sweepable_per_process_name() {
+        let p = std::env::temp_dir().join(format!("{}.log", Uuid::new_v4()));
+        let t = splice_temp_path(&p);
+        let name = t.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(crate::daemon::privfile::temp_writer_pid(&name), Some(std::process::id()), "{name}");
+        assert!(name.starts_with(&*p.file_name().unwrap().to_string_lossy()));
+    }
+
+    /// K9: deleting a journal removes a crash-leftover splice build too.
+    #[test]
+    fn a_deleted_journal_leaves_no_splice_build() {
+        crate::daemon::lockorder_tests::test_data_dir();
+        let id = Uuid::new_v4();
+        std::fs::create_dir_all(journals_dir()).unwrap();
+        let leftover = journals_dir().join(format!("{id}.log.999999.3.tmp"));
+        std::fs::write(journal_path(id), b"x").unwrap();
+        std::fs::write(&leftover, b"y").unwrap();
+        Journal::delete(id);
+        assert!(!journal_path(id).exists() && !leftover.exists(), "the journal and its splice leftover are gone");
+    }
+
+    /// K9: after a successful splice the in-memory state and the file agree
+    /// at once, and the handle appends after the new bytes.
+    #[test]
+    fn a_spliced_journal_appends_after_its_new_bytes() {
+        let path = std::env::temp_dir().join(format!("{}.log", Uuid::new_v4()));
+        let mut j = Journal::open_path(path.clone(), 0).unwrap();
+        let _ = j.append(b"ABCDEFGHIJ");
+        let end = j.absolute_len();
+        j.splice(5, end, b"--").expect("splice");
+        assert_eq!(j.absolute_len(), std::fs::metadata(&path).unwrap().len(), "memory and file agree after the swap");
+        let _ = j.append(b"Z");
+        assert_eq!(std::fs::read(&path).unwrap(), b"ABCDE--Z", "appended after the spliced bytes");
+        drop(j);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn splice_replaces_the_range_after_the_durable_mark() {
+        let dir = std::env::temp_dir().join(format!("tc-journal-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut j = Journal::open_path(dir.join("t.log"), 1000).unwrap();
+        j.append(b"line 1\r\nline 2\r\n\x1b]7717;h;hmark;7b226d223a317d\x07");
+        let mark_end = j.absolute_len();
+        j.append(b"line 3\r\nli\x00\x00\x00garbage-after-power-cut");
+        j.append(b"\r\n\x1b[8mSEAM\x1b[28m\r\n\r\n\x1b[H"); // the relaunch seam
+        j.append(b"ssh login noise ");
+        let hattach = b"\x1b]7717;h2;hattach;7b7d\x07";
+        let before_hattach = j.absolute_len();
+        j.append(hattach);
+        let from = before_hattach + hattach.len() as u64;
+        j.append(b"IMAGE: line 3\r\nline 4\r\n");
+        let rev0 = j.revision();
+        let at = j.splice(mark_end, from, b"\x1b[H\x1b[J").unwrap();
+        assert_eq!(at, mark_end + 6);
+        // A rewrite voids every durability watermark taken before it.
+        assert!(j.revision() > rev0, "a splice bumps the journal revision");
+        let all = j.delta_from(1000).unwrap();
+        assert_eq!(
+            all,
+            b"line 1\r\nline 2\r\n\x1b]7717;h;hmark;7b226d223a317d\x07\x1b[H\x1b[JIMAGE: line 3\r\nline 4\r\n"
+        );
+        assert_eq!(j.absolute_len(), 1000 + all.len() as u64);
+        // The file itself (a fresh open = a restart) agrees.
+        drop(j);
+        let j2 = Journal::open_path(dir.join("t.log"), 1000).unwrap();
+        assert_eq!(j2.delta_from(1000).unwrap(), all);
+        // Out-of-range splices are refused, never applied.
+        let mut j3 = Journal::open_path(dir.join("t.log"), 1000).unwrap();
+        assert!(j3.splice(10, 20, b"").is_err(), "cut before the compaction base");
+        let end = j3.absolute_len();
+        assert!(j3.splice(end, end + 1, b"").is_err(), "from beyond the end");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

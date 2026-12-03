@@ -776,6 +776,7 @@ mod tests {
             start_off: start,
             end_off: end,
             truncated: false,
+            shell: 0,
         }
     }
 

@@ -38,7 +38,57 @@ permissions:
   contents: read
 
 jobs:
+  # The remote session holder: built on Linux (static musl, x86_64 and
+  # aarch64), checked static, then handed to the Windows job, whose
+  # `cargo build --release` embeds both and compiles in their sha256
+  # manifest (build.rs). A release can never ship a pulse.exe whose holder
+  # and manifest disagree: they are the same bytes.
+  holder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Rust toolchain (stable + musl targets)
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - name: Test (holder)
+        run: cargo test -p pulse-hold
+
+      - name: Build static holders
+        run: |
+          for pair in x86_64:x86_64-unknown-linux-musl aarch64:aarch64-unknown-linux-musl; do
+            arch=${pair%%:*}; triple=${pair#*:}
+            cargo build -p pulse-hold --profile hold --target "$triple"
+            mkdir -p "target/pulse-hold/$arch"
+            cp "target/$triple/hold/pulse-hold" "target/pulse-hold/$arch/pulse-hold"
+            if readelf -l "target/pulse-hold/$arch/pulse-hold" | grep -q INTERP; then
+              echo "::error::pulse-hold $arch is dynamically linked"; exit 1
+            fi
+            sha256sum "target/pulse-hold/$arch/pulse-hold"
+          done
+
+      - name: Smoke-check the aarch64 holder (QEMU user mode)
+        # The aarch64 build is otherwise only proven static: run it once.
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static
+          b=target/pulse-hold/aarch64/pulse-hold
+          qemu-aarch64-static "$b" version
+          qemu-aarch64-static "$b" self-check "$(sha256sum "$b" | cut -c1-64)"
+
+      - name: Upload holders
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pulse-hold
+          path: target/pulse-hold/
+          if-no-files-found: error
+
   release:
+    needs: holder
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
@@ -87,15 +137,50 @@ jobs:
           }
           Write-Host "Tag $($env:TAG) matches Cargo.toml version $version"
 
+      - name: Download holders
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pulse-hold
+          path: target/pulse-hold
+
+      - name: Assert both holders are present
+        run: |
+          foreach ($a in 'x86_64', 'aarch64') {
+            $f = "target\pulse-hold\$a\pulse-hold"
+            if (-not (Test-Path $f)) { Write-Host "::error::missing $f"; exit 1 }
+            # A restored build cache must not out-date the artifacts:
+            # stamp them NOW so build.rs re-embeds them.
+            (Get-Item $f).LastWriteTime = Get-Date
+            Write-Host "$a $((Get-FileHash $f -Algorithm SHA256).Hash.ToLower())"
+          }
+
       - name: Build (release)
+        # build.rs fails the build when a holder is missing or not a static
+        # Linux ELF for its arch (never a silent empty one).
+        env:
+          PULSE_REQUIRE_HOLDERS: "1"
         run: cargo build --release
+
+      - name: Assert pulse.exe embeds exactly these holders
+        run: |
+          $m = (& target\release\pulse.exe --holders) | ConvertFrom-Json
+          foreach ($a in 'x86_64', 'aarch64') {
+            $want = (Get-FileHash "target\pulse-hold\$a\pulse-hold" -Algorithm SHA256).Hash.ToLower()
+            $e = $m | Where-Object { $_.arch -eq $a }
+            if (-not $e -or $e.len -le 0 -or $e.sha -ne $want -or $e.manifest -ne $want) {
+              Write-Host "::error::pulse.exe does not embed the $a holder that was built ($($e | ConvertTo-Json -Compress))"; exit 1
+            }
+            Write-Host "embedded $a $($e.sha) ($($e.len) bytes)"
+          }
 
       - name: Test (release, nextest)
         # A release built from untested code must not ship. This runs the
         # same suite the PR gate runs, via nextest's default profile (strict:
         # no retries, with the per-test hang guard); if it fails here, nothing
         # is packed.
-        run: cargo nextest run --release
+        env:
+          PULSE_REQUIRE_HOLDERS: "1"
+        run: cargo nextest run --release --workspace
 
       - name: Install vpk
         # The vpk CLI generation must match the velopack crate in Cargo.toml
@@ -115,6 +200,36 @@ jobs:
         # packs with packId AIPulseDaily.Pulse / --noPortable / icon+splash,
         # and uploads to the GitHub Release for tag v<Cargo.toml version>.
         run: .\installer\publish.ps1 -SkipBuild
+
+      - name: Release notes from CHANGELOG.md
+        # After publishing: the GitHub release's notes become this version's
+        # CHANGELOG.md section (from its `## [X.Y.Z]` heading to the next
+        # `## [`). Fail-soft: a missing section, or an edit that does not
+        # go through, warns and never fails the release.
+        if: github.event_name == 'push' || inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $line = Get-Content Cargo.toml | Where-Object { $_ -match '^\s*version\s*=\s*"([^"]+)"' } | Select-Object -First 1
+          $version = [regex]::Match("$line", '"([^"]+)"').Groups[1].Value
+          if (-not $version) { Write-Host '::warning::no version in Cargo.toml - release notes left as they are'; exit 0 }
+          $section = New-Object System.Collections.Generic.List[string]
+          $inside = $false
+          foreach ($l in (Get-Content CHANGELOG.md -ErrorAction SilentlyContinue)) {
+            if ($l -match '^## \[') {
+              if ($inside) { break }
+              $inside = $l.StartsWith("## [$version]")
+              continue
+            }
+            if ($inside) { $section.Add($l) }
+          }
+          $notes = ($section -join "`n").Trim()
+          if (-not $notes) { Write-Host "::warning::CHANGELOG.md has no section for $version - release notes left as they are"; exit 0 }
+          $file = Join-Path $env:RUNNER_TEMP "release-notes-$version.md"
+          [IO.File]::WriteAllText($file, $notes + "`n", (New-Object System.Text.UTF8Encoding $false))
+          gh release edit "v$version" --notes-file $file
+          if ($LASTEXITCODE -ne 0) { Write-Host "::warning::could not set the release notes of v$version (gh exit $LASTEXITCODE)" }
+          exit 0
 
       - name: Pack only (dry run)
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run == true

@@ -244,6 +244,15 @@ pub struct ProbeSidecar {
     /// candidates (§4.5).
     #[serde(default)]
     pub overflow: bool,
+    /// R16 (B6, Astra 8): the HOLDER INCARNATION the CLI ran in when its M0
+    /// snapshot was dispatched (`Core::persist_holder_incarnation`: the
+    /// remote session id and holder instance; empty for a terminal with no
+    /// held session). A sidecar is a restore basis only for that same
+    /// incarnation (`sidecar_valid`): another instance's shells never ran
+    /// this CLI, even with the same adapter, cwd and block key. A sidecar
+    /// from before R16 names none.
+    #[serde(default)]
+    pub holder: String,
 }
 
 fn sidecar_path_in(dir: &Path, id: Uuid) -> PathBuf {
@@ -264,8 +273,142 @@ pub fn load_sidecar_in(dir: &Path, id: Uuid) -> Option<ProbeSidecar> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// R13 (B3, Astra 5): the resume sidecars' commit guard — every save and
+/// every owner-checked delete of a `probes\<id>.json` runs under it (a
+/// leaf, held across that one small file's write/rename or read/remove;
+/// nothing is acquired under it), so a delete judged on a sidecar's owner
+/// (`delete_sidecar_of`) can never remove one a successor saved after the
+/// judgement.
+///
+/// R14 (B5, Astra 8 and the lock audit): ONE guard PER TERMINAL (R13's was
+/// one process-wide mutex: a slow probe file serialized every terminal's),
+/// and it carries the sidecar's OWNER — the CLI block whose M0 snapshot may
+/// be saved (`owner`), reserved at the M0 dispatch (`reserve_sidecar_owner`)
+/// and released by that block's end (`delete_sidecar_of`). A listing that
+/// finishes after its CLI ended, or after a successor reserved, saves
+/// nothing (`save_sidecar_owned`). The table (`SIDECARS`) is held only for
+/// the lookup.
+#[derive(Default)]
+struct SidecarSlot {
+    owner: Option<(u32, u64)>,
+}
+
+static SIDECARS: Mutex<Option<HashMap<Uuid, std::sync::Arc<Mutex<SidecarSlot>>>>> = Mutex::new(None);
+
+/// Terminal `id`'s sidecar guard (see `SidecarSlot`).
+fn sidecar_slot(id: Uuid) -> std::sync::Arc<Mutex<SidecarSlot>> {
+    #[cfg(test)]
+    super::testpoint::hit_for("sidecar-guard-wait", id);
+    SIDECARS.lock().get_or_insert_with(HashMap::new).entry(id).or_default().clone()
+}
+
+/// TEST ONLY: is terminal `id`'s sidecar guard held right now (a failed
+/// `try_lock` — a contention test's witness)?
+#[cfg(test)]
+pub(crate) fn test_sidecar_guard_held(id: Uuid) -> bool {
+    let slot = SIDECARS.lock().as_ref().and_then(|m| m.get(&id).cloned());
+    slot.is_some_and(|g| g.try_lock().is_none())
+}
+
+/// R15 (B4, Astra 8): terminals whose sidecar state was DELETED with the
+/// terminal (`delete_sidecar`) — a reservation for one is refused from then
+/// on (a CLI block accepted just before the deletion must not reserve, and
+/// so recreate, what the deletion removed). Inserted and judged under the
+/// terminal's sidecar guard (guard → this leaf). One small entry per
+/// deleted terminal for the daemon's life.
+static SIDECAR_GONE: Mutex<Option<std::collections::HashSet<Uuid>>> = Mutex::new(None);
+
+fn sidecar_gone(id: Uuid) -> bool {
+    SIDECAR_GONE.lock().as_ref().is_some_and(|s| s.contains(&id))
+}
+
+/// R14 (B5, Astra 8): the M0 snapshot of CLI block `key` is dispatched —
+/// from now on only ITS listing may become terminal `id`'s resume sidecar
+/// (an older block's listing still in flight saves nothing).
+///
+/// R15 (B4, Astra 8): taken AS PART OF accepting the CLI block (the hook
+/// exec that installs its CLI key, `Core::track_hook_exec`), before the
+/// block sidecar save and the M0 dispatch — never later. Refused (false)
+/// once the terminal's sidecar was deleted: a deletion that finished in
+/// between leaves nothing that could recreate the file. R14 reserved at
+/// the dispatch, unconditionally: a Delete completing between the accept
+/// and the dispatch was undone by the late reservation and save.
+pub fn reserve_sidecar_owner(id: Uuid, key: (u32, u64)) -> bool {
+    let slot = sidecar_slot(id);
+    let mut g = slot.lock();
+    if sidecar_gone(id) {
+        return false;
+    }
+    g.owner = Some(key);
+    true
+}
+
+/// R16 (B6, Astra 8): the holder incarnation terminal `id` runs CHANGED
+/// (another instance was found, or a new session created): whatever CLI
+/// block reserved its sidecar ran in the old one — the reservation ends, so
+/// no M0 listing still in flight saves a basis for it. (Its sidecar file is
+/// left: it names the old incarnation and is no basis for the new one,
+/// `sidecar_valid`; the block's own end deletes it.) A leaf hold.
+pub fn end_reservation(id: Uuid) {
+    let slot = sidecar_slot(id);
+    slot.lock().owner = None;
+}
+
+/// R15 (B4): does CLI block `key` still own terminal `id`'s sidecar (its
+/// reservation not ended, replaced or deleted since)?
+pub fn sidecar_owned_by(id: Uuid, key: (u32, u64)) -> bool {
+    sidecar_slot(id).lock().owner == Some(key)
+}
+
+/// R14 (B5, Astra 8): the M0 leg's save — only while the snapshot's own CLI
+/// block still owns the sidecar (reserved at its dispatch, not ended since,
+/// no successor reserved), judged and written in ONE hold of the
+/// terminal's sidecar guard. Ok(false): not the owner — nothing written.
+/// R13's save took the global guard and wrote whatever it carried: a late
+/// listing overwrote a successor's sidecar, or recreated one its own close
+/// had deleted.
+pub fn save_sidecar_owned(id: Uuid, s: &ProbeSidecar) -> std::io::Result<bool> {
+    let slot = sidecar_slot(id);
+    let g = slot.lock();
+    #[cfg(test)]
+    super::testpoint::hit_for("sidecar-save-judging", id);
+    if g.owner != Some(s.block_key) {
+        return Ok(false);
+    }
+    save_sidecar_in(&crate::state::data_probes_dir(), id, s)?;
+    Ok(true)
+}
+
+/// TEST ONLY: an unconditional save (a fixture's sidecar), under the
+/// terminal's guard.
+#[cfg(test)]
 pub fn save_sidecar(id: Uuid, s: &ProbeSidecar) -> std::io::Result<()> {
+    let slot = sidecar_slot(id);
+    let _g = slot.lock();
     save_sidecar_in(&crate::state::data_probes_dir(), id, s)
+}
+
+/// R13 (B3, Astra 5, Neon 2 N12-4a): the CLI block `key` ended — delete
+/// terminal `id`'s resume sidecar only when it is THAT block's
+/// (`block_key == key`), compared and removed under `SIDECAR_GUARD`. A
+/// sidecar of another block (a successor CLI's M0 snapshot) stays.
+/// Returns whether one was deleted.
+///
+/// R14 (B5, Astra 8): in the same hold, block `key`'s reservation ends: its
+/// M0 listing, if still in flight, saves nothing after this.
+pub fn delete_sidecar_of(id: Uuid, key: (u32, u64)) -> bool {
+    let slot = sidecar_slot(id);
+    let mut g = slot.lock();
+    if g.owner == Some(key) {
+        g.owner = None;
+    }
+    let dir = crate::state::data_probes_dir();
+    if load_sidecar_in(&dir, id).is_none_or(|s| s.block_key != key) {
+        return false;
+    }
+    #[cfg(test)]
+    super::testpoint::hit_for("sidecar-delete-judged", id);
+    std::fs::remove_file(sidecar_path_in(&dir, id)).is_ok()
 }
 
 pub fn load_sidecar(id: Uuid) -> Option<ProbeSidecar> {
@@ -277,8 +420,23 @@ pub fn sidecar_exists(id: Uuid) -> bool {
 }
 
 /// M1 (block close) / DeleteTerminal: the basis is obsolete.
+///
+/// R14 (B5): every reservation ends with it, and a deleted terminal's guard
+/// entry goes (only while nobody else holds it — judged under the table).
 pub fn delete_sidecar(id: Uuid) {
-    let _ = std::fs::remove_file(sidecar_path_in(&crate::state::data_probes_dir(), id));
+    {
+        let slot = sidecar_slot(id);
+        let mut g = slot.lock();
+        g.owner = None;
+        // R15 (B4, Astra 8): no reservation is taken for it again.
+        SIDECAR_GONE.lock().get_or_insert_with(Default::default).insert(id);
+        let _ = std::fs::remove_file(sidecar_path_in(&crate::state::data_probes_dir(), id));
+    }
+    if let Some(m) = SIDECARS.lock().as_mut() {
+        if m.get(&id).is_some_and(|o| std::sync::Arc::strong_count(o) == 1) {
+            m.remove(&id);
+        }
+    }
 }
 
 /// Sidecar validity — the pure half (§5.1 gate): same adapter, same remote
@@ -297,22 +455,60 @@ pub fn block_key_confirms(rec_cmd: Option<&str>, cli: &InnerCli) -> bool {
     })
 }
 
+/// R14 (B5, Astra 8): and the sidecar's block is the ACTIVE CLI owner —
+/// the CLI key this daemon holds for the terminal, when it holds one, is
+/// that block's; and no LATER record of the store launched a CLI (the
+/// `inner_cli` being restored was set by the newest CLI launch: a sidecar
+/// of an earlier block — the same adapter and cwd — is another run's
+/// history basis). R13 matched the record by key and adapter only. The
+/// store is loaded from disk BEFORE the global `blocks` map is taken (R13
+/// loaded it under the map: file I/O under a global lock).
 fn sidecar_valid(core: &super::Core, id: Uuid, s: &ProbeSidecar, cli: &InnerCli) -> bool {
     if !sidecar_matches(s, cli) {
         return false;
     }
-    let rec_cmd = {
+    // R16 (B6, Astra 8): only the holder incarnation the CLI ran in. R15
+    // rejected a different PRESENT CLI key only: after an identity change
+    // removed the live key, the old instance's sidecar passed (an absent
+    // key) and became the basis for correlating or re-pinning a CLI the new
+    // instance never ran.
+    let now = core.persist_holder_incarnation(id);
+    #[cfg(test)]
+    super::testpoint::note_gen("probe-sidecar-holder", id, u64::from(s.holder == now));
+    if s.holder != now {
+        return false;
+    }
+    if core.cli_blocks.lock().get(&id).is_some_and(|k| *k != s.block_key) {
+        return false;
+    }
+    let pre = core.block_store_preload(id);
+    let (rec_cmd, finished, later) = {
         let mut map = core.blocks.lock();
         let store = map
             .entry(id)
-            .or_insert_with(|| super::blocks::BlockStore::load(id));
-        store
-            .recs
-            .iter()
-            .find(|r| (r.epoch, r.start_off) == s.block_key)
-            .map(|r| r.cmd.clone())
+            .or_insert_with(|| pre.unwrap_or_else(super::blocks::BlockStore::empty));
+        match store.recs.iter().position(|r| (r.epoch, r.start_off) == s.block_key) {
+            Some(i) => (
+                Some(store.recs[i].cmd.clone()),
+                cli_command_finished(store.recs[i].end_off, store.recs[i].exit),
+                store.recs[i + 1..].iter().map(|r| r.cmd.clone()).collect::<Vec<_>>(),
+            ),
+            None => (None, false, Vec::new()),
+        }
     };
-    block_key_confirms(rec_cmd.as_deref(), cli)
+    #[cfg(test)]
+    super::testpoint::note_gen("probe-sidecar-finished", id, u64::from(finished));
+    block_key_confirms(rec_cmd.as_deref(), cli) && !finished && !later.iter().any(|c| super::tracker::analyze_cmdline(c, &cli.cwd).is_some())
+}
+
+/// R15 (B4, Astra 8), pure: did the CLI command of a block record END on
+/// its own — closed by its shell's own prompt with an exit status? Such a
+/// command's sidecar is no restore basis (no active key held: R14 accepted
+/// it). A record still open, or closed with NO status (its process tree
+/// died with the link, `close_dangling`), is the CLI a resume may still
+/// continue.
+pub fn cli_command_finished(end_off: Option<u64>, exit: Option<i64>) -> bool {
+    end_off.is_some() && exit.is_some()
 }
 
 // ─────────────────────────── §5 correlation rules ───────────────────────────
@@ -674,6 +870,15 @@ fn listing_for(
     Ok(out)
 }
 
+/// TEST ONLY: terminal `id`'s M0 listing of `adapter`'s store in `cwd` is
+/// already known (the leg's own cooldown cache) — the snapshot leg then
+/// runs without a network.
+#[cfg(test)]
+pub(crate) fn test_prime_listing(rt: &Runtime, id: Uuid, adapter: &str, cwd: &Path) {
+    rt.cache_put(id, Leg::Snapshot, adapter, cwd, Vec::new(), false);
+    rt.cache_put(id, Leg::Correlate, adapter, cwd, Vec::new(), false);
+}
+
 // ─────────────────────────── M0 snapshot leg ───────────────────────────
 
 /// M0 trigger (called from track_hook_exec on the ingest path): spawn the
@@ -707,13 +912,27 @@ pub(super) fn spawn_snapshot_leg(
     let rt = core.probe_rt.clone();
     let adapter = inner.adapter.clone();
     let cwd = inner.cwd.clone();
+    // R16 (B6, Astra 8): the incarnation this CLI runs in, at its dispatch
+    // (right after the accept): the sidecar is bound to it.
+    let holder = core.persist_holder_incarnation(id);
+    // R15 (B4, Astra 8): this block reserved the sidecar when it was
+    // accepted (`reserve_sidecar_owner`); a reservation ended since — its
+    // CLI ended, a successor reserved, the terminal was deleted — dispatches
+    // nothing. R14 reserved HERE, unconditionally: a Delete that finished
+    // between the accept and this dispatch was undone.
+    if !sidecar_owned_by(id, block_key) {
+        #[cfg(test)]
+        super::testpoint::hit_for("m0-not-owned", id);
+        log::info!("[probe] {id}: M0 skipped — its CLI block no longer owns the resume sidecar");
+        return;
+    }
     // C7: a failed spawn silently forfeits this run's correlation basis —
     // the module contract says every failure leaves a [probe] line.
     if let Err(e) = std::thread::Builder::new()
         .name(format!("probe-snap-{id}"))
         .spawn(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                snapshot_leg(&rt, id, &adapter, &cwd, block_key, &program, &args);
+                snapshot_leg(&rt, id, (&adapter, &cwd), block_key, &holder, &program, &args);
             }));
         })
     {
@@ -726,16 +945,19 @@ pub(super) fn spawn_snapshot_leg(
 fn snapshot_leg(
     rt: &Runtime,
     id: Uuid,
-    adapter: &str,
-    cwd: &Path,
+    (adapter, cwd): (&str, &Path),
     block_key: (u32, u64),
+    holder: &str,
     program: &str,
     args: &[String],
 ) {
     let Some(store) = store_for(adapter) else {
         return;
     };
-    match listing_for(rt, id, Leg::Snapshot, cwd, store, program, args) {
+    let listed = listing_for(rt, id, Leg::Snapshot, cwd, store, program, args);
+    #[cfg(test)]
+    super::testpoint::hit_for("m0-listed", id);
+    match listed {
         Ok((listings, overflow)) => {
             let sidecar = ProbeSidecar {
                 adapter: adapter.to_string(),
@@ -752,11 +974,15 @@ fn snapshot_leg(
                     })
                     .collect(),
                 overflow,
+                holder: holder.to_string(),
             };
-            match save_sidecar(id, &sidecar) {
-                Ok(()) => log::info!("[probe] {id}: M0 snapshot saved ({adapter})"),
+            match save_sidecar_owned(id, &sidecar) {
+                Ok(true) => log::info!("[probe] {id}: M0 snapshot saved ({adapter})"),
+                Ok(false) => log::info!("[probe] {id}: M0 snapshot of an ended or replaced CLI block dropped ({adapter})"),
                 Err(e) => log::warn!("[probe] {id}: M0 sidecar write failed: {e}"),
             }
+            #[cfg(test)]
+            super::testpoint::hit_for("m0-saved", id);
         }
         Err(ProbeErr::AuthRequired) => {
             rt.mark_auth_dead(id);
@@ -913,6 +1139,8 @@ pub(super) fn upgrade_before_launch(
         return None; // a non-posix cwd can't address the remote store
     }
     let sidecar = load_sidecar(id).filter(|s| sidecar_valid(core, id, s, &cli));
+    #[cfg(test)]
+    super::testpoint::note_gen("probe-sidecar", id, u64::from(sidecar.is_some()));
     if repin_leg && sidecar.is_none() {
         return None;
     }
@@ -1233,6 +1461,7 @@ mod tests {
             taken_ms: 0,
             listings: snap(DIR, v),
             overflow: false,
+            holder: String::new(),
         };
         // |C| == 1 ⇒ Correlated.
         let s = sc(&[]);
@@ -1270,6 +1499,7 @@ mod tests {
             taken_ms: 0,
             listings: snap(DIR, &[]),
             overflow: true,
+            holder: String::new(),
         };
         let cur = listing(DIR, &[(&jl(A), 1)]);
         assert_eq!(
@@ -1314,6 +1544,7 @@ mod tests {
             taken_ms: 0,
             listings: snap(DIR, &[]),
             overflow: false,
+            holder: String::new(),
         };
         assert_eq!(
             correlate(claude(), Some(&s), &cur, false, false),
@@ -1330,6 +1561,7 @@ mod tests {
             taken_ms: 0,
             listings: snap(DIR, &[]),
             overflow: false,
+            holder: String::new(),
         };
         let cur = listing(DIR, &[(&jl(C), 5), (&jl(B), 10)]);
         assert_eq!(
@@ -1352,6 +1584,7 @@ mod tests {
             taken_ms: 0,
             listings: snap(dir, &[]),
             overflow: false,
+            holder: String::new(),
         };
         let cur = listing(dir, &[(&r2, 5), (&r1, 5)]);
         assert_eq!(
@@ -1443,6 +1676,7 @@ mod tests {
             taken_ms: 42,
             listings: snap(DIR, &[(&jl(A), 100)]),
             overflow: false,
+            holder: String::new(),
         };
         assert!(load_sidecar_in(&dir, id).is_none());
         save_sidecar_in(&dir, id, &s).unwrap();

@@ -842,6 +842,22 @@ impl App {
             Sense::click_and_drag(),
         );
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        // remote-persistence: the honest one-liner (not persistent and why,
+        // attached elsewhere, the logind/linger explanation) on hover.
+        let resp = match t.persist.as_ref() {
+            Some(p) if !p.ask_host.is_empty() => resp.on_hover_text(format!(
+                "Pulse can keep your ssh session on {} running while this PC is off - right-click to choose",
+                p.ask_host
+            )),
+            Some(p) if !p.note.is_empty() => resp.on_hover_text(&p.note),
+            Some(p) if p.orphans > 0 => resp.on_hover_text(format!(
+                "{} earlier session{} of this PC still running on this host with no terminal - right-click > Sessions on this host to attach or end {}",
+                p.orphans,
+                if p.orphans == 1 { "" } else { "s" },
+                if p.orphans == 1 { "it" } else { "them" }
+            )),
+            _ => resp,
+        };
 
         // Drag arming (§5.5): egui's decided-drag threshold (~6px of travel)
         // keeps plain clicks and context menus unaffected.
@@ -1002,28 +1018,62 @@ impl App {
         // static, honest "exited" — no persisted death-time exists and the
         // idle timer was lying (F13). Asleep rows say so (S14 — dormant, not
         // died; the Sleeping transient names the drain).
+        // remote-persistence: a held ssh terminal says so — quietly, on
+        // hover only (hover-only chrome); "attached elsewhere" is the one
+        // state shown at rest, because it changes what Retry means.
+        let persist = t.persist.as_ref();
+        let held = persist.is_some_and(|p| p.held);
+        let elsewhere = persist.is_some_and(|p| p.elsewhere);
+        // E1: Retry here (another device holds the session, or its end
+        // could not be confirmed) — a hover-revealed word on the second
+        // line, right after the state it answers.
+        let retry_here = dead && !t.reconnecting && persist.is_some_and(|p| p.retry) && self.persist_supported();
+        let orphans = persist.map_or(0, |p| p.orphans);
+        let mut retry_rect: Option<Rect> = None;
         if !compact {
             let sub = match presented {
                 PresentedStatus::Asleep => "asleep".to_string(),
                 PresentedStatus::Sleeping => "sleeping\u{2026}".to_string(),
+                PresentedStatus::Dead if retry_here && !elsewhere => "end not confirmed".to_string(),
+                PresentedStatus::Dead if elsewhere && !t.reconnecting => "attached elsewhere".to_string(),
                 // SSH auto-reconnect supervision in progress: the row says
                 // so through the between-attempt Dead transients AND the
                 // in-flight attempt (status flaps; the flag doesn't).
                 PresentedStatus::Dead if t.reconnecting => "reconnecting\u{2026}".to_string(),
                 PresentedStatus::Dead => "exited".to_string(),
                 PresentedStatus::Running if t.reconnecting => "reconnecting\u{2026}".to_string(),
+                // E3: the one-time surface of an orphan this PC left on
+                // the host (until the user opens the session list).
+                PresentedStatus::Running if orphans > 0 => format!(
+                    "{orphans} earlier session{} still running",
+                    if orphans == 1 { "" } else { "s" }
+                ),
+                PresentedStatus::Running if held && hover_t > 0.5 => {
+                    let base = title.unwrap_or_else(|| self.idle_label(t.id));
+                    format!("{base} \u{b7} persistent")
+                }
                 PresentedStatus::Running => {
                     title.unwrap_or_else(|| self.idle_label(t.id))
                 }
             };
             let sub = middle_ellipsize(&sub, 34);
-            painter.text(
+            let sub_rect = painter.text(
                 Pos2::new(x0 + 16.0, line2_y),
                 Align2::LEFT_CENTER,
                 sub,
                 FontId::proportional(11.0),
                 TEXT_MUTED,
             );
+            if retry_here && hover_t > 0.02 && !dragging && sub_rect.max.x + 8.0 + 60.0 <= cluster_left - 4.0 {
+                let r = painter.text(
+                    Pos2::new(sub_rect.max.x + 8.0, line2_y),
+                    Align2::LEFT_CENTER,
+                    "Retry here",
+                    FontId::proportional(11.0),
+                    ACCENT.gamma_multiply(hover_t.min(1.0)),
+                );
+                retry_rect = Some(r.expand(3.0));
+            }
         }
 
         // Right side: hover action cluster, else the burst badge / unread
@@ -1077,6 +1127,9 @@ impl App {
                 self.start_rename(RenameTarget::Term(t.id), t.name.clone(), RenameHost::Row);
             } else if dead && pos.is_some_and(|p| restore_rect.contains(p)) {
                 self.send(C2D::RestartTerminal { id: t.id });
+            } else if retry_rect.is_some_and(|r| pos.is_some_and(|p| r.contains(p))) {
+                // Reattach HERE: the launch takes the session back.
+                self.send(C2D::RestartTerminal { id: t.id });
             } else {
                 self.select_terminal(t.id);
             }
@@ -1087,7 +1140,7 @@ impl App {
             && resp.double_clicked()
             && resp
                 .interact_pointer_pos()
-                .is_some_and(|p| p.x >= x0 && p.x < cluster_left)
+                .is_some_and(|p| p.x >= x0 && p.x < cluster_left && !retry_rect.is_some_and(|r| r.contains(p)))
         {
             self.start_rename(RenameTarget::Term(t.id), t.name.clone(), RenameHost::Row);
         }
@@ -1191,7 +1244,11 @@ impl App {
                         }
                     }
                     Some(_) => {
-                        if ui.button("Restore").clicked() {
+                        // L: ONE entry for the one action (RestartTerminal) —
+                        // named "Retry here" where a held session offers a
+                        // retry, "Restore" otherwise.
+                        let retry = t.persist.as_ref().is_some_and(|p| p.retry);
+                        if ui.button(dead_restart_label(t.status, retry, self.persist_supported())).clicked() {
                             self.send(C2D::RestartTerminal { id: t.id });
                             ui.close();
                         }
@@ -1219,6 +1276,41 @@ impl App {
                     if ui.checkbox(&mut rc, "Auto-reconnect").changed() {
                         self.send(C2D::SetAutoReconnect { id: t.id, on: rc });
                     }
+                    // remote-persistence: the opt-out (default ON).
+                    if self.persist_supported() {
+                        let mut keep = t.shell_cfg.as_ref().is_none_or(|c| c.remote_persist);
+                        if ui.checkbox(&mut keep, "Keep running when this PC is off").changed() {
+                            self.send(C2D::SetRemotePersist { id: t.id, on: keep });
+                        }
+                    }
+                }
+                // E2: every held session on this tab's host (orphans too).
+                if self.persist_answer_supported() && self.reaches_ssh_host(t) && ui.button("Sessions on this host").clicked() {
+                    self.modal = Some(Modal::RemoteSessions {
+                        id: t.id,
+                        host: String::new(),
+                        list: None,
+                        error: String::new(),
+                        incomplete: String::new(),
+                        confirm_end: None,
+                    });
+                    self.send(C2D::RemoteSessions { id: t.id });
+                    ui.close();
+                }
+                // remote-persistence Phase 2: the once-per-host question for
+                // a typed `ssh host` in this tab, answered from the menu.
+                if self.persist_answer_supported() {
+                    let asked = t.persist.as_ref().filter(|p| !p.ask_host.is_empty() && p.ask_nonce != 0);
+                    if let Some((host, nonce)) = asked.map(|p| (p.ask_host.clone(), p.ask_nonce)) {
+                        if ui.button(format!("Keep sessions on {host} running when this PC is off")).clicked() {
+                            self.send(C2D::PersistHostAnswer { id: t.id, allow: true, host: host.clone(), nonce });
+                            ui.close();
+                        }
+                        if ui.button(format!("Don't ask again for {host}")).clicked() {
+                            self.send(C2D::PersistHostAnswer { id: t.id, allow: false, host: host.clone(), nonce });
+                            ui.close();
+                        }
+                    }
                 }
                 ui.separator();
                 if ui.button(RichText::new("Delete").color(RED)).clicked() {
@@ -1236,8 +1328,29 @@ impl App {
 // rows' center axis. RAIL_W is the real constant (rail_peek::RAIL_W); the
 // literals mirror sidebar()'s Margin::same(4) rail body and
 // icons::footer_glyph (18px).
+
+/// L: the dead row's one restart entry in the context menu — "Retry here"
+/// where a held session offers a retry (E1), "Restore" otherwise. Both send
+/// the same `RestartTerminal`: one entry, never both.
+pub(crate) fn dead_restart_label(status: TermStatus, retry: bool, persist_supported: bool) -> &'static str {
+    if status == TermStatus::Dead && persist_supported && retry {
+        "Retry here"
+    } else {
+        "Restore"
+    }
+}
 #[cfg(test)]
 mod rail_layout_pins {
+    /// L: a dead held row whose session offers a retry shows ONE restart
+    /// entry, named for it; any other dead row shows "Restore".
+    #[test]
+    fn a_dead_row_offers_one_restart_entry() {
+        use super::{dead_restart_label, TermStatus};
+        assert_eq!(dead_restart_label(TermStatus::Dead, false, true), "Restore");
+        assert_eq!(dead_restart_label(TermStatus::Dead, true, true), "Retry here");
+        assert_eq!(dead_restart_label(TermStatus::Dead, true, false), "Restore", "an older service: the plain entry");
+    }
+
     use super::rail_peek::RAIL_W;
     const RAIL_MARGIN: f32 = 4.0;
     const GLYPH: f32 = 18.0;

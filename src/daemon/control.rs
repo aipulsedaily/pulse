@@ -164,16 +164,9 @@ impl Core {
                     self.ctl_err(client, req_id, "not_found", format!("no terminal {id}"));
                     return;
                 }
-                let recs = {
-                    let map = self.blocks.lock();
-                    map.get(&id)
-                        .map(|s| {
-                            let n = (last as usize).min(s.recs.len());
-                            s.recs[s.recs.len() - n..].to_vec()
-                        })
-                        .unwrap_or_default()
-                };
-                self.ctl_reply(client, req_id, CtlBody::Blocks { recs });
+                // R15 (CD-5): read and replied in the block publication
+                // boundary, ordered against every P5 event.
+                self.ctl_read_blocks(client, req_id, id, last);
             }
             CtlRequest::ReadBlockText { id, start_off } => {
                 let rec = self
@@ -205,6 +198,9 @@ impl Core {
                     return;
                 }
                 let cancelled = self.cancel_reconnect(id);
+                // remote-persistence: Kill ends the held session, not only
+                // this connection to it.
+                self.persist_end_remote(id, false);
                 // Killer cloned under the sessions lock, TerminateProcess
                 // outside it (the C2D::Input if-let-temporary class).
                 let killer = self.sessions.lock().get(&id).map(|s| s.killer.clone_killer());
@@ -239,6 +235,18 @@ impl Core {
                     }
                 }
             }
+            CtlRequest::RemoteSessions { id } => match self.persist_remote_sessions(id) {
+                Ok(l) => self.ctl_reply(client, req_id, CtlBody::RemoteSessions { host: l.host, sessions: l.list, incomplete: l.incomplete }),
+                Err((code, msg)) => self.ctl_err(client, req_id, code, msg),
+            },
+            CtlRequest::PersistHost { id, allow, host } => match self.persist_set_host_consent(id, allow, host.as_deref(), None) {
+                Ok(()) => self.ctl_reply(client, req_id, CtlBody::Done),
+                Err((code, msg)) => self.ctl_err(client, req_id, code, msg),
+            },
+            CtlRequest::RemoteEnd { id, session } => match self.persist_remote_end(id, &session, None) {
+                Ok(()) => self.ctl_reply(client, req_id, CtlBody::Done),
+                Err((code, msg)) => self.ctl_err(client, req_id, code, msg),
+            },
             CtlRequest::Retry { id, force_self: _ } => {
                 // F1 (ssh-reestablish): the C2D::RetryReconnect path with a
                 // typed reply — unlimited manual supervision until success
@@ -641,6 +649,7 @@ impl Core {
                     open_block: bv.and_then(|b| b.open.clone()),
                     last_block: bv.and_then(|b| b.last.clone()),
                     nested_chain: t.nested_chain,
+                    persist: t.persist,
                 }
             })
             .collect();
@@ -708,14 +717,18 @@ impl Core {
             let (hooked, live, open) = {
                 let map = self.blocks.lock();
                 match map.get(&id) {
+                    // M7: the shell in front, verified by its own hooks.
                     Some(s) => (
                         s.epoch > 0,
-                        s.hooks_live,
+                        s.front_verified(),
                         s.open.and_then(|i| s.recs.get(i)).map(|r| (r.cmd.clone(), r.started_ms)),
                     ),
                     None => (false, false, None),
                 }
             };
+            // remote-persistence: a held spawn stages its epoch bump until
+            // the shell is known fresh — it is hooked all the same.
+            let hooked = hooked || self.persist_held_spawn(id);
             if !hooked {
                 self.ctl_err(
                     client,
@@ -858,10 +871,12 @@ impl Core {
                 let (hooked, live, open_none) = {
                     let map = self.blocks.lock();
                     match map.get(&id) {
-                        Some(s) => (s.epoch > 0, s.hooks_live, s.open.is_none()),
+                        // M7: the shell in front, verified by its own hooks.
+                        Some(s) => (s.epoch > 0, s.front_verified(), s.open.is_none()),
                         None => (false, false, true),
                     }
                 };
+                let hooked = hooked || self.persist_held_spawn(id);
                 if !running {
                     self.ctl_err(client, req_id, "dead", "terminal is not running".into());
                     return;

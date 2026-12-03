@@ -344,8 +344,8 @@ const COMP_FN: &str = r#"__tc_comp() {
   [ -n "$d" ] || d=$PWD
   case $d in
     /*) ;;
-    '~') d=$HOME ;;
-    '~/'*) d=$HOME/${d#'~/'} ;;
+    '~') d=${HOME-} ;;
+    '~/'*) d=${HOME-}/${d#'~/'} ;;
     *) d=${PWD%/}/$d ;;
   esac
   l=$(command -p ls -A -p -L -- "$d" 2>/dev/null | command -p head -c {CBYTES1} 2>/dev/null; echo x)
@@ -418,7 +418,9 @@ const COMP_PREFETCH: &str = r#"  if [ "$PWD" != "$__TC_CD" ]; then __TC_CD=$PWD;
 ///     first — a line the user submitted that slipped past the daemon's
 ///     flush — it is handed back to the user's history (Up recalls it) and
 ///     nothing is listed, erased or run. The tags are ` #`-led, so a payload
-///     line that ever lands at a live prompt instead is an inert comment.
+///     line that ever lands at a live prompt instead is an inert comment —
+///     in bash, the only shell this lane is ever armed for (zsh has no
+///     interactive comments by default; see `NESTED_READER`).
 ///     Before this, the second line went through `eval`: a desync ran the
 ///     request path as a command and left the real erase line to run at the
 ///     prompt.
@@ -432,7 +434,7 @@ const COMP_QUERY_FN: &str = r#"__tc_cq() {
   stty echo 2>/dev/null
   h=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)
   case $h in *__tc_cq*) h=${h#"${h%%[! ]*}"}; n=${h%%[!0-9]*}; [ -n "$n" ] && builtin history -d "$n" 2>/dev/null ;; esac
-  case $e in
+  case ${e-} in
     ' #tce:'*) ;;
     *) [ -n "$q" ] && builtin history -s -- "$q" 2>/dev/null; return $__tc_rc ;;
   esac
@@ -445,7 +447,7 @@ const COMP_QUERY_FN: &str = r#"__tc_cq() {
 
 /// The tags that lead each `__tc_cq` payload line. See `COMP_QUERY_FN`: the
 /// reader acts only on lines that carry them, and the leading ` #` makes a
-/// stray one an inert comment at a prompt.
+/// stray one an inert comment at a bash prompt (the lane is bash-only).
 pub const COMP_Q_TAG: &str = " #tcq:";
 pub const COMP_E_TAG: &str = " #tce:";
 
@@ -493,7 +495,7 @@ pub fn comp_query_supported(shell: &str) -> bool {
     shell == "bash"
 }
 
-const BASH_HOOKS: &str = r#"__TC_TOK='{TOKEN}'; __TC_N=0; __tc_at_prompt=0; __TC_CD=
+const BASH_HOOKS: &str = r#"__TC_TOK='{TOKEN}'; export -n __TC_TOK 2>/dev/null; __TC_N=0; __tc_at_prompt=0; __TC_CD=
 __tc_emit() {
   local hex; hex=$(printf %s "$2" | command -p od -v -An -tx1 | command -p tr -d ' \n')
   printf '\033]7717;%s;%s;%s\007' "$__TC_TOK" "$1" "$hex"
@@ -504,9 +506,9 @@ __tc_json_str() {
   printf %s "$s"
 }
 __tc_wrap_ps1() {
-  case $PS1 in
+  case ${PS1-} in
     '\[\033]133;A\007\]'*) ;;
-    *) PS1="\[\033]133;A\007\]${PS1}\[\033]133;B\007\]" ;;
+    *) PS1="\[\033]133;A\007\]${PS1-}\[\033]133;B\007\]" ;;
   esac
 }
 __tc_pre() {
@@ -534,7 +536,7 @@ __tc_arm() {
 }
 __tc_debug() {
   case "$BASH_COMMAND" in __tc_*) return ;; esac
-  [ -n "$COMP_LINE" ] && return
+  [ -n "${COMP_LINE-}" ] && return
   [ "$__tc_at_prompt" = 1 ] || return
   local c; c=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null); c=${c#*[0-9]  }
   if [ "$__tc_wit" = 1 ] && [ "$(__tc_histn)" = "$__tc_hn" ]; then
@@ -551,7 +553,7 @@ else
   PROMPT_COMMAND="__tc_pre${PROMPT_COMMAND:+;$PROMPT_COMMAND}"$'\n'"__tc_arm"
 fi
 trap '__tc_debug' DEBUG
-__tc_emit init "{\"v\":1,\"pid\":$$,\"shell\":\"bash\",\"home\":\"$(__tc_json_str "$HOME")\",\"user\":\"$(__tc_json_str "$USER")\"}"
+__tc_emit init "{\"v\":1,\"pid\":$$,\"shell\":\"bash\",\"home\":\"$(__tc_json_str "${HOME-}")\",\"user\":\"$(__tc_json_str "${USER-}")\"}"
 "#;
 
 /// Resolve the remote-completion placeholders in a hook body. `query` adds
@@ -571,7 +573,7 @@ fn splice_comp(body: &str, query: bool) -> String {
 /// The bash hook body as SHIPPED — `BASH_HOOKS` with the remote-completion
 /// pieces spliced in. `{TOKEN}` is deliberately left for the caller (the
 /// login rcfile and the nested injection each substitute their own).
-fn bash_hooks_body() -> String {
+pub(crate) fn bash_hooks_body() -> String {
     splice_comp(BASH_HOOKS, true)
 }
 
@@ -880,6 +882,496 @@ pub fn ssh_bootstrap_body(rc: &[u8]) -> String {
     )
 }
 
+/// remote-persistence: what the held variant of the bootstrap needs to know.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldSpawn {
+    /// The Pulse terminal id — the remote session id.
+    pub id: Uuid,
+    /// This connection's holder token (stamped on the holder's verbs).
+    pub htok: String,
+    /// `<inst>:<mark>` of the last durable holder mark, if any.
+    pub since: Option<String>,
+    /// Content addresses (sha256[..12]) of holder binaries that may be on
+    /// the host, preferred first: the current build, then the build the
+    /// live holder itself runs (a Pulse update must still REATTACH to the
+    /// session an older holder is keeping).
+    pub hashes: Vec<String>,
+    /// Idle-at-a-bare-prompt reap policy in days (0 = never).
+    pub reap_days: u32,
+}
+
+/// The trust check every exec (and every install) of a holder binary passes
+/// first, in the SAME shell command as the exec, in plain POSIX sh with none
+/// of ' ! \ (the remote-body charset). No other account may be able to
+/// rename or replace any path component between the check and the exec:
+/// - `__ppt P`: P is ours, not a symlink, and not group/other-writable (the
+///   holder's own tree: ~/.pulse, ~/.pulse/rt, the build dir, the binary);
+/// - `__pdok D`: D is owned by root or by us, and not group/other-writable
+///   unless sticky (where only an entry's owner may rename it);
+/// - `__panc D`: `__pdok` holds for D and every ancestor up to `/`;
+/// - `__phome`: resolves `$HOME` (absolute only) ONCE to its physical path
+///   `__PH` and requires `__panc` of it. Every path used afterwards — each
+///   check, the install, the exec — is built on `__PH`, never on `$HOME`:
+///   a symlink anywhere in the logical home (an intermediate component, a
+///   symlinked home in a sticky or writable dir) can be re-pointed by its
+///   owner at any time, but nothing after the resolution goes through it.
+///   SH_TRUST runs it once on definition (`__PH` empty = untrusted);
+/// - `__phok BIN` = BIN lies under `__PH` and the holder tree there passes
+///   `__ppt`. A group-writable home without the sticky bit is refused like a
+///   world-writable one.
+pub const SH_TRUST: &str = "__ppt() { [ -L \"$1\" ] && return 1; [ -n \"$(find \"$1\" -prune -user \"$(id -u)\" 2>/dev/null)\" ] || return 1; \
+[ -n \"$(find \"$1\" -prune -perm -020 2>/dev/null)$(find \"$1\" -prune -perm -002 2>/dev/null)\" ] && return 1; return 0; }; \
+__pdok() { [ -n \"$(find \"$1\" -prune -user 0 2>/dev/null)$(find \"$1\" -prune -user \"$(id -u)\" 2>/dev/null)\" ] || return 1; \
+[ -n \"$(find \"$1\" -prune -perm -1000 2>/dev/null)\" ] && return 0; \
+[ -n \"$(find \"$1\" -prune -perm -020 2>/dev/null)$(find \"$1\" -prune -perm -002 2>/dev/null)\" ] && return 1; return 0; }; \
+__panc() { __pa_=\"$1\"; while :; do __pdok \"$__pa_\" || return 1; [ \"$__pa_\" = / ] && return 0; \
+__pa_=\"${__pa_%/*}\"; [ -n \"$__pa_\" ] || __pa_=/; done; }; \
+__phome() { __PH=; case \"$HOME\" in /*) ;; *) return 1;; esac; __ph_=$(cd \"$HOME/\" 2>/dev/null && pwd -P) || return 1; \
+case \"$__ph_\" in /*) ;; *) return 1;; esac; __panc \"$__ph_\" || return 1; __PH=\"$__ph_\"; export PULSE_HOME=\"$__PH\"; }; \
+__phok() { [ -n \"$__PH\" ] || return 1; case \"$1\" in \"$__PH\"/*) ;; *) return 1;; esac; \
+__ppt \"$__PH/.pulse\" && __ppt \"$__PH/.pulse/rt\" && __ppt \"${1%/*}\" && __ppt \"$1\"; }; __phome; ";
+
+/// The holder runs at all (noexec home, wrong arch, a corrupt file): proven
+/// by a harmless run right before the `exec`, in the same command — a
+/// failed `exec` would end the login `sh` instead of falling through to
+/// the plain shell (no POSIX sh survives a failed exec).
+fn runs_check(h: &str) -> String {
+    format!("\"{h}\" version >/dev/null 2>&1")
+}
+
+/// sha256 of file `$1` with whatever the host has (coreutils, perl's
+/// shasum, openssl), first field only; empty when none exists.
+/// M5: what a script typed into the user's own INTERACTIVE shell leaves
+/// behind: nothing — its trust helpers and their variables go at its end.
+pub const SH_TRUST_END: &str = "unset -f __ppt __pdok __panc __phome __phok 2>/dev/null; unset __PH __ph_ __pa_ PULSE_HOME";
+
+pub const SH_SHA256: &str = "__psha() { ( sha256sum \"$1\" || shasum -a 256 \"$1\" || openssl dgst -sha256 -r \"$1\" ) 2>/dev/null | cut -c1-64; }; ";
+
+
+/// remote-persistence: the held bootstrap body. Same contract and charset as
+/// `ssh_bootstrap_body` (no single quotes, backslashes or `!`), with ONE
+/// branch in front: when the rc decoded and a holder binary is present,
+/// exec the holder's attach client — which reattaches the session if it
+/// exists, or creates it running exactly the shell today's body would have
+/// run (`bash --rcfile "$f" -i`). Anything missing falls straight through to
+/// today's body: a host without the holder behaves exactly as before.
+/// (R16: production builds the command through `ssh_remote_command_held_as`;
+/// the creating body itself is what the tests read.)
+#[cfg(test)]
+pub fn ssh_bootstrap_body_held(rc: &[u8], held: &HeldSpawn) -> String {
+    ssh_bootstrap_body_held_as(rc, held, HeldMode::Create)
+}
+
+/// R16 (A10; the contract for r16-b's Astra 4 item): what a Pulse-lane held
+/// launch may do on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldMode {
+    /// Reattach the session, or CREATE it when none runs (`--create`):
+    /// a first launch, or a creation Pulse authorized separately.
+    Create,
+    /// ATTACH ONLY — a session id Pulse already knows (its checkpoint is
+    /// settled, an instance recorded): the attach line carries no
+    /// `--create`, and nothing on the host can start a shell with this
+    /// launch's rc — not the attach client (an absent session ends it
+    /// `verbs::ATTACH_ABSENT_RC` with an `hnote` {"kind":"absent"} stamped
+    /// with this launch's nonce; anything unproven ends it 8), and not the
+    /// body's own fallback (no usable holder binary: the rc is removed and
+    /// the body exits 8 — never today's plain shell). The pipe lane says
+    /// "absent" in its REFUSED frame (`"absent":true`, exit
+    /// `ATTACH_ABSENT_RC`) and otherwise falls back to the tty lane as ever.
+    AttachOnly,
+}
+
+/// R16 (A10): the exit status of an attach-only held body that found no
+/// usable holder binary on the host: nothing started, absence unproven (the
+/// attach client's own "uncertain" status, `NO_SHELL_RC`).
+pub const HELD_ATTACH_ONLY_NO_HOLDER_RC: i32 = 8;
+
+/// `ssh_bootstrap_body_held` in `mode` (see `HeldMode`).
+pub fn ssh_bootstrap_body_held_as(rc: &[u8], held: &HeldSpawn, mode: HeldMode) -> String {
+    let b64 = base64_encode(rc);
+    let safe = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-');
+    let hashes: Vec<String> = held
+        .hashes
+        .iter()
+        .filter(|h| !h.is_empty() && safe(h))
+        .map(|h| format!("\"$__PH/.pulse/rt/{h}/pulse-hold\""))
+        .collect();
+    let since = held
+        .since
+        .as_deref()
+        .filter(|s| safe(s))
+        .map(|s| format!(" --since {s}"))
+        .unwrap_or_default();
+    let htok = if safe(&held.htok) { held.htok.as_str() } else { "" };
+    let runs = runs_check("$h");
+    let create = if mode == HeldMode::Create { " --create" } else { "" };
+    let held_branch = if hashes.is_empty() || htok.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then {SH_TRUST}\
+             for h in {}; do if [ -x \"$h\" ] && __phok \"$h\" && {runs}; then export TC_RC=\"$f\" PULSE_HTOK={htok}; \
+             exec \"$h\" attach --id {}{create} --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
+             unset PULSE_HTOK PULSE_HOME; ",
+            hashes.join(" "),
+            held.id,
+            held.reap_days
+        )
+    };
+    // R16 (A10): an attach-only launch never falls through to a shell (its
+    // rc carries the session's hook token): with no usable holder binary it
+    // removes the rc and ends — nothing started, absence unproven.
+    let tail = match mode {
+        HeldMode::Create => "if command -v bash >/dev/null 2>&1; then \
+             if [ -s \"$f\" ]; then export TC_RC=\"$f\"; exec bash --rcfile \"$f\" -i; fi; \
+             rm -f -- \"$f\"; exec bash -i; fi; \
+             rm -f -- \"$f\"; exec sh -i"
+            .to_string(),
+        HeldMode::AttachOnly => format!("rm -f -- \"$f\"; exit {HELD_ATTACH_ONLY_NO_HOLDER_RC}"),
+    };
+    format!(
+        "f=$(mktemp); printf %s {b64} | base64 -d > \"$f\" 2>/dev/null; \
+         {held_branch}\
+         {tail}"
+    )
+}
+
+/// Phase 5, the pipe lane's remote command (`ssh -T`, no tty): the same
+/// rc and holder search as [`ssh_bootstrap_body_held`], with the attach
+/// client speaking pipe frames. With no usable holder it prints a line that
+/// is not a frame and exits — pulse.exe then falls back to the tty lane
+/// (there is no tty here for a plain shell). Empty when nothing is usable.
+pub fn ssh_pipe_command_held(rc: &[u8], held: &HeldSpawn) -> String {
+    ssh_pipe_command_held_as(rc, held, HeldMode::Create)
+}
+
+/// `ssh_pipe_command_held` in `mode` (see `HeldMode`).
+pub fn ssh_pipe_command_held_as(rc: &[u8], held: &HeldSpawn, mode: HeldMode) -> String {
+    let b64 = base64_encode(rc);
+    let safe = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-');
+    let hashes: Vec<String> = held
+        .hashes
+        .iter()
+        .filter(|h| safe(h))
+        .map(|h| format!("\"$__PH/.pulse/rt/{h}/pulse-hold\""))
+        .collect();
+    let since = held
+        .since
+        .as_deref()
+        .filter(|s| safe(s))
+        .map(|s| format!(" --since {s}"))
+        .unwrap_or_default();
+    if hashes.is_empty() || !safe(&held.htok) {
+        return String::new();
+    }
+    let runs = runs_check("$h");
+    let create = if mode == HeldMode::Create { " --create" } else { "" };
+    let body = format!(
+        "f=$(mktemp); printf %s {b64} | base64 -d > \"$f\" 2>/dev/null; \
+         if [ -s \"$f\" ] && command -v bash >/dev/null 2>&1; then {SH_TRUST}\
+         for h in {}; do if [ -x \"$h\" ] && __phok \"$h\" && {runs}; then export TC_RC=\"$f\" PULSE_HTOK={}; \
+         exec \"$h\" attach --pipe --id {}{create} --reap-days {}{since} -- bash --rcfile \"$f\" -i; fi; done; fi; \
+         rm -f -- \"$f\"; echo PULSE-NO-PIPE; exit 5",
+        hashes.join(" "),
+        held.htok,
+        held.id,
+        held.reap_days
+    );
+    debug_assert!(
+        !body.contains('\'') && !body.contains('!') && !body.contains('\\'),
+        "remote body must survive any login shell's single-quoting"
+    );
+    format!("sh -c '{body}'")
+}
+
+/// `ssh_remote_command` for a held session.
+pub fn ssh_remote_command_held(rc: &[u8], held: &HeldSpawn) -> String {
+    ssh_remote_command_held_as(rc, held, HeldMode::Create)
+}
+
+/// `ssh_remote_command_held` in `mode` (see `HeldMode`).
+pub fn ssh_remote_command_held_as(rc: &[u8], held: &HeldSpawn, mode: HeldMode) -> String {
+    let body = ssh_bootstrap_body_held_as(rc, held, mode);
+    debug_assert!(
+        !body.contains('\'') && !body.contains('!') && !body.contains('\\'),
+        "remote body must survive any login shell's single-quoting"
+    );
+    format!("sh -c '{body}'")
+}
+
+/// remote-persistence Phase 2 (typed `ssh host` in a pwsh/cmd tab): the
+/// PROMOTION, delivered through the nested-injection reader exactly like
+/// the hook body (`nested_injection_with`) into the remote login shell
+/// Pulse has just hooked. If a holder binary is present it writes a
+/// self-deleting rc (the user's ~/.bashrc, then the SAME hook body under the
+/// SAME nested token) and execs the holder's attach client — which
+/// reattaches the session if it is alive, or starts it running that rc.
+/// Without a holder it does nothing: the shell stays exactly as hooked.
+/// What a typed promotion must also know: the login user the ssh named
+/// (`root` only when the user asked for root — a promotion never turns a
+/// shell that BECAME root into a root-run holder), and sessions of this host
+/// whose kill could not get through the side lane (a password-only host):
+/// they are ended in-band first.
+#[derive(Debug, Clone, Default)]
+pub struct TypedExtras {
+    pub login_root: bool,
+    /// R11 (for B1-2, Astra 2): reattach ONLY — the attach line carries no
+    /// `--create`, so the client can never start a NEW shell (whose
+    /// creation token no checkpoint holds): with no live session it ends
+    /// (exit 3), never creates.
+    pub attach_only: bool,
+}
+
+/// `token`: the login shell's (the guard — only that shell runs this);
+/// `created`: the token a NEWLY created held shell is hooked with (N7: its
+/// own incarnation — never the login shell's token, whose counter its
+/// records would then share).
+pub fn typed_promotion_script(token: &str, created: &str, held: &HeldSpawn, extras: &TypedExtras) -> String {
+    let safe = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-');
+    let hashes: Vec<String> = held
+        .hashes
+        .iter()
+        .filter(|h| !h.is_empty() && safe(h))
+        .map(|h| format!("\"$__PH/.pulse/rt/{h}/pulse-hold\""))
+        .collect();
+    let since = held
+        .since
+        .as_deref()
+        .filter(|s| safe(s))
+        .map(|s| format!(" --since {s}"))
+        .unwrap_or_default();
+    let htok = if safe(&held.htok) { held.htok.as_str() } else { "" };
+    // K5/M5: the promotion is self-authenticating — EVERYTHING it does
+    // (the trust helpers' definitions included, and its final `unset`) runs
+    // inside one `if` whose condition is "this shell carries `token`"
+    // (`__TC_TOK`, which only Pulse's hooks set, and un-export right after
+    // setting it — so `set -a` does not hand it to a child shell; a user's
+    // own later `export __TC_TOK` would). In any other shell in front when
+    // it lands, nothing runs and nothing is defined; `${__TC_TOK-}` keeps
+    // it silent under `set -u`. The temp file is the LAST condition, so a
+    // refused promotion never leaves one behind. R10: the history scrub
+    // runs inside the guard too (first: the promotion may end in `exec`),
+    // and under `set -a` none of its own variables (`__PH`, `__pr`, `__h`…)
+    // is exported into the holder's — and so the held shell's —
+    // environment: allexport is off for the promotion and restored when it
+    // does not exec (Neon 1 R9-6).
+    let tok_ok = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric());
+    if hashes.is_empty() || htok.is_empty() || !tok_ok(token) || !tok_ok(created) || created == token {
+        return String::new();
+    }
+    // The rc: the user's ~/.bashrc, then the hook body under `created`, then
+    // its own removal. R11 (A5, Opus B R10-2): its head — everything up to
+    // and including the token line — is plain text; the token-independent
+    // rest travels gzip-compressed (base64) and is unpacked on the host
+    // (`base64 -d | gzip -dc`, the in-band upload's own tools; gzip checks
+    // the stream's CRC and length, so a damaged or partial body fails and
+    // the promotion does NOT exec — the shell stays as hooked). R10's plain
+    // rc left 105 bytes of a payload line's budget.
+    let hooks = bash_hooks_body().replace("{TOKEN}", created);
+    let (tok_line, rest) = hooks.split_once('\n').unwrap_or((hooks.as_str(), ""));
+    let rc_head = format!("[ -f ~/.bashrc ] && . ~/.bashrc\n{tok_line}\n");
+    let packed = gzip_b64(format!("{rest}[ -n \"$TC_RC\" ] && rm -f -- \"$TC_RC\"\n").as_bytes());
+    // Never inside a held session already: a holder's shell attaching to
+    // its own id would kick its own link (the session would be lost). Never
+    // in a shell that BECAME root (sudo -i / su in front of the prompt): the
+    // holder runs as the login user only.
+    let root_ok = if extras.login_root { "1" } else { "" };
+    let create = if extras.attach_only { "" } else { " --create" };
+    let runs = runs_check("$__h");
+    // R11 (A2, Astra 10): the promotion's own names lose any export
+    // attribute they arrived with BEFORE it assigns them (as the reader
+    // does): `set +a` alone keeps a name the user exported exported, and
+    // the holder — so the held shell — inherited it.
+    //
+    // R12 (A4, Astra medium): a promotion that does NOT exec the attach
+    // client says so, and why (`__pn`, the hex of one of
+    // `PROMO_NOT_EXECED`): one `hnote` {"kind":"promo","text":<why>}
+    // stamped with this spawn's nonce (`held.htok` — Pulse's `rt.nonce`),
+    // so Pulse retires exactly the runtime it installed for it instead of
+    // leaving it waiting for an attach that never comes. `undecoded`: the
+    // packed rc failed to unpack (gzip's CRC/length check, a missing gzip);
+    // `no-holder`: no holder binary passed its checks (or none could be
+    // exec'd); `not-run`: inside a held session, a shell that became root,
+    // no temp file. A shell without the episode's token prints nothing.
+    let [not_run, undecoded, no_holder] = PROMO_NOT_EXECED.map(|w| pulse_hold::hex(w.as_bytes()));
+    let note_pre = pulse_hold::hex(format!(r#"{{"kind":"{PROMO_NOTE_KIND}","text":""#).as_bytes());
+    let note_end = pulse_hold::hex(br#""}"#);
+    format!(
+        "if [ \"${{__TC_TOK-}}\" = {token} ]; then {BASH_HIST_SCRUB}unset {PROMO_NAMES}; case $- in *a*)set +a;__pra=1;;*)__pra=;;esac; {SH_TRUST}__pn={not_run}; if [ -z \"${{PULSE_HOLD_ID-}}\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }} && __pr=$(mktemp 2>/dev/null); then\n\
+         cat > \"$__pr\" <<'__PULSE_RC_EOF__'\n{rc_head}__PULSE_RC_EOF__\n\
+         __pn={undecoded}; printf %s {packed} | base64 -d 2>/dev/null | gzip -dc >> \"$__pr\" 2>/dev/null && __pn={no_holder} && \
+         for __h in {}; do if [ -x \"$__h\" ] && __phok \"$__h\" && {runs}; then export TC_RC=\"$__pr\" PULSE_HTOK={htok}; \
+         exec \"$__h\" attach --id {}{create} --reap-days {}{since} -- bash --rcfile \"$__pr\" -i; fi; done\n\
+         rm -f -- \"$__pr\"\nfi\nprintf '\\033]7717;{htok};hnote;{note_pre}%s{note_end}\\007' \"$__pn\"\n\
+         [ -n \"$__pra\" ]&&set -a; unset __pra __pn; unset __pr __h; {SH_TRUST_END}\nfi\n",
+        hashes.join(" "),
+        held.id,
+        held.reap_days
+    )
+}
+
+/// R12 (A4): why a promotion did not exec the attach client — the `text`
+/// of its `{"kind":"promo"}` note, in this order: `not-run`, `undecoded`,
+/// `no-holder` (see `typed_promotion_script`). Agreed with B1, which
+/// retires the unconfirmed runtime on any of them.
+pub const PROMO_NOT_EXECED: [&str; 3] = ["not-run", "undecoded", "no-holder"];
+
+/// R12 (A4): the `kind` of the note a promotion that did not exec prints.
+pub const PROMO_NOTE_KIND: &str = "promo";
+
+/// R11 (A2): every scratch name the promotion (and the `SH_TRUST` helpers
+/// it defines) assigns — cleared, export attribute and all, first.
+const PROMO_NAMES: &str = "__pra __pr __h __PH __ph_ __pa_ __pn";
+
+/// R11 (A5): gzip (best, no name, mtime 0: deterministic) then base64.
+fn gzip_b64(data: &[u8]) -> String {
+    use std::io::Write as _;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    // (Writing into a Vec cannot fail.)
+    let _ = gz.write_all(data);
+    base64_encode(&gz.finish().unwrap_or_default())
+}
+
+/// Phase 2: the kills of a host's sessions that the side lane could not
+/// end (no key auth), carried out by an interactive connection BEFORE its
+/// promotion — a payload of its own (the promotion alone already fills the
+/// reader's line budget). Each kill is acknowledged under the one-shot
+/// `ack` token ("killed <id>" / "absent <id>" — nothing else retires a
+/// queued kill), and the payload ends with "done": the cue to promote.
+/// Empty when nothing is usable.
+pub fn typed_kill_script(hashes: &[String], kills: &[Uuid], ack: &str, login_root: bool) -> String {
+    let safe = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-');
+    let bins: Vec<String> = hashes
+        .iter()
+        .filter(|h| safe(h))
+        .map(|h| format!("\"$__PH/.pulse/rt/{h}/pulse-hold\""))
+        .collect();
+    if bins.is_empty() || kills.is_empty() || !safe(ack) {
+        return String::new();
+    }
+    let each: String = kills
+        .iter()
+        .map(|k| {
+            format!(
+                "__r=$(\"$__h\" kill --id {k} 2>/dev/null); case \"$__r\" in *\"killed {k}\"*) {};; *\"absent {k}\"*) {};; esac; ",
+                inband_note(ack, "kill", &format!("killed {k}")),
+                inband_note(ack, "kill", &format!("absent {k}"))
+            )
+        })
+        .collect();
+    let root_ok = if login_root { "1" } else { "" };
+    let runs = runs_check("$__h");
+    format!(
+        "{SH_TRUST}if [ -z \"${{PULSE_HOLD_ID-}}\" ] && {{ [ \"$(id -u)\" != 0 ] || [ -n \"{root_ok}\" ]; }}; then\n\
+         for __h in {}; do if [ -x \"$__h\" ] && __phok \"$__h\" && {runs}; then {each}break; fi; done\nfi\n{}\nunset __h __r; {SH_TRUST_END}\n",
+        bins.join(" "),
+        inband_note(ack, "kill", "done")
+    )
+}
+
+/// The end line of an in-band upload's base64 stream.
+pub const INBAND_END: &str = "#pulse-up-end";
+
+/// The tail of EVERY streamed line (the end line included). Should the ssh
+/// die with a line half-read, the rest of that line reaches the LOCAL shell
+/// — no longer behind its `#`. With this tail no remainder runs anything in
+/// any shell it can reach: a remainder holding a word, or the `)`, is a
+/// syntax error in pwsh, Windows PowerShell, cmd, bash, sh and zsh (the line
+/// is rejected before anything in it runs); the two shortest remainders, ` <`
+/// and `<`, are a syntax error in the POSIX shells and cmd and, in Windows
+/// PowerShell, a lookup of a command named `<` — which cannot exist as a
+/// file on Windows (only the user's own profile could define one). The
+/// host's reader strips the tail.
+pub const INBAND_TAIL: &str = " ) <";
+
+/// `printf` of one holder `hnote` under the upload token `utok`, its JSON
+/// hex-encoded here (a fixed note needs no `od` on the host).
+fn inband_note(utok: &str, kind: &str, text: &str) -> String {
+    let json = format!(r#"{{"kind":"{kind}","text":"{text}"}}"#);
+    format!("printf '\\033]7717;{utok};hnote;{}\\007'", pulse_hold::hex(json.as_bytes()))
+}
+
+/// Phase 2, in-band upload step 1 (a host without key auth, reached by a
+/// typed `ssh`): report the platform and whether `base64`+`gzip` exist,
+/// as one `hnote` under the upload token. Empty when the token is unsafe.
+pub fn inband_arch_script(utok: &str) -> String {
+    if utok.is_empty() || !utok.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return String::new();
+    }
+    format!(
+        "__pa=\"$(uname -sm 2>/dev/null)|\"; command -v base64 >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 && command -v awk >/dev/null 2>&1 && awk 'BEGIN {{ fflush(\"/dev/null\") }}' >/dev/null 2>&1 && __pa=\"${{__pa}}tools\"\n\
+         __pa=\"${{__pa}}|uid$(id -u 2>/dev/null)\"\n\
+         printf '\\033]7717;{utok};hnote;%s\\007' \"$(printf '{{\"kind\":\"arch\",\"text\":\"%s\"}}' \"$__pa\" | command -p od -v -An -tx1 | command -p tr -d ' \\n')\"\n\
+         unset __pa\n"
+    )
+}
+
+/// Phase 2, in-band upload step 2: with echo off, read base64 lines up to
+/// [`INBAND_END`] from the tty, gunzip into a private temp file, self-check
+/// it against the expected sha and only then rename it into place — R11
+/// (A1, Astra 9): by the binary itself (`pulse-hold publish`), under the
+/// holder's publish lock, so no build collection interleaves. Reports
+/// `ready` (echo is off — the stream may start) and then `up` ok|fail.
+/// Input typed by the user meanwhile is held by Pulse, never read here.
+pub fn inband_upload_script(utok: &str, h12: &str, sha: &str) -> String {
+    let hexish = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !hexish(utok) || !hexish(h12) || !hexish(sha) {
+        return String::new();
+    }
+    format!(
+        "{SH_TRUST}{SH_SHA256}umask 077; __pd=; __pt=; __pr=0\n\
+         if [ -n \"$__PH\" ] && __pd=\"$__PH/.pulse/rt/{h12}\" && mkdir -p \"$__pd\" 2>/dev/null && __ppt \"$__PH/.pulse\" && __ppt \"$__PH/.pulse/rt\" && __ppt \"$__pd\" && __pt=$(mktemp \"$__pd/.up.XXXXXX\" 2>/dev/null); then\n\
+         stty -echo 2>/dev/null; {ready}\n\
+         awk -v t={utok} -v h={ackhex} '/^{end}/ {{ exit }} {{ sub(/^#/, \"\"); sub(/ [)] <$/, \"\"); print; if (NR % {every} == 0) {{ printf \"\\033]7717;%s;hnote;%s\\007\", t, h > \"/dev/tty\"; fflush(\"/dev/tty\") }} }}' | base64 -d 2>/dev/null | gzip -dc > \"$__pt\" 2>/dev/null\n\
+         stty echo 2>/dev/null\n\
+         [ \"$(__psha \"$__pt\")\" = \"{sha}\" ] && chmod 700 \"$__pt\" 2>/dev/null && \"$__pt\" self-check {sha} >/dev/null 2>&1 && \"$__pt\" publish \"$__pd\" >/dev/null 2>&1 && __pr=1\n\
+         rm -f \"$__pt\"\nfi\n\
+         if [ \"$__pr\" = 1 ]; then {ok}; else {fail}; fi\n\
+         unset __pd __pt __pr; unset -f __psha 2>/dev/null; {SH_TRUST_END}\n",
+        ready = inband_note(utok, "ready", ""),
+        end = INBAND_END,
+        ackhex = pulse_hold::hex(br#"{"kind":"ack","text":""}"#),
+        every = crate::daemon::persist::INBAND_ACK_EVERY,
+        ok = inband_note(utok, "up", "ok"),
+        fail = inband_note(utok, "up", "fail"),
+    )
+}
+
+/// A nested-injection payload carrying an arbitrary bash `body` (the
+/// promotion) instead of the hook body; zsh gets nothing to evaluate.
+/// K5: an EXECUTABLE payload for the hooked shell carrying `token` — it
+/// runs only in that shell (`__TC_TOK`, which Pulse's hooks set in it). In
+/// any other shell in front by the time it lands (the local shell after the
+/// link died — on WSL with no process evidence to have noticed — or a
+/// nested shell above it) the body is skipped: a shell's identity, not
+/// timing or process evidence, decides. An unsafe token yields no payload.
+pub fn nested_payload_for(token: &str, body: &str) -> Option<NestedInjection> {
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    // The reader line is scrubbed from the history FIRST (a body may end in
+    // `exec`) — and, R10 (Astra, Neon 1/2), only INSIDE the guard: in any
+    // other shell the payload defines, runs and deletes nothing (R9 ran the
+    // scrub before the guard: a wrong bash shell had a `__tc_hscrub` of its
+    // own replaced and unset, and a history entry deleted).
+    Some(nested_injection_with(&format!("if [ \"${{__TC_TOK-}}\" = '{token}' ]; then\n{BASH_HIST_SCRUB}{body}\nfi\n")))
+}
+
+/// The injection framing (the reader, the tagged lines) for a bash `body`
+/// that guards itself: `nested_payload_for`'s guarded body, or the
+/// self-guarded promotion — each runs `BASH_HIST_SCRUB` inside its guard.
+/// zsh is given nothing to evaluate.
+pub fn nested_injection_with(body: &str) -> NestedInjection {
+    NestedInjection {
+        reader: NESTED_READER.to_string(),
+        bash_b64: base64_encode(body.as_bytes()),
+        zsh_b64: String::new(),
+        erase_row: None,
+        ack_tok: None,
+    }
+}
+
 /// The ONE argv element appended after the ssh destination: `sh -c '<body>'`.
 /// The remote login shell — whatever it is — sees a single simple command
 /// (valid in every shell family); everything interesting is POSIX inside sh.
@@ -908,7 +1400,7 @@ pub fn ssh_remote_command(rc: &[u8]) -> String {
 ///     arithmetic stays correct.
 ///
 /// Only ever delivered by the nested injection: Pulse's own spawns exec bash.
-const ZSH_HOOKS: &str = r#"__TC_TOK='{TOKEN}'; __TC_N=0; __TC_CD=
+const ZSH_HOOKS: &str = r#"__TC_TOK='{TOKEN}'; typeset +x __TC_TOK 2>/dev/null; __TC_N=0; __TC_CD=
 __tc_emit() {
   local hex; hex=$(printf %s "$2" | command -p od -v -An -tx1 | command -p tr -d ' \n')
   printf '\033]7717;%s;%s;%s\007' "$__TC_TOK" "$1" "$hex"
@@ -934,15 +1426,17 @@ __tc_pre() {
 typeset -ga precmd_functions preexec_functions
 precmd_functions=(__tc_pre ${precmd_functions:#__tc_pre})
 preexec_functions=(${preexec_functions:#__tc_preexec} __tc_preexec)
-__tc_emit init "{\"v\":1,\"pid\":$$,\"shell\":\"zsh\",\"home\":\"$(__tc_json_str "$HOME")\",\"user\":\"$(__tc_json_str "$USER")\"}"
+__tc_emit init "{\"v\":1,\"pid\":$$,\"shell\":\"zsh\",\"home\":\"$(__tc_json_str "${HOME-}")\",\"user\":\"$(__tc_json_str "${USER-}")\"}"
 "#;
 
 /// The bash tail appended to `BASH_HOOKS` for an INJECTED (nested) shell:
 /// scrub the injection line out of the interactive history so the user's
 /// `history` / Up-arrow never shows Pulse's plumbing.
 ///
-/// Gated on the last entry actually being ours (`__pulse_z`, a variable name
-/// that exists nowhere else): with `HISTCONTROL=ignorespace` — Ubuntu's stock
+/// Gated on the last entry actually being ours (`__pulse_b`, a name that
+/// exists nowhere else — R15: the reader line's own fish-head list; R14 keyed
+/// on `__pulse_z`, which the shortened POSIX reader no longer spells): with
+/// `HISTCONTROL=ignorespace` — Ubuntu's stock
 /// `ignoreboth` includes it — our leading-space line was never recorded at
 /// all and entry 1 is then the USER'S last command, which must obviously
 /// never be deleted. Belt (leading space) and braces (this scrub), because
@@ -950,7 +1444,7 @@ __tc_emit init "{\"v\":1,\"pid\":$$,\"shell\":\"zsh\",\"home\":\"$(__tc_json_str
 const BASH_HIST_SCRUB: &str = r#"__tc_hscrub() {
   local h n
   h=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)
-  case $h in *__pulse_z*) ;; *) return 0 ;; esac
+  case $h in *__pulse_b*) ;; *) return 0 ;; esac
   h=${h#"${h%%[! ]*}"}; n=${h%%[!0-9]*}
   [ -n "$n" ] && builtin history -d "$n" 2>/dev/null
   return 0
@@ -960,10 +1454,30 @@ __tc_hscrub; unset -f __tc_hscrub
 
 /// Hard cap on ONE injected line's bytes. While our `read` builtin runs, the
 /// remote tty is back in CANONICAL mode (readline hands the terminal back
-/// between commands) and Linux's line discipline SILENTLY DROPS a canonical
-/// line longer than `N_TTY_BUF_SIZE` (4096) — a truncated payload would eval
-/// to garbage. Every line stays well under it; pinned by a unit test.
-pub const NESTED_LINE_MAX: usize = 3500;
+/// between commands) and Linux's line discipline SILENTLY DROPS what a
+/// canonical line holds beyond `N_TTY_BUF_SIZE` (4096). Every line stays
+/// under it with ≥ 290 bytes to spare, tag and newline included; pinned by
+/// unit tests, including the longest payload there is — the REATTACH
+/// promotion with two builds listed and the longest `--since` (3625 bytes
+/// as of round 8; it exceeded the earlier 3500 in round 7).
+///
+/// SUPPORTED PLATFORMS, precisely (M9): this is a LINUX budget.
+///   - Linux remote shells (any distro, bash or zsh): every Pulse line fits.
+///   - The persistence payloads (the typed promotion, the kill phase, the
+///     in-band upload steps) only ever go to holder hosts, and the holder is
+///     Linux-only (musl x86_64/aarch64 builds): Linux is the whole target.
+///   - macOS and the BSDs cap a canonical line at `MAX_CANON` (1024). The
+///     nested HOOK injection lines (2383 bytes today) were already above it
+///     on main (its zsh line ≥ 1429 bytes — measured in review R7-9), so
+///     nested hooks into a non-Linux remote shell were never supported; that
+///     is pre-existing and stays so. What changed (M9): a line the tty
+///     truncates no longer reaches `eval` — the reader checks each body's
+///     `cksum` first, so such a host gets NO hooks, never a fragment run.
+///
+/// Bounded multi-line framing under 1024 bytes per line was weighed and not
+/// done: it changes the reader's fixed four-line arity that every lane and
+/// the desync guards rely on, and buys a platform the holder does not run.
+pub const NESTED_LINE_MAX: usize = 3800;
 
 /// The reader line — the only line of the injection a terminal ever echoes,
 /// and the one the erase row below wipes back off the screen.
@@ -999,15 +1513,64 @@ pub const NESTED_LINE_MAX: usize = 3500;
 ///     input lock, so the first being ours means the rest are too — and a
 ///     first line that is not ours stops the reads cold: nothing is listed,
 ///     erased or evaluated, and no more of the user's lines are swallowed;
-///   - the tags lead with ` #`, so if the payload ever lands at a live prompt
-///     instead (that desync), each line is an inert comment, not base64 run
-///     as a command.
+///   - R11 (A2, Astra 10): every payload line is the `:` no-op with ONE
+///     quoted argument — ` : ' #pb:'<base64>` (and `pc`, `pz`), and
+///     ` : ' #pe:<row>|<CRC> <LEN>|<CRC> <LEN>'` — so if the payload ever
+///     lands at a live prompt instead (that desync), it does NOTHING, the
+///     same in bash, dash, busybox sh and zsh: no command is looked up (no
+///     command-not-found handler ever receives the payload), no pipeline
+///     runs, and no glob is expanded (the quote holds the `#`, which is an
+///     extended-glob operator in zsh; only base64 follows it). R10's
+///     ` #`-led lines were comments in bash but COMMAND WORDS in an
+///     interactive zsh (no `INTERACTIVE_COMMENTS` by default): `#pb:<base64>`
+///     went whole to a zsh command-not-found handler, and the erase line was
+///     a pipeline. What stays: an interactive shell RECORDS a line typed at
+///     its prompt (zsh's `HIST_IGNORE_SPACE` and bash's `HISTCONTROL` are
+///     off by default) — a stray payload line is history text, never a
+///     command. The `generated_scripts` probe types the four lines at
+///     interactive bash and zsh prompts (zsh also with `EXTENDED_GLOB`)
+///     with an observing command-not-found handler and history on. A stray
+///     line only arises from a desync (the first `read` took a line of the
+///     user's): the reader itself is accepted by an interactive zsh (below).
 ///
 /// Before this, the reader `eval`ed whatever four lines came next: a line the
 /// user submitted between the reader and the payload became `__pulse_b`, the
 /// payload shifted by one, the zsh body was evaluated by bash, the user's
 /// bytes were base64-decoded into the evaluated string, and the erase line
 /// was left to run at the prompt.
+///
+/// N9: the proof is checked, not assumed: the expected sum must be a
+/// well-formed `CRC LENGTH` pair, `cksum` must SUCCEED (R8 compared its
+/// output — empty when it is missing — with an expected sum that could be
+/// empty too), and `base64 -d` must succeed with a non-empty body; only
+/// then is it evaluated. `${BASH_VERSION-}`/`${ZSH_VERSION-}` keep the line
+/// working under `set -u`. Under `set -a` the reader turns allexport off
+/// for its own staging variables (the encoded body carries the token — R8
+/// exported it to every child) and restores it for the body; none of its
+/// variables is ever exported, so an `exec` in the body (the promotion)
+/// hands none of them on.
+///
+/// M9: NOTHING IS EVALUATED UNLESS IT ARRIVED WHOLE. The erase line also
+/// carries the POSIX `cksum` (CRC and length) of the bash body's base64 and
+/// of the zsh body's (`#pe:<row>|<bash sum>|<zsh sum>`); the reader
+/// evaluates its family's body only when `cksum` of what it read equals the
+/// sum it was sent. A line the tty truncated (its tag survives a cut TAIL),
+/// a lost or merged line, or a host without `cksum` evaluates nothing — it
+/// fails closed (no hooks), it never runs a fragment of the body.
+///
+/// R10 (Opus B R9-1): NO `!` ANYWHERE IN THE LINE. The reader is TYPED at an
+/// interactive prompt, where history expansion runs before the shell parses
+/// anything: zsh (`BANG_HIST`, on by default) took R9's `*[!0-9]*` for the
+/// history reference `!0`, printed "event not found" and DISCARDED the whole
+/// line — so `stty -echo` and the `read`s never ran, nested hooks never
+/// installed in an interactive zsh (since v0.1.22), and the four payload
+/// lines landed at the zsh prompt. (bash happened to spare it: it does not
+/// expand `!` right after `[`.) The negation is spelled `[^0-9]`, which
+/// bash, zsh, dash and busybox sh all accept. A `^` is history syntax only
+/// at the very start of a line (quick substitution); the line starts with a
+/// space. Pinned by `typed_lines_survive_an_interactive_shell` and executed
+/// at a real interactive bash and zsh prompt through a pty by the
+/// `generated_scripts` probe.
 ///
 /// Pure POSIX: it has to parse in whatever shell the nested world turned out
 /// to be, before that shell has told us what it is.
@@ -1020,12 +1583,134 @@ pub const NESTED_LINE_MAX: usize = 3500;
 ///     discipline silently truncates would eval to garbage. The arity is
 ///     FIXED at four lines in every branch — an empty continuation is still a
 ///     line `read` consumes — so an unknown shell can never fall out of step.
-const NESTED_READER: &str = " stty -echo 2>/dev/null;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};case $__pulse_e in ''|*[!0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_e\";;esac;[ -n \"$BASH_VERSION\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'};[ -n \"$ZSH_VERSION\" ]&&__pulse_h=${__pulse_z#' #pz:'};;esac;;esac;;esac;;esac;[ -n \"$__pulse_h\" ]&&eval \"$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)\";unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h";
+///
+/// R13 (A4, Opus A R12-1): "NO HOOKS HERE". A shell that evaluates nothing
+/// (ash, dash, busybox or a container's sh — no bash or zsh body for its
+/// family — or a bash/zsh without `cksum`/`base64`, or damaged lines) never
+/// sends the `init` Pulse holds typed-ahead input for; R12 froze that input
+/// for `INIT_TIMEOUT` and then dropped it. The reader now SAYS so, once,
+/// after `stty echo`: `ESC]7717;<tok>;hnote;<hex>BEL` with the hex of
+/// `NOHOOK_NOTE_FAMILY_JSON` (no family) or `NOHOOK_NOTE_DECODE_JSON`
+/// (nothing decoded), where `<tok>` is the injection's own hook token
+/// (`NestedInjection::ack_tok`, the erase line's last field, taken into
+/// `__pulse_t`). Only when all four tags matched (`__pulse_t` is assigned
+/// only inside their gate: the lines are ours, whole), nothing was
+/// evaluated (the eval path unsets `__pulse_t` before its eval: its own
+/// `init` is its answer), the token is lowercase hex, and — like the hook
+/// body — only in a shell that
+/// carries NO Pulse token (`[ -z "${__TC_TOK-}" ]`): a parent shell that
+/// is back in front (the nested one already exited) can never send it.
+///
+/// R14 (A4, Astra 15): FISH. fish cannot parse POSIX, so R13's reader never
+/// answered there (the daemon held typed input for its 10 s backstop, and
+/// the four payload lines landed at fish's prompt). The line now opens with
+/// a POLYGLOT head the two families split differently:
+/// ` true '\' ; : ';<FISH>;#'; <POSIX reader>`. POSIX has no escape inside
+/// single quotes, so `'\'` is a backslash and `<FISH>` is the quoted
+/// argument of `:` (inert); fish reads `\'` as an escaped quote, so its
+/// string runs on to the `'` before `;<FISH>`, it runs `<FISH>`, and the
+/// `#` makes the POSIX reader a comment. `<FISH>` holds no `'` (it would end
+/// POSIX's quote) and no `!`. It is fish's READER: it takes the same four
+/// lines (`head -n 4` in a `sh` with echo off — the payload stays
+/// invisible), checks their tags, erases the echoed reader by the same row,
+/// and says "no hooks here" (`why: family`) under the injection's token —
+/// evaluating nothing (there is no fish body), and never in a shell that
+/// carries a Pulse token. Run in real fish, dash, busybox sh, bash and zsh
+/// by `generated_scripts`.
+///
+/// R15 (A9, Opus B R14-1, reproduced): THE LINE IS TYPED AT A LINE EDITOR,
+/// and busybox ash's holds about 2048 bytes (Alpine): R14's fish head grew
+/// the line to 2583 bytes, ash cut it, and `sudo su` into ash sat at the
+/// `> ` continuation prompt with the payload and the user's next commands
+/// absorbed into an unterminated command line (it worked in R13). The line
+/// is now capped at `READER_LINE_MAX` (pinned), separately from
+/// `NESTED_LINE_MAX` (the payload lines are read by `read`, not the line
+/// editor). To get there, with the same logic: the POSIX staging variables
+/// are `__q<x>` (R14: `__pulse_<x>`; a prefix no Pulse body uses — the
+/// bodies the reader evaluates use `__p<x>` names of their own — every one
+/// cleared first and last); the fish head keeps the readable `__pulse_b`
+/// (its own, block-local list of the four lines — the line still says whose
+/// plumbing it is), checks the four tags in ONE anchored match over their
+/// first nine bytes (a regex: fish 4's globs have no `?`), and its locals
+/// are short; the two "no hooks here" notes share
+/// their hex head and tail (`printf` joins them around the family word —
+/// the bytes sent are the same). Typed at an interactive busybox ash on a
+/// pty by `generated_scripts`, and at root's ash after `sudo su` by the
+/// `nohook_ash` probe.
+const NESTED_READER_TEMPLATE: &str = " true '\\' ; : ';begin;set -l __pulse_b (sh -c \"stty -echo;head -n 4;stty echo\" 2>/dev/null);if string match -qr -- \"^ : . #pb: : . #pc: : . #pz: : . #pe:\\$\" (string join \"\" (string sub -l 9 -- $__pulse_b \"\"));set -l r (string match -r -- \"#pe:([0-9]+)[|]\" $__pulse_b[4]);set -q r[2];and printf \"\\e[%s;1H\\e[J\" $r[2];set -l t (string match -r -- \"[|]([0-9a-f]+).\\$\" $__pulse_b[4]);if not set -q __TC_TOK;and set -q t[2];printf \"\\e]7717;%s;hnote;%s\\a\" $t[2] {NOHOOK_FAMILY_HEX};end;end;end;#'; unset __qa __qb __qc __qz __qe __qh __qr __qk __qs __qd __qt __qx;stty -echo 2>/dev/null;case $- in *a*)set +a;__qa=1;;*)__qa=;;esac;__qh=;IFS= read -r __qb;case $__qb in \" : ' #pb:'\"*)IFS= read -r __qc;IFS= read -r __qz;IFS= read -r __qe;;esac;stty echo 2>/dev/null;__qk=;case $__qb in \" : ' #pb:'\"*)case $__qc in \" : ' #pc:'\"*)case $__qz in \" : ' #pz:'\"*)case $__qe in \" : ' #pe:\"*)__qe=${__qe#\" : ' #pe:\"};__qe=${__qe%\"'\"};__qr=${__qe%%|*};__qe=${__qe#*|};case $__qr in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__qr\";;esac;__qt=${__qe##*|};__qe=${__qe%|*};[ -n \"${BASH_VERSION-}\" ]&&__qh=${__qb#\" : ' #pb:'\"}${__qc#\" : ' #pc:'\"}&&__qk=${__qe%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__qh=${__qz#\" : ' #pz:'\"}&&__qk=${__qe#*|};;esac;;esac;;esac;;esac;case $__qk in [0-9]*' '[0-9]*)__qs=$(printf %s \"$__qh\"|cksum 2>/dev/null)&&[ \"$__qs\" = \"$__qk\" ]&&__qd=$(printf %s \"$__qh\"|base64 -d 2>/dev/null)&&[ -n \"$__qd\" ]&&{ unset __qb __qc __qz __qe __qh __qr __qk __qs __qt;[ -n \"$__qa\" ]&&set -a;eval \"$__qd\";};;esac;[ -z \"${__TC_TOK-}\" ]&&case ${__qt-} in ''|*[^0-9a-f]*);;*)__qx={NOHOOK_DECODE_WORD};case $__qk in '')__qx={NOHOOK_FAMILY_WORD};;esac;printf '\\033]7717;%s;hnote;{NOHOOK_HEX_HEAD}%s{NOHOOK_HEX_TAIL}\\007' \"$__qt\" \"$__qx\";;esac;unset __qb __qc __qz __qe __qh __qr __qk __qs __qd __qt __qx;[ -n \"${__qa-}\" ]&&set -a;unset __qa";
+/// R14: round 14's reader (the fish head, 2583 bytes: too long for
+/// busybox ash's line editor) — still Pulse's own noise in a journal
+/// recorded before the upgrade.
+const R14_READER_TEMPLATE: &str = " true '\\' ; : ';begin; set -l __pulse_l (sh -c \"stty -echo 2>/dev/null; head -n 4; stty echo 2>/dev/null\"); if test (count $__pulse_l) -eq 4; and string match -q -- \" : *#pb:*\" $__pulse_l[1]; and string match -q -- \" : *#pc:*\" $__pulse_l[2]; and string match -q -- \" : *#pz:*\" $__pulse_l[3]; and string match -q -- \" : *#pe:*\" $__pulse_l[4]; set -l __pulse_r (string match -r -- \"^ : . #pe:([0-9]+)[|]\" $__pulse_l[4]); set -q __pulse_r[2]; and printf \"\\e[%s;1H\\e[J\" $__pulse_r[2]; set -l __pulse_t (string match -r -- \"[|]([0-9a-f]+).\\$\" $__pulse_l[4]); if not set -q __TC_TOK; and set -q __pulse_t[2]; printf \"\\e]7717;%s;hnote;%s\\a\" $__pulse_t[2] {NOHOOK_FAMILY_HEX}; end; end; end;#'; unset __pulse_a __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_t __pulse_x;stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in \" : ' #pb:'\"*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in \" : ' #pb:'\"*)case $__pulse_c in \" : ' #pc:'\"*)case $__pulse_z in \" : ' #pz:'\"*)case $__pulse_e in \" : ' #pe:\"*)__pulse_e=${__pulse_e#\" : ' #pe:\"};__pulse_e=${__pulse_e%\"'\"};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;__pulse_t=${__pulse_e##*|};__pulse_e=${__pulse_e%|*};[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#\" : ' #pb:'\"}${__pulse_c#\" : ' #pc:'\"}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#\" : ' #pz:'\"}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_t;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;[ -z \"${__TC_TOK-}\" ]&&case ${__pulse_t-} in ''|*[^0-9a-f]*);;*)case $__pulse_k in '')__pulse_x={NOHOOK_FAMILY_HEX};;*)__pulse_x={NOHOOK_DECODE_HEX};;esac;printf '\\033]7717;%s;hnote;%s\\007' \"$__pulse_t\" \"$__pulse_x\";;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_t __pulse_x;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
+const R13_READER_TEMPLATE: &str = " unset __pulse_a __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_t __pulse_x;stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in \" : ' #pb:'\"*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in \" : ' #pb:'\"*)case $__pulse_c in \" : ' #pc:'\"*)case $__pulse_z in \" : ' #pz:'\"*)case $__pulse_e in \" : ' #pe:\"*)__pulse_e=${__pulse_e#\" : ' #pe:\"};__pulse_e=${__pulse_e%\"'\"};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;__pulse_t=${__pulse_e##*|};__pulse_e=${__pulse_e%|*};[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#\" : ' #pb:'\"}${__pulse_c#\" : ' #pc:'\"}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#\" : ' #pz:'\"}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_t;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;[ -z \"${__TC_TOK-}\" ]&&case ${__pulse_t-} in ''|*[^0-9a-f]*);;*)case $__pulse_k in '')__pulse_x={NOHOOK_FAMILY_HEX};;*)__pulse_x={NOHOOK_DECODE_HEX};;esac;printf '\\033]7717;%s;hnote;%s\\007' \"$__pulse_t\" \"$__pulse_x\";;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d __pulse_t __pulse_x;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
+/// The reader line itself: `NESTED_READER_TEMPLATE` with the hex of the two
+/// "no hooks here" notes (`NOHOOK_NOTE_FAMILY_JSON`, `NOHOOK_NOTE_DECODE_JSON`).
+static NESTED_READER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| reader_from(NESTED_READER_TEMPLATE));
+/// R15: round 14's reader — still Pulse's own noise in an older journal.
+static R14_READER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| reader_from(R14_READER_TEMPLATE));
+
+/// R15 (A9, Opus B R14-1): the most bytes the READER line may have. It is
+/// typed at the nested shell's prompt, into its line editor: busybox ash's
+/// (Alpine) cuts a line at about 2048 bytes (measured: 2000 runs, 2100 is
+/// cut) and leaves the shell in a quote continuation. Separate from
+/// `NESTED_LINE_MAX`, which bounds the payload lines (`read` takes those,
+/// in canonical mode).
+pub const READER_LINE_MAX: usize = 2000;
+/// R14: round 13's reader (no fish head) — still Pulse's own noise in a
+/// journal recorded before the upgrade.
+static R13_READER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| reader_from(R13_READER_TEMPLATE));
+
+/// A reader template with the hex of the two "no hooks here" notes — whole
+/// (`{NOHOOK_FAMILY_HEX}`, `{NOHOOK_DECODE_HEX}`), or (R15) as their common
+/// head and tail around the word that tells them apart
+/// (`{NOHOOK_HEX_HEAD}`, `{NOHOOK_FAMILY_WORD}`/`{NOHOOK_DECODE_WORD}`,
+/// `{NOHOOK_HEX_TAIL}`): the reader prints head, word, tail — the same bytes.
+fn reader_from(template: &str) -> String {
+    let kind = format!("\"kind\":\"{NOHOOK_KIND}\"");
+    debug_assert!(NOHOOK_NOTE_FAMILY_JSON.contains(&kind) && NOHOOK_NOTE_DECODE_JSON.contains(&kind));
+    let (fam, dec) = (NOHOOK_NOTE_FAMILY_JSON.as_bytes(), NOHOOK_NOTE_DECODE_JSON.as_bytes());
+    let head = fam.iter().zip(dec).take_while(|(a, b)| a == b).count();
+    let tail = fam.iter().rev().zip(dec.iter().rev()).take_while(|(a, b)| a == b).count();
+    template
+        .replace("{NOHOOK_FAMILY_HEX}", &pulse_hold::hex(fam))
+        .replace("{NOHOOK_DECODE_HEX}", &pulse_hold::hex(dec))
+        .replace("{NOHOOK_HEX_HEAD}", &pulse_hold::hex(&fam[..head]))
+        .replace("{NOHOOK_HEX_TAIL}", &pulse_hold::hex(&fam[fam.len() - tail..]))
+        .replace("{NOHOOK_FAMILY_WORD}", &pulse_hold::hex(&fam[head..fam.len() - tail]))
+        .replace("{NOHOOK_DECODE_WORD}", &pulse_hold::hex(&dec[head..dec.len() - tail]))
+}
+
+/// N9: the reader lines earlier Pulse builds typed, still recognized as
+/// Pulse's own noise in a journal recorded before an upgrade (a typed
+/// splice must not be refused over one): v0.1.22 (= round 7), round 8,
+/// round 9 (the last with the `[!0-9]` an interactive zsh rejected),
+/// round 10, rounds 11–12 (`R12_READER`: before the "no hooks here" note).
+const PAST_NESTED_READERS: [&str; 5] = [R7_READER, R8_READER, R9_READER, R10_READER, R12_READER];
+const R7_READER: &str = " stty -echo 2>/dev/null;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};case $__pulse_e in ''|*[!0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_e\";;esac;[ -n \"$BASH_VERSION\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'};[ -n \"$ZSH_VERSION\" ]&&__pulse_h=${__pulse_z#' #pz:'};;esac;;esac;;esac;;esac;[ -n \"$__pulse_h\" ]&&eval \"$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)\";unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h";
+const R8_READER: &str = " stty -echo 2>/dev/null;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[!0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;[ -n \"$BASH_VERSION\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'}&&__pulse_k=${__pulse_e%%|*};[ -n \"$ZSH_VERSION\" ]&&__pulse_h=${__pulse_z#' #pz:'}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;[ -n \"$__pulse_h\" ]&&[ \"$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)\" = \"$__pulse_k\" ]&&eval \"$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)\";unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k";
+const R9_READER: &str = " stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[!0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#' #pz:'}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
+const R10_READER: &str = " unset __pulse_a __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d;stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in ' #pb:'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in ' #pb:'*)case $__pulse_c in ' #pc:'*)case $__pulse_z in ' #pz:'*)case $__pulse_e in ' #pe:'*)__pulse_e=${__pulse_e#' #pe:'};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#' #pb:'}${__pulse_c#' #pc:'}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#' #pz:'}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
+const R12_READER: &str = " unset __pulse_a __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d;stty -echo 2>/dev/null;case $- in *a*)set +a;__pulse_a=1;;*)__pulse_a=;;esac;__pulse_h=;IFS= read -r __pulse_b;case $__pulse_b in \" : ' #pb:'\"*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac;stty echo 2>/dev/null;__pulse_k=;case $__pulse_b in \" : ' #pb:'\"*)case $__pulse_c in \" : ' #pc:'\"*)case $__pulse_z in \" : ' #pz:'\"*)case $__pulse_e in \" : ' #pe:\"*)__pulse_e=${__pulse_e#\" : ' #pe:\"};__pulse_e=${__pulse_e%\"'\"};__pulse_r=${__pulse_e%%|*};__pulse_e=${__pulse_e#*|};case $__pulse_r in ''|*[^0-9]*);;*)printf '\\033[%s;1H\\033[J' \"$__pulse_r\";;esac;[ -n \"${BASH_VERSION-}\" ]&&__pulse_h=${__pulse_b#\" : ' #pb:'\"}${__pulse_c#\" : ' #pc:'\"}&&__pulse_k=${__pulse_e%%|*};[ -n \"${ZSH_VERSION-}\" ]&&__pulse_h=${__pulse_z#\" : ' #pz:'\"}&&__pulse_k=${__pulse_e#*|};;esac;;esac;;esac;;esac;case $__pulse_k in [0-9]*' '[0-9]*)__pulse_s=$(printf %s \"$__pulse_h\"|cksum 2>/dev/null)&&[ \"$__pulse_s\" = \"$__pulse_k\" ]&&__pulse_d=$(printf %s \"$__pulse_h\"|base64 -d 2>/dev/null)&&[ -n \"$__pulse_d\" ]&&{ unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s;[ -n \"$__pulse_a\" ]&&set -a;eval \"$__pulse_d\";};;esac;unset __pulse_b __pulse_c __pulse_z __pulse_e __pulse_h __pulse_r __pulse_k __pulse_s __pulse_d;[ -n \"${__pulse_a-}\" ]&&set -a;unset __pulse_a";
+
+/// Is `cmd` the reader line Pulse itself typed to inject hooks (as a block
+/// records it — possibly shell-truncated)? Pulse's own noise, never a
+/// command the user ran.
+pub(crate) fn is_nested_reader(cmd: &str) -> bool {
+    let c = cmd.trim();
+    c.len() >= 24
+        && [NESTED_READER.as_str(), R14_READER.as_str(), R13_READER.as_str()].into_iter().chain(PAST_NESTED_READERS).any(|r| {
+            let r = r.trim();
+            r.starts_with(c) || c.starts_with(r)
+        })
+}
 
 /// The four payload tags, in the order `NESTED_READER` reads the lines: bash
 /// body (first half), bash body (second half), zsh body, erase row. Each is
 /// spelled out literally in the reader, and the goldens pin that they agree.
-pub const NESTED_TAGS: [&str; 4] = [" #pb:", " #pc:", " #pz:", " #pe:"];
+/// R11: each line is ` : '<tag>'…` — the `:` no-op with one quoted argument
+/// at any POSIX-family prompt it strays to, zsh included (see
+/// `NESTED_READER`); the erase line's quote closes at its end.
+pub const NESTED_TAGS: [&str; 4] = [" : ' #pb:'", " : ' #pc:'", " : ' #pz:'", " : ' #pe:"];
 
 /// One nested-shell hook injection, as the lines the daemon types.
 #[derive(Debug, Clone)]
@@ -1051,23 +1736,46 @@ pub struct NestedInjection {
     /// daemon mirror, live client, replay reconstruction — reproduces the
     /// same clean screen from the same bytes.
     pub erase_row: Option<usize>,
+    /// R13 (A4): the token the reader's "no hooks here" note is stamped
+    /// with (see `NESTED_READER`) — the hook token of a hook injection
+    /// (`nested_injection`); None for a payload a hooked shell runs
+    /// (`nested_injection_with`): no note. Rides the erase line's last
+    /// field (empty when None).
+    pub ack_tok: Option<String>,
 }
+
+/// R13 (A4): the `hnote` kind of the reader's "no hooks here" note.
+pub const NOHOOK_KIND: &str = "nohook";
+/// R13 (A4): the note's JSON when the shell is neither bash nor zsh.
+pub const NOHOOK_NOTE_FAMILY_JSON: &str = r#"{"v":1,"kind":"nohook","why":"family"}"#;
+/// R13 (A4): the note's JSON when a bash or zsh decoded nothing.
+pub const NOHOOK_NOTE_DECODE_JSON: &str = r#"{"v":1,"kind":"nohook","why":"decode"}"#;
 
 /// Build the injection for `token` — the hook token the daemon registered
 /// for THIS nested shell (its own, alongside the outer shell's; see
 /// `blocks::BlockStore::push_nested_token`).
+/// M5: the head of a hook injection's body — it installs only into a shell
+/// that carries no Pulse token yet.
+const HOOK_GUARD: &str = "if [ -z \"${__TC_TOK-}\" ]; then\n";
 pub fn nested_injection(token: &str) -> NestedInjection {
+    // M5 (HookFirst hardening): a hook injection installs into a shell that
+    // carries NO Pulse token yet — a shell that already has one (the local
+    // shell left in front after a link died) is not the one it was meant
+    // for, and must never be handed this episode's token.
+    // N9: the history scrub too — a mis-landed injection runs NOTHING in
+    // a shell that already has a token (R8 ran the scrub after `fi`).
     let bash = format!(
-        "{}{}",
+        "{HOOK_GUARD}{}{}fi\n",
         bash_hooks_body().replace("{TOKEN}", token),
         BASH_HIST_SCRUB
     );
-    let zsh = zsh_hooks_body().replace("{TOKEN}", token);
+    let zsh = format!("{HOOK_GUARD}{}fi\n", zsh_hooks_body().replace("{TOKEN}", token));
     NestedInjection {
         reader: NESTED_READER.to_string(),
         bash_b64: base64_encode(bash.as_bytes()),
         zsh_b64: base64_encode(zsh.as_bytes()),
         erase_row: None,
+        ack_tok: Some(token.to_string()),
     }
 }
 
@@ -1083,18 +1791,43 @@ impl NestedInjection {
         let (a, b) = self.bash_b64.split_at(self.bash_b64.len() / 2);
         let row = self.erase_row.map(|r| r.to_string()).unwrap_or_default();
         let [tb, tc, tz, te] = NESTED_TAGS;
+        // M9: each body's completeness proof rides the last line.
+        let (bs, zs) = (posix_cksum(self.bash_b64.as_bytes()), posix_cksum(self.zsh_b64.as_bytes()));
         [
             format!("{tb}{a}"),
             format!("{tc}{b}"),
             format!("{tz}{}", self.zsh_b64),
-            format!("{te}{row}"),
+            format!("{te}{row}|{bs}|{zs}|{}'", self.ack_tok.as_deref().unwrap_or_default()),
         ]
     }
-    /// Every line fits the canonical-mode limit.
+    /// Every line fits its limit: the reader the line editor's
+    /// (`READER_LINE_MAX`, R15), the payload lines the canonical-mode one.
     pub fn within_line_limit(&self) -> bool {
-        self.reader.len() <= NESTED_LINE_MAX
+        self.reader.len() <= READER_LINE_MAX
             && self.payload_lines().iter().all(|l| l.len() <= NESTED_LINE_MAX)
     }
+}
+
+/// M9: the POSIX `cksum` of `data`, as the utility prints it for stdin:
+/// "<CRC> <length>". The CRC is CRC-32 (polynomial 0x04C11DB7, most
+/// significant bit first, no reflection) over the bytes and then over the
+/// length (least significant byte first, only its significant bytes),
+/// complemented.
+pub fn posix_cksum(data: &[u8]) -> String {
+    fn step(mut c: u32, b: u8) -> u32 {
+        c ^= (b as u32) << 24;
+        for _ in 0..8 {
+            c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04C1_1DB7 } else { c << 1 };
+        }
+        c
+    }
+    let mut crc = data.iter().fold(0u32, |c, &b| step(c, b));
+    let mut n = data.len();
+    while n > 0 {
+        crc = step(crc, (n & 0xff) as u8);
+        n >>= 8;
+    }
+    format!("{} {}", !crc, data.len())
 }
 
 // Mint a fresh 16-lowercase-hex-char session token (random u64).
@@ -1158,6 +1891,11 @@ pub fn delete_script(id: Uuid) {
     let _ = std::fs::remove_file(script_path(id));
     let _ = std::fs::remove_file(script_path_bash(id));
     let _ = std::fs::remove_file(script_path_cmd(id));
+}
+
+#[cfg(test)]
+pub(crate) fn test_b64_decode(s: &str) -> Vec<u8> {
+    tests::b64_decode(s)
 }
 
 #[cfg(test)]
@@ -1270,7 +2008,7 @@ mod tests {
             assert!(body.contains("__tc_emit comp "), "{name}: no comp verb");
             // The SHELL resolves `~` and relative requests: the GUI must
             // never guess a remote $HOME.
-            assert!(body.contains("d=$HOME"), "{name}: ~ must resolve shell-side");
+            assert!(body.contains("d=${HOME-}"), "{name}: ~ must resolve shell-side");
             assert!(body.contains("d=${PWD%/}/$d"), "{name}: relative must anchor at $PWD");
             // Prefetch: on a cwd CHANGE only — never a filesystem operation
             // at every prompt (a dead mount would then hang every prompt).
@@ -1388,8 +2126,12 @@ mod tests {
             inj.bash_b64
         );
         assert_eq!(untag(&lines[2], NESTED_TAGS[2]), inj.zsh_b64);
-        assert_eq!(lines[3], NESTED_TAGS[3], "no row ⇒ an empty row ⇒ nothing is erased");
-        assert!(inj.reader.contains("$BASH_VERSION") && inj.reader.contains("$ZSH_VERSION"));
+        assert_eq!(
+            lines[3],
+            format!("{}|{}|{}|cafebabe12345678'", NESTED_TAGS[3], posix_cksum(inj.bash_b64.as_bytes()), posix_cksum(inj.zsh_b64.as_bytes())),
+            "no row ⇒ an empty row ⇒ nothing is erased; then each body's cksum, then (R13) the note's token (R11: inside the line's closing quote)"
+        );
+        assert!(inj.reader.contains("${BASH_VERSION-}") && inj.reader.contains("${ZSH_VERSION-}"), "family tests safe under set -u");
         assert_eq!(
             inj.reader.matches("read -r").count(),
             inj.payload_lines().len(),
@@ -1400,32 +2142,32 @@ mod tests {
             ..inj.clone()
         };
         assert!(with_erase.within_line_limit());
-        assert_eq!(with_erase.payload_lines()[3], format!("{}12", NESTED_TAGS[3]));
+        assert!(with_erase.payload_lines()[3].starts_with(&format!("{}12|", NESTED_TAGS[3])));
         // The erase is a ROW the shell formats itself — digits only — not a
         // blob it evaluates.
         assert!(
-            inj.reader.contains(r#"case $__pulse_e in ''|*[!0-9]*);;*)printf '\033[%s;1H\033[J' "$__pulse_e";;esac"#),
+            inj.reader.contains(r#"__qr=${__qe%%|*};__qe=${__qe#*|};case $__qr in ''|*[^0-9]*);;*)printf '\033[%s;1H\033[J' "$__qr";;esac"#),
             "the erase must be a digits-only row the shell formats"
         );
 
         // NOTHING UNTAGGED IS EVER EVALUATED (the H2-shaped desync). Exactly
-        // one eval, and the only string it can see is `__pulse_h`, which is
+        // one eval, and the only string it can see is `__qh`, which is
         // reset first and assigned ONLY inside the four nested tag cases.
         assert_eq!(inj.reader.matches("eval").count(), 1, "one eval, of the body only");
-        assert!(inj.reader.contains(r#"[ -n "$__pulse_h" ]&&eval "$(printf %s "$__pulse_h"|base64 -d"#));
-        let reset = inj.reader.find("__pulse_h=;").expect("the body string is reset first");
+        assert!(inj.reader.contains(r#"[ "$__qs" = "$__qk" ]&&__qd=$(printf %s "$__qh"|base64 -d 2>/dev/null)&&[ -n "$__qd" ]&&{ "#));
+        let reset = inj.reader.find("__qh=;").expect("the body string is reset first");
         let first_read = inj.reader.find("read -r").unwrap();
-        assert!(reset < first_read, "a stale __pulse_h must never survive into the eval");
+        assert!(reset < first_read, "a stale __qh must never survive into the eval");
         let [tb, tc, tz, te] = NESTED_TAGS;
         let gate = format!(
-            "case $__pulse_b in '{tb}'*)case $__pulse_c in '{tc}'*)case $__pulse_z in '{tz}'*)case $__pulse_e in '{te}'*)"
+            "case $__qb in \"{tb}\"*)case $__qc in \"{tc}\"*)case $__qz in \"{tz}\"*)case $__qe in \"{te}\"*)"
         );
         let gate_at = inj.reader.find(&gate).expect("all four tags gate the body");
         let gate_end = inj.reader[gate_at..].find(";;esac;;esac;;esac;;esac;").unwrap() + gate_at;
-        for (i, _) in inj.reader.match_indices("__pulse_h=$").chain(inj.reader.match_indices("__pulse_h=${")) {
+        for (i, _) in inj.reader.match_indices("__qh=$").chain(inj.reader.match_indices("__qh=${")) {
             assert!(
                 gate_at < i && i < gate_end,
-                "__pulse_h may only be assigned inside the tag gate (offset {i})"
+                "__qh may only be assigned inside the tag gate (offset {i})"
             );
         }
         // ...and the first line decides whether the other three are read at
@@ -1433,15 +2175,26 @@ mod tests {
         // any more of the user's input.
         assert!(
             inj.reader.contains(&format!(
-                "IFS= read -r __pulse_b;case $__pulse_b in '{tb}'*)IFS= read -r __pulse_c;IFS= read -r __pulse_z;IFS= read -r __pulse_e;;esac"
+                "IFS= read -r __qb;case $__qb in \"{tb}\"*)IFS= read -r __qc;IFS= read -r __qz;IFS= read -r __qe;;esac"
             )),
             "lines 2-4 must only be read after line 1 proved to be ours"
         );
-        // Every tag is ` #`-led: a payload line that lands at a live prompt
-        // is an inert comment, never base64 run as a command.
-        for t in NESTED_TAGS {
-            assert!(t.starts_with(" #") && t.ends_with(':'), "{t:?}");
+        // R11 (A2, Astra 10): every payload line that lands at a live prompt
+        // is the `:` no-op with ONE quoted argument — in bash and in zsh
+        // (whose interactive shells take `#` as a word, not a comment: R10's
+        // ` #pb:<b64>` went to zsh's command-not-found handler whole, and an
+        // unquoted `#` is a bad pattern under EXTENDED_GLOB; the erase
+        // line's `|` was a pipeline). The body lines close their quote right
+        // after the tag: what follows is base64, no shell metacharacter or
+        // (extended) glob character among it; the erase line is quoted to its
+        // end. Never base64 run as a command, never a handler's argument.
+        for t in &NESTED_TAGS[..3] {
+            assert!(t.starts_with(" : ' #p") && t.ends_with(":'"), "{t:?}");
         }
+        assert!(NESTED_TAGS[3] == " : ' #pe:" && lines[3].ends_with('\''), "the erase line is quoted to its end");
+        let b64ish = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b));
+        assert!(b64ish(&untag(&lines[0], NESTED_TAGS[0])) && b64ish(&untag(&lines[1], NESTED_TAGS[1])) && b64ish(&untag(&lines[2], NESTED_TAGS[2])));
+        assert!(!lines[3][NESTED_TAGS[3].len()..lines[3].len() - 1].contains('\''), "one quoted word");
 
         // Quiet by construction: leading space (HISTCONTROL=ignorespace) and
         // echo suppressed around the payload read.
@@ -1456,7 +2209,7 @@ mod tests {
         // The erase runs BEFORE the body and for EVERY family — a shell we
         // cannot hook still gets its screen cleaned up.
         let erase_at = inj.reader.find("printf '\\033[%s;1H").unwrap();
-        let fam_at = inj.reader.find("$BASH_VERSION").unwrap();
+        let fam_at = inj.reader.find("${BASH_VERSION-}").unwrap();
         assert!(erase_at < fam_at && erase_at < evl, "the erase must run before the hook body");
         // ...and the reader line itself is POSIX: no [[ ]], no (( )), no
         // arrays — it has to PARSE in dash/busybox sh before that shell can
@@ -1480,14 +2233,15 @@ mod tests {
             assert!(!body.contains("{TOKEN}"), "unsubstituted placeholder");
         }
         // The bash body is the SHIPPED hook body verbatim (no second copy to
-        // drift), plus the history scrub.
+        // drift), then the history scrub, both inside the M5/N9 "no token
+        // yet" guard.
         assert!(
-            bash.starts_with(&bash_hooks_body().replace("{TOKEN}", "cafebabe12345678")),
+            bash == format!("{HOOK_GUARD}{}{BASH_HIST_SCRUB}fi\n", bash_hooks_body().replace("{TOKEN}", "cafebabe12345678")),
             "the injected bash body must be the SHIPPED bash hook body verbatim"
         );
         assert!(bash.contains("builtin history -d"), "history scrub missing");
         assert!(
-            bash.contains("case $h in *__pulse_z*)"),
+            bash.contains("case $h in *__pulse_b*)"),
             "the scrub must only ever delete OUR line"
         );
         // ...and NOT the login-chain/motd prelude: a nested shell already ran
@@ -1511,7 +2265,7 @@ mod tests {
 
     /// Round-trip helper: decode our own base64 so the goldens above assert
     /// on the bytes the remote shell will actually eval.
-    fn b64_decode(s: &str) -> Vec<u8> {
+    pub(crate) fn b64_decode(s: &str) -> Vec<u8> {
         const AL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = Vec::new();
         let mut acc = 0u32;
@@ -1529,6 +2283,113 @@ mod tests {
             }
         }
         out
+    }
+
+    /// N9: the reader lines earlier builds typed are still Pulse's own
+    /// noise — the ACTUAL v0.1.22/round-7 and round-8 lines, whole or cut
+    /// by the shell's record (an upgraded journal's typed splice is not
+    /// refused over them). A user command is not.
+    #[test]
+    fn past_reader_lines_are_still_recognized() {
+        for r in PAST_NESTED_READERS.iter().copied().chain([NESTED_READER.as_str()]) {
+            assert!(is_nested_reader(r), "whole: {}", &r[..40]);
+            assert!(is_nested_reader(&r[..r.len() * 2 / 3]), "cut: {}", &r[..40]);
+        }
+        assert!(R7_READER.contains("eval \"$(printf %s \"$__pulse_h\"|base64 -d"), "premise: the actual R7 line");
+        assert!(R8_READER.contains("cksum 2>/dev/null)\" = \"$__pulse_k\" ]&&eval"), "premise: the actual R8 line");
+        assert!(R9_READER.contains("*[!0-9]*") && R9_READER.contains("case $- in *a*)set +a"), "premise: the actual R9 line");
+        assert!(!is_nested_reader("stty -echo; read -r x; echo $x"));
+    }
+
+    /// N9: under `set -a` the reader's staging (the encoded body carries the
+    /// token) is never exported: allexport is off while it stages and is
+    /// restored for the body only.
+    #[test]
+    fn the_reader_never_exports_its_staging() {
+        let r = NESTED_READER.as_str();
+        let off = r.find("case $- in *a*)set +a;__qa=1;;*)__qa=;;esac;").expect("allexport off first");
+        assert!(off < r.find("read -r").unwrap(), "before anything is read");
+        let unset = r.find("{ unset __qb __qc __qz __qe __qh __qr __qk __qs __qt;").expect("staging gone before the body");
+        let restore = r.find("[ -n \"$__qa\" ]&&set -a;eval").expect("restored for the body only");
+        assert!(unset < restore);
+        assert!(r.ends_with("[ -n \"${__qa-}\" ]&&set -a;unset __qa"), "restored on every path");
+    }
+
+    /// M9: `posix_cksum` is the utility's — vectors printed by the cksum of
+    /// the disposable test distro (busybox), the multi-byte length included.
+    #[test]
+    fn posix_cksum_is_the_utilitys() {
+        assert_eq!(posix_cksum(b""), "4294967295 0");
+        assert_eq!(posix_cksum(b"abc"), "1219131554 3");
+        assert_eq!(posix_cksum(b"hello world"), "1135714720 11");
+        assert_eq!(posix_cksum(&[0u8; 300]), "351385237 300");
+        assert_eq!(posix_cksum(&[7u8; 70000]), "638236592 70000");
+    }
+
+    /// M9: each family's body is evaluated only when it arrived WHOLE. The
+    /// completeness line carries the row, then the bash body's cksum, then
+    /// the zsh body's; bash compares what it read against the FIRST, zsh
+    /// against the second, and the one eval needs that equality. A body
+    /// with its tail cut (the tag survives) no longer has its sum. (The
+    /// reader's real behaviour — complete, truncated, no sums, no cksum, in
+    /// bash and zsh — is checked live in the disposable distro: r8-M9.)
+    #[test]
+    fn a_body_is_evaluated_only_when_it_arrived_whole() {
+        let mut inj = nested_injection("cafebabe12345678");
+        inj.erase_row = Some(9);
+        let e = inj.payload_lines()[3].clone();
+        let sums = e.strip_prefix(NESTED_TAGS[3]).and_then(|s| s.strip_suffix('\'')).expect("tagged, quoted to its end");
+        let (row, rest) = sums.split_once('|').expect("row|bash|zsh|tok");
+        let (b, rest) = rest.split_once('|').expect("bash|zsh|tok");
+        let (z, tok) = rest.split_once('|').expect("zsh|tok");
+        assert_eq!(tok, "cafebabe12345678", "R13: the note's token last");
+        assert_eq!(row, "9");
+        assert_eq!(b, posix_cksum(inj.bash_b64.as_bytes()), "the bash body's sum first");
+        assert_eq!(z, posix_cksum(inj.zsh_b64.as_bytes()), "the zsh body's second");
+        assert!(
+            inj.reader.contains(r#"[ -n "${BASH_VERSION-}" ]&&__qh=${__qb#" : ' #pb:'"}${__qc#" : ' #pc:'"}&&__qk=${__qe%%|*}"#),
+            "bash checks against the first sum"
+        );
+        assert!(
+            inj.reader.contains(r#"[ -n "${ZSH_VERSION-}" ]&&__qh=${__qz#" : ' #pz:'"}&&__qk=${__qe#*|}"#),
+            "zsh against the second"
+        );
+        assert!(
+            inj.reader.contains(r#"__qe=${__qe#" : ' #pe:"};__qe=${__qe%"'"};__qr=${__qe%%|*}"#),
+            "R11: the erase line's tag and closing quote are stripped before the row and sums are split"
+        );
+        // N9: a well-formed expected sum, a SUCCESSFUL cksum equal to it, a
+        // successful non-empty decode — only then the one eval.
+        let proof = r#"case $__qk in [0-9]*' '[0-9]*)__qs=$(printf %s "$__qh"|cksum 2>/dev/null)&&[ "$__qs" = "$__qk" ]&&__qd=$(printf %s "$__qh"|base64 -d 2>/dev/null)&&[ -n "$__qd" ]&&{ "#;
+        let guard = inj.reader.find(proof).expect("the eval needs the proof");
+        let evl = inj.reader.find("eval").expect("eval");
+        assert!(guard < evl && inj.reader[guard..evl].matches(";;").count() == 0, "the only eval is inside the proven branch");
+        assert_eq!(inj.reader.matches("eval").count(), 1);
+        let cut = &inj.bash_b64[..inj.bash_b64.len() - 40];
+        assert_ne!(posix_cksum(cut.as_bytes()), b, "a truncated body does not have its sum");
+    }
+
+    /// M5: a hook injection installs only into a shell that has NO Pulse
+    /// token yet — it can never hand this episode's token to a shell that
+    /// already carries one (the local shell left in front). And the token
+    /// Pulse's hooks set is never exported: a child shell (`set -a`, or any
+    /// later `export`) does not inherit it, so it never passes a guard.
+    #[test]
+    fn hooks_never_retoken_a_shell_and_never_export_the_token() {
+        let inj = nested_injection("cafebabe12345678");
+        for (sh, b64) in [("bash", &inj.bash_b64), ("zsh", &inj.zsh_b64)] {
+            let body = String::from_utf8(b64_decode(b64)).unwrap();
+            assert!(body.starts_with("if [ -z \"${__TC_TOK-}\" ]; then\n"), "{sh}: the body starts with the no-token guard");
+            let assign = body.find("__TC_TOK='cafebabe12345678'").unwrap();
+            let fi = body.find("\nfi\n").unwrap();
+            assert!(assign < fi, "{sh}: the token is set only inside the guard");
+            // N9: NOTHING after the guard — the bash history scrub included.
+            assert!(body.ends_with("fi\n") && body.rfind("\nfi\n") == Some(body.len() - 4), "{sh}: nothing runs outside the guard");
+        }
+        let bash = String::from_utf8(b64_decode(&inj.bash_b64)).unwrap();
+        assert!(bash.find("__tc_hscrub").unwrap() < bash.len() - 4, "the scrub runs inside the guard");
+        assert!(BASH_HOOKS.starts_with("__TC_TOK='{TOKEN}'; export -n __TC_TOK 2>/dev/null;"), "bash: un-exported right after it is set");
+        assert!(ZSH_HOOKS.starts_with("__TC_TOK='{TOKEN}'; typeset +x __TC_TOK 2>/dev/null;"), "zsh: un-exported right after it is set");
     }
 
     /// U4: template/quoting goldens — token substitution, hook grammar bytes,
@@ -1564,7 +2425,7 @@ mod tests {
         assert!(body.contains("command -p sleep 0.015"));
         assert!(!body.contains(" od -v -An -tx1 | tr "), "bare od|tr regressed");
         // Idempotent per-prompt PS1 wrap: 133;A prefix, 133;B suffix.
-        assert!(body.contains(r#"PS1="\[\033]133;A\007\]${PS1}\[\033]133;B\007\]""#));
+        assert!(body.contains(r#"PS1="\[\033]133;A\007\]${PS1-}\[\033]133;B\007\]""#));
         assert!(body.contains(r"'\[\033]133;A\007\]'*"));
         // ARRAY-AWARE install (v0.1.1, the systemd-257 osc-context clobber):
         // an array PROMPT_COMMAND keeps every foreign element, spliced

@@ -458,6 +458,42 @@ impl Drop for KillSlot {
     }
 }
 
+/// TEST ONLY (R14 integration): the test suite never reaches a network. A
+/// test that leads production code to its ssh / sftp / scp side lanes (the
+/// M0 resume-listing leg, the side-lane runs) gets the refusal a host that
+/// cannot be reached would give — an error, nothing spawned — and the
+/// attempt is counted (`TEST_NETWORK_REFUSED`) and reported on stderr with
+/// its arguments. (A watched full test run saw `sftp … -- h sftp` spawned
+/// against the fixtures' placeholder host `u@h`.)
+#[cfg(test)]
+pub(crate) static TEST_NETWORK_REFUSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// R15 integration: the ONE policy for every spawn point of the suite —
+/// the side lanes here, the tty lane (`session::spawn_with`) and the pipe
+/// lane (`pipelane::connect`). Any of `programs` that is an ssh, sftp or
+/// scp client (by file stem, whatever its directory) is refused, nothing
+/// spawned, counted once in `TEST_NETWORK_REFUSED`. A new spawn point
+/// calls this, never a copy of it.
+/// TEST ONLY (R16 integration): the argument lines of every refused spawn —
+/// what a launch WOULD have run (its remote command included), observable
+/// without a network.
+#[cfg(test)]
+pub(crate) static TEST_REFUSED_ARGS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn test_no_network(programs: &[&str], args: &[String]) -> std::io::Result<()> {
+    for program in programs {
+        let stem = Path::new(program).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if matches!(stem.as_str(), "ssh" | "sftp" | "scp") {
+            TEST_NETWORK_REFUSED.fetch_add(1, Ordering::SeqCst);
+            TEST_REFUSED_ARGS.lock().push(args.join(" "));
+            eprintln!("[test] network refused: {program} {}", args.join(" "));
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "tests never reach a network (ssh/sftp/scp refused)"));
+        }
+    }
+    Ok(())
+}
+
 /// One sftp batch connection: spawn hidden (CREATE_NO_WINDOW, stdin null,
 /// stdout+stderr piped), wait for exit, return the full Output. stdout is
 /// parse-after-exit ONLY (fully buffered over pipes, ssh-drop DO-NOT 2).
@@ -476,14 +512,13 @@ pub fn run_sftp(
     timeout: Option<Duration>,
     kill_slot: Option<&KillSlot>,
 ) -> std::io::Result<std::process::Output> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let child = std::process::Command::new(sftp)
+    #[cfg(test)]
+    test_no_network(&[&sftp.to_string_lossy()], args)?;
+    let child = crate::hidden_command(sftp)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     let pid = child.id();
     if let Some(slot) = kill_slot {
@@ -529,6 +564,72 @@ pub fn run_sftp(
     if let Some(slot) = kill_slot {
         slot.clear_and_close();
     }
+    out
+}
+
+/// remote-persistence side lane: one hidden `ssh` run with optional stdin
+/// bytes (the holder upload), a deadline watchdog (TerminateProcess through
+/// a duplicated handle, like `run_sftp`) and full captured output.
+pub fn run_hidden(
+    program: &str,
+    args: &[String],
+    stdin: Option<Vec<u8>>,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Write;
+    #[cfg(test)]
+    test_no_network(&[program], args)?;
+    let mut child = crate::hidden_command(program)
+        .args(args)
+        .stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    // Feed stdin from its own thread: a remote that stops reading must never
+    // deadlock us against a full stdout pipe.
+    if let (Some(bytes), Some(mut sin)) = (stdin, child.stdin.take()) {
+        let _ = std::thread::Builder::new()
+            .name("ssh-side-stdin".into())
+            .spawn(move || {
+                let _ = sin.write_all(&bytes);
+            });
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    {
+        let done = done.clone();
+        let handle = dup_process_handle(&child);
+        let _ = std::thread::Builder::new()
+            .name("ssh-side-watchdog".into())
+            .spawn(move || {
+                use windows::Win32::Foundation::{CloseHandle, HANDLE};
+                use windows::Win32::System::Threading::TerminateProcess;
+                let end = std::time::Instant::now() + timeout;
+                while !done.load(Ordering::Relaxed) {
+                    if std::time::Instant::now() >= end {
+                        match handle {
+                            Some(h) => unsafe {
+                                let _ = TerminateProcess(HANDLE(h as _), 1);
+                            },
+                            None => kill_pid(pid),
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if let Some(h) = handle {
+                    unsafe {
+                        let _ = CloseHandle(HANDLE(h as _));
+                    }
+                }
+            });
+    }
+    let out = child.wait_with_output();
+    done.store(true, Ordering::Relaxed);
     out
 }
 

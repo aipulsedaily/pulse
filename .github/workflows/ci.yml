@@ -51,14 +51,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - name: Rust toolchain (stable + clippy)
+      - name: Rust toolchain (stable + clippy + the holder targets)
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
           components: clippy
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
       - name: Cargo cache
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+
+      - name: Build the holders (embedded; required below)
+        # The test build embeds both holders like a release: the tests that
+        # check the embedded builds and the bundled-holder paths run for real.
+        run: ./scripts/build-holder.ps1
 
       - name: Install cargo-nextest
         # Prebuilt binary (no compile). nextest runs each test in its own
@@ -70,11 +76,196 @@ jobs:
           tool: nextest
 
       - name: Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        # --workspace: the remote holder's portable library (engine, wire,
+        # verbs, the shared serializer) builds and is linted on Windows too.
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test (release, nextest ci profile)
         # --release matches the local house rule (and the release workflow),
         # so CI green means the shipped profile is green. The `ci` nextest
         # profile adds one retry for runner-timing flakiness and the per-test
         # hang guard. The crate has no doc tests, so no `--doc` step is needed.
-        run: cargo nextest run --release --profile ci
+        env:
+          PULSE_REQUIRE_HOLDERS: "1"
+        run: cargo nextest run --release --profile ci --workspace
+
+  # The remote session holder (pulse-hold): a static musl Linux binary that
+  # pulse.exe embeds. Lint + unit tests on Linux (the serializer's own suite
+  # included), both release builds checked static, then the end-to-end
+  # harness against a disposable sshd container (seam, power-loss TUI,
+  # byte-exactness, detached DSR, security, ink renderer, flood, version
+  # skew, exit/kill).
+  holder-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Rust toolchain (stable + clippy + musl targets)
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          components: clippy
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: holder
+
+      - name: Clippy (holder, Linux targets, deny warnings)
+        run: |
+          cargo clippy -p pulse-hold --all-targets -- -D warnings
+          cargo clippy -p pulse-hold --all-targets --target x86_64-unknown-linux-musl -- -D warnings
+          cargo clippy -p pulse-hold --all-targets --target aarch64-unknown-linux-musl -- -D warnings
+
+      - name: Test (holder library + shared serializer, Linux)
+        run: cargo test -p pulse-hold
+
+      - name: Build static holders (x86_64 + aarch64)
+        run: |
+          for pair in x86_64:x86_64-unknown-linux-musl aarch64:aarch64-unknown-linux-musl; do
+            arch=${pair%%:*}; triple=${pair#*:}
+            cargo build -p pulse-hold --profile hold --target "$triple"
+            mkdir -p "target/pulse-hold/$arch"
+            cp "target/$triple/hold/pulse-hold" "target/pulse-hold/$arch/pulse-hold"
+            if readelf -l "target/pulse-hold/$arch/pulse-hold" | grep -q INTERP; then
+              echo "::error::pulse-hold $arch is dynamically linked (PT_INTERP present)"; exit 1
+            fi
+            sha256sum "target/pulse-hold/$arch/pulse-hold"
+          done
+          target/pulse-hold/x86_64/pulse-hold version
+
+      - name: Holder harness (sshd container)
+        run: |
+          # S9 needs a genuinely incompatible build (the next protocol).
+          cargo build -p pulse-hold --profile hold --target x86_64-unknown-linux-musl --features test-proto-next,test-faults
+          cp target/x86_64-unknown-linux-musl/hold/pulse-hold "$RUNNER_TEMP/pulse-hold-next"
+          ssh-keygen -q -t ed25519 -N "" -f "$RUNNER_TEMP/rigkey"
+          bash scripts/holder-harness/rig.sh up "$RUNNER_TEMP/rigkey.pub"
+          export HOLD_BIN="$PWD/target/pulse-hold/x86_64/pulse-hold"
+          export HOLD_BIN_NEXT="$RUNNER_TEMP/pulse-hold-next"
+          export SSH_ARGS="-i $RUNNER_TEMP/rigkey -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 2222 tester@127.0.0.1"
+          export AS_USER="docker exec -u {user} pulse-hold-rig sh -c"
+          python3 scripts/holder-harness/harness.py
+
+      - name: Holder harness teardown
+        if: always()
+        run: bash scripts/holder-harness/rig.sh down || true
+
+      - name: Upload holders
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pulse-hold
+          path: target/pulse-hold/
+          if-no-files-found: error
+
+  # The aarch64 build actually RUNS on aarch64: version + self-check of the
+  # exact bytes the x86_64 runner cross-built.
+  holder-arm64:
+    needs: holder-linux
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: Download holders
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pulse-hold
+          path: pulse-hold
+
+      - name: Run the aarch64 holder
+        run: |
+          b=pulse-hold/aarch64/pulse-hold
+          chmod +x "$b"
+          "$b" version
+          "$b" self-check "$(sha256sum "$b" | cut -c1-64)"
+
+  # The DAEMON-side remote-persistence invariants (reattach types nothing,
+  # tokens/completion survive, holder-gone fallback, deliberate exit, typed
+  # splice, ...) end to end: pulse.exe + an isolated daemon + the real ssh.exe
+  # against a REAL sshd running the real holder. The daemon and the probes are
+  # Windows-native (ConPTY), so this cannot be a Linux job; the sshd target is
+  # a disposable Alpine under WSL1 (no virtual machine to boot, and it shares
+  # the runner's loopback), so the target is 127.0.0.1:2313. The case list is
+  # scripts/persist-rig/cases.txt: every listed case must PASS - a FAIL or a
+  # SKIP fails the job. The build embeds both holders or fails
+  # (PULSE_REQUIRE_HOLDERS=1): a pulse.exe without them would skip nothing
+  # visibly but test nothing real.
+  persist-probes:
+    runs-on: windows-latest
+    # (90: the update probe builds a second pulse.exe and holder.)
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Rust toolchain (stable + musl targets)
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: persist-probes
+
+      - name: WSL1
+        # Only to enable WSL on the runner; the rig imports its own pinned,
+        # hash-checked Alpine minirootfs as a separate disposable distro.
+        uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Alpine-3.24
+          wsl-version: 1
+
+      - name: Build the holders and pulse
+        env:
+          PULSE_REQUIRE_HOLDERS: "1"
+        run: |
+          ./scripts/build-holder.ps1
+          cargo build --bin pulse
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+
+      - name: Persistence probes (disposable WSL1 Alpine sshd)
+        # One step: the rig's sshd launcher must stay alive for the probes.
+        # Then the USER REQUIREMENT's end-to-end pin: a Pulse update never
+        # ends a remote session (`update_keeps_sessions`, not in cases.txt:
+        # it builds a NEXT pulse.exe embedding a different holder build and
+        # runs the real update path against a held session on the rig).
+        # Each script's exit code is checked here (pwsh fails a step on its
+        # LAST command's code only).
+        run: |
+          ./scripts/persist-rig/rig.ps1 -Action up -Name pulse-ci-wsl1 -Port 2313 -Version 1 -WorkDir "$env:RUNNER_TEMP\persist-rig"
+          ./scripts/persist-rig/run-probes.ps1 -Exe target/debug/pulse.exe -RigEnv "$env:RUNNER_TEMP\persist-rig\rig.env" -DataDir "$env:RUNNER_TEMP\tc-persist-probe"
+          if ($LASTEXITCODE -ne 0) { throw "persistence probes failed ($LASTEXITCODE)" }
+          ./scripts/persist-rig/update-probe.ps1 -Exe target/debug/pulse.exe -RigEnv "$env:RUNNER_TEMP\persist-rig\rig.env" -DataDir "$env:RUNNER_TEMP\tc-update-probe"
+          if ($LASTEXITCODE -ne 0) { throw "update_keeps_sessions failed ($LASTEXITCODE)" }
+
+      - name: Collect the rig's sshd log
+        if: failure()
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\tc-persist-probe" | Out-Null
+          wsl.exe -d pulse-ci-wsl1 -u root -- cat /var/log/sshd_rig.log | Set-Content "$env:RUNNER_TEMP\tc-persist-probe\sshd_rig.log"
+
+      - name: Upload probe logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: persist-probe-logs
+          path: |
+            ${{ runner.temp }}/tc-persist-probe/daemon.log*
+            ${{ runner.temp }}/tc-persist-probe/probe.out
+            ${{ runner.temp }}/tc-persist-probe/probe.err
+            ${{ runner.temp }}/tc-persist-probe/sshd_rig.log
+            ${{ runner.temp }}/tc-update-probe/daemon.log*
+            ${{ runner.temp }}/tc-update-probe/probe.out
+            ${{ runner.temp }}/tc-update-probe/probe.err
+          if-no-files-found: warn
+
+      - name: Rig teardown
+        if: always()
+        run: ./scripts/persist-rig/rig.ps1 -Action down -Name pulse-ci-wsl1 -WorkDir "$env:RUNNER_TEMP\persist-rig"

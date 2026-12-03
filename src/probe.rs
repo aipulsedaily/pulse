@@ -783,7 +783,7 @@ fn case_dead_relaunch() -> anyhow::Result<()> {
 /// lives in `ssh_reconnect` (WSL-gated); this case pins the manual entry +
 /// cancel on any box with an OpenSSH client.
 fn case_dead_retry_manual() -> anyhow::Result<()> {
-    if std::process::Command::new("ssh.exe").arg("-V").output().is_err() {
+    if crate::hidden_command("ssh.exe").arg("-V").output().is_err() {
         return Err(skip("no ssh.exe on PATH (Windows OpenSSH client)".into()));
     }
     let name = "__probe_dead_retry__";
@@ -2388,6 +2388,39 @@ fn case_flood() -> anyhow::Result<()> {
 /// full scrollback. Fills the mirror's 2000-line history, then measures 20
 /// Attach→Replay round-trips at a constant size (constant so the daemon-side
 /// resize no-ops and the number is pure serialize+frame+deliver). Report-only.
+/// Hidden diagnostic (never swept): attach to the terminal named by
+/// `TC_DUMP_TERM` at `TC_DUMP_SIZE` (COLSxROWS, default 120x40) and write
+/// the daemon's Replay bytes to `TC_DUMP_OUT` — what a GUI attaching right
+/// now would be handed.
+fn case_dump_attach() -> anyhow::Result<()> {
+    let name = std::env::var("TC_DUMP_TERM").map_err(|_| anyhow::anyhow!("set TC_DUMP_TERM"))?;
+    let out = std::env::var("TC_DUMP_OUT").map_err(|_| anyhow::anyhow!("set TC_DUMP_OUT"))?;
+    let (cols, rows) = std::env::var("TC_DUMP_SIZE")
+        .ok()
+        .and_then(|s| s.split_once('x').and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?))))
+        .unwrap_or((120u16, 40u16));
+    let mut c = Conn::open()?;
+    let s = c.first_snapshot()?;
+    let id = s
+        .terminals
+        .iter()
+        .find(|t| t.name == name)
+        .map(|t| t.id)
+        .ok_or_else(|| anyhow::anyhow!("no terminal {name}"))?;
+    c.send(&C2D::Attach { id, cols, rows })?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        anyhow::ensure!(Instant::now() < deadline, "no Replay within 10s");
+        if let Ok(D2C::Replay { id: rid, bytes }) = c.recv() {
+            if rid == id {
+                std::fs::write(&out, &bytes)?;
+                println!("[dump_attach] {} bytes -> {out}", bytes.len());
+                return Ok(());
+            }
+        }
+    }
+}
+
 fn case_perf_attach() -> anyhow::Result<()> {
     let mut c = Conn::open()?;
     let _ = c.first_snapshot()?;
@@ -2953,7 +2986,7 @@ fn case_blocks_stream_pos() -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline && !(saw_sp2 && saw_full) {
         match c.recv() {
-            Ok(D2C::Reset { id: rid }) if rid == id => saw_reset = true,
+            Ok(D2C::Reset { id: rid, .. }) if rid == id => saw_reset = true,
             Ok(D2C::Replay { id: rid, .. }) if rid == id && saw_reset => saw_replay2 = true,
             Ok(D2C::StreamPos { id: rid, .. }) if rid == id && saw_reset => {
                 anyhow::ensure!(saw_replay2, "resync StreamPos before its Replay");
@@ -3677,8 +3710,6 @@ fn verify_bare_prompt_coverage(
 /// (exit:None synthetic records).
 fn case_history_parity() -> anyhow::Result<()> {
     ensure_isolated_daemon("history_parity")?;
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     let log0 = daemon_log_len();
     let master = master_token()?;
 
@@ -3760,9 +3791,8 @@ fn case_history_parity() -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    std::process::Command::new(std::env::current_exe()?)
+    crate::detached_command(std::env::current_exe()?)
         .arg("--daemon")
-        .creation_flags(DETACHED_PROCESS)
         .spawn()?;
     let mut c2 = {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -3856,7 +3886,7 @@ fn case_history_parity() -> anyhow::Result<()> {
 /// distro (P6 §12 discipline).
 fn case_history_parity_wsl() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let log0 = daemon_log_len();
     let master = master_token()?;
@@ -3916,8 +3946,6 @@ fn case_history_parity_wsl() -> anyhow::Result<()> {
 ///   row in order, seam-free.
 fn case_restore_fidelity() -> anyhow::Result<()> {
     ensure_isolated_daemon("restore_fidelity")?;
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     // Fixture dir with known file names (real filesystem enumeration through
     // the real PowerShell formatter — echo loops arrive in one chunk and
@@ -3979,9 +4007,8 @@ fn case_restore_fidelity() -> anyhow::Result<()> {
 
     // Phase 2: respawn the daemon exactly as --install does and wait for the
     // auto-restore to bring the terminal back.
-    std::process::Command::new(std::env::current_exe()?)
+    crate::detached_command(std::env::current_exe()?)
         .arg("--daemon")
-        .creation_flags(DETACHED_PROCESS)
         .spawn()?;
     let mut c2 = {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -4054,8 +4081,6 @@ fn case_restore_fidelity() -> anyhow::Result<()> {
 ///      full compat push.
 fn case_width_mismatch_replay() -> anyhow::Result<()> {
     ensure_isolated_daemon("width_mismatch_replay")?;
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     let log0 = daemon_log_len();
 
     // `await_output` also scans Replay frames, and after the restore the
@@ -4122,9 +4147,8 @@ fn case_width_mismatch_replay() -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    std::process::Command::new(std::env::current_exe()?)
+    crate::detached_command(std::env::current_exe()?)
         .arg("--daemon")
-        .creation_flags(DETACHED_PROCESS)
         .spawn()?;
     let mut c2 = {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -4269,7 +4293,7 @@ fn case_width_mismatch_replay() -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         anyhow::ensure!(Instant::now() < deadline, "no Reset at the proto-12 client");
-        if let Ok(D2C::Reset { id: rid }) = c3.recv() {
+        if let Ok(D2C::Reset { id: rid, .. }) = c3.recv() {
             if rid == id {
                 break;
             }
@@ -4326,7 +4350,7 @@ fn case_width_mismatch_replay() -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline && !saw_sp2 {
         match c2.recv() {
-            Ok(D2C::Reset { id: rid }) if rid == id => saw_reset2 = true,
+            Ok(D2C::Reset { id: rid, .. }) if rid == id => saw_reset2 = true,
             Ok(D2C::Replay { id: rid, .. }) if rid == id && saw_reset2 => saw_replay2 = true,
             Ok(D2C::StreamPos { id: rid, .. }) if rid == id && saw_replay2 => saw_sp2 = true,
             _ => {}
@@ -4602,8 +4626,6 @@ fn case_attach_alt_flood() -> anyhow::Result<()> {
 /// a restarted daemon's full restore→attach replay reproduces the tail.
 fn case_compact_crash() -> anyhow::Result<()> {
     ensure_isolated_daemon("compact_crash")?;
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     fn kill_pid_hard(pid: u32) -> anyhow::Result<()> {
         use windows::Win32::Foundation::CloseHandle;
@@ -4678,9 +4700,8 @@ fn case_compact_crash() -> anyhow::Result<()> {
     );
 
     // Restart, restore, and prove full replay of the compacted tail.
-    std::process::Command::new(std::env::current_exe()?)
+    crate::detached_command(std::env::current_exe()?)
         .arg("--daemon")
-        .creation_flags(DETACHED_PROCESS)
         .spawn()?;
     let mut c2 = {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -6476,11 +6497,33 @@ fn skip(reason: String) -> anyhow::Error {
 /// The distro the WSL probes run in: the Lxss default, else the first
 /// installed one (same enumerator the launcher uses — no `wsl -l` parse).
 fn wsl_probe_distro() -> Option<String> {
-    let ds = crate::gui::shells::wsl_distros();
-    ds.iter()
-        .find(|d| d.is_default)
-        .or_else(|| ds.first())
-        .map(|d| d.name.clone())
+    let name = std::env::var("TC_PROBE_WSL_DISTRO").ok()?;
+    // The installed list is read only for an acceptable name (a user's
+    // distro is never even looked up).
+    if !wsl_probe_distro_ok(&name) {
+        eprintln!("[probe] refusing WSL distro {name:?}: only a disposable pulse-probe-* distro imported for the run is used");
+        return None;
+    }
+    let installed: Vec<String> = crate::gui::shells::wsl_distros().into_iter().map(|d| d.name).collect();
+    wsl_probe_pick(Some(&name), &installed)
+}
+
+/// The distro the WSL probe runner uses (pure, J15/H1 at the caller): the
+/// one NAMED, only when it is a disposable `pulse-probe-*` distro that is
+/// installed — never any other, however it is named or installed.
+fn wsl_probe_pick(named: Option<&str>, installed: &[String]) -> Option<String> {
+    let name = named?;
+    if !wsl_probe_distro_ok(name) {
+        return None;
+    }
+    installed.iter().find(|d| d.as_str() == name).cloned()
+}
+
+/// H1: the WSL probes run ONLY in a distro named explicitly
+/// (`TC_PROBE_WSL_DISTRO`) and disposable by name — never the default
+/// distro, never a user's (Ubuntu, Ubuntu-24.04, docker-desktop, …).
+fn wsl_probe_distro_ok(name: &str) -> bool {
+    name.starts_with("pulse-probe-") && name.len() > "pulse-probe-".len()
 }
 
 /// Create a WslShell probe terminal (exactly the launcher's persisted shape:
@@ -6583,7 +6626,7 @@ fn attach_prompt_state(id: Uuid, cols: u16, rows: u16) -> anyhow::Result<(bool, 
 /// composer gate inputs (at_prompt + clean) on a cold attach.
 fn case_wsl_hooks() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let log0 = daemon_log_len();
     let master = master_token()?;
@@ -6666,7 +6709,7 @@ fn case_wsl_hooks() -> anyhow::Result<()> {
 /// a bracketed multi-line submit yields ONE block carrying both lines.
 fn case_wsl_composer_semantics() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let log0 = daemon_log_len();
     let master = master_token()?;
@@ -6785,7 +6828,7 @@ fn case_wsl_composer_semantics() -> anyhow::Result<()> {
 ///     left in bash history.
 fn case_wsl_nested_hooks() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let log0 = daemon_log_len();
     let master = master_token()?;
@@ -7462,14 +7505,30 @@ fn case_nested_completion() -> anyhow::Result<()> {
         // the two prefix-sharing directories, and reusing it means the
         // elevated world writes nothing of its own anywhere (notably not in
         // `/root`, which on a real WSL distro is the user's own).
-        match ctl_run_retry(
-            &mut ctl,
-            &mut rid,
-            id,
-            &format!("id -un && cd {root} && echo TC_COMP_ROOT"),
-            Some(RunWait { timeout_ms: 30_000, tail_bytes: 2048 }),
-            60,
-        )? {
+        // R12 (integration): "hooked" is logged at the depth-2 shell's INIT;
+        // its first prompt — whose hook closes the `sudo su` opener's record
+        // (a foreign closer, landed at the 133;A anchor) — can still be in
+        // the ingest then, and the run gate rightly answers "busy: sudo su
+        // running" for that instant. Wait for the prompt (bounded), retrying
+        // ONLY that busy verdict; any other answer is judged below.
+        let busy_until = Instant::now() + Duration::from_secs(30);
+        let depth2 = loop {
+            let body = ctl_run_retry(
+                &mut ctl,
+                &mut rid,
+                id,
+                &format!("id -un && cd {root} && echo TC_COMP_ROOT"),
+                Some(RunWait { timeout_ms: 30_000, tail_bytes: 2048 }),
+                60,
+            )?;
+            match &body {
+                CtlBody::Err { code, msg } if code == "busy" && msg.starts_with("sudo su running") && Instant::now() < busy_until => {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                _ => break body,
+            }
+        };
+        match depth2 {
             CtlBody::RunDone { output, .. } => {
                 anyhow::ensure!(
                     output.lines().any(|l| l.trim() == "TC_COMP_ROOT"),
@@ -7784,7 +7843,7 @@ fn case_nested_completion() -> anyhow::Result<()> {
 ///     shell back, with no stale-token rejection anywhere.
 fn case_pwsh_typed_nested_hooks() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let opener = format!("wsl -d {distro}");
     anyhow::ensure!(
@@ -8058,7 +8117,7 @@ fn hook_shell_pids(log0: u64, id: Uuid) -> Vec<u32> {
 /// — full machinery recovered, zero re-arm code.
 fn case_wsl_nested_shell() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let log0 = daemon_log_len();
     let master = master_token()?;
@@ -8255,7 +8314,7 @@ fn case_wsl_nested_shell() -> anyhow::Result<()> {
 /// record, and a real round-trip still works.
 fn case_wsl_hostile_prompt_command() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let log0 = daemon_log_len();
     let master = master_token()?;
@@ -8365,11 +8424,9 @@ fn case_wsl_hostile_prompt_command() -> anyhow::Result<()> {
 /// seam rules hold (old output present, nothing visible leaked).
 fn case_wsl_restore() -> anyhow::Result<()> {
     ensure_isolated_daemon("wsl_restore")?;
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let master = master_token()?;
     let old_info: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
@@ -8432,9 +8489,8 @@ fn case_wsl_restore() -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    std::process::Command::new(std::env::current_exe()?)
+    crate::detached_command(std::env::current_exe()?)
         .arg("--daemon")
-        .creation_flags(DETACHED_PROCESS)
         .spawn()?;
     let mut c2 = {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -8936,9 +8992,7 @@ fn case_ssh_reconnect() -> anyhow::Result<()> {
 /// — only wsl's OWN messages are UTF-16.
 fn run_wsl_sh(script: &str) -> anyhow::Result<String> {
     use std::io::Write;
-    use std::os::windows::process::CommandExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     static NONCE: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
         "tc-rr-{}-{}.sh",
@@ -8952,9 +9006,12 @@ fn run_wsl_sh(script: &str) -> anyhow::Result<String> {
     }
     let mnt = crate::daemon::bootstrap::wsl_mnt_path(&path)
         .ok_or_else(|| anyhow::anyhow!("temp dir not /mnt-translatable"))?;
-    let out = std::process::Command::new("wsl.exe")
-        .args(["--", "sh", &mnt])
-        .creation_flags(CREATE_NO_WINDOW)
+    let Some(distro) = wsl_probe_distro() else {
+        let _ = std::fs::remove_file(&path);
+        anyhow::bail!("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>) — never the default one");
+    };
+    let out = crate::hidden_command("wsl.exe")
+        .args(["-d", distro.as_str(), "--", "sh", &mnt])
         .output();
     let _ = std::fs::remove_file(&path);
     let out = out?;
@@ -9093,7 +9150,7 @@ fn ssh_cli_wait_store(
 /// unique to the codex adapter parameterization.)
 fn case_codex_beacon() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let sid = Uuid::new_v4();
     // Stage the fake codex in an ISOLATED temp dir (never ~/bin — must not
@@ -9558,11 +9615,8 @@ fn case_ssh_cli_resume() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        std::process::Command::new(std::env::current_exe()?)
+        crate::detached_command(std::env::current_exe()?)
             .arg("--daemon")
-            .creation_flags(DETACHED_PROCESS)
             .spawn()?;
     }
     let mut c2 = {
@@ -9683,11 +9737,8 @@ fn case_ssh_cli_resume() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        std::process::Command::new(std::env::current_exe()?)
+        crate::detached_command(std::env::current_exe()?)
             .arg("--daemon")
-            .creation_flags(DETACHED_PROCESS)
             .spawn()?;
     }
     let mut c3 = {
@@ -10611,11 +10662,8 @@ fn case_sleep_roundtrip() -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        std::process::Command::new(std::env::current_exe()?)
+        crate::detached_command(std::env::current_exe()?)
             .arg("--daemon")
-            .creation_flags(DETACHED_PROCESS)
             .spawn()?;
     }
     let mut c2 = {
@@ -11691,11 +11739,8 @@ fn ssh_nested_claude_body(host: &str, sid: Uuid) -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        std::process::Command::new(std::env::current_exe()?)
+        crate::detached_command(std::env::current_exe()?)
             .arg("--daemon")
-            .creation_flags(DETACHED_PROCESS)
             .spawn()?;
     }
     let mut c2 = {
@@ -12170,7 +12215,7 @@ fn ssh_client_present() -> bool {
 /// needs no network or credentials.
 fn case_cmd_nested_episode() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let opener = format!("wsl -d {distro}");
     anyhow::ensure!(
@@ -12456,7 +12501,7 @@ fn case_nested_death_reinstate() -> anyhow::Result<()> {
 /// replayed. A session the user closed on purpose must never come back.
 fn case_nested_exit_is_not_a_death() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
-        return Err(skip("no WSL distro in the Lxss registry".into()));
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
     };
     let opener = format!("wsl -d {distro}");
     let log0 = daemon_log_len();
@@ -12507,6 +12552,1700 @@ fn case_nested_exit_is_not_a_death() -> anyhow::Result<()> {
     Ok(())
 }
 
+// ─────────────────────────── remote persistence ───────────────────────────
+
+/// The rig the held-session probes run against: `TC_PERSIST_RIG` = the ssh
+/// args of a DISPOSABLE Linux host with key auth and a passwordless-sudo
+/// user (space separated, e.g. `-i C:\rig\key -o UserKnownHostsFile=C:\rig\kh
+/// -p 2298 tester@127.0.0.1`). Never a real host: the probes run `sudo su`,
+/// kill the session holder and end sessions there. SKIPs without it.
+fn persist_rig() -> Option<Vec<String>> {
+    let v = std::env::var("TC_PERSIST_RIG").ok()?;
+    let args: Vec<String> = v.split_whitespace().map(str::to_string).collect();
+    (!args.is_empty()).then_some(args)
+}
+
+/// TerminateProcess every ssh.exe the daemon spawned (an abrupt link death
+/// — what a dead Wi-Fi or a closed lid does to the transport).
+fn kill_daemon_ssh_children() -> anyhow::Result<usize> {
+    let info: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
+    let kids: Vec<u32> = crate::daemon::procinfo::snapshot_processes()
+        .into_iter()
+        .filter(|(_, ppid, exe)| *ppid == info.pid && exe.eq_ignore_ascii_case("ssh.exe"))
+        .map(|(pid, _, _)| pid)
+        .collect();
+    for pid in &kids {
+        crate::ssh_transport::kill_pid(*pid);
+    }
+    Ok(kids.len())
+}
+
+fn screen_lines(ctl: &mut Conn, rid: &mut u64, id: Uuid) -> anyhow::Result<Vec<String>> {
+    *rid += 1;
+    match ctl.ctl(*rid, CtlRequest::ReadScreen { id }, 10)? {
+        CtlBody::Screen { lines, .. } => Ok(lines),
+        other => anyhow::bail!("ReadScreen returned {other:?}"),
+    }
+}
+
+/// Poll the daemon mirror until `pred` holds on its screen.
+fn await_screen(
+    ctl: &mut Conn,
+    rid: &mut u64,
+    id: Uuid,
+    secs: u64,
+    what: &str,
+    pred: impl Fn(&[String]) -> bool,
+) -> anyhow::Result<Vec<String>> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let lines = screen_lines(ctl, rid, id)?;
+        if pred(&lines) {
+            return Ok(lines);
+        }
+        anyhow::ensure!(Instant::now() < deadline, "{what} never showed on screen:\n{}", lines.join("\n"));
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn last_nonblank(lines: &[String]) -> String {
+    lines
+        .iter()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim_end().to_string())
+        .unwrap_or_default()
+}
+
+fn ctl_term(ctl: &mut Conn, rid: &mut u64, id: Uuid) -> anyhow::Result<crate::protocol::CtlTerm> {
+    *rid += 1;
+    match ctl.ctl(*rid, CtlRequest::List, 20)? {
+        CtlBody::Listing { terminals, .. } => terminals
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| anyhow::anyhow!("terminal {id} not listed")),
+        other => anyhow::bail!("List returned {other:?}"),
+    }
+}
+
+/// Wait for `needle` in daemon.log after `from`.
+fn await_log(from: u64, secs: u64, needle: &str) -> anyhow::Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let log = log_since(from);
+        if log.contains(needle) {
+            return Ok(log);
+        }
+        anyhow::ensure!(Instant::now() < deadline, "daemon.log never said {needle:?}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// R16 (A8, Astra 16b): wait until terminal `id`'s NEXT nested hook
+/// injection after `anchor` (a line of that terminal) is ACKNOWLEDGED — the
+/// shell hooked, or its "no hooks here" stand-down — or, when the shell in
+/// front acknowledged ITSELF (its own "block hooks active" after the
+/// anchor), until the injection still pending is retired after that —
+/// judged on that terminal's own lines only. A bare "stopped" (no
+/// acknowledgement) or another terminal's line never counts. When the daemon's lines carry the
+/// injection's serial (`#N` — a format B2 may add), the resolution must name
+/// the same one.
+fn wait_injection_acked(from: u64, id: Uuid, anchor: &str, secs: u64) -> anyhow::Result<String> {
+    let mine = format!("terminal {id}: ");
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let log = log_since(from);
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(&mine)).collect();
+        let after: Vec<&str> = lines.iter().position(|l| l.contains(anchor)).map(|i| lines[i + 1..].to_vec()).unwrap_or_default();
+        if let Some(armed) = after.iter().position(|l| l.contains("nested hook injection armed")) {
+            let serial = |l: &str| l.split("injection #").nth(1).and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()).map(str::to_string);
+            let want = serial(after[armed]);
+            let acked = after[armed + 1..].iter().find(|l| {
+                (l.contains("nested shell hooked (depth") || l.contains("nested hook injection stood down")) && (want.is_none() || serial(l) == want)
+            });
+            if let Some(l) = acked {
+                return Ok(l.to_string());
+            }
+        }
+        // The shell in front reported ITS OWN hooks (a live acknowledgement
+        // of that very shell: "block hooks active") and the injection still
+        // pending for it was retired after that: nothing waits on input any
+        // more — the shell reads it.
+        if let Some(own) = after.iter().position(|l| l.contains("block hooks active")) {
+            if let Some(l) = after[own + 1..].iter().find(|l| l.contains("nested hook injection stopped")) {
+                return Ok(l.to_string());
+            }
+        }
+        anyhow::ensure!(Instant::now() < deadline, "terminal {id}: the injection after {anchor:?} was never acknowledged:\n{}", after.join("\n"));
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// REMOTE PERSISTENCE — the headline and invariants 1, 2 and 5, against a
+/// real sshd (`TC_PERSIST_RIG`):
+///
+///   - a Pulse ssh terminal runs inside a session holder; `sudo su`, then a
+///     CANARY (`cat > file`: every byte anyone types lands in the file);
+///   - the link dies abruptly (ssh.exe TerminateProcess'd) → the reconnect
+///     REATTACHES: same root shell, the canary's block still open, and the
+///     canary file EMPTY — nothing (no `sudo su`, no launch line, no hook
+///     injection) was typed into the running program (invariant 1);
+///   - the holder is killed remotely (a server reboot, as far as Pulse can
+///     tell) → the next reconnect finds it gone and falls back to exactly
+///     today's behaviour: F2 re-types `sudo su` into the FRESH shell
+///     (invariant 2);
+///   - `exit` twice ends the session: Dead, never reconnecting, the holder
+///     gone (invariant 5).
+fn case_held_ssh() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip(
+            "no TC_PERSIST_RIG (ssh args of a disposable key-auth host with passwordless sudo)".into(),
+        ));
+    };
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, "__probe_held_ssh__", &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 9100u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    let log = await_log(log0, 10, "new held session")?;
+    anyhow::ensure!(!log.contains("not persistent"), "the rig session is not held:\n{log}");
+
+    // sudo su → a hooked root shell (nested injection runs as today).
+    let log1 = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, b"sudo su\r")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    await_log(log1, 20, "nested hook payload written")?;
+    std::thread::sleep(Duration::from_millis(800));
+    let canary = format!("/tmp/pulse-canary-{}", &id.simple().to_string()[..8]);
+    ctl_send(&mut ctl, &mut rid, id, format!("echo ROOT1=$$; cat > {canary}\r").as_bytes())?;
+    let before = await_screen(&mut ctl, &mut rid, id, 15, "ROOT1", |l| l.iter().any(|x| x.starts_with("ROOT1=")))?;
+    let root1 = before.iter().find_map(|l| l.strip_prefix("ROOT1=")).unwrap_or("").trim().to_string();
+    std::thread::sleep(Duration::from_millis(1500)); // the open block + a durable mark
+    // The rig's root shell is bash, so the injected nested hooks report the
+    // canary as the open block.
+    let open = ctl_term(&mut ctl, &mut rid, id)?.open_block.map(|b| b.cmd);
+    anyhow::ensure!(
+        open.as_deref().is_some_and(|c| c.contains("cat >")),
+        "the canary is not the open block (is the rig's root shell bash?): {open:?}"
+    );
+
+    // ── 1. link death → REATTACH, nothing typed.
+    let log2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_ssh_children()? >= 1, "no ssh.exe to kill");
+    // While the link is down (the first reconnect rung is 2s away) the
+    // still-running remote program keeps its OPEN block — a dead link is not
+    // a finished command.
+    await_log(log2, 10, "auto-reconnect in")?;
+    let gap = ctl_term(&mut ctl, &mut rid, id)?;
+    anyhow::ensure!(
+        gap.open_block.as_ref().is_some_and(|b| b.cmd.contains("cat >")),
+        "the link death closed the remote program's block: {:?} (status {})",
+        gap.open_block.map(|b| b.cmd),
+        gap.status
+    );
+    await_log(log2, 60, "REATTACHED to the held session")?;
+    std::thread::sleep(Duration::from_secs(4)); // any (wrong) F2 / injection would have typed by now
+    let t = ctl_term(&mut ctl, &mut rid, id)?;
+    anyhow::ensure!(t.status == "running", "not running after the reattach: {}", t.status);
+    anyhow::ensure!(
+        t.open_block.as_ref().is_some_and(|b| b.cmd.contains("cat >")),
+        "the reattach closed the canary's block: {:?}",
+        t.open_block.map(|b| b.cmd)
+    );
+    let late = log_since(log2);
+    for forbidden in [
+        "nested chain re-establish armed",
+        "typing step",
+        "injecting Pulse hooks",
+        "block hook with wrong token rejected",
+    ] {
+        anyhow::ensure!(!late.contains(forbidden), "after the reattach the daemon logged {forbidden:?}:\n{late}");
+    }
+    // End the canary (EOF) and read what it captured: it must be EMPTY.
+    ctl_send(&mut ctl, &mut rid, id, b"\x04")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the root prompt after the canary", |l| last_nonblank(l).ends_with('#'))?;
+    ctl_send(&mut ctl, &mut rid, id, format!("echo CANARY=$(wc -c < {canary}) ROOT2=$$ ME=$(whoami)\r").as_bytes())?;
+    let after = await_screen(&mut ctl, &mut rid, id, 15, "CANARY", |l| l.iter().any(|x| x.starts_with("CANARY=")))?;
+    let line = after.iter().find(|l| l.starts_with("CANARY=")).cloned().unwrap_or_default();
+    anyhow::ensure!(
+        line.starts_with("CANARY=0 "),
+        "bytes were typed into the reattached program: {line}"
+    );
+    anyhow::ensure!(
+        line.contains(&format!("ROOT2={root1} ")) && line.contains("ME=root"),
+        "not the same root shell after the reattach: {line} (was ROOT1={root1})"
+    );
+    // The nested token survived (no rotation): the root shell's prompt hook
+    // closed the canary's block.
+    std::thread::sleep(Duration::from_millis(800));
+    anyhow::ensure!(
+        ctl_term(&mut ctl, &mut rid, id)?.open_block.is_none(),
+        "the root shell's hooks were not accepted after the reattach (rotated token?)"
+    );
+
+    // ── 1b. the re-delivery window types NOTHING: `sudo su` started right
+    // before the link died (after the last checkpoint) is re-delivered in
+    // the image — its exec hook must not arm a hook injection into the
+    // (live, reattached) root shell.
+    ctl_send(&mut ctl, &mut rid, id, b"exit\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the login prompt", |l| last_nonblank(l).ends_with('$'))?;
+
+    // ── 1c. an exec that ran UNSEEN — `sudo su` read as type-ahead after a
+    // short sleep, while the link was already down — comes back in the
+    // reattach image. A re-delivered exec is history: no episode opens and
+    // nothing (no hook injection) is typed into the reattached shell.
+    std::thread::sleep(Duration::from_millis(2600)); // a durable, idle checkpoint at the bare prompt
+    let log1c = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, b"sleep 1.5\rsudo su\r")?;
+    // Kill once the sleep is known to run remotely (its exec hook arrived):
+    // `sudo su` then execs ~1.5 s later, inside the reconnect's 2 s wait.
+    let t1c = Instant::now();
+    while !ctl_term(&mut ctl, &mut rid, id)?.open_block.is_some_and(|b| b.cmd.contains("sleep 1.5")) {
+        anyhow::ensure!(t1c.elapsed() < Duration::from_secs(1), "the sleep's exec hook never arrived (1c)");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    anyhow::ensure!(kill_daemon_ssh_children()? >= 1, "no ssh.exe to kill (1c)");
+    let reattached = await_log(log1c, 60, "REATTACHED to the held session")?;
+    let (before, _) = reattached.split_at(reattached.find("REATTACHED to the held session").unwrap_or(0));
+    anyhow::ensure!(
+        !before.contains("episode opened (sudo su)") && redelivered_hooks(&reattached) >= 1,
+        "1c did not exercise the re-delivery window (the exec was seen live):\n{reattached}"
+    );
+    let since_reattach = daemon_log_len();
+    std::thread::sleep(Duration::from_secs(5));
+    let late = log_since(since_reattach);
+    anyhow::ensure!(
+        !late.contains("episode opened") && !late.contains("injecting Pulse hooks") && !late.contains("nested hook injection armed") && !late.contains("typing step"),
+        "a re-delivered (unseen) exec acted on the reattached shell:\n{reattached}\n---\n{late}"
+    );
+    await_screen(&mut ctl, &mut rid, id, 15, "the unhooked root prompt (1c)", |l| last_nonblank(l).ends_with('#'))?;
+    ctl_send(&mut ctl, &mut rid, id, b"exit\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the login prompt (1c)", |l| last_nonblank(l).ends_with('$'))?;
+
+    std::thread::sleep(Duration::from_millis(2600)); // a durable, idle checkpoint at the bare prompt
+    let log1b = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, b"sudo su\r")?;
+    await_log(log1b, 10, "nested-shell episode opened (sudo su)")?;
+    anyhow::ensure!(kill_daemon_ssh_children()? >= 1, "no ssh.exe to kill (1b)");
+    let reattached = await_log(log1b, 60, "REATTACHED to the held session")?;
+    let since_reattach = daemon_log_len();
+    std::thread::sleep(Duration::from_secs(5));
+    let late = log_since(since_reattach);
+    anyhow::ensure!(
+        !late.contains("injecting Pulse hooks") && !late.contains("nested hook injection armed") && !late.contains("typing step"),
+        "a re-delivered exec typed into the reattached shell:\n{reattached}\n---\n{late}"
+    );
+    await_screen(&mut ctl, &mut rid, id, 15, "the root prompt (1b)", |l| last_nonblank(l).ends_with('#'))?;
+    ctl_send(&mut ctl, &mut rid, id, b"echo WHO1B=$(whoami)\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "WHO1B=root", |l| l.iter().any(|x| x.starts_with("WHO1B=root")))?;
+
+    // ── 2. the holder is gone (server restarted) → today's fallback.
+    let log3 = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, format!("pkill -9 -f 'pulse-hold attach.*--id {}'\r", hold_id_of(id)).as_bytes())?;
+    await_log(log3, 90, "the held session was gone")?;
+    await_log(log3, 60, "typing step 1/1: sudo su")?;
+    await_screen(&mut ctl, &mut rid, id, 60, "the re-established root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    ctl_send(&mut ctl, &mut rid, id, b"echo WHO=$(whoami)\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "WHO=root", |l| l.iter().any(|x| x.starts_with("WHO=root")))?;
+
+    // ── 2b. the holder is gone AND the user types while it reconnects: the
+    // user is driving — the chain re-establish must not type `sudo su`
+    // onto (or after) what they typed.
+    let log2b = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, format!("pkill -9 -f 'pulse-hold attach.*--id {}'\r", hold_id_of(id)).as_bytes())?;
+    // ONE key, typed while the link is down (the 2 s reconnect wait: no
+    // session at all) — the user is driving from that moment on.
+    await_log(log2b, 30, "auto-reconnect in")?;
+    anyhow::ensure!(
+        !log_since(log2b).contains("ssh reconnect attempt"),
+        "2b: the reconnect started before the key could be typed in the down window"
+    );
+    c.send(&C2D::Input { id, bytes: b"x".to_vec() })?;
+    await_log(log2b, 30, "the held session was gone")?;
+    std::thread::sleep(Duration::from_secs(5));
+    let after2b = log_since(log2b);
+    anyhow::ensure!(
+        !after2b.contains("typing step"),
+        "the chain re-establish typed after the user typed while connecting:\n{after2b}"
+    );
+    anyhow::ensure!(after2b.contains("you typed while it connected"), "the type-ahead was not seen:\n{after2b}");
+    ctl_send(&mut ctl, &mut rid, id, b"\x15echo WHO2B=$(whoami)\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "WHO2B=tester", |l| l.iter().any(|x| x.starts_with("WHO2B=") && !x.contains("root")))?;
+
+    // ── 5. a deliberate exit ends it: no reconnect, holder gone — even
+    // right after a large burst of output (its `hexit` arrives behind the
+    // burst, possibly after ssh has already exited).
+    let log4 = daemon_log_len();
+    // A NON-zero status on purpose: today's ladder reads any non-zero ssh
+    // exit as a possible link death; only the holder's `hexit` tells it the
+    // session ended deliberately.
+    ctl_send(&mut ctl, &mut rid, id, b"seq 1 400000; exit 3\r")?;
+    c.snapshot_until(20, |s| {
+        s.terminals.iter().any(|t| t.id == id && t.status == TermStatus::Dead)
+    })?;
+    await_log(log4, 10, "the remote session ended")?;
+    std::thread::sleep(Duration::from_secs(5));
+    let t = ctl_term(&mut ctl, &mut rid, id)?;
+    anyhow::ensure!(t.status == "dead", "an exited held session came back: {}", t.status);
+    anyhow::ensure!(
+        !log_since(log4).contains("auto-reconnect in"),
+        "a deliberate exit scheduled a reconnect"
+    );
+
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// TerminateProcess every ssh.exe a shell the daemon spawned started (the
+/// link death of a TYPED ssh inside a pwsh/cmd tab).
+fn kill_daemon_shell_ssh() -> anyhow::Result<usize> {
+    let info: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
+    let procs = crate::daemon::procinfo::snapshot_processes();
+    let shells: Vec<u32> = procs
+        .iter()
+        .filter(|(_, ppid, exe)| *ppid == info.pid && ["powershell.exe", "pwsh.exe", "cmd.exe"].iter().any(|e| exe.eq_ignore_ascii_case(e)))
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    let kids: Vec<u32> = procs
+        .iter()
+        .filter(|(_, ppid, exe)| shells.contains(ppid) && exe.eq_ignore_ascii_case("ssh.exe"))
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    for pid in &kids {
+        // Exit 255: what ssh itself reports when its connection drops.
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        // SAFETY: plain Win32 calls on a pid just listed; handle closed.
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, *pid) {
+                let _ = TerminateProcess(h, 255);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    Ok(kids.len())
+}
+
+/// remote-persistence round 1: the TYPED lane end to end — a typed `ssh`
+/// in a pwsh tab, promoted after consent, `sudo su`, link death, the
+/// opener replayed, REATTACH: the root shell's hooks are accepted (its
+/// token subtree restored), completion works, nothing re-typed; then a
+/// deliberate `exit 255` is NOT replayed (ssh's 255 reads like a dead link).
+fn case_typed_held_ssh() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with passwordless sudo)".into()));
+    };
+    let opener = format!("ssh {}", rig.join(" "));
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_probe_terminal(&mut c, "__probe_typed_held__")?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 9600u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    // LOCAL history before the episode: the typed splice must keep it.
+    c.send(&C2D::Input { id, bytes: b"Write-Output ('LOC' + 'AL0=' + 42)\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "LOCAL0", |l| l.iter().any(|x| x.starts_with("LOCAL0=42")))?;
+    std::thread::sleep(Duration::from_millis(300));
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    await_log(log0, 60, "nested shell hooked (depth 1")?;
+    // Ask once (the probe's data dir has no answer for this host yet), then
+    // allow — through the ctl verb the sidebar menu uses.
+    std::thread::sleep(Duration::from_millis(800));
+    rid += 1;
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: None }, 20)? {
+        CtlBody::Done => {}
+        other => anyhow::bail!("PersistHost returned {other:?}"),
+    }
+    await_log(log0, 120, "new held session")?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the promoted prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_millis(800));
+    let log1 = daemon_log_len();
+    c.send(&C2D::Input { id, bytes: b"sudo su\r".to_vec() })?;
+    await_log(log1, 30, "nested shell hooked (depth 2")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    std::thread::sleep(Duration::from_millis(600));
+    c.send(&C2D::Input { id, bytes: b"echo ROOT1=$$\r".to_vec() })?;
+    let before = await_screen(&mut ctl, &mut rid, id, 15, "ROOT1", |l| l.iter().any(|x| x.starts_with("ROOT1=")))?;
+    let root1 = before.iter().find_map(|l| l.strip_prefix("ROOT1=")).unwrap_or("").trim().to_string();
+    std::thread::sleep(Duration::from_millis(2800)); // a durable, idle checkpoint (tokens included)
+    // A REMOTE command running when the link dies, printing past that
+    // checkpoint (never idle for a mark): the tab journal has its output AND
+    // the holder's image re-sends it — the splice must leave it there once.
+    // (Lines, so TAIL1 scrolls into the history before the link dies — the
+    // image repaints the screen, a duplicate shows up in the history.)
+    c.send(&C2D::Input { id, bytes: b"echo TAIL1=$((40+2)); while :; do echo LOOP; sleep 0.05; done\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "TAIL1", |l| l.iter().any(|x| x.starts_with("TAIL1=42")))?;
+    await_screen(&mut ctl, &mut rid, id, 15, "TAIL1 scrolled off", |l| l.iter().all(|x| !x.starts_with("TAIL1=42")))?;
+
+    // Link death → pwsh's reconnect ladder replays the opener → REATTACH.
+    let log2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+    let reattached = await_log(log2, 90, "REATTACHED the typed ssh session")?;
+    anyhow::ensure!(
+        redelivered_hooks(&reattached) >= 1,
+        "the tail was checkpointed before the kill — nothing to splice:\n{reattached}"
+    );
+    std::thread::sleep(Duration::from_secs(4));
+    let late = log_since(log2);
+    for forbidden in ["block hook with wrong token rejected", "typing step 2", "sudo su\" typed"] {
+        anyhow::ensure!(!late.contains(forbidden), "after the typed reattach the daemon logged {forbidden:?}:\n{late}");
+    }
+    // The splice reset every attached client (discard-and-replace): attach
+    // again, as the GUI does on Reset.
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    // The loop is still running in the same root shell: stop it.
+    c.send(&C2D::Input { id, bytes: vec![0x03] })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the root prompt after ^C", |l| last_nonblank(l).ends_with('#'))?;
+    std::thread::sleep(Duration::from_millis(400));
+    // The ROOT shell's hooks are accepted: its exec opens a block and its
+    // prompt closes it.
+    c.send(&C2D::Input { id, bytes: b"echo HOOKED=$$-$(whoami)\r".to_vec() })?;
+    let recs = c.await_blocks(id, 23, |recs| recs.iter().any(|r| r.cmd.contains("echo HOOKED=") && r.end_off.is_some()))?;
+    anyhow::ensure!(
+        recs.iter().any(|r| r.cmd.contains("echo HOOKED=") && r.end_off.is_some()),
+        "the reattached root shell's hooks are rejected (no block for its command)"
+    );
+    let shot = screen_lines(&mut ctl, &mut rid, id)?;
+    let hooked = shot.iter().find_map(|l| l.strip_prefix("HOOKED=")).unwrap_or("").trim().to_string();
+    anyhow::ensure!(hooked == format!("{root1}-root"), "not the same root shell after the typed reattach: {hooked} (was {root1})");
+    // The episode's part of the tab was spliced (#21): what printed after
+    // the checkpoint is there ONCE, not once more for the holder's image;
+    // the remote rows on screen at the checkpoint at most twice (one
+    // screen, bounded); the local history before the episode is kept.
+    let replay = strip_ansi(&String::from_utf8_lossy(&c.replay(id)?));
+    let tail = replay.matches("TAIL1=42").count();
+    anyhow::ensure!(tail == 1, "the post-checkpoint line appears {tail} times after the typed reattach (the tab was not spliced)");
+    let seen = replay.matches(&format!("ROOT1={root1}")).count();
+    anyhow::ensure!((1..=2).contains(&seen), "`ROOT1={root1}` appears {seen} times after the typed reattach");
+    let local = replay.matches("LOCAL0=42").count();
+    anyhow::ensure!(local == 1, "the tab's local history before the episode appears {local} times after the splice");
+    // Remote Tab completion still works in it.
+    let (_, found, _, entries) = c.await_completion(id, "/etc", 30)?;
+    anyhow::ensure!(found && !entries.is_empty(), "remote completion is dead after the typed reattach");
+    anyhow::ensure!(!log_since(log2).contains("block hook with wrong token rejected"), "a hook was rejected after all");
+
+    // A deliberate `exit 255` of the held login shell: ended on purpose,
+    // never replayed (ssh passes 255 on, which reads like a dead link).
+    c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the login prompt", |l| last_nonblank(l).ends_with('$'))?;
+    let log3 = daemon_log_len();
+    c.send(&C2D::Input { id, bytes: b"exit 255\r".to_vec() })?;
+    await_log(log3, 20, "the held session was ended on purpose")?;
+    std::thread::sleep(Duration::from_secs(6));
+    let end = log_since(log3);
+    anyhow::ensure!(
+        !end.contains("replaying the opener") && !end.contains("typing step"),
+        "a deliberate exit 255 was replayed:\n{end}"
+    );
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// The remote session id of the LIVE holder incarnation of a checkpoint
+/// (`journals/<file id>.remote.json`): a new id per session, never reused.
+fn hold_id_of(file_id: Uuid) -> String {
+    let path = crate::state::journals_dir().join(format!("{file_id}.remote.json"));
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["hold_id"].as_str().map(str::to_string))
+        .unwrap_or_else(|| file_id.to_string())
+}
+
+/// The "N hook(s) re-delivered" count of the (last) REATTACHED log line.
+fn redelivered_hooks(log: &str) -> usize {
+    log.lines()
+        .rev()
+        .find(|l| l.contains("REATTACHED"))
+        .and_then(|l| l.split(" hook(s) re-delivered").next())
+        .and_then(|head| head.rsplit(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+// ───────────── remote persistence, review round 2: end-to-end invariants ─────────────
+
+
+/// Stop the isolated daemon and start it again. `power_cut`: no Shutdown —
+/// its shells and their ssh are killed with it first (a PC that lost power);
+/// otherwise a graceful Shutdown (an update / restart). Returns a new
+/// connection to the restarted daemon.
+fn restart_isolated_daemon(c: Conn, power_cut: bool) -> anyhow::Result<Conn> {
+    let old: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
+    if power_cut {
+        drop(c);
+        let _ = kill_daemon_shell_ssh();
+        let _ = kill_daemon_ssh_children();
+        let kids: Vec<u32> = crate::daemon::procinfo::snapshot_processes()
+            .into_iter()
+            .filter(|(_, ppid, _)| *ppid == old.pid)
+            .map(|(pid, _, _)| pid)
+            .collect();
+        for pid in kids.into_iter().chain([old.pid]) {
+            terminate_pid(pid);
+        }
+    } else {
+        let mut c = c;
+        c.send(&C2D::Shutdown)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if c.recv().is_err() {
+                break;
+            }
+        }
+    }
+    let lock = crate::state::data_dir().join("daemon.lock");
+    for _ in 0..50 {
+        if !lock.exists() || std::fs::remove_file(&lock).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    crate::detached_command(std::env::current_exe()?)
+        .arg("--daemon")
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        anyhow::ensure!(Instant::now() < deadline, "restarted daemon never came up");
+        std::thread::sleep(Duration::from_millis(200));
+        let fresh = std::fs::read(daemon_info_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<DaemonInfo>(&b).ok())
+            .is_some_and(|i| i.pid != old.pid);
+        if !fresh {
+            continue;
+        }
+        if let Ok(mut conn) = Conn::open() {
+            let _ = conn.first_snapshot()?;
+            return Ok(conn);
+        }
+    }
+}
+
+/// The tab's replay as a NEW client would get it (a long-lived connection's
+/// queue may still hold an older Replay frame).
+fn fresh_replay(id: Uuid) -> anyhow::Result<Vec<u8>> {
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    c.replay(id)
+}
+
+/// Keep a probe's evidence next to its data dir (diagnosis of a failure).
+fn save_probe_text(name: &str, text: &str) {
+    let _ = std::fs::write(crate::state::data_dir().join(name), text);
+}
+
+fn terminate_pid(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    // SAFETY: plain Win32 calls on a pid just listed; handle closed.
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(h, 1);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+/// Run `cmd` on the rig host over a side ssh (BatchMode) and return stdout.
+fn rig_ssh(rig: &[String], cmd: &str) -> anyhow::Result<String> {
+    let out = crate::hidden_command("ssh.exe")
+        .args(["-o", "BatchMode=yes", "-T"])
+        .args(rig)
+        .arg(cmd)
+        .output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// (screen lines, alt screen?) of the daemon mirror.
+fn screen_alt(ctl: &mut Conn, rid: &mut u64, id: Uuid) -> anyhow::Result<(Vec<String>, bool)> {
+    *rid += 1;
+    match ctl.ctl(*rid, CtlRequest::ReadScreen { id }, 10)? {
+        CtlBody::Screen { lines, alt_screen, .. } => Ok((lines, alt_screen)),
+        other => anyhow::bail!("ReadScreen returned {other:?}"),
+    }
+}
+
+/// The root shell's hooks are accepted (its command opens AND closes a
+/// block) and it is still the shell `root_pid` — after whatever just happened.
+fn assert_root_hooked(c: &mut Conn, ctl: &mut Conn, rid: &mut u64, id: Uuid, root_pid: &str, tag: &str) -> anyhow::Result<()> {
+    await_screen(ctl, rid, id, 30, "the root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    // A reattach's splice resets attached clients: (re)attach, as the GUI
+    // does on Reset, so this connection sees the new blocks.
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    std::thread::sleep(Duration::from_millis(300));
+    let marker = format!("HK{tag}");
+    c.send(&C2D::Input { id, bytes: format!("echo {marker}=$$-$(whoami)\r").into_bytes() })?;
+    let recs = c.await_blocks(id, 23, |recs| recs.iter().any(|r| r.cmd.contains(&marker) && r.end_off.is_some()))?;
+    anyhow::ensure!(
+        recs.iter().any(|r| r.cmd.contains(&marker) && r.end_off.is_some()),
+        "{tag}: the root shell's hooks are rejected (no block for its command)"
+    );
+    let shot = screen_lines(ctl, rid, id)?;
+    let got = shot.iter().find_map(|l| l.strip_prefix(&format!("{marker}="))).unwrap_or("").trim().to_string();
+    anyhow::ensure!(got == format!("{root_pid}-root"), "{tag}: not the same root shell: {got} (was {root_pid})");
+    Ok(())
+}
+
+/// A pwsh tab with a PROMOTED typed ssh to the rig (consent given), `sudo su`
+/// hooked at depth 2. Returns (tab id, conn, ctl, rid, opener, root pid).
+fn typed_root_episode(name: &str) -> anyhow::Result<(Uuid, Conn, Conn, u64, String, String)> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with passwordless sudo)".into()));
+    };
+    let opener = format!("ssh {}", rig.join(" "));
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_probe_terminal(&mut c, name)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 9800u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    await_log(log0, 60, "nested shell hooked (depth 1")?;
+    // Answer the host question only if THIS tab asks it (an earlier case in
+    // the same daemon may have allowed the host already: then it promotes
+    // on its own, and an unasked answer is rightly refused as stale).
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(4) && !log_since(log0).contains(&format!("terminal {id}: typed ssh to")) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if log_since(log0).contains(&format!("terminal {id}: typed ssh to")) {
+        std::thread::sleep(Duration::from_millis(300));
+        rid += 1;
+        match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: None }, 20)? {
+            CtlBody::Done => {}
+            other => anyhow::bail!("PersistHost returned {other:?}"),
+        }
+    }
+    await_log(log0, 120, "new held session")?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the promoted prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_millis(800));
+    let log1 = daemon_log_len();
+    c.send(&C2D::Input { id, bytes: b"sudo su\r".to_vec() })?;
+    await_log(log1, 30, "nested shell hooked (depth 2")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    std::thread::sleep(Duration::from_millis(400));
+    c.send(&C2D::Input { id, bytes: b"echo ROOTP=$$\r".to_vec() })?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 15, "ROOTP", |l| l.iter().any(|x| x.starts_with("ROOTP=")))?;
+    let root = shot.iter().find_map(|l| l.strip_prefix("ROOTP=")).unwrap_or("").trim().to_string();
+    Ok((id, c, ctl, rid, opener, root))
+}
+
+/// Round 2 (A1, A2; C "daemon and GUI restart while held", Pulse ssh lane):
+///   - a GUI-CONNECTION restart (every GUI client connection closes and a
+///     new one attaches — what the daemon sees of a GUI restart; the GUI
+///     process itself is not run here) touches nothing;
+///   - a DAEMON restart reattaches the very same root shell, hooks accepted,
+///     remote completion alive;
+///   - a lost (corrupted) checkpoint never kills the session it lost, and
+///     (R15, B3 / Astra 7: an unreadable record is never a first creation)
+///     never starts a new one either: the relaunch is not persistent this
+///     time and says why; the old holder lives on, listed as an orphan of
+///     this PC (Pulse cannot prove it owns it any more) and attachable.
+fn case_held_restart() -> anyhow::Result<()> {
+    ensure_isolated_daemon("held_restart")?;
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG".into()));
+    };
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, "__probe_held_restart__", &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 9900u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    await_log(log0, 10, "new held session")?;
+    let log1 = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, b"sudo su\r")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    await_log(log1, 20, "nested shell hooked (depth 1")?;
+    std::thread::sleep(Duration::from_millis(500));
+    ctl_send(&mut ctl, &mut rid, id, b"echo ROOTP=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 15, "ROOTP", |l| l.iter().any(|x| x.starts_with("ROOTP=")))?;
+    let root = shot.iter().find_map(|l| l.strip_prefix("ROOTP=")).unwrap_or("").trim().to_string();
+    std::thread::sleep(Duration::from_millis(2800));
+
+    // GUI-connection restart: every client connection gone, then back.
+    // Nothing happens remotely.
+    let log_g = daemon_log_len();
+    drop(c);
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    std::thread::sleep(Duration::from_millis(1000));
+    let g = log_since(log_g);
+    anyhow::ensure!(!g.contains(&format!("terminal {id} exited")) && !g.contains("REATTACHED"), "a GUI-connection restart touched the session:\n{g}");
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "GUI")?;
+
+    // DAEMON restart (graceful): the same root shell comes back.
+    std::thread::sleep(Duration::from_millis(2800));
+    let log_r = daemon_log_len();
+    let mut c = restart_isolated_daemon(c, false)?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let after = await_log(log_r, 120, "REATTACHED to the held session")?;
+    anyhow::ensure!(!after.contains("new held session"), "the daemon restart started a new session:\n{after}");
+    // J3: right after the (idle) reattach — BEFORE any command runs in the
+    // root shell — completion works and automation is not refused.
+    await_screen(&mut ctl, &mut rid, id, 30, "the root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let (_, found, _, entries) = c.await_completion(id, "/etc", 30)?;
+    anyhow::ensure!(found && !entries.is_empty(), "remote completion is dead right after the daemon restart (before any command)");
+    rid += 1;
+    let run = ctl.ctl(rid, CtlRequest::Run { id, cmd: "true".into(), force: false, force_self: false, wait: None }, 20)?;
+    anyhow::ensure!(
+        !matches!(&run, CtlBody::Err { code, .. } if code == "hooks_unverified"),
+        "automation refused right after an idle reattach: {run:?}"
+    );
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "DAEMON")?;
+
+    // A LOST checkpoint (corrupted on disk), then a restart: Pulse cannot
+    // prove it owns that session any more — it leaves the old one running
+    // (an orphan to list and end), never kills it. R15 (B3, Astra 7): an
+    // unreadable record is never taken for a first creation, so no new
+    // session starts either (R2..R14 started one).
+    let old_hold = hold_id_of(id);
+    std::thread::sleep(Duration::from_millis(1000));
+    let log_c = daemon_log_len();
+    let mut c = restart_isolated_daemon_with(c, || {
+        let p = crate::state::journals_dir().join(format!("{id}.remote.json"));
+        let _ = std::fs::write(p, b"{ not json");
+    })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let lost = await_log(log_c, 120, "the remote checkpoint could not be read")?;
+    anyhow::ensure!(!lost.contains("new held session"), "a lost checkpoint was taken for a new session:
+{lost}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut said = false;
+    while Instant::now() < deadline && !said {
+        if let Ok(D2C::Snapshot { state }) = c.recv() {
+            said = state.terminal(id).and_then(|t| t.persist.as_ref()).is_some_and(|p| !p.held && p.note.contains("could not be read"));
+        }
+    }
+    anyhow::ensure!(said, "the tab never said why it is not persistent this time");
+    std::thread::sleep(Duration::from_secs(2));
+    let alive = rig_ssh(&rig, &format!("pgrep -f '[p]ulse-hold.*{old_hold}' >/dev/null && echo OLDALIVE"))?;
+    anyhow::ensure!(alive.contains("OLDALIVE"), "the session whose checkpoint was lost was killed (old id {old_hold})");
+    // E2: the in-app list shows it as an orphan of THIS PC, attachable.
+    let list = remote_list(&mut c, C2D::RemoteSessions { id }, id, 60)?;
+    let orphan = list.iter().find(|s| s.session == old_hold);
+    anyhow::ensure!(
+        orphan.is_some_and(|s| s.orphan && s.adoptable),
+        "the list does not offer the lost session {old_hold} as an attachable orphan: {list:?}"
+    );
+    let before: std::collections::HashSet<Uuid> = Conn::open()?.first_snapshot()?.terminals.iter().map(|t| t.id).collect();
+    let _ = remote_list(&mut c, C2D::RemoteAdopt { id, session: old_hold.clone() }, id, 90)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut adopted: Option<Uuid> = None;
+    while Instant::now() < deadline && adopted.is_none() {
+        if let Ok(D2C::Snapshot { state }) = c.recv() {
+            adopted = state.terminals.iter().find(|t| !before.contains(&t.id) && t.name.ends_with("(recovered)")).map(|t| t.id);
+        }
+    }
+    let Some(nid) = adopted else { anyhow::bail!("attaching the orphan created no terminal") };
+    c.send(&C2D::Attach { id: nid, cols: 120, rows: 30 })?;
+    // It is the ORPHAN itself: the very root shell, not a new session.
+    await_screen(&mut ctl, &mut rid, nid, 60, "the recovered root prompt", |l| last_nonblank(l).ends_with('#'))?;
+    ctl_send(&mut ctl, &mut rid, nid, b"echo ROOTQ=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, nid, 20, "ROOTQ", |l| l.iter().any(|x| x.starts_with("ROOTQ=")))?;
+    let got = shot.iter().find_map(|l| l.strip_prefix("ROOTQ=")).unwrap_or("").trim().to_string();
+    anyhow::ensure!(got == root, "the recovered terminal is not the orphan's root shell (pid {got}, orphan's {root})");
+    anyhow::ensure!(hold_id_of(nid) == old_hold, "the recovered terminal does not hold the orphan's id");
+    // Its shells' identity is unknown (G2): no automation — `run` is refused
+    // with the hooks-unverified gate, nothing typed.
+    rid += 1;
+    let refused = ctl.ctl(rid, CtlRequest::Run { id: nid, cmd: "echo SHOULD-NOT-RUN".into(), force: false, force_self: false, wait: None }, 20)?;
+    anyhow::ensure!(
+        matches!(&refused, CtlBody::Err { code, .. } if code == "hooks_unverified"),
+        "an adopted orphan accepted automation: {refused:?}"
+    );
+    // Deleting it ends the orphan on its own id.
+    delete_terminal(&mut c, nid);
+    let gone = Instant::now() + Duration::from_secs(40);
+    let mut ended = false;
+    while Instant::now() < gone && !ended {
+        std::thread::sleep(Duration::from_millis(1000));
+        ended = !rig_ssh(&rig, &format!("pgrep -f '[p]ulse-hold.*{old_hold}' >/dev/null && echo OLDALIVE"))?.contains("OLDALIVE");
+    }
+    if !ended {
+        let _ = rig_ssh(&rig, &format!("pkill -9 -f '[p]ulse-hold.*{old_hold}'"));
+        anyhow::bail!("deleting the recovered terminal did not end the orphan {old_hold}");
+    }
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// Send an E2 list request / action and wait for the host's list.
+fn remote_list(c: &mut Conn, req: C2D, id: Uuid, secs: u64) -> anyhow::Result<Vec<crate::protocol::CtlRemoteSession>> {
+    c.send(&req)?;
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if let Ok(D2C::RemoteSessions { id: rid, sessions, error, .. }) = c.recv() {
+            if rid == id {
+                anyhow::ensure!(error.is_empty(), "the host's session list reported: {error}");
+                return Ok(sessions);
+            }
+        }
+    }
+    anyhow::bail!("no session list within {secs}s")
+}
+
+
+/// Run `body` with the probe switch `name` present in the isolated data dir.
+fn with_probe_flag<T>(name: &str, body: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let flag = crate::state::data_dir().join(name);
+    std::fs::write(&flag, b"1")?;
+    let r = body();
+    let _ = std::fs::remove_file(&flag);
+    r
+}
+
+/// The `<file id>.remote.json` checkpoint, parsed.
+fn checkpoint_json(file_id: Uuid) -> serde_json::Value {
+    std::fs::read(crate::state::journals_dir().join(format!("{file_id}.remote.json")))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Round 3 (D2): a POWER CUT (daemon, ssh and all) right after `sudo su`
+/// hooked, before ANY checkpoint was ever published — the premise is
+/// enforced (`test-no-checkpoint`) and asserted (the checkpoint has no
+/// mark). The held shells' identity was written when it changed, so the
+/// reattached root shell's hooks are accepted.
+fn case_held_cut_before_checkpoint() -> anyhow::Result<()> {
+    ensure_isolated_daemon("held_cut_before_checkpoint")?;
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    with_probe_flag("test-no-checkpoint", || {
+        let log0 = daemon_log_len();
+        let mut c = Conn::open()?;
+        let _ = c.first_snapshot()?;
+        let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+        let id = create_ssh_terminal(&mut c, "__probe_cut_nockpt__", &args)?;
+        c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+        let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+        let mut rid = 15100u64;
+        await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+        await_log(log0, 10, "new held session")?;
+        let log1 = daemon_log_len();
+        ctl_send(&mut ctl, &mut rid, id, b"sudo su\r")?;
+        await_log(log1, 30, "nested shell hooked (depth 1")?;
+        ctl_send(&mut ctl, &mut rid, id, b"echo ROOTP=$$\r")?;
+        let shot = await_screen(&mut ctl, &mut rid, id, 15, "ROOTP", |l| l.iter().any(|x| x.starts_with("ROOTP=")))?;
+        let root = shot.iter().find_map(|l| l.strip_prefix("ROOTP=")).unwrap_or("").trim().to_string();
+        // The premise, asserted: no checkpoint mark was ever published, and
+        // the root shell's identity is on disk all the same.
+        let f = checkpoint_json(id);
+        anyhow::ensure!(f["mark"].is_null(), "premise: a checkpoint was published ({})", f["mark"]);
+        anyhow::ensure!(
+            f["nested_tokens"].as_array().is_some_and(|a| !a.is_empty()),
+            "the hooked root shell's token is not in the checkpoint before any mark: {f}"
+        );
+        let log2 = daemon_log_len();
+        let mut c = restart_isolated_daemon(c, true)?;
+        let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+        c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+        let after = await_log(log2, 150, "REATTACHED to the held session")?;
+        anyhow::ensure!(!after.contains("new held session"), "the power cut lost the session:\n{after}");
+        assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "CUT")?;
+        ensure_no_new_panics(0)?;
+        delete_terminal(&mut c, id);
+        Ok(())
+    })
+}
+
+/// Round 3 (D1): a typed session with NO checkpoint (enforced and
+/// asserted) whose output overflowed the holder's history (13 000 lines):
+/// the reattach must not replace the tab's history with the image's tail —
+/// the episode's first line is still in the tab journal afterwards.
+fn case_typed_nockpt_history() -> anyhow::Result<()> {
+    with_probe_flag("test-no-checkpoint", || {
+        let (id, mut c, mut ctl, mut rid, _opener, _root) = typed_root_episode("__probe_typed_nockpt_hist__")?;
+        ctl_send(&mut ctl, &mut rid, id, b"echo FIRST-D1-$((40+2)); seq 1 13000; echo DONE-D1-$((1+1))\r")?;
+        await_screen(&mut ctl, &mut rid, id, 90, "DONE-D1-2", |l| l.iter().any(|x| x.starts_with("DONE-D1-2")))?;
+        let sid = typed_sid_of(id)?;
+        let f = checkpoint_json(sid);
+        anyhow::ensure!(f["mark"].is_null(), "premise: a checkpoint was published ({})", f["mark"]);
+        let journal = crate::state::journals_dir().join(format!("{id}.log"));
+        let before = String::from_utf8_lossy(&std::fs::read(&journal)?).contains("FIRST-D1-42");
+        anyhow::ensure!(before, "premise: the first line never reached the journal");
+        let log2 = daemon_log_len();
+        anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+        await_log(log2, 120, "REATTACHED the typed ssh session")?;
+        // The splice and the image are done once the re-delivery ended —
+        // observed, not slept for.
+        await_log(log2, 60, &format!("terminal {id}: the reattach's re-delivery is complete"))?;
+        let text = String::from_utf8_lossy(&std::fs::read(&journal)?).into_owned();
+        anyhow::ensure!(text.contains("FIRST-D1-42"), "the reattach dropped the episode's history (its first line is gone)");
+        anyhow::ensure!(text.contains("DONE-D1-2"), "the episode's last line is gone");
+        ensure_no_new_panics(0)?;
+        delete_terminal(&mut c, id);
+        Ok(())
+    })
+}
+
+/// Round 3 (D3 + E1): the output pipeline of a held spawn does not drain
+/// in time after its exit (enforced: `test-stall-drain`), so its end is
+/// unknown — it may have been ended on purpose. It is NEVER reconnected on
+/// its own; the tab offers Retry; Retry reattaches the very same shell.
+fn case_held_unconfirmed_retry() -> anyhow::Result<()> {
+    ensure_isolated_daemon("held_unconfirmed_retry")?;
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, "__probe_unconfirmed__", &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 15300u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    await_log(log0, 10, "new held session")?;
+    ctl_send(&mut ctl, &mut rid, id, b"echo SHELLP=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 15, "SHELLP", |l| l.iter().any(|x| x.starts_with("SHELLP=")))?;
+    let pid = shot.iter().find_map(|l| l.strip_prefix("SHELLP=")).unwrap_or("").trim().to_string();
+    let log1 = daemon_log_len();
+    with_probe_flag("test-stall-drain", || {
+        anyhow::ensure!(kill_daemon_ssh_children()? >= 1, "no ssh.exe to kill");
+        await_log(log1, 30, "did not drain within")?;
+        Ok(())
+    })?;
+    await_log(log1, 30, "end could not be confirmed")?;
+    // Nothing reconnects on its own, for well past the first backoff.
+    std::thread::sleep(Duration::from_secs(15));
+    let quiet = log_since(log1);
+    anyhow::ensure!(!quiet.contains("auto-reconnect in") && !quiet.contains("REATTACHED"), "an unconfirmed end was reconnected:\n{quiet}");
+    let snap = Conn::open()?.first_snapshot()?;
+    let t = snap.terminal(id).ok_or_else(|| anyhow::anyhow!("terminal gone"))?;
+    anyhow::ensure!(t.status == TermStatus::Dead && t.persist.as_ref().is_some_and(|p| p.retry), "no Retry offered: {:?}", t.persist);
+    // Retry (the row's "Retry here" sends exactly this).
+    let log2 = daemon_log_len();
+    c.send(&C2D::RestartTerminal { id })?;
+    await_log(log2, 120, "REATTACHED to the held session")?;
+    std::thread::sleep(Duration::from_secs(2));
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    ctl_send(&mut ctl, &mut rid, id, b"echo SHELLQ=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 20, "SHELLQ", |l| l.iter().any(|x| x.starts_with("SHELLQ=")))?;
+    let again = shot.iter().find_map(|l| l.strip_prefix("SHELLQ=")).unwrap_or("").trim().to_string();
+    anyhow::ensure!(again == pid, "Retry did not reattach the same shell ({again} vs {pid})");
+    let snap = Conn::open()?.first_snapshot()?;
+    anyhow::ensure!(snap.terminal(id).and_then(|t| t.persist.as_ref()).is_some_and(|p| !p.retry), "Retry stays offered after the reattach");
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// Round 3 (E1 + F4 smoke for `hkick` / exit 4 and `persist_end_remote`):
+/// a second terminal attaches the same held session (as another device
+/// would): the first is told "attached elsewhere", is NOT reconnected,
+/// and offers Retry; Retry takes the session back (the other one is now
+/// the one elsewhere).
+fn case_held_elsewhere_retry() -> anyhow::Result<()> {
+    ensure_isolated_daemon("held_elsewhere_retry")?;
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let a = create_ssh_terminal(&mut c, "__probe_elsewhere_a__", &args)?;
+    c.send(&C2D::Attach { id: a, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 15500u64;
+    await_hooked_prompt(&mut ctl, &mut rid, a, 90)?;
+    await_log(log0, 10, "new held session")?;
+    ctl_send(&mut ctl, &mut rid, a, b"echo SHELLA=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, a, 15, "SHELLA", |l| l.iter().any(|x| x.starts_with("SHELLA=")))?;
+    let pid = shot.iter().find_map(|l| l.strip_prefix("SHELLA=")).unwrap_or("").trim().to_string();
+    // "Another device": a second terminal, its own session ended (Kill —
+    // persist_end_remote), then pointed at A's session with A's secret.
+    let b = create_ssh_terminal(&mut c, "__probe_elsewhere_b__", &args)?;
+    await_hooked_prompt(&mut ctl, &mut rid, b, 90)?;
+    let log1 = daemon_log_len();
+    c.send(&C2D::KillTerminal { id: b })?;
+    await_log(log1, 30, &format!("terminal {b} exited"))?;
+    std::thread::sleep(Duration::from_secs(2));
+    let fa = checkpoint_json(a);
+    let mut fb = fa.clone();
+    fb["owner"] = serde_json::Value::Null;
+    std::fs::write(crate::state::journals_dir().join(format!("{b}.remote.json")), serde_json::to_vec(&fb)?)?;
+    let log2 = daemon_log_len();
+    c.send(&C2D::RestartTerminal { id: b })?;
+    await_log(log2, 90, "taken over by")?;
+    await_log(log2, 30, &format!("terminal {a} exited"))?;
+    std::thread::sleep(Duration::from_secs(12));
+    let quiet = log_since(log2);
+    anyhow::ensure!(!quiet.contains(&format!("terminal {a}: unexpected ssh death")), "the taken-over terminal reconnected:\n{quiet}");
+    let snap = Conn::open()?.first_snapshot()?;
+    let ta = snap.terminal(a).ok_or_else(|| anyhow::anyhow!("terminal a gone"))?;
+    anyhow::ensure!(
+        ta.status == TermStatus::Dead && ta.persist.as_ref().is_some_and(|p| p.elsewhere && p.retry),
+        "A is not 'attached elsewhere' with Retry: {:?}",
+        ta.persist
+    );
+    // Retry on A takes it back.
+    let log3 = daemon_log_len();
+    c.send(&C2D::RestartTerminal { id: a })?;
+    await_log(log3, 120, &format!("terminal {a}: REATTACHED"))?;
+    await_log(log3, 30, &format!("terminal {b}: the remote session was taken over"))?;
+    std::thread::sleep(Duration::from_secs(2));
+    c.send(&C2D::Attach { id: a, cols: 120, rows: 30 })?;
+    ctl_send(&mut ctl, &mut rid, a, b"echo SHELLB=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, a, 20, "SHELLB", |l| l.iter().any(|x| x.starts_with("SHELLB=")))?;
+    let again = shot.iter().find_map(|l| l.strip_prefix("SHELLB=")).unwrap_or("").trim().to_string();
+    anyhow::ensure!(again == pid, "Retry did not take the same session back ({again} vs {pid})");
+    ensure_no_new_panics(0)?;
+    // B's checkpoint names A's session: forget it locally before deleting B
+    // (deleting it must not end the session A holds).
+    let _ = std::fs::remove_file(crate::state::journals_dir().join(format!("{b}.remote.json")));
+    delete_terminal(&mut c, b);
+    delete_terminal(&mut c, a);
+    Ok(())
+}
+
+
+/// Round 3 (D0, field): the formerly deadlocking operations OVERLAPPED on
+/// a real held session for 40 s — Tab completion every 30 ms (completion
+/// lock + journal), a steady output flood (journal flush ticks and
+/// checkpoint certification), keystrokes (writer → sessions), a queued
+/// remote kill pumped in the background (its ssh) — while a third
+/// connection pings the daemon: every Pong must come back within 2 s.
+fn case_lockorder_soak() -> anyhow::Result<()> {
+    ensure_isolated_daemon("lockorder_soak")?;
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, "__probe_lock_soak__", &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 15700u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    await_log(log0, 10, "new held session")?;
+    // A kill queued for a session that does not exist: the pump runs its
+    // ssh in the background during the soak (verified absent, then gone).
+    let queue = crate::state::data_dir().join("holder-pending-kills.json");
+    let ghost = Uuid::new_v4();
+    let entry = serde_json::json!([{
+        "id": ghost.to_string(), "program": "ssh.exe", "args": rig.clone(), "hashes": [], "at_ms": 0,
+        "tries": 0, "interactive": false, "next_ms": 0, "handed_ms": 0
+    }]);
+    std::fs::write(&queue, serde_json::to_vec(&entry)?)?;
+    // Output flowing for the whole soak.
+    ctl_send(&mut ctl, &mut rid, id, b"for i in $(seq 1 400); do seq 1 300; sleep 0.1; done\r")?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tab = {
+        let stop = stop.clone();
+        std::thread::spawn(move || -> anyhow::Result<u32> {
+            let mut a = Conn::open()?;
+            let _ = a.first_snapshot()?;
+            let mut n = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                a.send(&C2D::RequestCompletion { id, dir: "/etc".into() })?;
+                n += 1;
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Ok(n)
+        })
+    };
+    let keys = {
+        let stop = stop.clone();
+        std::thread::spawn(move || -> anyhow::Result<u32> {
+            let mut k = Conn::open()?;
+            let _ = k.first_snapshot()?;
+            let mut n = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                k.send(&C2D::Input { id, bytes: b"x\x7f".to_vec() })?;
+                n += 1;
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Ok(n)
+        })
+    };
+    let mut p = Conn::open()?;
+    let _ = p.first_snapshot()?;
+    let t0 = Instant::now();
+    let mut worst = Duration::ZERO;
+    let mut pings = 0u32;
+    while t0.elapsed() < Duration::from_secs(40) {
+        let t = Instant::now();
+        p.send(&C2D::Ping)?;
+        let mut ok = false;
+        while t.elapsed() < Duration::from_secs(2) {
+            if let Ok(D2C::Pong) = p.recv() {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            anyhow::bail!("the daemon froze: no Pong within 2 s after {:?} of overlapping operations", t0.elapsed());
+        }
+        worst = worst.max(t.elapsed());
+        pings += 1;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let tabs = tab.join().map_err(|_| anyhow::anyhow!("tab thread"))??;
+    let typed = keys.join().map_err(|_| anyhow::anyhow!("keys thread"))??;
+    println!("[probe]   soak: {pings} pings (worst {worst:?}), {tabs} completion requests, {typed} keystroke frames");
+    let log = log_since(log0);
+    anyhow::ensure!(!log.contains("panicked"), "a panic during the soak:\n{log}");
+    ensure_no_new_panics(0)?;
+    ctl_send(&mut ctl, &mut rid, id, b"\x03")?;
+    delete_terminal(&mut c, id);
+    let _ = std::fs::remove_file(&queue);
+    Ok(())
+}
+
+
+/// Round 3 (D4, field): the typed ssh DIES while the in-band upload is
+/// streaming (its batches stalled behind a frozen remote reader, as on a
+/// slow link) — the tty belongs to the LOCAL pwsh again. Whatever was
+/// already handed to conhost reaches pwsh; nothing of it may RUN (every
+/// streamed line is a comment), nothing more is written, and the local
+/// shell works normally afterwards.
+fn case_inband_ssh_death() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (a disposable rig with the pwuser password account)".into()));
+    };
+    let opener = rig_pw_opener(&rig).replacen(" pwuser@", " -o ServerAliveCountMax=6 pwuser@", 1);
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_probe_terminal(&mut c, "__probe_inband_death__")?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 15900u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    pw_login(&mut c, &mut ctl, &mut rid, id, &opener)?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the remote prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_secs(3));
+    rig_script(
+        &rig,
+        "nohup sh -c 'i=0; while [ $i -lt 4000 ]; do p=$(pgrep -u pwuser -f pulse-up-end); \
+         if [ -n \"$p\" ]; then kill -STOP $p; exit 0; fi; i=$((i+1)); sleep 0.02; done' >/dev/null 2>&1 &\n",
+        true,
+    )?;
+    rid += 1;
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: Some("pwuser@127.0.0.1".into()) }, 20)? {
+        CtlBody::Done => {}
+        other => anyhow::bail!("PersistHost returned {other:?}"),
+    }
+    await_log(log0, 150, "streaming the session holder through the ssh session")?;
+    // Premise, observed (not slept for): the host's reader is STOPPED
+    // (process state T) …
+    let t0 = Instant::now();
+    let st = loop {
+        let st = rig_ssh(&rig, "for p in $(pgrep -u pwuser -f pulse-up-end); do ps -o stat= -p $p; done")?;
+        if st.contains('T') || t0.elapsed() > Duration::from_secs(60) {
+            break st;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    anyhow::ensure!(st.contains('T'), "premise: the host's reader is not stopped ({})", st.trim());
+    // … and the stream is held at its window (the daemon says so when it
+    // first waits for the host's acknowledgements): it never finished
+    // writing, and nothing was installed.
+    await_log(log0, 60, &format!("terminal {id}: the holder stream waits at its window"))?;
+    let so_far = log_since(log0);
+    anyhow::ensure!(
+        !so_far.contains("installed through the ssh session"),
+        "premise: the upload finished before the ssh could die (the remote reader was not frozen)"
+    );
+    anyhow::ensure!(!so_far.contains("the holder stream is written"), "premise: the stream was not held at its window");
+    // The link dies under the stream: pwsh is in front again.
+    let log1 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+    // A dropped link: the nested-death reinstate replays the opener — never
+    // raced (the probe types nothing until it did). What ssh had not read
+    // yet when it died is still queued in the console's input ahead of it:
+    // pwsh works through those comment lines first, then the replayed ssh
+    // asks for the password, and Ctrl-C hands the tab back to pwsh.
+    await_log(log1, 30, "nested chain re-establish — typing step 1/1")?;
+    await_screen(&mut ctl, &mut rid, id, 120, "the replayed opener's password prompt", |l| {
+        last_nonblank(l).to_lowercase().contains("password")
+    })?;
+    ctl_send(&mut ctl, &mut rid, id, b"\x03")?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the local prompt", |l| last_nonblank(l).trim_end().ends_with('>'))?;
+    ctl_send(&mut ctl, &mut rid, id, b"Write-Output ('LOCAL' + 'OK=' + (6*7))\r")?;
+    await_screen(&mut ctl, &mut rid, id, 60, "LOCALOK=42", |l| l.iter().any(|x| x.contains("LOCALOK=42")))?;
+    // Deterministic leg (whether this run's ssh died with a line half-read
+    // is timing): remainders of real streamed lines, typed into this pwsh —
+    // every one rejected as a syntax error, none run.
+    let typed = type_stream_remainders(&mut c, &mut ctl, &mut rid, id, b"Write-Output ('REM' + 'DONE=' + 7)\r", "REMDONE=7")?;
+    let screen = screen_lines(&mut ctl, &mut rid, id)?.join("\n");
+    let mut c2 = Conn::open()?;
+    let _ = c2.first_snapshot()?;
+    let replay = strip_ansi(&String::from_utf8_lossy(&c2.replay(id)?));
+    let leaked = replay.matches("> #").count();
+    // A line ssh had half-read when it died reaches pwsh without its `#`:
+    // its tail makes it a syntax error — rejected before anything runs.
+    // Every remainder is rejected: a syntax error, or (` <` / `<` only, in
+    // Windows PowerShell) a lookup of the command `<`, which cannot exist.
+    let lt_lookups = replay.matches("The term '<' is not recognized").count();
+    let syntax = replay.matches("Unexpected token ')'").count();
+    anyhow::ensure!(syntax + lt_lookups >= typed, "the typed remainders were not all rejected ({syntax} syntax errors, {lt_lookups} `<` lookups, {typed} typed)");
+    let rejected = (syntax + lt_lookups).saturating_sub(typed);
+    println!(
+        "[probe]   {leaked} streamed comment line(s) and {rejected} half-read remainder(s) reached the local pwsh after the ssh died; none ran"
+    );
+    anyhow::ensure!(
+        leaked + rejected <= crate::daemon::persist::INBAND_WINDOW + 4,
+        "more than the flow-control window reached the local shell ({leaked} + {rejected} lines)"
+    );
+    // A word that RAN is looked up as a command: never (other than `<`).
+    let lookups = replay.matches("is not recognized").count();
+    if lookups > lt_lookups {
+        let at = replay.find("is not recognized").unwrap_or(0);
+        let from = replay.floor_char_boundary(at.saturating_sub(1200));
+        anyhow::bail!("a streamed line RAN in the local shell (a word was looked up as a command):\n{}", &replay[from..]);
+    }
+    let after = log_since(log1);
+    let _ = rig_script(&rig, "pkill -KILL -u pwuser\n", true);
+    anyhow::ensure!(
+        screen.matches("is not recognized").count() <= screen.matches("The term '<' is not recognized").count(),
+        "a streamed line RAN in the local shell:\n{screen}"
+    );
+    anyhow::ensure!(
+        !after.contains("the holder stream is written"),
+        "the stream kept writing after its ssh died:\n{after}"
+    );
+    anyhow::ensure!(
+        after.contains("in-band holder install stopped") || after.contains("ended with its session"),
+        "the upload did not end with its ssh:\n{after}"
+    );
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// Like `restart_isolated_daemon` (graceful), with `between` run while the
+/// daemon is down.
+fn restart_isolated_daemon_with(c: Conn, between: impl FnOnce()) -> anyhow::Result<Conn> {
+    let old: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
+    let mut c = c;
+    c.send(&C2D::Shutdown)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if c.recv().is_err() {
+            break;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && crate::daemon::procinfo::snapshot_processes().iter().any(|(p, _, _)| *p == old.pid) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    between();
+    let lock = crate::state::data_dir().join("daemon.lock");
+    for _ in 0..50 {
+        if !lock.exists() || std::fs::remove_file(&lock).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    crate::detached_command(std::env::current_exe()?)
+        .arg("--daemon")
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        anyhow::ensure!(Instant::now() < deadline, "restarted daemon never came up");
+        std::thread::sleep(Duration::from_millis(200));
+        let fresh = std::fs::read(daemon_info_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<DaemonInfo>(&b).ok())
+            .is_some_and(|i| i.pid != old.pid);
+        if fresh {
+            if let Ok(mut conn) = Conn::open() {
+                let _ = conn.first_snapshot()?;
+                return Ok(conn);
+            }
+        }
+    }
+}
+
+/// Round 2 (A1; C "daemon restart while held", typed lane): a PC that lost
+/// power — daemon, pwsh and ssh all gone at once — then a restart: the
+/// tab's typed ssh reattaches the SAME root shell (its checkpoint survived
+/// the boot reaper; nothing was killed blind), hooks accepted. Then a GUI
+/// restart on that lane touches nothing.
+fn case_typed_restart() -> anyhow::Result<()> {
+    ensure_isolated_daemon("typed_restart")?;
+    let (id, c, _ctl, mut rid, _opener, root) = typed_root_episode("__probe_typed_restart__")?;
+    std::thread::sleep(Duration::from_millis(2800));
+    let log_r = daemon_log_len();
+    let mut c = restart_isolated_daemon(c, true)?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let after = await_log(log_r, 150, "REATTACHED the typed ssh session")?;
+    anyhow::ensure!(!after.contains("new held session"), "the PC restart started a new typed session:\n{after}");
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "PCUT")?;
+    // GUI-connection restart on the typed lane.
+    let log_g = daemon_log_len();
+    drop(c);
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    std::thread::sleep(Duration::from_millis(1000));
+    let g = log_since(log_g);
+    anyhow::ensure!(!g.contains("REATTACHED") && !g.contains("nested shell died"), "a GUI-connection restart touched the typed session:\n{g}");
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "TGUI")?;
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// Round 2 (A3; C "disconnect before any checkpoint"): the link dies right
+/// after `sudo su` hooked — before any checkpoint could record its token.
+/// The reattached root shell's hooks are accepted and remote completion
+/// works, on BOTH lanes.
+fn case_held_no_checkpoint() -> anyhow::Result<()> {
+    // Typed lane.
+    let (id, mut c, mut ctl, mut rid, _opener, root) = typed_root_episode("__probe_typed_nockpt__")?;
+    let log2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+    await_log(log2, 90, "REATTACHED the typed ssh session")?;
+    std::thread::sleep(Duration::from_secs(3));
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "TNC")?;
+    let (_, found, _, entries) = c.await_completion(id, "/etc", 30)?;
+    anyhow::ensure!(found && !entries.is_empty(), "typed: remote completion is dead after a no-checkpoint reattach");
+    delete_terminal(&mut c, id);
+
+    // Pulse ssh lane.
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    let log0 = daemon_log_len();
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, "__probe_held_nockpt__", &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    await_log(log0, 10, "new held session")?;
+    std::thread::sleep(Duration::from_millis(2800)); // a checkpoint BEFORE the sudo su
+    let log1 = daemon_log_len();
+    ctl_send(&mut ctl, &mut rid, id, b"sudo su\r")?;
+    await_log(log1, 30, "nested shell hooked (depth 1")?;
+    ctl_send(&mut ctl, &mut rid, id, b"echo ROOTP=$$\r")?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 15, "ROOTP", |l| l.iter().any(|x| x.starts_with("ROOTP=")))?;
+    let root = shot.iter().find_map(|l| l.strip_prefix("ROOTP=")).unwrap_or("").trim().to_string();
+    // Completion learns the root shell, then the link dies at once.
+    let (_, found, _, _) = c.await_completion(id, "/etc", 30)?;
+    anyhow::ensure!(found, "completion never worked before the disconnect");
+    let log2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_ssh_children()? >= 1, "no ssh.exe to kill");
+    await_log(log2, 60, "REATTACHED to the held session")?;
+    std::thread::sleep(Duration::from_secs(3));
+    // The splice reset attached clients: attach again, as the GUI does.
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "PNC")?;
+    let (_, found, _, entries) = c.await_completion(id, "/etc", 30)?;
+    anyhow::ensure!(found && !entries.is_empty(), "ssh lane: remote completion is dead after the reattach");
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// Round 2 (A3; C "holder gone → replacement → reconnect", typed lane): the
+/// holder is killed on the host; the reconnect STARTS A NEW session (its
+/// shell carries this connection's token); `sudo su` in it; the link dies;
+/// the reattach accepts the new root shell's hooks — the stale creation
+/// token of the dead session must not be what gets restored.
+fn case_typed_holder_replaced() -> anyhow::Result<()> {
+    let (id, mut c, mut ctl, mut rid, _opener, _root) = typed_root_episode("__probe_typed_replaced__")?;
+    let log2 = daemon_log_len();
+    c.send(&C2D::Input { id, bytes: format!("pkill -9 -f 'pulse-hold.*{}'\r", hold_id_of(typed_sid_of(id)?)).into_bytes() })?;
+    await_log(log2, 120, "the held session was gone")?;
+    await_screen(&mut ctl, &mut rid, id, 60, "the replacement's prompt", |l| last_nonblank(l).ends_with('$') || last_nonblank(l).ends_with('#'))?;
+    // The chain re-establish may have re-typed `sudo su`; be at the login shell.
+    std::thread::sleep(Duration::from_secs(4));
+    if last_nonblank(&screen_lines(&mut ctl, &mut rid, id)?).ends_with('#') {
+        c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+        await_screen(&mut ctl, &mut rid, id, 15, "the login prompt", |l| last_nonblank(l).ends_with('$'))?;
+    }
+    let log3 = daemon_log_len();
+    c.send(&C2D::Input { id, bytes: b"sudo su\r".to_vec() })?;
+    await_log(log3, 30, "nested shell hooked (depth 2")?;
+    std::thread::sleep(Duration::from_millis(400));
+    c.send(&C2D::Input { id, bytes: b"echo ROOTQ=$$\r".to_vec() })?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 15, "ROOTQ", |l| l.iter().any(|x| x.starts_with("ROOTQ=")))?;
+    let root = shot.iter().find_map(|l| l.strip_prefix("ROOTQ=")).unwrap_or("").trim().to_string();
+    std::thread::sleep(Duration::from_millis(2800));
+    let log4 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+    await_log(log4, 90, "REATTACHED the typed ssh session")?;
+    std::thread::sleep(Duration::from_secs(3));
+    let late = log_since(log4);
+    anyhow::ensure!(!late.contains("block hook with wrong token rejected"), "the replacement's hooks are rejected after the reattach:\n{late}");
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    assert_root_hooked(&mut c, &mut ctl, &mut rid, id, &root, "REPL")?;
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// The typed session's checkpoint file id for tab `id` (the one typed file).
+fn typed_sid_of(id: Uuid) -> anyhow::Result<Uuid> {
+    for e in std::fs::read_dir(crate::state::journals_dir())?.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let Some(stem) = n.strip_suffix(".remote.json") else { continue };
+        let Ok(sid) = Uuid::parse_str(stem) else { continue };
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(e.path())?).unwrap_or_default();
+        if v["owner"].as_str() == Some(&id.to_string()) {
+            return Ok(sid);
+        }
+    }
+    anyhow::bail!("no typed checkpoint owned by {id}")
+}
+
+/// Round 2 (A2; C "kill → restart with a delayed kill"): Kill sends the end
+/// of the session on a SLOW side lane; Restart starts a new session before
+/// that kill lands. The kill must end only the incarnation it was aimed at —
+/// the replacement lives on.
+fn case_held_kill_restart() -> anyhow::Result<()> {
+    ensure_isolated_daemon("held_kill_restart")?;
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    let delay = crate::state::data_dir().join("test-kill-delay-ms");
+    std::fs::write(&delay, b"8000")?;
+    let res = (|| -> anyhow::Result<()> {
+        let master = master_token()?;
+        let log0 = daemon_log_len();
+        let mut c = Conn::open()?;
+        let _ = c.first_snapshot()?;
+        let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+        let id = create_ssh_terminal(&mut c, "__probe_kill_restart__", &args)?;
+        c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+        let mut ctl = Conn::open_ctl(&master, None)?;
+        let mut rid = 9950u64;
+        await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+        await_log(log0, 10, "new held session")?;
+        let first = hold_id_of(id);
+        let log1 = daemon_log_len();
+        rid += 1;
+        let _ = ctl.ctl(rid, CtlRequest::Kill { id, force_self: false }, 20)?;
+        std::thread::sleep(Duration::from_millis(1500));
+        rid += 1;
+        let _ = ctl.ctl(rid, CtlRequest::Restart { id, force_self: false }, 20)?;
+        await_log(log1, 60, "new held session")?;
+        await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+        let second = hold_id_of(id);
+        anyhow::ensure!(second != first, "the restart reused the killed session's id {first}");
+        // The delayed kill lands now.
+        await_log(log1, 30, &format!("remote session {first} ended"))?;
+        std::thread::sleep(Duration::from_secs(2));
+        let since = log_since(log1);
+        anyhow::ensure!(
+            !since.contains(&format!("remote session {second}")) && since.matches(&format!("terminal {id} exited")).count() <= 1,
+            "the delayed kill reached the replacement:\n{since}"
+        );
+        ctl_send(&mut ctl, &mut rid, id, b"echo ALIVE=$((20+22))\r")?;
+        await_screen(&mut ctl, &mut rid, id, 15, "ALIVE=42", |l| l.iter().any(|x| x.starts_with("ALIVE=42")))?;
+        let alive = rig_ssh(&rig, &format!("pgrep -f '[p]ulse-hold.*{second}' >/dev/null && echo NEWALIVE"))?;
+        anyhow::ensure!(alive.contains("NEWALIVE"), "the replacement's holder is gone");
+        delete_terminal(&mut c, id);
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&delay);
+    res
+}
+
+/// Round 2 (A8; C "A → B → A typed history"): the link to held host A dies;
+/// the user (instead of the reconnect) visits host B — an unhooked password
+/// session — and leaves it, then returns to A. Reattaching A must not
+/// splice B's whole session out of the tab.
+fn case_typed_aba() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else { return Err(skip("no TC_PERSIST_RIG".into())) };
+    // Host B: the rig's password-only account (never consented: stays unhooked).
+    let port = rig.iter().position(|a| a == "-p").and_then(|i| rig.get(i + 1)).cloned().unwrap_or_else(|| "22".into());
+    let kh = rig.iter().position(|a| a == "-o").and_then(|i| rig.get(i + 1)).cloned().unwrap_or_default();
+    let b_opener = format!(
+        "ssh -o {kh} -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -p {port} pwuser@127.0.0.1"
+    );
+    let (id, mut c, mut ctl, mut rid, opener, _root) = typed_root_episode("__probe_typed_aba__")?;
+    c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the login prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_millis(2800));
+    let log2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+    await_log(log2, 30, "nested shell died")?;
+    // The user takes the tab back before the replay and goes to host B.
+    c.send(&C2D::Input { id, bytes: format!("{b_opener}\r").into_bytes() })?;
+    await_screen(&mut ctl, &mut rid, id, 30, "B's password prompt", |l| last_nonblank(l).to_lowercase().contains("password"))?;
+    c.send(&C2D::Input { id, bytes: b"rig-pass-7731\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 30, "B's prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_millis(500));
+    c.send(&C2D::Input { id, bytes: b"echo BHOST=$((6*7))\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "BHOST=42", |l| l.iter().any(|x| x.starts_with("BHOST=42")))?;
+    c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the local prompt", |l| last_nonblank(l).trim_end().ends_with('>'))?;
+    std::thread::sleep(Duration::from_millis(800));
+    let log3 = daemon_log_len();
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    await_log(log3, 90, "REATTACHED the typed ssh session")?;
+    std::thread::sleep(Duration::from_secs(3));
+    let replay = strip_ansi(&String::from_utf8_lossy(&fresh_replay(id)?));
+    save_probe_text("typed_aba-replay.txt", &replay);
+    let b = replay.matches("BHOST=42").count();
+    anyhow::ensure!(b >= 1, "host B's session was spliced out of the tab when A reattached ({b} copies)");
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// Round 2 (A9; C "TUI checkpoint + detached exit", typed lane): the last
+/// checkpoint is taken INSIDE a full-screen program; the link dies; the
+/// program exits while detached; the reattach must leave the tab on the
+/// PRIMARY screen with the shell's output there (not painted into a stale
+/// alternate screen).
+fn case_typed_tui_detached_exit() -> anyhow::Result<()> {
+    let (id, mut c, mut ctl, mut rid, opener, _root) = typed_root_episode("__probe_typed_tui__")?;
+    c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 15, "the login prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_millis(800));
+    c.send(&C2D::Input {
+        id,
+        bytes: b"printf '\\033[?1049h'; echo INALT; sleep 6; printf '\\033[?1049l'; echo TUIDONE\r".to_vec(),
+    })?;
+    let t = Instant::now();
+    loop {
+        let (lines, alt) = screen_alt(&mut ctl, &mut rid, id)?;
+        if alt && lines.iter().any(|l| l.starts_with("INALT")) {
+            break;
+        }
+        anyhow::ensure!(t.elapsed() < Duration::from_secs(15), "never saw the alternate screen");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(2500)); // a quiet checkpoint INSIDE the TUI
+    let log2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_shell_ssh()? >= 1, "no typed ssh.exe to kill");
+    await_log(log2, 30, "nested shell died")?;
+    // Take the tab back (no automatic replay) and reconnect after the TUI is gone.
+    c.send(&C2D::Input { id, bytes: vec![0x1b] })?;
+    std::thread::sleep(Duration::from_secs(5));
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    await_log(log2, 90, "REATTACHED the typed ssh session")?;
+    std::thread::sleep(Duration::from_secs(3));
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    c.send(&C2D::Input { id, bytes: b"echo AFTER=$((2+3))\r".to_vec() })?;
+    let t = Instant::now();
+    loop {
+        let (lines, alt) = screen_alt(&mut ctl, &mut rid, id)?;
+        if lines.iter().any(|l| l.starts_with("AFTER=5")) {
+            anyhow::ensure!(!alt, "the tab is still on the alternate screen after the TUI exited while detached");
+            break;
+        }
+        anyhow::ensure!(t.elapsed() < Duration::from_secs(20), "AFTER=5 never appeared (alt={alt})");
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let replay = strip_ansi(&String::from_utf8_lossy(&fresh_replay(id)?));
+    save_probe_text("typed_tui-replay.txt", &replay);
+    anyhow::ensure!(replay.contains("TUIDONE") && replay.contains("AFTER=5"), "the replay lost the post-TUI output");
+    // The JOURNAL (what a restore replays) must be on the primary screen
+    // too — not still inside the dead TUI's screen the splice cut into.
+    let journal = std::fs::read(crate::state::journals_dir().join(format!("{id}.log")))?;
+    anyhow::ensure!(
+        !pulse_hold::engine::ends_in_alt(&journal),
+        "the tab's journal is left on the alternate screen after the reattach (a restore would paint into it)"
+    );
+    ensure_no_new_panics(0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// Round 2 (A12, end to end): a held session on a PASSWORD-only host whose
+/// tab is killed cannot be ended over the side lane (no key auth) — the
+/// kill is queued, never retried on a timer. The next typed ssh to that host
+/// carries it in-band BEFORE promoting: the old session ends, the holder
+/// acknowledges it, and only then is the kill retired; the new connection
+/// is promoted as usual.
+fn case_typed_inband_kill() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (a disposable rig with the pwuser password account)".into()));
+    };
+    let opener = rig_pw_opener(&rig);
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 9990u64;
+    // 1. A held session on the password host.
+    let t1 = create_probe_terminal(&mut c, "__probe_inband_kill_1__")?;
+    c.send(&C2D::Attach { id: t1, cols: 120, rows: 30 })?;
+    await_hooked_prompt(&mut ctl, &mut rid, t1, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    pw_login(&mut c, &mut ctl, &mut rid, t1, &opener)?;
+    await_screen(&mut ctl, &mut rid, t1, 30, "the remote prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_secs(2));
+    rid += 1;
+    let _ = ctl.ctl(rid, CtlRequest::PersistHost { id: t1, allow: true, host: Some("pwuser@127.0.0.1".into()) }, 20)?;
+    await_log(log0, 180, "new held session")?;
+    let hold1 = hold_id_of(typed_sid_of(t1)?);
+    // 2. Kill the tab: the side lane is refused (password host) — queued.
+    let log1 = daemon_log_len();
+    c.send(&C2D::KillTerminal { id: t1 })?;
+    await_log(log1, 60, "the host needs a password")?;
+    let queued = std::fs::read_to_string(crate::state::data_dir().join("holder-pending-kills.json")).unwrap_or_default();
+    anyhow::ensure!(queued.contains(&hold1), "the refused kill was not queued");
+    let alive = rig_ssh(&rig, &format!("pgrep -f '[p]ulse-hold.*{hold1}' >/dev/null && echo H1ALIVE"))?;
+    anyhow::ensure!(alive.contains("H1ALIVE"), "the session ended without the kill (test premise)");
+    delete_terminal(&mut c, t1);
+    // 3. A new typed ssh to the same host: the kill runs in-band first.
+    let t2 = create_probe_terminal(&mut c, "__probe_inband_kill_2__")?;
+    c.send(&C2D::Attach { id: t2, cols: 120, rows: 30 })?;
+    await_hooked_prompt(&mut ctl, &mut rid, t2, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    let log2 = daemon_log_len();
+    pw_login(&mut c, &mut ctl, &mut rid, t2, &opener)?;
+    await_log(log2, 120, &format!("queued remote session {hold1} acknowledged ended"))?;
+    await_log(log2, 120, "new held session")?;
+    std::thread::sleep(Duration::from_secs(1));
+    let gone = rig_ssh(&rig, &format!("pgrep -f '[p]ulse-hold.*{hold1}' >/dev/null && echo H1ALIVE || echo H1GONE"))?;
+    anyhow::ensure!(gone.contains("H1GONE"), "the in-band kill did not end the old session");
+    let queued = std::fs::read_to_string(crate::state::data_dir().join("holder-pending-kills.json")).unwrap_or_default();
+    anyhow::ensure!(!queued.contains(&hold1), "an acknowledged kill stayed queued");
+    let _ = rig_script(&rig, "pkill -KILL -u pwuser\n", true);
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, t2);
+    Ok(())
+}
+
+fn ctl_send(ctl: &mut Conn, rid: &mut u64, id: Uuid, bytes: &[u8]) -> anyhow::Result<()> {
+    *rid += 1;
+    match ctl.ctl(
+        *rid,
+        CtlRequest::SendRaw {
+            id,
+            bytes: bytes.to_vec(),
+            force_self: false,
+        },
+        10,
+    )? {
+        CtlBody::Done => Ok(()),
+        other => anyhow::bail!("SendRaw returned {other:?}"),
+    }
+}
+
 pub fn run(case: Option<&str>) -> anyhow::Result<()> {
     // Probes are measurement tools: a hidden background probe gets parked on
     // E-cores under foreground load, corrupting flood/latency numbers on the
@@ -12530,6 +14269,11 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
             return r;
         }
         Some("composer_demo_arm") => return case_composer_demo_arm(),
+        // R16 (A9): `update_keeps_sessions`' updater process — the GUI's own
+        // update handoff (`daemon_gate::hand_off_update`: the gate, the
+        // quiesce, the update-in-progress marker), then the process EXITS
+        // holding it, exactly as the GUI hands off to Update.exe.
+        Some("update_handoff_child") => update_handoff_child(),
         // Hidden ops helper (perf-wave-3): gracefully stop the daemon this
         // data dir's daemon.json points at — Shutdown frame with the
         // request_shutdown linger, then wait out the lock release exactly
@@ -12555,6 +14299,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
             sweep_probes();
             return r;
         }
+        Some("dump_attach") => return case_dump_attach(),
         Some("perf_idle") => {
             sweep_probes();
             let r = case_perf_idle();
@@ -12639,15 +14384,46 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("nested_failed_connect_is_not_a_death", case_nested_failed_connect_is_not_a_death),
         ("nested_death_reinstate", case_nested_death_reinstate),
         ("nested_exit_is_not_a_death", case_nested_exit_is_not_a_death),
+        ("held_ssh", case_held_ssh),
+        ("typed_held_ssh", case_typed_held_ssh),
+        ("held_restart", case_held_restart),
+        ("typed_restart", case_typed_restart),
+        ("held_no_checkpoint", case_held_no_checkpoint),
+        ("held_cut_before_checkpoint", case_held_cut_before_checkpoint),
+        ("typed_nockpt_history", case_typed_nockpt_history),
+        ("held_unconfirmed_retry", case_held_unconfirmed_retry),
+        ("held_elsewhere_retry", case_held_elsewhere_retry),
+        ("lockorder_soak", case_lockorder_soak),
+        ("inband_ssh_death", case_inband_ssh_death),
+        ("typed_holder_replaced", case_typed_holder_replaced),
+        ("held_kill_restart", case_held_kill_restart),
+        ("typed_aba", case_typed_aba),
+        ("typed_tui_detached_exit", case_typed_tui_detached_exit),
+        ("typed_inband_kill", case_typed_inband_kill),
+        ("persist_trust_hostile", case_persist_trust_hostile),
+        ("generated_scripts", case_generated_scripts),
+        ("inband_restart_isolated", case_inband_restart_isolated),
+        ("typed_consent_binding", case_typed_consent_binding),
+        ("wsl_inband_upload", case_wsl_inband_upload),
+        ("typed_lane_off", case_typed_lane_off),
+        ("nohook_after_sudo_su", case_nohook_after_sudo_su),
+        ("nohook_fish", case_nohook_fish),
+        ("nohook_ash", case_nohook_ash),
+        ("held_attach_only", case_held_attach_only),
+        ("update_keeps_sessions", case_update_keeps_sessions),
     ];
 
     let selected: Vec<_> = match case {
         None | Some("all") => cases,
         Some("sweep") => Vec::new(), // just clean up leftovers
+        // One case, or a comma-separated list (the full suite outgrew one
+        // foreground run; it is driven in chunks).
         Some(name) => {
-            let found: Vec<_> = cases.into_iter().filter(|(n, _)| *n == name).collect();
-            anyhow::ensure!(!found.is_empty(), "unknown probe case: {name}");
-            found
+            let wanted: Vec<&str> = name.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            for w in &wanted {
+                anyhow::ensure!(cases.iter().any(|(n, _)| n == w), "unknown probe case: {w}");
+            }
+            cases.into_iter().filter(|(n, _)| wanted.contains(n)).collect()
         }
     };
 
@@ -12660,7 +14436,10 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         print!("[probe] {name} … ");
         use std::io::Write;
         let _ = std::io::stdout().flush();
-        let result = f();
+        // R13 (A5): the typed-ssh lane is experimental and OFF unless the
+        // daemon runs with `PULSE_TYPED_LANE=1`: its cases run against a
+        // daemon started with it, `typed_lane_off` against one without.
+        let result = prepare_typed_lane(name).and_then(|()| f());
         // Cleanup runs regardless of pass/fail so nothing leaks into the sidebar.
         sweep_probes();
         match result {
@@ -12696,4 +14475,2096 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+// ───────────── review round 13 (A5): the typed-ssh lane's opt-in ─────────────
+
+/// The cases that drive the TYPED-ssh persistence lane (an ssh typed in a
+/// pwsh/cmd/WSL tab, promoted): experimental, off unless the daemon runs
+/// with `PULSE_TYPED_LANE=1` — they keep running with it so the lane does
+/// not rot. (`held_no_checkpoint` has a typed leg.)
+const TYPED_LANE_CASES: [&str; 12] = [
+    "typed_held_ssh",
+    "typed_restart",
+    "typed_nockpt_history",
+    "held_no_checkpoint",
+    "typed_holder_replaced",
+    "typed_aba",
+    "typed_tui_detached_exit",
+    "typed_inband_kill",
+    "inband_ssh_death",
+    "inband_restart_isolated",
+    "typed_consent_binding",
+    "wsl_inband_upload",
+];
+
+/// The typed lane's opt-in, as the daemon reads it (agreed with r13-b).
+const TYPED_LANE_ENV: &str = "PULSE_TYPED_LANE";
+
+/// What the isolated daemon was last started with by THIS probe (None: it
+/// was started by someone else — its environment is not known).
+static TYPED_LANE_STARTED: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// R13 (A5): before a case that needs one, the isolated daemon runs with
+/// the typed lane ON (`TYPED_LANE_CASES`) or OFF (`typed_lane_off`): the
+/// probe sets or clears `PULSE_TYPED_LANE` in its own environment (every
+/// daemon it starts — here or in a case's restart — inherits it) and
+/// restarts the daemon unless it started it that way itself. A daemon it
+/// did not start (unknown environment) is restarted too; an installed
+/// daemon is never touched (`ensure_isolated_daemon`).
+fn prepare_typed_lane(name: &str) -> anyhow::Result<()> {
+    let want = if TYPED_LANE_CASES.contains(&name) {
+        true
+    } else if name == "typed_lane_off" {
+        false
+    } else {
+        return Ok(());
+    };
+    if want {
+        std::env::set_var(TYPED_LANE_ENV, "1");
+    } else {
+        std::env::remove_var(TYPED_LANE_ENV);
+    }
+    let mut started = TYPED_LANE_STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if *started == Some(want) {
+        return Ok(());
+    }
+    ensure_isolated_daemon(name)?;
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    drop(restart_isolated_daemon(c, false)?);
+    *started = Some(want);
+    println!("[probe]   (isolated daemon restarted with the typed lane {})", if want { "ON" } else { "OFF" });
+    Ok(())
+}
+
+/// R16 (A8, Astra 12): the host inventory's shell functions (POSIX sh).
+/// `gone P`: P is PROVEN absent — its parent was entered and listed and P
+/// is not in the listing, or (recursively) the parent itself is proven
+/// absent; a parent that cannot be entered or listed proves nothing.
+/// `inv P`: `ABSENT P` (proven), `DIR P` + its entries, or `UNREADABLE P:
+/// why` (an enumeration or a traversal that failed — never "absent").
+const HOST_INVENTORY: &str = "gone() { q=${1%/*}; [ -z \"$q\" ] && q=/; m=${1##*/}; \
+     if l=$(cd \"$q\" 2>/dev/null && ls -1A . 2>/dev/null); then if printf '%s\\n' \"$l\" | grep -qxF -- \"$m\"; then return 1; fi; return 0; fi; \
+     [ \"$q\" = / ] && return 1; gone \"$q\"; }; \
+     inv() { if [ ! -e \"$1\" ] && [ ! -L \"$1\" ]; then if gone \"$1\"; then echo \"ABSENT $1\"; else echo \"UNREADABLE $1: an ancestor could not be searched\"; fi; return; fi; \
+     if l=$(ls -1A \"$1\" 2>&1); then echo \"DIR $1\"; printf '%s\\n' \"$l\" | sort | sed 's/^/  /'; else echo \"UNREADABLE $1: $l\"; fi; };";
+
+/// R13 (A5; the user's decision of 2026-12-02): with `PULSE_TYPED_LANE`
+/// UNSET, a typed ssh in a pwsh tab behaves as v0.1.22 did — a plain ssh
+/// whose shell gets Pulse's nested hooks, and nothing else:
+///   - the daemon says the lane is off (r13-b's log line) and asks nothing
+///     (no "could be kept running" question; the tab's persist status
+///     stays empty), and a consent given anyway is refused
+///     (`typed_lane_off`);
+///   - nothing is promoted, uploaded or answered: no promotion, no holder
+///     install or stream, no held session — and on the host the shell is
+///     NOT under a holder (`PULSE_HOLD_ID` unset);
+///   - the remote shell is hooked (the v0.1.22 nested injection) and runs
+///     what the user types.
+fn case_typed_lane_off() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host)".into()));
+    };
+    anyhow::ensure!(std::env::var_os(TYPED_LANE_ENV).is_none(), "premise: the probe runs this case with {TYPED_LANE_ENV} unset");
+    let opener = format!("ssh {}", rig.join(" "));
+    // R14 (A4, Astra 15): what the typed lane would leave on the HOST — a
+    // holder session (a socket) or an uploaded build — read before and
+    // after the episode: nothing may appear.
+    // R15 (A7, Astra 12): every directory is reported as ABSENT, or listed
+    // (`DIR` + its entries) — an enumeration that FAILED is `UNREADABLE`
+    // and fails the case (R14's `2>/dev/null` read it as empty).
+    // R16 (A8, Astra 12): ABSENT only on a successful traversal of its
+    // parent (`HOST_INVENTORY`'s `gone`) — `! -e && ! -L` both held when an
+    // ancestor could not be searched (R15 then reported a hidden directory
+    // as absent).
+    let host_state = || {
+        rig_run(
+            &rig,
+            &format!("{HOST_INVENTORY} inv \"$HOME/.pulse/rt\"; inv \"$HOME/.pulse/run\"; for m in \"$HOME\"/.pulse/run/*/; do [ -d \"$m\" ] && inv \"${{m%/}}\"; done; echo HOST-STATE-END"),
+            b"",
+        )
+    };
+    let before = host_state()?;
+    anyhow::ensure!(before.contains("HOST-STATE-END") && !before.contains("UNREADABLE"), "premise: the host's Pulse state is readable: {before:?}");
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_probe_terminal(&mut c, "__probe_typed_lane_off__")?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 13500u64;
+    // Barrier: the local shell is at a hooked prompt (R14: no settle sleep —
+    // what is typed now is read by that prompt).
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    // v0.1.22: the remote shell is hooked — THIS terminal's (R14: scoped).
+    await_log(log0, 60, &format!("terminal {id}: nested shell hooked (depth 1"))?;
+    // The daemon's own word that the lane is off (once per depth-1 init).
+    await_log(log0, 30, &format!("terminal {id}: typed ssh — the typed-ssh persistence lane is off"))?;
+    // A consent given anyway is refused.
+    rid += 1;
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: None }, 20)? {
+        CtlBody::Err { code, .. } if code == "typed_lane_off" => {}
+        other => anyhow::bail!("PersistHost with the typed lane off returned {other:?} (expected the typed_lane_off refusal)"),
+    }
+    // The remote shell runs what is typed — and is not under a holder. (The
+    // injection is acknowledged — hooked, above — so input is the shell's:
+    // no settle sleep.)
+    await_screen(&mut ctl, &mut rid, id, 30, "the remote prompt", |l| last_nonblank(l).ends_with('$'))?;
+    c.send(&C2D::Input { id, bytes: b"echo LANEOFF=$((6*7)) HOLD=${PULSE_HOLD_ID-none}\r".to_vec() })?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 20, "LANEOFF", |l| l.iter().any(|x| x.starts_with("LANEOFF=42")))?;
+    let line = shot.iter().find(|x| x.starts_with("LANEOFF=42")).cloned().unwrap_or_default();
+    anyhow::ensure!(line.trim_end() == "LANEOFF=42 HOLD=none", "the typed ssh's shell runs under a holder: {line:?}");
+    // Everything the daemon did for this tab: hooks, and nothing of the
+    // typed lane.
+    let seen = log_since(log0);
+    let mine: String = seen.lines().filter(|l| l.contains(&id.to_string())).collect::<Vec<_>>().join("\n");
+    for forbidden in [
+        "could be kept running while the PC is off",
+        "typed-ssh persistence allowed",
+        "typed-ssh promotion",
+        "in-band holder install",
+        "the holder stream",
+        "new held session",
+        "REATTACHED",
+    ] {
+        anyhow::ensure!(!mine.contains(forbidden), "with the typed lane off the daemon logged {forbidden:?} for the tab:\n{mine}");
+    }
+    // R14: the tab's state AFTER every action above — a request answered
+    // now (R13 accepted any snapshot, possibly one queued before the
+    // episode).
+    let t = ctl_term(&mut ctl, &mut rid, id)?;
+    anyhow::ensure!(t.persist.is_none(), "the tab carries a persist status with the lane off: {:?}", t.persist);
+    // R14: and on the host, nothing of the lane: no holder session, no
+    // upload.
+    let after = host_state()?;
+    anyhow::ensure!(after.contains("HOST-STATE-END") && !after.contains("UNREADABLE"), "the host's Pulse state could not be read after the episode: {after:?}");
+    anyhow::ensure!(after == before, "with the typed lane off the host's Pulse state changed:\nbefore {before:?}\nafter  {after:?}");
+    ensure_no_new_panics(log0)?;
+    c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// R13 (integration: A4's reader note × B2's dispatch, end to end). In a
+/// Pulse ssh terminal, `sudo su -s <dash>` opens a nested shell Pulse's
+/// hook bodies do not fit (dash is neither bash nor zsh). Its injection's
+/// REAL reader runs in that dash and says "no hooks here" (`hnote`
+/// `{"kind":"nohook"}` under the injection's own token); the daemon takes it
+/// as the injection's acknowledgement and releases what the user typed while
+/// the injection was in flight — the dash runs it — instead of holding it
+/// for INIT_TIMEOUT (10 s) and discarding it (R12).
+///
+/// R14 (A4, Astra 15): the line is PROVEN held. R13 typed it at "armed",
+/// where a submitted line still goes straight to the shell (`BeforeReader`).
+/// Now a gate on the host holds the reader between its reads and its note:
+/// the `stty echo` it runs right after its last read (a wrapper first on
+/// root's PATH, armed for this case only) says "in the reads" and waits. The
+/// line is typed only then — its payload read, its acknowledgement not yet
+/// sent — and must not be in the shell's tty (`FIONREAD` 0: the daemon holds
+/// it). The gate opens; the note comes; the daemon reports the held bytes
+/// DELIVERED on that acknowledgement — exactly the line's bytes — and only
+/// then does the shell's output show it.
+fn case_nohook_after_sudo_su() -> anyhow::Result<()> {
+    nohook_held_case("dash", "__probe_nohook__", 13700)
+}
+
+/// R14 (A4, Astra 15): the same, in FISH — its own reader (the polyglot
+/// head of the reader line) says "no hooks here"; R13's fish never
+/// answered (the line was held for the 10 s backstop and dropped).
+fn case_nohook_fish() -> anyhow::Result<()> {
+    nohook_held_case("fish", "__probe_nohook_fish__", 13900)
+}
+
+/// R15 (A9, Opus B R14-1): the main use case on Alpine — plain `sudo su`
+/// into root's OWN login shell, busybox ash (the rig's root shell is ash
+/// for this case: it is switched from the rig's bash, and back after). R14's
+/// 2583-byte reader line overflowed ash's line editor and wedged it in a
+/// `> ` continuation (the payload and the user's commands swallowed).
+fn case_nohook_ash() -> anyhow::Result<()> {
+    nohook_held_case("ash", "__probe_nohook_ash__", 14100)
+}
+
+/// R16 (A9): the update handoff of `update_keeps_sessions`, in a process of
+/// its own (`--probe update_handoff_child`; `PULSE_PROBE_UPDATE_FROM`/`_TO`):
+/// the GUI's `hand_off_update`, then `exit` while holding the gate — the
+/// marker stays, starts are held until the replacement is deployed.
+fn update_handoff_child() -> ! {
+    let from = std::env::var("PULSE_PROBE_UPDATE_FROM").unwrap_or_default();
+    let to = std::env::var("PULSE_PROBE_UPDATE_TO").unwrap_or_default();
+    match crate::gui::daemon_gate::hand_off_update(&crate::state::data_dir(), &from, &to) {
+        Ok(h) => {
+            println!("HANDOFF-OK");
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            h.exit(0)
+        }
+        Err(e) => {
+            println!("HANDOFF-FAILED {e:#}");
+            std::process::exit(3)
+        }
+    }
+}
+
+/// The daemon of this data dir now: (pid, its executable path as started).
+fn daemon_now() -> anyhow::Result<(u32, String)> {
+    let info: DaemonInfo = serde_json::from_slice(&std::fs::read(daemon_info_path())?)?;
+    let exe = crate::daemon::procinfo::read_process_cmdline(info.pid).and_then(|a| a.into_iter().next()).unwrap_or_default();
+    Ok((info.pid, exe.trim_matches('"').to_string()))
+}
+
+/// Deploy `exe` as `version` into this data dir's `bin\` (the GUI's
+/// bin-sync: under the service gate, the running service quiesced, the
+/// copies verified, `.version` committed, an update's hold ended), then
+/// start the service the way the GUI's connect does (`connect_or_spawn`:
+/// the installed `bin\pulse.exe`, through the gate's admission).
+fn deploy_and_start(exe: &std::path::Path, version: &str) -> anyhow::Result<Conn> {
+    let dir = crate::state::data_dir();
+    let deployed = crate::bin_sync_in(&dir, exe, version).map_err(|e| anyhow::anyhow!("{e}"))?;
+    anyhow::ensure!(deployed, "bin-sync of v{version} deployed nothing");
+    let client = crate::gui::ipc::connect_or_spawn(egui::Context::default(), None)?;
+    drop(client);
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    Ok(c)
+}
+
+/// R16 (A9) — USER REQUIREMENT (2026-12-02): updating Pulse never ends a
+/// remote session. A held Pulse ssh session started by build N (its holder
+/// N, deployed in `bin\` and started the GUI's way), a long-lived marker
+/// process in it and a job that prints WHILE Pulse is down; then the REAL
+/// update path — the GUI's handoff (`hand_off_update` in its own process,
+/// which exits holding the gate: the quiesce and the update-in-progress
+/// marker), the new GUI's bin-sync of build N+1 (`TC_PROBE_NEXT_EXE`, a
+/// pulse.exe embedding a DIFFERENT holder build) and its connect, which
+/// starts the new service from `bin\`. Asserted:
+///  - the SAME holder instance (`ls`), the marker pid alive, the tab
+///    reattached ("REATTACHED", never "new held session"), the screen
+///    restored by the holder (the line printed while Pulse was down shows);
+///  - NO kill: none queued, the holder never asked to end;
+///  - the first reattach runs the old build's own attach (the daemon
+///    reattaches through the live holder's build at once and delivers N+1
+///    in the background); once N+1 is delivered, a reattach (the link cut)
+///    goes through the SKEW path: N+1's attach client re-exec'd the OLD
+///    build's binary with NO `--create` (its argv) — same instance, nothing
+///    created, no kill; and N+1's gc keeps the old build ("a session runs
+///    it").
+fn case_update_keeps_sessions() -> anyhow::Result<()> {
+    ensure_isolated_daemon("update_keeps_sessions")?;
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG".into()));
+    };
+    let Some(next) = std::env::var_os("TC_PROBE_NEXT_EXE").map(std::path::PathBuf::from) else {
+        return Err(skip("no TC_PROBE_NEXT_EXE (a pulse.exe embedding a different holder build: scripts/persist-rig/update-probe.ps1 builds it)".into()));
+    };
+    let me = std::env::current_exe()?;
+    let (ver_n, ver_n1) = (format!("{}-probe-n", env!("CARGO_PKG_VERSION")), format!("{}-probe-n1", env!("CARGO_PKG_VERSION")));
+    let bin_exe = crate::state::data_dir().join("bin").join("pulse.exe");
+    let log0 = daemon_log_len();
+    // Build N, installed and started the way a user's Pulse runs.
+    let mut c = deploy_and_start(&me, &ver_n)?;
+    let (pid_n, exe_n) = daemon_now()?;
+    anyhow::ensure!(std::path::Path::new(&exe_n) == bin_exe, "premise: build N's service runs from bin\\ ({exe_n})");
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, "__probe_update_keeps__", &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = 16500u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    await_log(log0, 10, "new held session")?;
+    let sid = hold_id_of(id);
+    let tag = &id.simple().to_string()[..8];
+    // The held session's build N (its holder's sidecar), and its instance.
+    let ls_line = |rig: &[String]| -> anyhow::Result<Option<serde_json::Value>> {
+        let (_, out, _) = rig_exec(rig, "for b in \"$HOME\"/.pulse/rt/*/pulse-hold; do \"$b\" ls && break; done", b"")?;
+        Ok(out.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| v["id"].as_str() == Some(sid.as_str())))
+    };
+    let (_, side, _) = rig_exec(&rig, &format!("cat \"$HOME\"/.pulse/run/*/{sid}.json"), b"")?;
+    let sc: serde_json::Value = serde_json::from_str(side.trim()).map_err(|e| anyhow::anyhow!("the session's sidecar ({side:?}): {e}"))?;
+    let (build_n, inst0) = (sc["build"].as_str().unwrap_or("").to_string(), sc["inst"].as_str().unwrap_or("").to_string());
+    anyhow::ensure!(build_n.len() == 64 && !inst0.is_empty(), "premise: the holder named its build and instance: {sc}");
+    let n12 = build_n[..12].to_string();
+    // The marker, and a job that prints only once Pulse is down.
+    let flag = format!("/tmp/pulse-upd-{tag}");
+    ctl_send(&mut ctl, &mut rid, id, format!("sleep 100000 & echo MARK=$!; (while [ ! -e {flag} ]; do sleep 0.2; done; echo DURING-UPDATE-{tag}; : > {flag}.done) &\r").as_bytes())?;
+    let shot = await_screen(&mut ctl, &mut rid, id, 20, "MARK", |l| l.iter().any(|x| x.starts_with("MARK=")))?;
+    let mark = shot.iter().find_map(|l| l.strip_prefix("MARK=")).unwrap_or("").trim().to_string();
+    anyhow::ensure!(mark.parse::<u32>().is_ok(), "premise: the marker's pid: {mark:?}");
+    std::thread::sleep(Duration::from_millis(2800)); // a durable, idle checkpoint
+
+    // ── the update: the GUI's handoff, in a process that exits holding it.
+    let log_u = daemon_log_len();
+    drop(ctl);
+    drop(c);
+    let out = crate::hidden_command(&me)
+        .args(["--probe", "update_handoff_child"])
+        .env("PULSE_PROBE_UPDATE_FROM", &ver_n)
+        .env("PULSE_PROBE_UPDATE_TO", &ver_n1)
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    anyhow::ensure!(said.contains("HANDOFF-OK"), "the update handoff failed: {said}");
+    anyhow::ensure!(crate::state::data_dir().join("update-pending.json").exists(), "premise: the handoff's marker holds starts");
+    anyhow::ensure!(matches!(crate::daemon::procinfo::process_image(pid_n), crate::daemon::procinfo::ProcImage::Gone), "premise: build N's service was quiesced");
+    // Pulse is down: the session keeps running, and prints.
+    rig_run(&rig, &format!("touch {flag}"), b"")?;
+    // Barrier: the job printed (its own word after the line).
+    let printed = rig_run(&rig, &format!("n=0; while [ ! -e {flag}.done ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done; test -e {flag}.done && echo PRINTED"), b"")?;
+    anyhow::ensure!(printed.contains("PRINTED"), "premise: the session printed while Pulse was down");
+    // ── the new GUI: bin-sync of build N+1 (ends the update's hold), connect.
+    let mut c = deploy_and_start(&next, &ver_n1)?;
+    anyhow::ensure!(!crate::state::data_dir().join("update-pending.json").exists(), "the deploy of the update's target ended its hold");
+    let (_, exe_n1) = daemon_now()?;
+    anyhow::ensure!(std::path::Path::new(&exe_n1) == bin_exe && std::fs::read(&bin_exe)? == std::fs::read(&next)?, "the new service is build N+1, from bin\\ ({exe_n1})");
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let after = await_log(log_u, 180, "REATTACHED to the held session")?;
+    anyhow::ensure!(!after.contains("new held session"), "the update started a NEW session:\n{after}");
+    await_screen(&mut ctl, &mut rid, id, 30, "the line printed while Pulse was down", |l| l.iter().any(|x| x.contains(&format!("DURING-UPDATE-{tag}"))))?;
+    let t = ctl_term(&mut ctl, &mut rid, id)?;
+    anyhow::ensure!(t.status == "running" && t.persist.as_ref().is_some_and(|p| p.held), "the tab is reattached and held: {} {:?}", t.status, t.persist);
+    // The same instance; the marker alive; nothing asked to end it.
+    let now = ls_line(&rig)?;
+    anyhow::ensure!(now.as_ref().and_then(|v| v["inst"].as_str()) == Some(inst0.as_str()), "not the same holder instance: {now:?} (was {inst0})");
+    let alive = rig_run(&rig, &format!("kill -0 {mark} && echo MARK-ALIVE"), b"")?;
+    anyhow::ensure!(alive.contains("MARK-ALIVE"), "the marker process {mark} died in the update");
+    let (_, hlog, _) = rig_exec(&rig, &format!("cat \"$HOME\"/.pulse/run/*/{sid}.log"), b"")?;
+    anyhow::ensure!(!hlog.contains("kill requested") && !hlog.contains("kill REFUSED"), "a kill reached the holder:\n{hlog}");
+    anyhow::ensure!(!crate::state::data_dir().join("holder-pending-kills.json").exists(), "a kill was queued in the update");
+    // The skew path: the attach client now is the OLD build's binary,
+    // re-exec'd WITHOUT --create; and the new build's gc keeps the old one.
+    // (The holder itself — forked from the CREATING attach, never exec'd —
+    // still shows that attach's argv: it is left out by its pid.)
+    let holder_pid = sc["pid"].as_i64().unwrap_or(-1).to_string();
+    let skew_attach = |rig: &[String]| -> anyhow::Result<String> {
+        let (_, ps_out, _) = rig_exec(rig, "ps -eo pid=,args=", b"")?;
+        Ok(ps_out
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.contains(" attach ") && l.contains(&sid) && l.split_whitespace().next() != Some(holder_pid.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    };
+    // The first reattach after the update runs the live holder's OWN build
+    // (the daemon reattaches through it at once and delivers N+1 in the
+    // background — `persist_plan`): the old build's attach to its own live
+    // holder (a plain reattach: it never creates beside a live holder).
+    // R16 integration (A10 x B3): and ATTACH-ONLY — the record names a live,
+    // settled session, so the daemon's command carries no `--create` (R15's
+    // reattach command could create if it found nothing).
+    let attach = skew_attach(&rig)?;
+    anyhow::ensure!(
+        attach.lines().count() >= 1 && attach.lines().all(|l| l.contains(&format!("/rt/{n12}/pulse-hold attach")) && !l.contains("--create")),
+        "the first reattach did not run the old build's attach, attach-only: {attach:?}"
+    );
+    let n1 = {
+        let out = crate::hidden_command(&next).arg("--holders").stdin(std::process::Stdio::null()).output()?;
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        v.as_array().and_then(|a| a.iter().find(|b| b["arch"] == "x86_64")).and_then(|b| b["sha"].as_str()).map(|s| s.chars().take(12).collect::<String>()).unwrap_or_default()
+    };
+    anyhow::ensure!(n1.len() == 12 && n1 != n12, "premise: N+1 embeds a DIFFERENT holder build ({n1:?} vs {n12})");
+    // N+1 delivered (recorded for the host, after the background upload):
+    // from now on a reattach goes through N+1's attach client — the SKEW
+    // path (`maybe_reexec`) into the old build, attach-only.
+    let n1_full = {
+        let hosts = || std::fs::read_to_string(crate::state::data_dir().join("holder-hosts.json")).unwrap_or_default();
+        let t0 = Instant::now();
+        while !hosts().contains(&format!("\"{n1}")) {
+            anyhow::ensure!(t0.elapsed() < Duration::from_secs(180), "N+1's holder was never delivered for the host: {}", hosts());
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        hosts()
+    };
+    anyhow::ensure!(rig_run(&rig, &format!("test -x \"$HOME/.pulse/rt/{n1}/pulse-hold\" && echo N1-THERE"), b"")?.contains("N1-THERE"), "premise: N+1's holder is on the host ({n1_full})");
+    // N+1's gc keeps the old build while its holder runs.
+    let (_, gc, _) = rig_exec(&rig, &format!("\"$HOME/.pulse/rt/{n1}/pulse-hold\" gc; test -x \"$HOME/.pulse/rt/{n12}/pulse-hold\" && echo OLD-BUILD-KEPT"), b"")?;
+    anyhow::ensure!(gc.contains(&format!("kept {n12}: a session runs it")) && gc.contains("OLD-BUILD-KEPT"), "the new build's gc did not keep the running old build:\n{gc}");
+    // A second reattach (the link cut): through the skew path, creating nothing.
+    let log_2 = daemon_log_len();
+    anyhow::ensure!(kill_daemon_ssh_children()? >= 1, "no ssh.exe to kill");
+    let again = await_log(log_2, 90, "REATTACHED to the held session")?;
+    anyhow::ensure!(!again.contains("new held session"), "the second reattach created a session:\n{again}");
+    // (The killed link's attach may still be ending: wait for the skewed one.)
+    let t0 = Instant::now();
+    let attach = loop {
+        let a = skew_attach(&rig)?;
+        if a.lines().count() == 1 || t0.elapsed() > Duration::from_secs(30) {
+            break a;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    anyhow::ensure!(
+        attach.lines().count() == 1 && attach.contains(&format!("/rt/{n12}/pulse-hold attach")) && !attach.contains("--create"),
+        "the reattach after N+1's delivery did not go through the skew path (re-exec of the old build, attach-only): {attach:?}"
+    );
+    let (_, hlog, _) = rig_exec(&rig, &format!("cat \"$HOME\"/.pulse/run/*/{sid}.log"), b"")?;
+    anyhow::ensure!(!hlog.contains("kill requested") && !hlog.contains("kill REFUSED"), "a kill reached the holder:\n{hlog}");
+    anyhow::ensure!(ls_line(&rig)?.as_ref().and_then(|v| v["inst"].as_str()) == Some(inst0.as_str()), "the second reattach changed the instance");
+    anyhow::ensure!(rig_run(&rig, &format!("kill -0 {mark} && echo MARK-ALIVE"), b"")?.contains("MARK-ALIVE"), "the marker died");
+    println!("[probe]   update N ({n12}) -> N+1 ({n1}): same instance {inst0}, marker {mark} alive, reattached through the old build (attach-only), no kill");
+    ensure_no_new_panics(log0)?;
+    // Done: the session is ended (Delete), and the isolated service goes
+    // back to this probe's own executable.
+    let _ = rig_run(&rig, &format!("kill {mark}; rm -f {flag} {flag}.done"), b"");
+    delete_terminal(&mut c, id);
+    drop(ctl);
+    let _ = restart_isolated_daemon(c, false)?;
+    Ok(())
+}
+
+/// The pipe frames in `bytes` (what a pipe-lane attach printed).
+fn pipe_frames(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut dec = pulse_hold::wire::pipe::Decoder::default();
+    dec.push(bytes);
+    let mut v = Vec::new();
+    while let Ok(Some(f)) = dec.pop() {
+        v.push(f);
+    }
+    v
+}
+
+/// The JSON payloads of the holder verb `verb` in `bytes`, stamped `tok`.
+fn holder_verbs(bytes: &[u8], tok: &str, verb: &str) -> Vec<serde_json::Value> {
+    let text = String::from_utf8_lossy(bytes);
+    let pre = format!("\x1b]7717;{tok};{verb};");
+    text.match_indices(&pre)
+        .filter_map(|(i, _)| {
+            let rest = &text[i + pre.len()..];
+            let hex = &rest[..rest.find('\x07')?];
+            serde_json::from_slice(&pulse_hold::unhex(hex)?).ok()
+        })
+        .collect()
+}
+
+/// R16 (A10; the contract for r16-b's Astra 4 item): the Pulse lane's
+/// ATTACH-ONLY held commands (`HeldMode::AttachOnly`: a session id Pulse
+/// already knows), GENERATED as Pulse sends them and run by the rig's sshd
+/// against the REAL holder this pulse.exe embeds (installed through the
+/// generated upload):
+///  - a known id whose holder is there: the tty and pipe lanes ATTACH
+///    (`hattach` created:false) — nothing new is created;
+///  - the holder gone: both lanes end with the distinct "absent" exit
+///    (`ATTACH_ABSENT_RC`) — the tty lane's in-band `hnote` absent stamped
+///    with the launch's nonce, the pipe lane's REFUSED `"absent":true` — and
+///    NO shell runs the launch's rc, nothing is created;
+///  - no usable holder binary: the attach-only body ends 8 (no shell);
+///    control: the creating body falls through to today's plain shell.
+fn case_held_attach_only() -> anyhow::Result<()> {
+    use crate::daemon::bootstrap as bs;
+    use crate::daemon::persist as ps;
+    use pulse_hold::verbs;
+    use pulse_hold::wire::pipe as pf;
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host)".into()));
+    };
+    let Some(bin) = ps::bin_for_machine("x86_64") else { anyhow::bail!("this pulse.exe bundles no x86_64 holder (run scripts/build-holder.ps1)") };
+    let (_, up, err) = rig_exec(&rig, &ps::sh_c(&ps::upload_body(bin.h12(), bin.sha)), bin.bytes)?;
+    let (_, have, _) = rig_exec(&rig, &format!("test -x \"$HOME/.pulse/rt/{}/pulse-hold\" && echo HAVE-HOLDER", bin.h12()), b"")?;
+    anyhow::ensure!(have.contains("HAVE-HOLDER"), "premise: the real holder is installed through the generated upload ({up:?} {err:?})");
+    let h = format!("\"$HOME/.pulse/rt/{}/pulse-hold\"", bin.h12());
+    let sid = Uuid::new_v4();
+    let tag = &sid.simple().to_string()[..8];
+    let rc = format!("echo RC-RAN-{tag}\n");
+    let mut secret = [0u8; 32];
+    secret[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    secret[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    let held = bs::HeldSpawn { id: sid, htok: "0123456789abcdef".into(), since: None, hashes: vec![bin.h12().to_string()], reap_days: 0 };
+    let hello = pf::frame(pf::HELLO, serde_json::json!({ "secret": pulse_hold::hex(&secret), "cols": 100, "rows": 30, "term": "xterm-256color", "htok": "fedcba9876543210" }).to_string().as_bytes());
+    let mut credential = verbs::secret_line(&secret, "fedcba9876543210").trim_end_matches('\r').as_bytes().to_vec();
+    credential.extend_from_slice(verbs::SECRET_INERT_TRAILER);
+    let listed = || -> anyhow::Result<Vec<String>> {
+        let (_, out, _) = rig_exec(&rig, &format!("{h} ls"), b"")?;
+        Ok(out.lines().filter(|l| l.contains(&sid.to_string())).map(str::to_string).collect())
+    };
+    let ran_rc = |out: &[u8]| String::from_utf8_lossy(out).contains(&format!("RC-RAN-{tag}"));
+    let run_b = |cmd: &str, stdin: &[u8]| -> anyhow::Result<(Option<i32>, Vec<u8>, String)> {
+        // (The frames are binary: stdout as bytes.)
+        use std::io::Write as _;
+        let mut child = crate::hidden_command("ssh.exe")
+            .args(["-o", "BatchMode=yes", "-T"])
+            .args(&rig)
+            .arg(cmd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut i) = child.stdin.take() {
+            let _ = i.write_all(stdin);
+        }
+        let out = child.wait_with_output()?;
+        Ok((out.status.code(), out.stdout, String::from_utf8_lossy(&out.stderr).into_owned()))
+    };
+
+    // The session, created through the CREATING pipe command.
+    let (_, out, err) = run_b(&bs::ssh_pipe_command_held(rc.as_bytes(), &held), &hello)?;
+    let frames = pipe_frames(&out);
+    anyhow::ensure!(frames.iter().any(|(k, _)| *k == pf::OUTPUT), "premise: the creating command attached: {frames:?} {err:?}");
+    let first = listed()?;
+    let inst = first.first().and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok()).and_then(|v| v["inst"].as_str().map(str::to_string));
+    let Some(inst) = inst else { anyhow::bail!("premise: the created session is listed with its instance: {first:?}") };
+
+    // 1. Known id, holder there: the attach-only commands ATTACH.
+    let (code, out, err) = run_b(&bs::ssh_pipe_command_held_as(rc.as_bytes(), &held, bs::HeldMode::AttachOnly), &hello)?;
+    let frames = pipe_frames(&out);
+    let image: Vec<u8> = frames.iter().filter(|(k, _)| *k == pf::OUTPUT).flat_map(|(_, p)| p.clone()).collect();
+    let att = holder_verbs(&image, "fedcba9876543210", verbs::HATTACH);
+    anyhow::ensure!(
+        att.first().is_some_and(|a| a["created"] == false && a["inst"].as_str() == Some(inst.as_str())) && code != Some(verbs::ATTACH_ABSENT_RC),
+        "pipe, holder there: attached to the same session ({code:?}, {att:?}, {err:?})"
+    );
+    let (code, out, err) = run_b(&bs::ssh_remote_command_held_as(rc.as_bytes(), &held, bs::HeldMode::AttachOnly), &credential)?;
+    let att = holder_verbs(&out, "fedcba9876543210", verbs::HATTACH);
+    anyhow::ensure!(
+        att.first().is_some_and(|a| a["created"] == false && a["inst"].as_str() == Some(inst.as_str())) && code != Some(verbs::ATTACH_ABSENT_RC),
+        "tty, holder there: attached to the same session ({code:?}, {att:?}, {err:?})"
+    );
+    anyhow::ensure!(listed()?.len() == 1, "nothing new was created: {:?}", listed()?);
+
+    // 2. The holder gone: the distinct "absent" exit, no shell, nothing created.
+    let (_, out, _) = rig_exec(&rig, &format!("{h} kill --id {sid} --inst {inst}"), b"")?;
+    anyhow::ensure!(out.contains(&format!("ended {sid} {inst}")), "premise: the session was ended: {out:?}");
+    let (code, out, err) = run_b(&bs::ssh_pipe_command_held_as(rc.as_bytes(), &held, bs::HeldMode::AttachOnly), &hello)?;
+    let refused: Vec<serde_json::Value> = pipe_frames(&out).iter().filter(|(k, _)| *k == pf::REFUSED).filter_map(|(_, p)| serde_json::from_slice(p).ok()).collect();
+    anyhow::ensure!(
+        code == Some(verbs::ATTACH_ABSENT_RC) && refused.first().is_some_and(|r| r["absent"] == true),
+        "pipe, holder gone: absent ({code:?}, {refused:?}, {err:?})"
+    );
+    let (code, out, err) = run_b(&bs::ssh_remote_command_held_as(rc.as_bytes(), &held, bs::HeldMode::AttachOnly), &credential)?;
+    let notes = holder_verbs(&out, &held.htok, verbs::HNOTE);
+    anyhow::ensure!(
+        code == Some(verbs::ATTACH_ABSENT_RC) && notes.iter().any(|n| n["kind"] == verbs::NOTE_ABSENT),
+        "tty, holder gone: absent, said in-band under the launch's nonce ({code:?}, {notes:?}, {err:?})"
+    );
+    anyhow::ensure!(!ran_rc(&out), "no shell ran the launch's rc");
+    anyhow::ensure!(listed()?.is_empty(), "nothing was created: {:?}", listed()?);
+
+    // 3. No usable holder binary: the attach-only body starts nothing (8);
+    // control: the creating body falls through to today's plain shell.
+    let nobin = bs::HeldSpawn { hashes: vec!["000000000000".into()], ..held.clone() };
+    let (code, out, _) = run_b(&bs::ssh_remote_command_held_as(rc.as_bytes(), &nobin, bs::HeldMode::AttachOnly), b"")?;
+    anyhow::ensure!(code == Some(bs::HELD_ATTACH_ONLY_NO_HOLDER_RC) && !ran_rc(&out), "no holder binary: attach-only ends {code:?} without a shell");
+    let (_, out, _) = run_b(&bs::ssh_remote_command_held(rc.as_bytes(), &nobin), b"exit\n")?;
+    anyhow::ensure!(ran_rc(&out), "control: the creating body's plain-shell fallback ran the rc: {:?}", String::from_utf8_lossy(&out));
+    println!("[probe]   attach-only: attached to the known session; absent (rc {}) with no shell once it was gone", verbs::ATTACH_ABSENT_RC);
+    Ok(())
+}
+
+/// The host-side gate of `nohook_held_case`: a per-run `stty` wrapper (its
+/// own directory, first on root's PATH through a per-run sudoers drop-in —
+/// R15, Astra 12: never an overwritten `/usr/local/bin/stty`) that, while
+/// armed, marks the reader's `-echo` ("entered") and, at its `echo` (right
+/// after its last read), records ITS OWN TERMINAL in "in-reads" and waits —
+/// bounded (60 s) — for "open"; "released" says it went on.
+///
+/// R16 (A8, Astra 12): the wrapper and everything root writes live under a
+/// ROOT-OWNED directory (`r`: `/var/lib/pulse-nohook-<tag>`, its ancestry
+/// root's) — R15 put them in a `chmod 777` directory under `/tmp`, the parent
+/// of a `secure_path` entry. The only directory another account may write is
+/// the probe user's own signal directory (`u`): `armed` and `open`, which
+/// the wrapper only tests for, never writes or follows.
+fn nohook_gate_script(r: &str, u: &str) -> String {
+    format!(
+        "#!/bin/sh\nif [ -e {u}/armed ]; then\n  case \"$1\" in\n    -echo) : > {r}/state/entered;;\n    echo) tty > {r}/state/in-reads.tmp 2>&1; mv {r}/state/in-reads.tmp {r}/state/in-reads; n=0; while [ ! -e {u}/open ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done; : > {r}/state/released;;\n  esac\nfi\nexec /bin/stty \"$@\"\n"
+    )
+}
+
+/// R16 (A8, Astra 12): the host-wide settings the nohook gate changes
+/// (sudo's `secure_path`, root's login shell) are SERIALIZED across runs —
+/// one run at a time holds this lock directory (made atomically by `mkdir`,
+/// its owner tag inside) — and the lock's holder first rolls back whatever
+/// an earlier, interrupted run left (its drop-in, root's shell from its
+/// backup). A lock older than any run (30 min) is an interrupted run's.
+const NOHOOK_HOST_LOCK: &str = "/var/lib/pulse-nohook.lock";
+
+/// The rollback of run `tag` (root): its drop-in removed, root's login
+/// shell restored from its backup, its state removed, and the host lock
+/// released when it is this run's. Safe to run at ANY point — before the
+/// install began, half-way, or after it.
+fn nohook_rollback_script(tag: &str) -> String {
+    let r = format!("/var/lib/pulse-nohook-{tag}");
+    format!(
+        "n=0; while [ -e {r}/state/in-reads ] && [ ! -e {r}/state/released ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done; \
+         rm -f /etc/sudoers.d/zz-pulse-nohook-{tag}; \
+         if [ -s {r}/root-shell ]; then s=$(cat {r}/root-shell); sed -i \"s#^\\(root:.*:\\)[^:]*\\$#\\1$s#\" /etc/passwd; fi; \
+         rm -rf {r}; if [ \"$(cat {NOHOOK_HOST_LOCK}/owner 2>/dev/null)\" = {tag} ]; then rm -rf {NOHOOK_HOST_LOCK}; fi; echo ROLLED-BACK"
+    )
+}
+
+/// R13/R14/R15 (A4, Astra 12): the held line is PROVEN held.
+///  1. The gate (above) holds the nested shell's reader between its last
+///     read and its note, and names the terminal it reads.
+///  2. The line is typed through the controller (`SendRaw`): its `Done` is
+///     the DAEMON'S receipt that the chunk went through the input path (and
+///     was held, or written) — not an asynchronous send still in flight.
+///  3. On THAT terminal (not a host-wide `pgrep` guess), `FIONREAD` is 0:
+///     the daemon holds the line.
+///  4. The gate opens; the note comes; the daemon reports exactly the
+///     line's bytes delivered on that acknowledgement — and only then does
+///     the shell's output show it.
+///  5. Cleanup waits for the reader to have gone on ("released") before the
+///     gate is removed.
+fn nohook_held_case(shell: &str, name: &str, rid0: u64) -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip(format!("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with sudo and {shell})")));
+    };
+    let probe = rig_run(&rig, &format!("command -v {shell}; sudo -n true && echo SUDO-OK; command -v visudo"), b"")?;
+    anyhow::ensure!(probe.contains("SUDO-OK"), "premise: the rig has passwordless sudo: {probe:?}");
+    // (Alpine installs dash as /usr/bin/dash — no /bin/dash.)
+    let suffix = format!("/{shell}");
+    let path = probe.lines().map(str::trim).find(|l| l.starts_with('/') && l.ends_with(&suffix)).map(str::to_string);
+    let Some(path) = path else { anyhow::bail!("premise: the rig has {shell}: {probe:?}") };
+    anyhow::ensure!(probe.contains("/visudo"), "premise: the rig has visudo (the gate's sudoers drop-in is checked before use): {probe:?}");
+    // The gate: a per-run ROOT-OWNED directory `r` (its wrapper first on
+    // root's PATH through sudo's secure_path, set by a per-run drop-in
+    // checked by visudo first; root's signals; the backup of root's login
+    // shell) and the probe user's own signal directory `u` (armed, open):
+    // DISARMED. R16 (A8, Astra 12): the rollback is established BEFORE the
+    // first change (the guard below exists before the install runs, and the
+    // rollback is safe at any point of it); host-wide settings are
+    // serialized across runs (`NOHOOK_HOST_LOCK`), and an interrupted run's
+    // leftovers are rolled back first, under that lock.
+    let run_tag = Uuid::new_v4().simple().to_string()[..8].to_string();
+    let r = format!("/var/lib/pulse-nohook-{run_tag}");
+    let u = format!("/tmp/pulse-nohook-{run_tag}-u");
+    let drop_in = format!("/etc/sudoers.d/zz-pulse-nohook-{run_tag}");
+    let ash_root = shell == "ash";
+    struct Ungate<'a>(&'a [String], String, String);
+    impl Drop for Ungate<'_> {
+        fn drop(&mut self) {
+            let (tag, u) = (&self.1, &self.2);
+            // Open the gate (the probe user's own signal), then — as root —
+            // wait (bounded) for a reader held in it to go on before
+            // anything of it is removed; roll the host back.
+            let _ = rig_run(self.0, &format!("touch {u}/open 2>/dev/null; true"), b"");
+            let _ = rig_script(self.0, &nohook_rollback_script(tag), true);
+            let _ = rig_run(self.0, &format!("rm -rf {u}"), b"");
+        }
+    }
+    let _ungate = Ungate(&rig, run_tag.clone(), u.clone());
+    rig_run(&rig, &format!("rm -rf {u}; mkdir -m 0755 {u}"), b"")?;
+    let install = format!(
+        "set -e; umask 022; n=0; \
+         until mkdir {NOHOOK_HOST_LOCK} 2>/dev/null; do \
+           if [ -n \"$(find {NOHOOK_HOST_LOCK} -maxdepth 0 -mmin +30 2>/dev/null)\" ]; then rm -rf {NOHOOK_HOST_LOCK}; continue; fi; \
+           n=$((n+1)); if [ $n -ge 1200 ]; then echo GATE-HOST-BUSY; exit 1; fi; sleep 0.1; done; \
+         echo {run_tag} > {NOHOOK_HOST_LOCK}/owner; \
+         for d in /var/lib/pulse-nohook-*; do [ -d \"$d\" ] || continue; [ \"$d\" = {r} ] && continue; \
+           if [ -s \"$d/root-shell\" ]; then s=$(cat \"$d/root-shell\"); sed -i \"s#^\\(root:.*:\\)[^:]*\\$#\\1$s#\" /etc/passwd; fi; rm -rf \"$d\"; done; \
+         rm -f /etc/sudoers.d/zz-pulse-nohook-*; \
+         mkdir -m 0755 {r} {r}/bin {r}/state; \
+         printf %s {b64} | base64 -d > {r}/bin/stty; chmod 755 {r}/bin/stty; \
+         printf 'Defaults secure_path=\"{r}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\\n' > {r}/sudoers; \
+         visudo -cf {r}/sudoers >/dev/null{ash}; install -m 0440 {r}/sudoers {drop_in}{ash_switch}; echo GATE-INSTALLED",
+        b64 = crate::daemon::bootstrap::base64_encode(nohook_gate_script(&r, &u).as_bytes()),
+        // (ash: root's own login shell for this case — its backup written
+        // BEFORE the switch; the rig's is restored after.)
+        ash = if ash_root { format!("; (umask 077; grep '^root:' /etc/passwd | cut -d: -f7 > {r}/root-shell)") } else { String::new() },
+        ash_switch = if ash_root { format!("; sed -i 's#^\\(root:.*:\\)[^:]*$#\\1{path}#' /etc/passwd") } else { String::new() },
+    );
+    let installed = rig_script(&rig, &install, true)?;
+    anyhow::ensure!(installed.contains("GATE-INSTALLED"), "the gate could not be installed: {installed:?}");
+    // The premises of the hygiene: root-owned, not group/other-writable,
+    // up to `/`; the user's signal directory is the only writable one.
+    let owners = rig_run(&rig, &format!("for p in {r}/bin/stty {r}/bin {r}/state {r} /var/lib /var; do stat -c '%U %a %n' $p; done"), b"")?;
+    let root_only = |l: &str| {
+        let mut w = l.split(' ');
+        w.next() == Some("root") && w.next().and_then(|m| u32::from_str_radix(m, 8).ok()).is_some_and(|m| m & 0o022 == 0)
+    };
+    let owned: Vec<&str> = owners.lines().filter(|l| !l.trim().is_empty()).collect();
+    anyhow::ensure!(owned.len() == 6 && owned.iter().all(|l| root_only(l)), "premise: the gate's wrapper and state are under root-owned, non-writable ancestry: {owners:?}");
+    let opener = if ash_root { "sudo su".to_string() } else { format!("sudo su -s {path}") };
+    let which = rig_run(&rig, &format!("{opener} -c 'command -v stty; echo SHELL-IS-$0'"), b"")?;
+    anyhow::ensure!(which.lines().next().map(str::trim) == Some(format!("{r}/bin/stty").as_str()), "premise: the gate is the stty the nested {shell} runs: {which:?}");
+    if ash_root {
+        anyhow::ensure!(rig_run(&rig, "sudo grep '^root:' /etc/passwd", b"")?.trim().ends_with(&format!(":{path}")), "premise: root's own login shell is ash for this case");
+    }
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let args: Vec<&str> = rig.iter().map(String::as_str).collect();
+    let id = create_ssh_terminal(&mut c, name, &args)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master_token()?, None)?;
+    let mut rid = rid0;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 120)?;
+    rig_run(&rig, &format!("touch {u}/armed"), b"")?;
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    await_log(log0, 30, &format!("terminal {id}: nested hook injection armed (depth 1"))?;
+    // Barrier: the reader entered its reads, read the payload, and is held
+    // before its note (host-side; bounded).
+    let gate_at = |what: &str| -> anyhow::Result<()> {
+        let t0 = Instant::now();
+        loop {
+            if rig_run(&rig, &format!("test -e {r}/state/{what} && echo GATE-YES"), b"")?.contains("GATE-YES") {
+                return Ok(());
+            }
+            anyhow::ensure!(t0.elapsed() < Duration::from_secs(40), "the nested {shell}'s reader never reached {what:?}");
+        }
+    };
+    gate_at("entered")?;
+    gate_at("in-reads")?;
+    // The terminal the gate (the nested shell's reader) reads: ITS tty.
+    let tty = rig_run(&rig, &format!("cat {r}/state/in-reads"), b"")?.trim().to_string();
+    anyhow::ensure!(tty.starts_with("/dev/pts/"), "premise: the gate named its terminal: {tty:?}");
+    anyhow::ensure!(log_since(log0).contains(&format!("terminal {id}: nested hook payload written")), "premise: the payload was written before the reader's last read");
+    // (fish has no `$((…))`: its own arithmetic.)
+    let line: &[u8] = if shell == "fish" { b"echo NOHOOK(math 40 + 2)\r" } else { b"echo NOHOOK$((6*7))\r" };
+    // The daemon's receipt: `SendRaw` answers once the chunk went through
+    // the input path (`write_user_input`: held here, or written).
+    ctl_send(&mut ctl, &mut rid, id, line)?;
+    // The line is not in the nested shell's tty while the note is withheld
+    // (the daemon holds it). Read as root, on the gate's own terminal.
+    let pending = rig_run(
+        &rig,
+        &format!(
+            "sudo python3 -c 'import fcntl,termios,struct,os; f=os.open(\"{tty}\",os.O_RDONLY|os.O_NOCTTY|os.O_NONBLOCK); b=fcntl.ioctl(f,termios.FIONREAD,struct.pack(\"i\",0)); print(\"PENDING=%d\"%struct.unpack(\"i\",b)[0])'"
+        ),
+        b"",
+    )?;
+    anyhow::ensure!(pending.contains("PENDING=0"), "the line reached the nested {shell}'s tty ({tty}) before its acknowledgement (not held): {pending:?}");
+    let screen = screen_lines(&mut ctl, &mut rid, id)?;
+    anyhow::ensure!(!screen.iter().any(|x| x.trim_start().starts_with("NOHOOK42")), "it ran before the acknowledgement");
+    // The acknowledgement may come now.
+    rig_run(&rig, &format!("touch {u}/open"), b"")?;
+    let acked = Instant::now();
+    let noted = await_log(log0, 30, &format!("terminal {id}: the nested shell at depth 1 (opener {opener}) has no Pulse hooks"))?;
+    let delivered = format!("terminal {id}: {} byte(s) of input held during the hook injection delivered — the injected shell acknowledged its payload", line.len());
+    let log = await_log(log0, 15, &delivered)?;
+    let (at_note, at_release) = (log.find("has no Pulse hooks").unwrap_or(usize::MAX), log.find(&delivered).unwrap_or(0));
+    anyhow::ensure!(at_note < at_release, "released on the note, after it:\n{noted}");
+    anyhow::ensure!(acked.elapsed() < Duration::from_secs(8), "the release came {:?} after the gate opened — not the note's doing", acked.elapsed());
+    gate_at("released")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "NOHOOK42", |l| l.iter().any(|x| x.trim_start().starts_with("NOHOOK42")))?;
+    let mine: String = log_since(log0).lines().filter(|l| l.contains(&id.to_string())).collect::<Vec<_>>().join("\n");
+    for forbidden in ["were not delivered", "could not be delivered", "DISCARDED", "nested shell hooked (depth 1"] {
+        anyhow::ensure!(!mine.contains(forbidden), "the no-hooks {shell}: the daemon logged {forbidden:?}:\n{mine}");
+    }
+    println!("[probe]   {shell}: the line was held through the reads (not in {tty}), released on the note, then ran");
+    ensure_no_new_panics(log0)?;
+    rig_run(&rig, &format!("rm -f {u}/armed"), b"")?;
+    c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+// ───────────── review round 2 (side paths): A11 / A7 / A10 rig probes ─────────────
+
+/// Run `cmd` on the persistence rig (`TC_PERSIST_RIG`) as its login user,
+/// `stdin` fed in. Returns stdout + stderr.
+fn rig_run(rig: &[String], cmd: &str, stdin: &[u8]) -> anyhow::Result<String> {
+    use std::io::Write as _;
+    let mut child = crate::hidden_command("ssh.exe")
+        .args(["-o", "BatchMode=yes", "-T"])
+        .args(rig)
+        .arg(cmd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut i) = child.stdin.take() {
+        let _ = i.write_all(stdin);
+    }
+    let out = child.wait_with_output()?;
+    Ok(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// `script` run by `sh` on the rig — as root when `root`.
+fn rig_script(rig: &[String], script: &str, root: bool) -> anyhow::Result<String> {
+    let b64 = crate::daemon::bootstrap::base64_encode(script.as_bytes());
+    let sudo = if root { "sudo " } else { "" };
+    rig_run(rig, &format!("printf %s {b64} | base64 -d > /tmp/.pr2s.sh && {sudo}sh /tmp/.pr2s.sh; rm -f /tmp/.pr2s.sh"), b"")
+}
+
+/// `cmd` run on the rig as the test user: (exit status, stdout, stderr).
+fn rig_exec(rig: &[String], cmd: &str, stdin: &[u8]) -> anyhow::Result<(Option<i32>, String, String)> {
+    use std::io::Write as _;
+    let mut child = crate::hidden_command("ssh.exe")
+        .args(["-o", "BatchMode=yes", "-T"])
+        .args(rig)
+        .arg(cmd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut i) = child.stdin.take() {
+        let _ = i.write_all(stdin);
+    }
+    let out = child.wait_with_output()?;
+    Ok((out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()))
+}
+
+/// ROUND 9 — N1/N9: EVERY generated shell script is EXECUTED here, in real
+/// shells (busybox sh, bash, zsh) on the rig, against a fixture holder —
+/// exit status and output checked, never the script's text.
+/// - Side lane (`ssh … sh -c '<body>'`, as Pulse runs them): the listing,
+///   the kill, the presence probe, the present-check and the upload.
+/// - In-band (typed into the user's shell through the GENERATED reader): the
+///   hook injection (bash, zsh; under `set -u`, under `set -a`; into a shell
+///   that already has a token; without `cksum`; with the completeness line
+///   cut), the typed promotion (its own shell; another shell), the kill
+///   phase and the arch step.
+///
+/// (The held/plain ssh bootstrap bodies run in `persist_trust_hostile` and
+/// every held probe; the in-band upload stream in `wsl_inband_upload`.)
+fn case_generated_scripts() -> anyhow::Result<()> {
+    use crate::daemon::bootstrap as bs;
+    use crate::daemon::persist as ps;
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with passwordless sudo)".into()));
+    };
+    const H12: &str = "abc123def456";
+    const TH: &str = "/srv/th/tester";
+    let sid = Uuid::new_v4();
+    // R10 (Neon 1 R9-6): `attach` runs what it was handed after `--` (the
+    // promotion's `bash --rcfile <rc> -i`), as the holder's shell — or its
+    // plain-shell fallback — would: the rc the promotion WRITES is executed.
+    let fixture = format!(
+        "#!/bin/sh\ncase \"$1\" in version) echo pulse-hold-fixture;; ls) echo '{{\"id\":\"{sid}\",\"attached\":false}}';; \
+         kill) echo \"ended $3 ab12\"; echo \"killed $3\";; self-check) echo ok fixture;; publish) mv -f \"$0\" \"$2/pulse-hold\";; \
+         attach) echo ATTACHED-OK ENVP=$(env | grep -c -e ^__p -e ^__P -e ^__h=); while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done; [ $# -gt 0 ] && shift; [ $# -gt 0 ] && exec \"$@\";; \
+         *) exit 3;; esac\n"
+    );
+    let sha = pulse_hold::sha256_hex(fixture.as_bytes());
+    let reset = format!(
+        "mkdir -p {TH}; chown root:root /srv /srv/th; chmod 755 /srv /srv/th; chown tester:tester {TH}; chmod 755 {TH}; \
+         rm -rf {TH}/.pulse /tmp/gs-*; mkdir -p {TH}/.pulse/rt/{H12}; \
+         printf %s {} | base64 -d > {TH}/.pulse/rt/{H12}/pulse-hold; \
+         chown -R tester:tester {TH}/.pulse; chmod 700 {TH}/.pulse {TH}/.pulse/rt {TH}/.pulse/rt/{H12} {TH}/.pulse/rt/{H12}/pulse-hold\n",
+        bs::base64_encode(fixture.as_bytes())
+    );
+    rig_script(&rig, &reset, true)?;
+    // (R10: the interactive `zsh -i` leg's own, empty, rc.)
+    rig_exec(&rig, &format!("rm -f {TH}/.zshrc {TH}/.bash_history; : > {TH}/.zshrc"), b"")?;
+    let mut bad: Vec<String> = Vec::new();
+    let mut check = |ok: bool, what: String| {
+        println!("[probe]   {} {what}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            bad.push(what);
+        }
+    };
+    let side = |body: &str, stdin: &[u8]| rig_exec(&rig, &format!("env HOME={TH} {}", ps::sh_c(body)), stdin);
+    let hashes = vec![H12.to_string()];
+
+    // ── the side lane ──
+    let (rc, out, err) = side(&ps::ls_body(&hashes).expect("body"), b"")?;
+    let lines = ps::ls_lines(&out);
+    check(rc == Some(0) && lines.as_ref().is_ok_and(|l| l.len() == 1 && l[0].contains(&sid.to_string())),
+          format!("ls: rc {rc:?}, parsed {lines:?} (stderr {:?})", err.trim()));
+    let (rc, out, _) = rig_exec(&rig, &format!("env HOME=/tmp {}", ps::sh_c(&ps::ls_body(&hashes).expect("body"))), b"")?;
+    check(rc == Some(0) && ps::ls_lines(&out).is_err(), format!("ls with no holder: an error, never an empty list (rc {rc:?}, {:?})", out.trim()));
+    let kid = Uuid::new_v4();
+    let (rc, out, err) = side(&ps::kill_body(kid, &hashes).expect("body"), b"")?;
+    check(rc == Some(0) && ps::kill_verdict(rc, &out, kid).is_ok(), format!("kill: rc {rc:?} {:?} {:?}", out.trim(), err.trim()));
+    let (rc, out, err) = side(&ps::probe_body_for(&[(H12.to_string(), sha.clone())]), b"")?;
+    check(rc == Some(0) && out.contains(&format!("HAVE {H12}")) && out.contains("SHATOOL"), format!("presence probe: rc {rc:?} {:?} {:?}", out.trim(), err.trim()));
+    let (rc, out, err) = side(&ps::have_check_body(H12, &sha), b"")?;
+    check(rc == Some(0) && out.contains("ok fixture"), format!("present-check: rc {rc:?} {:?} {:?}", out.trim(), err.trim()));
+    let up = "0123456789ab";
+    let (rc, out, err) = side(&ps::upload_body(up, &sha), fixture.as_bytes())?;
+    check(rc == Some(0) && out.contains("ok fixture"), format!("upload: rc {rc:?} {:?} {:?}", out.trim(), err.trim()));
+    // R16 (A8, Astra 12): the host inventory `typed_lane_off` reads. A path
+    // under a directory the user cannot search is UNREADABLE — never ABSENT
+    // (R15's `! -e && ! -L` held there); controls: a missing name in a
+    // searchable directory, and under a missing parent, are ABSENT.
+    rig_script(&rig, "rm -rf /tmp/gs-inv; mkdir -p /tmp/gs-inv/locked/.pulse/rt /tmp/gs-inv/open; chmod 755 /tmp/gs-inv /tmp/gs-inv/open; chmod 700 /tmp/gs-inv/locked\n", true)?;
+    let (_, out, _) = rig_exec(&rig, &format!("{HOST_INVENTORY} inv /tmp/gs-inv/locked/.pulse/rt; inv /tmp/gs-inv/open/nothing; inv /tmp/gs-inv/none/deeper/x"), b"")?;
+    check(
+        out.contains("UNREADABLE /tmp/gs-inv/locked/.pulse/rt") && out.contains("ABSENT /tmp/gs-inv/open/nothing") && out.contains("ABSENT /tmp/gs-inv/none/deeper/x") && !out.contains("ABSENT /tmp/gs-inv/locked"),
+        format!("host inventory: an unsearchable parent is unreadable, never absent ({:?})", out.trim()),
+    );
+    rig_script(&rig, "rm -rf /tmp/gs-inv\n", true)?;
+
+    // ── in-band, through the generated reader ──
+    // `shell` runs `prelude`, then the READER, then `after`; the payload
+    // lines arrive on stdin exactly as Pulse types them after the reader.
+    let run_lines = |shell: &str, prelude: &str, reader: &str, lines: &[String], after: &str, path: Option<&str>| {
+        let script = format!("{prelude}\n{reader}\n{after}\n");
+        let b64 = bs::base64_encode(script.as_bytes());
+        let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let run = match path {
+            Some(p) => format!("env HOME={TH} PATH={p} $(command -v {shell}) /tmp/gs-r.sh"),
+            None => format!("env HOME={TH} {shell} /tmp/gs-r.sh"),
+        };
+        rig_exec(&rig, &format!("printf %s {b64} | base64 -d > /tmp/gs-r.sh; {run}"), input.as_bytes())
+    };
+    let reader_run = |shell: &str, prelude: &str, inj: &bs::NestedInjection, after: &str| {
+        run_lines(shell, prelude, &inj.reader, &inj.payload_lines(), after, None)
+    };
+    let tok = "c0ffee0011223344";
+    let hooks = bs::nested_injection(tok);
+    let inited = |out: &str| out.contains(&format!("7717;{tok};init;"));
+    rig_exec(&rig, "mkdir -p /tmp/gs-bin; for b in base64 stty cat env; do ln -sf $(command -v $b) /tmp/gs-bin/$b; done", b"")?;
+    // (R10: a `base64` that prints a command and then fails, beside the real
+    // `cksum` and `stty`.)
+    rig_exec(
+        &rig,
+        "mkdir -p /tmp/gs-b64bad; for b in cksum stty cat env; do ln -sf $(command -v $b) /tmp/gs-b64bad/$b; done; \
+         printf '#!/bin/sh\\nprintf \"echo PARTIAL-RAN\\\\n\"\\nexit 1\\n' > /tmp/gs-b64bad/base64; chmod 755 /tmp/gs-b64bad/base64",
+        b"",
+    )?;
+    for shell in ["bash", "zsh"] {
+        let (_, out, err) = reader_run(shell, "", &hooks, "echo TOK=${__TC_TOK-none}")?;
+        check(inited(&out) && out.contains(&format!("TOK={tok}")), format!("{shell}: the hooks install ({:?})", err.trim()));
+        // R10 (Astra): and the shell then RUNS commands under set -u — the
+        // hooks' own expansions (the DEBUG trap's `COMP_LINE`, `USER`, `PS1`)
+        // never abort it: `DONE`, a zero exit, no unbound-variable error.
+        let (rc, out, err) = reader_run(shell, "set -u", &hooks, "echo DONE")?;
+        check(
+            inited(&out) && out.contains("DONE") && rc == Some(0) && !err.contains("unbound") && !err.contains("parameter not set"),
+            format!("{shell}: the hooks install under set -u, and commands run after (rc {rc:?}, {:?})", err.trim()),
+        );
+        let (_, out, _) = reader_run(shell, "__TC_TOK=OLD", &hooks, "echo TOK=$__TC_TOK")?;
+        check(!inited(&out) && out.contains("TOK=OLD"), format!("{shell}: a shell with a token is never re-tokened"));
+        // A body line cut short (its tag survives): never evaluated.
+        let mut cut = hooks.payload_lines().to_vec();
+        let i = if shell == "bash" { 1 } else { 2 };
+        let keep = cut[i].len() - 20;
+        cut[i].truncate(keep);
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &cut, "echo END", None)?;
+        check(!inited(&out) && out.contains("END"), format!("{shell}: a truncated body is never evaluated"));
+        // The completeness line cut to its tag (no sums at all).
+        let mut nosum = hooks.payload_lines().to_vec();
+        nosum[3] = bs::NESTED_TAGS[3].to_string();
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &nosum, "echo END", None)?;
+        check(!inited(&out) && out.contains("END"), format!("{shell}: a completeness line without sums is never evaluated"));
+        // No sums AND no cksum (R8: both sides empty compared equal).
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &nosum, "echo END", Some("/tmp/gs-bin"))?;
+        check(!inited(&out) && out.contains("END"), format!("{shell}: no sums and no cksum: never evaluated"));
+        // A host without cksum: nothing is evaluated (fails closed).
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &hooks.payload_lines(), "echo END", Some("/tmp/gs-bin"))?;
+        check(!inited(&out) && out.contains("END"), format!("{shell}: without cksum nothing is evaluated"));
+        // R10 (Astra): a decoder that prints something and then FAILS — its
+        // partial output is never evaluated (the sums matched: real cksum).
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &hooks.payload_lines(), "echo END", Some("/tmp/gs-b64bad"))?;
+        check(
+            !inited(&out) && !out.contains("PARTIAL-RAN") && out.contains("END"),
+            format!("{shell}: a decoder that fails after partial output: nothing is evaluated ({:?})", out.trim()),
+        );
+    }
+    // R13 (A4, Opus A R12-1): "no hooks here". A shell that evaluates
+    // nothing says so ONCE under the injection's token (`hnote`, kind
+    // `nohook`): busybox ash / dash (no family), a bash or zsh without
+    // `cksum` (nothing decoded). Never a shell that carries a token (the
+    // parent back in front), never one that evaluated its body (its `init`
+    // is the answer), never for lines that are not ours, never for a
+    // payload without a note token (the promotion).
+    let note = |why: &str| {
+        let json = if why == "family" { bs::NOHOOK_NOTE_FAMILY_JSON } else { bs::NOHOOK_NOTE_DECODE_JSON };
+        format!("\x1b]7717;{tok};hnote;{}\x07", pulse_hold::hex(json.as_bytes()))
+    };
+    let any_note = |out: &str| out.contains(";hnote;");
+    let (_, have_dash, _) = rig_exec(&rig, "command -v dash || echo NO-DASH", b"")?;
+    let mut posix = vec!["sh"];
+    if have_dash.contains("NO-DASH") {
+        println!("[probe]   (no dash on the rig: busybox sh only)");
+    } else {
+        posix.push("dash");
+    }
+    for shell in posix {
+        let (_, out, err) = reader_run(shell, "", &hooks, "echo END")?;
+        check(
+            out.matches(&note("family")).count() == 1 && !inited(&out) && out.contains("END"),
+            format!("{shell}: no hooks here — said once, and the shell runs on ({:?} {:?})", out.trim(), err.trim()),
+        );
+        let (_, out, _) = reader_run(shell, "__TC_TOK=OLD", &hooks, "echo END")?;
+        check(!any_note(&out) && out.contains("END"), format!("{shell}: a shell with a token never says it ({:?})", out.trim()));
+        let (_, out, _) = reader_run(shell, "", &bs::nested_injection_with("echo BODY-RAN"), "echo END")?;
+        check(!any_note(&out) && out.contains("END"), format!("{shell}: a payload with no note token says nothing ({:?})", out.trim()));
+        // The first line is the user's, not ours: the reads stop, nothing said.
+        let mut stray = hooks.payload_lines().to_vec();
+        stray.insert(0, "echo USERLINE".into());
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &stray, "echo END", None)?;
+        check(!any_note(&out), format!("{shell}: lines that are not ours: nothing said ({:?})", out.trim()));
+    }
+    // R14 (A4, Astra 15): FISH runs its own reader — the polyglot head of
+    // the reader line — and says "no hooks here" (family) once, after taking
+    // the four lines (never shown, never run); never in a fish carrying a
+    // token, never for a payload with no note token, never for lines that
+    // are not ours.
+    let (_, have_fish, _) = rig_exec(&rig, "command -v fish || echo NO-FISH", b"")?;
+    check(!have_fish.contains("NO-FISH"), "premise: the rig has fish".into());
+    if !have_fish.contains("NO-FISH") {
+        let body = &hooks.bash_b64[..32];
+        let (_, out, err) = reader_run("fish", "", &hooks, "echo END")?;
+        check(
+            out.matches(&note("family")).count() == 1 && !inited(&out) && out.contains("END") && !out.contains(body),
+            format!("fish: no hooks here — said once, the payload taken unseen, and fish runs on ({:?} {:?})", out.trim(), err.trim()),
+        );
+        let (_, out, _) = reader_run("fish", "set -gx __TC_TOK OLD", &hooks, "echo END")?;
+        check(!any_note(&out) && out.contains("END"), format!("fish: a shell with a token never says it ({:?})", out.trim()));
+        let (_, out, _) = reader_run("fish", "", &bs::nested_injection_with("echo BODY-RAN"), "echo END")?;
+        check(!any_note(&out) && !out.contains("BODY-RAN") && out.contains("END"), format!("fish: a payload with no note token says nothing, runs nothing ({:?})", out.trim()));
+        let mut stray = hooks.payload_lines().to_vec();
+        stray.insert(0, "echo USERLINE".into());
+        let (_, out, _) = run_lines("fish", "", &hooks.reader, &stray, "echo END", None)?;
+        check(!any_note(&out) && out.contains("END"), format!("fish: lines that are not ours: nothing said ({:?})", out.trim()));
+    }
+    // A body that is evaluated (and here sets no token and says no init):
+    // the eval path never says it — whatever the body does.
+    let quiet_body = bs::NestedInjection { ack_tok: Some(tok.to_string()), ..bs::nested_injection_with("echo BODY-RAN") };
+    let (_, out, _) = reader_run("bash", "", &quiet_body, "echo END")?;
+    check(out.contains("BODY-RAN") && !any_note(&out), format!("bash: an evaluated body never says it ({:?})", out.trim()));
+    for shell in ["bash", "zsh"] {
+        let (_, out, _) = reader_run(shell, "", &hooks, "echo END")?;
+        check(inited(&out) && !any_note(&out), format!("{shell}: hooked — its init is the answer, no note"));
+        let (_, out, _) = run_lines(shell, "", &hooks.reader, &hooks.payload_lines(), "echo END", Some("/tmp/gs-bin"))?;
+        check(
+            out.matches(&note("decode")).count() == 1 && !inited(&out) && out.contains("END"),
+            format!("{shell}: nothing decoded (no cksum) — said once ({:?})", out.trim()),
+        );
+        let (_, out, _) = run_lines(shell, "__TC_TOK=OLD", &hooks.reader, &hooks.payload_lines(), "echo END", Some("/tmp/gs-bin"))?;
+        check(!any_note(&out), format!("{shell}: nothing decoded in a shell with a token: nothing said"));
+    }
+    // set -a: nothing of the reader (its encoded body carries the token),
+    // and not the token, reaches a child's environment.
+    let (_, out, _) = reader_run("bash", "set -a", &hooks, "echo LEAK=$(env | grep -c -e '^__pulse_' -e '^__q[a-z]=' -e '^__TC_TOK=')")?;
+    check(inited(&out) && out.contains("LEAK=0"), format!("bash set -a: nothing exported ({:?})", out.lines().last()));
+    let (_, out, _) = reader_run("zsh", "setopt allexport", &hooks, "echo LEAK=$(env | grep -c -e '^__pulse_' -e '^__q[a-z]=' -e '^__TC_TOK=')")?;
+    check(inited(&out) && out.contains("LEAK=0"), format!("zsh allexport: nothing exported ({:?})", out.lines().last()));
+    // R10 (Astra): nor DURING the staging, in bash and zsh — not under
+    // allexport, and not when the staging names arrive already EXPORTED
+    // (`set +a` alone would leave their export attribute: the encoded body
+    // reached every external the reader runs). Every external the reader
+    // runs by name (`stty`, `cksum`, `base64`) logs what of ours its
+    // environment holds.
+    rig_exec(
+        &rig,
+        "rm -rf /tmp/gs-wrap; mkdir -p /tmp/gs-wrap; for b in stty cksum base64; do r=$(command -v $b); \
+         printf '#!/bin/sh\\nenv | grep -c -e ^__pulse_ -e ^__q[a-z]= -e ^__TC_TOK= >> /tmp/gs-wrap.log\\nexec %s \"$@\"\\n' \"$r\" > /tmp/gs-wrap/$b; chmod 755 /tmp/gs-wrap/$b; done",
+        b"",
+    )?;
+    for (shell, prelude) in [
+        ("bash", "export __qb=OLD __qh=OLD __qk=OLD __qd=OLD"),
+        ("zsh", "export __qb=OLD __qh=OLD __qk=OLD __qd=OLD"),
+        ("bash", "set -a"),
+        ("zsh", "setopt allexport"),
+    ] {
+        rig_exec(&rig, "rm -f /tmp/gs-wrap.log", b"")?;
+        let (_, out, _) = run_lines(shell, prelude, &hooks.reader, &hooks.payload_lines(), "echo SEEN=$(sort -u /tmp/gs-wrap.log | tr '\\n' ,)", Some("/tmp/gs-wrap:/usr/local/bin:/usr/bin:/bin"))?;
+        check(
+            inited(&out) && out.contains("SEEN=0,"),
+            format!("{shell} `{prelude}`: no external the reader runs sees its staging ({:?})", out.lines().last()),
+        );
+    }
+    // ...nor to a child the BODY starts (the promotion execs the holder):
+    // during the eval, none of the reader's staging is exported.
+    let inner = bs::nested_payload_for("1111222233334444", "echo INNER=$(env | grep -c -e '^__pulse_' -e '^__q[a-z]=')").expect("payload");
+    // (Payloads are bash bodies — zsh is given none to evaluate.)
+    let (_, out, _) = reader_run("bash", "set -a; __TC_TOK=1111222233334444", &inner, "")?;
+    check(out.contains("INNER=0"), format!("bash allexport: the body's children inherit none of the reader's staging ({:?})", out.trim()));
+    // The typed promotion, through the reader: in its own shell it execs
+    // the holder; in another shell it runs nothing (a user's `pt` intact).
+    let held = bs::HeldSpawn { id: Uuid::new_v4(), htok: "0123456789abcdef".into(), since: None, hashes: hashes.clone(), reap_days: 14 };
+    let promo = bs::typed_promotion_script("1111222233334444", "5555666677778888", &held, &bs::TypedExtras::default());
+    let promo_inj = bs::nested_injection_with(&promo);
+    // The shell the promotion leaves (the holder's, or the fallback's) runs
+    // the rc it wrote: hooked with the NEW incarnation's token, never the
+    // login shell's (N7).
+    let created_init = "7717;5555666677778888;init;";
+    let (_, out, err) = reader_run("bash", "__TC_TOK=1111222233334444", &promo_inj, "echo NOT-EXECED")?;
+    check(
+        out.contains("ATTACHED-OK") && !out.contains("NOT-EXECED") && out.contains(created_init) && !out.contains("7717;1111222233334444;init;"),
+        format!("promotion in its own shell execs the holder, whose shell runs the rc hooked with the created token ({:?} {:?})", out.trim(), err.trim()),
+    );
+    let (_, out, _) = reader_run("bash", "set -u; __TC_TOK=1111222233334444", &promo_inj, "echo NOT-EXECED")?;
+    check(out.contains("ATTACHED-OK") && out.contains(created_init), "promotion under set -u".into());
+    // Another shell: nothing runs, nothing is defined or REPLACED (R10: the
+    // history scrub is inside the guard — a `__tc_hscrub` of that shell's
+    // own survives).
+    let (_, out, _) = reader_run("bash", "set -u; pt() { echo user-pt; }; __tc_hscrub() { echo user-hs; }", &promo_inj, "echo AFTER=$(pt) HS=$(__tc_hscrub)")?;
+    check(
+        !out.contains("ATTACHED-OK") && out.contains("AFTER=user-pt") && out.contains("HS=user-hs"),
+        format!("promotion in another shell runs nothing ({:?})", out.trim()),
+    );
+    // Under allexport, none of the promotion's own variables reaches the
+    // holder's (so the held shell's) environment.
+    let (_, out, _) = reader_run("bash", "set -a; __TC_TOK=1111222233334444", &promo_inj, "")?;
+    check(out.contains("ATTACHED-OK ENVP=0") && out.contains(created_init), format!("promotion under set -a: none of its variables in the holder's environment ({:?})", out.trim()));
+    // R11 (A2, Astra 10): nor when the promotion's OWN names arrive already
+    // exported (by the user): `set +a` keeps an existing export attribute —
+    // the promotion clears the names before it assigns them.
+    let (_, out, _) = reader_run("bash", "export __pr=U1 __h=U2 __PH=U3 __pra=U4 __ph_=U5 __pa_=U6 __pn=U7; __TC_TOK=1111222233334444", &promo_inj, "")?;
+    check(out.contains("ATTACHED-OK ENVP=0") && out.contains(created_init), format!("promotion with its own names pre-exported: none reaches the holder's environment ({:?})", out.trim()));
+    // R12 (A4, Astra medium): a promotion that does NOT exec the attach
+    // client says so, and why — ONE `{"kind":"promo"}` note stamped with
+    // the spawn's nonce (`held.htok`) — so Pulse retires the runtime it
+    // installed for it; the shell carries on. A decoder that fails (a
+    // `gzip` that exits 1, as on a damaged pack), no usable holder, a shell
+    // inside a held session. Controls: a promotion that execs, and one
+    // typed into another shell, print none.
+    let promo_note = |held: &bs::HeldSpawn, why: &str| {
+        format!("7717;{};hnote;{}", held.htok, pulse_hold::hex(format!(r#"{{"kind":"promo","text":"{why}"}}"#).as_bytes()))
+    };
+    let any_note = format!("7717;{};hnote;", held.htok);
+    rig_exec(&rig, "rm -rf /tmp/gs-gzbad; mkdir -p /tmp/gs-gzbad; printf '#!/bin/sh\\nexit 1\\n' > /tmp/gs-gzbad/gzip; chmod 755 /tmp/gs-gzbad/gzip", b"")?;
+    let gzbad = Some("/tmp/gs-gzbad:/usr/local/bin:/usr/bin:/bin");
+    let (_, out, _) = run_lines("bash", "__TC_TOK=1111222233334444", &promo_inj.reader, &promo_inj.payload_lines(), "echo NOT-EXECED", gzbad)?;
+    check(
+        out.contains(&promo_note(&held, "undecoded")) && out.matches(&any_note).count() == 1 && out.contains("NOT-EXECED") && !out.contains("ATTACHED-OK"),
+        format!("promotion whose rc does not unpack: no exec, Pulse told why (undecoded) ({:?})", out.trim()),
+    );
+    let nobin = bs::HeldSpawn { hashes: vec!["0000000000aa".into()], ..held.clone() };
+    let nobin_inj = bs::nested_injection_with(&bs::typed_promotion_script("1111222233334444", "5555666677778888", &nobin, &bs::TypedExtras::default()));
+    let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &nobin_inj, "echo NOT-EXECED")?;
+    check(
+        out.contains(&promo_note(&nobin, "no-holder")) && out.matches(&any_note).count() == 1 && out.contains("NOT-EXECED"),
+        format!("promotion with no usable holder: Pulse told why (no-holder) ({:?})", out.trim()),
+    );
+    let (_, out, _) = reader_run("bash", "PULSE_HOLD_ID=x; __TC_TOK=1111222233334444", &promo_inj, "echo NOT-EXECED")?;
+    check(
+        out.contains(&promo_note(&held, "not-run")) && out.matches(&any_note).count() == 1 && out.contains("NOT-EXECED") && !out.contains("ATTACHED-OK"),
+        format!("promotion inside a held session: Pulse told why (not-run) ({:?})", out.trim()),
+    );
+    let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &promo_inj, "echo NOT-EXECED")?;
+    check(out.contains("ATTACHED-OK") && !out.contains(&any_note), format!("control: a promotion that execs prints no note ({:?})", out.trim()));
+    let (_, out, _) = run_lines("bash", "__TC_TOK=OTHERSHELL", &promo_inj.reader, &promo_inj.payload_lines(), "echo NOT-EXECED", gzbad)?;
+    check(!out.contains(&any_note) && out.contains("NOT-EXECED"), format!("control: in another shell the promotion prints nothing ({:?})", out.trim()));
+    // The kill phase and the arch step (token-guarded payloads).
+    let ack = "a1a2a3a4a5a6a7a8";
+    let ks = bs::typed_kill_script(&hashes, &[kid], ack, false);
+    let kinj = bs::nested_payload_for("1111222233334444", &ks).expect("payload");
+    let killed = pulse_hold::hex(format!(r#"{{"kind":"kill","text":"killed {kid}"}}"#).as_bytes());
+    let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &kinj, "")?;
+    check(out.contains(&format!("7717;{ack};hnote;{killed}")), "kill phase: the kill acknowledged".into());
+    let (_, out, _) = reader_run("bash", "__TC_TOK=WRONGTOKEN; __tc_hscrub() { echo user-hs; }", &kinj, "echo HS=$(__tc_hscrub)")?;
+    check(
+        !out.contains(&format!("7717;{ack};hnote;")) && out.contains("HS=user-hs"),
+        format!("kill phase in another shell: nothing ({:?})", out.trim()),
+    );
+    let utok = "b1b2b3b4b5b6b7b8";
+    let ainj = bs::nested_payload_for("1111222233334444", &bs::inband_arch_script(utok)).expect("payload");
+    let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &ainj, "")?;
+    check(out.contains(&format!("7717;{utok};hnote;")), "arch step reports".into());
+
+    // ── in-band, TYPED AT AN INTERACTIVE PROMPT (R10, Opus B R9-1) ──
+    // Everything above runs the reader as a script: no line editor, no
+    // history expansion — which is how an interactive zsh rejecting the
+    // reader went unseen. Here a real interactive shell runs on a pty and
+    // every line is typed into it exactly as Pulse types it.
+    for (label, rc) in interactive_legs(TH) {
+        let r = pty_session(&rig, &rc, &[], Some(&hooks.reader), &hooks.payload_lines(), &[])?;
+        check(
+            r.reader_ran && r.out.contains(&format!("7717;{tok};init;")) && r.out.contains(&format!("TOK=42{tok}")),
+            format!("{label} (interactive): the hooks install (reader ran {}, {})", r.reader_ran, r.tail()),
+        );
+        // Under `set -u` the installed hooks run at every command and prompt
+        // of an interactive shell (the DEBUG trap, precmd/preexec) without
+        // an unbound-variable error (R10, Astra: bash's trap read
+        // `$COMP_LINE`).
+        let r = pty_session(&rig, &rc, &["set -u".to_string()], Some(&hooks.reader), &hooks.payload_lines(), &["echo AFTER$((1+1))".to_string()])?;
+        check(
+            r.reader_ran && r.out.contains(&format!("TOK=42{tok}")) && r.out.contains("AFTER2") && !r.out.contains("unbound") && !r.out.contains("parameter not set"),
+            format!("{label} (interactive, set -u): the hooks install and every later command runs clean ({})", r.tail()),
+        );
+    }
+    // R14 (A4, Astra 15): an interactive FISH accepts the typed reader line
+    // (its line editor), takes the four lines in its reads, says "no hooks
+    // here" once, and reads commands again; with a token it says nothing.
+    if !have_fish.contains("NO-FISH") {
+        let body = &hooks.bash_b64[..32];
+        let r = pty_session(&rig, "fish -N -i", &[], Some(&hooks.reader), &hooks.payload_lines(), &["echo AFTER(math 1+1)".to_string()])?;
+        check(
+            r.reader_ran && r.answered && r.out.matches(&note("family")).count() == 1 && r.out.contains("AFTER2") && !r.out.contains(body),
+            format!("fish (interactive): its reader takes the lines unseen and says no hooks here once (reader ran {}, {})", r.reader_ran, r.tail()),
+        );
+        let r = pty_session(&rig, "fish -N -i", &["set -gx __TC_TOK feedfeed".to_string()], Some(&hooks.reader), &hooks.payload_lines(), &[])?;
+        // (The echoed reader line spells `hnote` itself: the note is the
+        // OSC, under the injection's token.)
+        check(r.reader_ran && r.answered && !r.out.contains(&format!("]7717;{tok};hnote;")), format!("fish (interactive): with a token, nothing said ({})", r.tail()));
+    }
+    // R15 (A9, Opus B R14-1, reproduced): an interactive BUSYBOX ASH —
+    // Alpine's root shell, what `sudo su` opens there. Its line editor holds
+    // about 2048 bytes: R14's 2583-byte reader was cut, the shell sat at the
+    // `> ` continuation prompt, and the payload and the commands after it
+    // were absorbed (never run). The reader (≤ `READER_LINE_MAX`) is
+    // accepted, its reads take the four lines unseen, it says "no hooks
+    // here" (family) once, and the shell runs the next command.
+    let (_, have_ash, _) = rig_exec(&rig, "command -v ash || echo NO-ASH", b"")?;
+    check(!have_ash.contains("NO-ASH"), "premise: the rig has busybox ash".into());
+    if !have_ash.contains("NO-ASH") {
+        let body = &hooks.bash_b64[..32];
+        let r = pty_session(&rig, "ash -i", &[], Some(&hooks.reader), &hooks.payload_lines(), &["echo AFTER$((1+1))".to_string()])?;
+        check(
+            r.reader_ran && r.answered && r.out.matches(&note("family")).count() == 1 && r.out.contains("AFTER2") && !r.out.contains(body) && !r.out.contains("\n> "),
+            format!("busybox ash (interactive): the reader line is accepted whole, its reads take the lines unseen, no hooks here once, and the shell runs on (reader ran {}, {})", r.reader_ran, r.tail()),
+        );
+    }
+    // A desync's stray payload lines at an interactive prompt — R11 (A2,
+    // Astra 10): each is the `:` no-op with one quoted argument. Typed at
+    // interactive bash, zsh (no interactive comments) and zsh with
+    // EXTENDED_GLOB (where an unquoted `#` is a bad pattern), each with an
+    // OBSERVING command-not-found handler and history on: the handler is
+    // never called (R10's ` #pb:<b64>` went to zsh's handler whole), no
+    // error, nothing of Pulse's runs, and history still works. (The lines
+    // themselves are recorded, as any line typed at a prompt is.)
+    let cnf = "/tmp/gs-cnf.log";
+    for (label, sh, setup) in [
+        ("bash", "bash --norc --noprofile -i", format!("command_not_found_handle() {{ echo \"CNF:$*\" >> {cnf}; return 127; }}; HISTFILE={TH}/.bash_history; set -o history")),
+        ("zsh -f", "zsh -f -i", format!("command_not_found_handler() {{ echo \"CNF:$*\" >> {cnf}; return 127; }}; HISTFILE={TH}/.zsh_history; HISTSIZE=100; SAVEHIST=100")),
+        ("zsh -f extendedglob", "zsh -f -i", format!("command_not_found_handler() {{ echo \"CNF:$*\" >> {cnf}; return 127; }}; HISTFILE={TH}/.zsh_history; HISTSIZE=100; SAVEHIST=100; setopt extendedglob")),
+    ] {
+        rig_exec(&rig, &format!("rm -f {cnf} {TH}/.bash_history {TH}/.zsh_history"), b"")?;
+        // Control first: the handler DOES observe an unknown command.
+        let ctl = pty_session(&rig, sh, &[setup.clone(), "pulse-no-such-cmd-$((1+1))".to_string()], None, &[], &["echo CNFCTL=$(grep -c pulse-no-such-cmd-2 {cnf})".replace("{cnf}", cnf)])?;
+        let saw = ctl.out.split("CNFCTL=").filter(|t| t.starts_with(|c: char| c.is_ascii_digit())).last().unwrap_or_default().starts_with('1');
+        rig_exec(&rig, &format!("rm -f {cnf}"), b"")?;
+        let mut lines = hooks.payload_lines().to_vec();
+        lines[3] = {
+            let mut h = hooks.clone();
+            h.erase_row = Some(17);
+            h.payload_lines()[3].clone()
+        };
+        let r = pty_session(
+            &rig,
+            sh,
+            &[setup],
+            None,
+            &lines,
+            &[format!("echo CNF=$(cat {cnf} 2>/dev/null | wc -l | tr -d ' ') HISTOK=$(fc -ln 1 | grep -c 'R[D]Y')")],
+        )?;
+        let cnf_n = r.out.split("CNF=").filter(|t| t.starts_with(|c: char| c.is_ascii_digit())).last().unwrap_or_default().to_string();
+        check(
+            saw && r.answered
+                && r.out.contains("TOK=42none")
+                && !r.out.contains("7717;")
+                && cnf_n.starts_with("0 HISTOK=")
+                && !cnf_n.starts_with("0 HISTOK=0")
+                && !r.out.contains("bad pattern")
+                && !r.out.contains("not found")
+                && !r.out.contains("no matches"),
+            format!("{label} (interactive): stray payload lines are a no-op — no handler call, no error, history on (handler control {saw}, {cnf_n:?}) ({})", r.tail()),
+        );
+    }
+    // The promotion, typed into an interactive bash that carries its token.
+    let bash_i = interactive_legs(TH).into_iter().find(|(l, _)| *l == "bash").expect("leg").1;
+    // ...and the shell it leaves runs the rc the promotion wrote: hooked
+    // with the created token (N7), the rc deleted once read.
+    let r = pty_session(
+        &rig,
+        &bash_i,
+        &["__TC_TOK=1111222233334444".to_string()],
+        Some(&promo_inj.reader),
+        &promo_inj.payload_lines(),
+        &["[ -e \"$TC_RC\" ] || echo RC$((1+1))GONE".to_string()],
+    )?;
+    check(
+        r.reader_ran && r.out.contains("ATTACHED-OK") && r.out.contains(created_init) && r.out.contains("TOK=425555666677778888") && r.out.contains("RC2GONE"),
+        format!("bash (interactive): the promotion execs the holder, whose shell is hooked with the created token ({})", r.tail()),
+    );
+    // R10 (R-A1, for Section B): the INERT auth line — the secret, then
+    // `^U`, no CR — landing at an interactive prompt (the holder's read
+    // ended, or the link died) runs nothing and records nothing, in bash
+    // and zsh. Control: the same line with a CR (the legacy form) IS run
+    // and IS recorded — the history check sees a recorded line.
+    let secret_line = pulse_hold::verbs::secret_line(&[0x5a; 32], "0123456789abcdef");
+    let bare = secret_line.trim_end_matches(['\r', '\n']).to_string();
+    let hist = "echo HIST=$(fc -ln 1 | grep -c 'PULSE[-]SECRET'),$(fc -ln 1 | grep -c 'R[D]Y')".to_string();
+    // R11 (A3, Opus B R10-1): the inert form Pulse types now ends with the
+    // second, harmless kill (`^U x ^U`): a `^Y` (yank) right after it brings
+    // back the `x`, never the secret — R10's single `^U` left the secret on
+    // top of bash's and zsh's kill ring. The CR control must actually RUN
+    // the line (the `ran` predicate below), not only be recorded.
+    let inert = format!("{bare}{}", String::from_utf8_lossy(pulse_hold::verbs::SECRET_INERT_TRAILER));
+    for (label, sh) in interactive_legs(TH) {
+        for (form, raw, recorded) in [
+            ("inert", inert.clone(), false),
+            ("inert, then a yank", format!("{inert}\u{19}\r"), false),
+            ("CR (control)", format!("{bare}\r"), true),
+        ] {
+            // (No history from an earlier leg: bash loads its history file at start.)
+            rig_exec(&rig, &format!("rm -f {TH}/.bash_history {TH}/.zsh_history"), b"")?;
+            let r = pty_session_raw(&rig, &sh, &[], &[raw], None, &[], std::slice::from_ref(&hist))?;
+            // (The last `HIST=` followed by a digit: the answer, not the echo of the typed command.)
+            let h = r.out.split("HIST=").filter(|t| t.starts_with(|c: char| c.is_ascii_digit())).last().and_then(|t| t.split(['\r', '\n']).next()).unwrap_or_default().to_string();
+            let (n, rdy) = h.split_once(',').unwrap_or(("?", "0"));
+            // (zsh: "command not found: PULSE-SECRET:…"; bash: "…:<token>:
+            // command not found". A yanked `x` running is neither.)
+            let ran = r.out.contains("not found: PULSE-SECRET") || r.out.contains("0123456789abcdef: command not found");
+            let ok = rdy.parse::<u32>().unwrap_or(0) > 0
+                && if recorded { n != "0" && ran } else { n == "0" && !ran && r.answered && r.out.contains("TOK=42none") };
+            check(ok, format!("{label} (interactive): the {form} secret line at a prompt is {} (history {h:?}) ({})", if recorded { "run and recorded" } else { "neither run nor recorded" }, r.tail()));
+        }
+    }
+    // R10 (R-A2, for Section B): a REAL holder that refuses. The bundled
+    // pulse-hold is installed as the build; its attach refuses (an unsafe
+    // `~/.pulse/run`) and runs its plain-shell fallback — `bash --rcfile
+    // <the promotion's rc> -i` — whose init carries the CREATION token,
+    // never the login token.
+    match crate::daemon::persist::bin_for_machine("x86_64") {
+        None => check(false, "R-A2: this build bundles no x86_64 holder (scripts/build-holder.ps1)".into()),
+        Some(hb) => {
+            let h12 = hb.h12();
+            rig_run(
+                &rig,
+                &format!(
+                    "rm -rf {TH}/.pulse && mkdir -p {TH}/.pulse/rt/{h12} {TH}/.pulse/run && cat > {TH}/.pulse/rt/{h12}/pulse-hold && \
+                     chmod 700 {TH}/.pulse {TH}/.pulse/rt {TH}/.pulse/rt/{h12} {TH}/.pulse/rt/{h12}/pulse-hold && chmod 777 {TH}/.pulse/run"
+                ),
+                hb.bytes,
+            )?;
+            let real = bs::HeldSpawn { id: Uuid::new_v4(), htok: "0123456789abcdef".into(), since: None, hashes: vec![h12.to_string()], reap_days: 14 };
+            let inj = bs::nested_injection_with(&bs::typed_promotion_script("1111222233334444", "5555666677778888", &real, &bs::TypedExtras::default()));
+            let (_, out, err) = reader_run("bash", "__TC_TOK=1111222233334444", &inj, "echo NOT-EXECED")?;
+            check(
+                err.contains("continuing without persistence") && out.contains(created_init) && !out.contains("7717;1111222233334444;init;") && !out.contains("NOT-EXECED"),
+                format!("a real refused holder's fallback shell is hooked with the creation token ({:?} {:?})", err.trim(), out.chars().take(200).collect::<String>()),
+            );
+        }
+    }
+    rig_script(&rig, &format!("rm -rf {TH}/.pulse /tmp/gs-*"), true)?;
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{} generated script check(s) failed: {}", bad.len(), bad.join("; "))
+    }
+}
+
+/// R10: the interactive shells `generated_scripts` types into: (label, the
+/// command that starts one). `zsh -i` runs with the default options and an
+/// (empty) rc of its own — no `zsh-newuser-install` menu eating the input.
+fn interactive_legs(th: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("bash", "bash --norc --noprofile -i".to_string()),
+        ("zsh -f", "zsh -f -i".to_string()),
+        ("zsh", format!("env ZDOTDIR={th} zsh -i")),
+    ]
+}
+
+/// R10: what one interactive session on the rig's pty showed.
+struct PtyRun {
+    /// The reader's `stty -echo` took effect (the tty cooked and silent):
+    /// the shell ACCEPTED the typed reader line and is in its `read`s.
+    reader_ran: bool,
+    /// The shell answered the closing `echo` (it is alive and reading).
+    answered: bool,
+    /// Everything the terminal showed.
+    out: String,
+}
+
+impl PtyRun {
+    fn tail(&self) -> String {
+        let t: Vec<char> = self.out.chars().collect();
+        let s: String = t[t.len().saturating_sub(400)..].iter().collect();
+        format!("{s:?}")
+    }
+}
+
+/// The pty driver run on the rig: it starts an interactive shell on a pty
+/// and types into it exactly as Pulse does — each line followed by CR.
+/// Barriers only, never a fixed wait: the shell is reading commands (it
+/// answered `echo RDY…`); the reader line was accepted and its
+/// `stty -echo` ran (the tty is cooked AND silent — a line editor runs the
+/// tty raw, a rejected line leaves it there); the closing `echo` answered;
+/// the shell exited. A barrier that never comes is reported, and Pulse's own
+/// deadline behaviour follows (the payload is typed anyway).
+const PTY_DRIVER: &str = r#"import fcntl, json, os, pty, re, select, struct, sys, termios, time
+spec = json.load(sys.stdin)
+# The slave end is kept here too: its input queue (FIONREAD) says what the
+# shell has not read yet.
+fd, sfd = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    os.close(fd)
+    os.setsid()
+    fcntl.ioctl(sfd, termios.TIOCSCTTY, 0)
+    for i in (0, 1, 2):
+        os.dup2(sfd, i)
+    if sfd > 2:
+        os.close(sfd)
+    env = dict(os.environ)
+    env.update(spec["env"])
+    os.execvpe("sh", ["sh", "-c", "exec " + spec["shell"]], env)
+out = bytearray()
+eof = [False]
+# A pty master may take only PART of a write: every byte is written, in as
+# many writes as it takes, the shell's output drained in between (its echo
+# must never wait on us while we wait on it). Non-blocking, so neither side
+# can park the other. `wstat` says how the writes went.
+#
+# WSL1's pty (kernel release "-Microsoft") also CORRUPTS input written while
+# earlier input is still unread: lines arrive split or cut, every byte
+# written (measured on the CI rig: 20 x 1000 bytes typed ahead gave 4 intact
+# lines; waiting for the slave's queue to empty before each line, every line
+# intact, 3800-byte ones too). There each write waits until the shell has
+# read everything written before it AND has finished with it: a line editor
+# (zsh's ZLE) reads a burst at once and works through it, echoing as it
+# goes, so an empty queue alone is not "done" — its output must have gone
+# quiet too (CI run 2: zsh's inert-secret leg typed `echo` while ZLE was
+# still applying the `^U`s). A real Linux pty (the hosts Pulse types into)
+# holds type-ahead (n_tty backpressure): there everything is typed ahead as
+# before, nothing paced.
+os.set_blocking(fd, False)
+wstat = {"writes": 0, "partial": 0, "unwritten": 0, "paced": 0}
+try:
+    PACE = "-Microsoft" in open("/proc/sys/kernel/osrelease").read()
+except OSError:
+    PACE = False
+def inq():
+    try:
+        return struct.unpack("i", fcntl.ioctl(sfd, termios.FIONREAD, b"\0\0\0\0"))[0]
+    except OSError:
+        return 0
+def pump(t):
+    if eof[0]:
+        return
+    r, _, _ = select.select([fd], [], [], t)
+    if r:
+        try:
+            b = os.read(fd, 65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            b = b""
+        if not b:
+            eof[0] = True
+        out.extend(b)
+def until(pred, secs):
+    end = time.time() + secs
+    while time.time() < end and not pred() and not eof[0]:
+        pump(0.05)
+    return pred()
+def quiet(gap, secs):
+    end = time.time() + secs
+    while time.time() < end and not eof[0]:
+        n = len(out)
+        pump(gap)
+        if len(out) == n:
+            return True
+    return False
+def write_all(data):
+    if PACE:
+        wstat["paced"] += 1
+        until(lambda: inq() == 0, 20)
+        quiet(0.5, 8)
+    end = time.time() + 30
+    while data and not eof[0] and time.time() < end:
+        _, w, _ = select.select([], [fd], [], 0.05)
+        if w:
+            try:
+                n = os.write(fd, data)
+            except (BlockingIOError, InterruptedError):
+                n = 0
+            wstat["writes"] += 1
+            if 0 < n < len(data):
+                wstat["partial"] += 1
+            data = data[n:]
+        pump(0)
+    wstat["unwritten"] += len(data)
+def typed(s):
+    write_all(s.encode() + b"\r")
+def cooked_silent():
+    a = termios.tcgetattr(fd)
+    return bool(a[3] & termios.ICANON) and not (a[3] & termios.ECHO)
+res = {}
+typed(spec.get("ready_cmd") or "echo RDY$((40+2))")
+res["ready"] = until(lambda: b"RDY42" in out, 20)
+if PACE and res["ready"]:
+    # On WSL1 the next write must land AT the prompt (in the line editor),
+    # never while the shell is still finishing the readiness command (the
+    # tty still cooked: measured, a `^U` then reaches zsh literally): wait
+    # for the prompt (PS1 is "$ " here; fish draws its own, bounded) after
+    # the answer.
+    at = out.rfind(b"RDY42")
+    until(lambda: b"$ " in out[at:], 8)
+for l in spec["pre"]:
+    typed(l)
+for r in spec["raw"]:
+    write_all(r.encode())
+res["reader_ran"] = False
+if spec["reader"] is not None:
+    typed(spec["reader"])
+    res["reader_ran"] = until(cooked_silent, 15)
+for l in spec["lines"]:
+    typed(l)
+for l in spec["post"]:
+    typed(l)
+typed(spec.get("tok_cmd") or "echo TOK=$((40+2))${__TC_TOK-none}")
+res["answered"] = until(lambda: re.search(rb"TOK=42[0-9a-z]", out) is not None, 20)
+if not eof[0]:
+    typed("exit")
+# (The shell's exit closes the pty only once this end of the slave is gone.)
+os.close(sfd)
+until(lambda: False, 15)
+res["eof"] = eof[0]
+res["wstat"] = wstat
+res["out"] = out.decode("utf-8", "replace")
+print(json.dumps(res))
+"#;
+
+/// R10: run `shell` interactively on the rig's pty (HOME = the test home),
+/// type `pre`, then the reader (when given) and `lines` the way Pulse types
+/// a nested injection, then `post`, then `echo TOK=42${__TC_TOK-none}`.
+fn pty_session(rig: &[String], shell: &str, pre: &[String], reader: Option<&str>, lines: &[String], post: &[String]) -> anyhow::Result<PtyRun> {
+    pty_session_raw(rig, shell, pre, &[], reader, lines, post)
+}
+
+/// `pty_session`, with `raw` written as-is (no CR) right after `pre`.
+fn pty_session_raw(rig: &[String], shell: &str, pre: &[String], raw: &[String], reader: Option<&str>, lines: &[String], post: &[String]) -> anyhow::Result<PtyRun> {
+    let b64 = crate::daemon::bootstrap::base64_encode(PTY_DRIVER.as_bytes());
+    let spec = serde_json::json!({
+        "shell": shell,
+        "env": { "HOME": "/srv/th/tester", "TERM": "xterm-256color", "PS1": "$ " },
+        "pre": pre,
+        "raw": raw,
+        "reader": reader,
+        "lines": lines,
+        "post": post,
+        // R14: fish has no `$((…))` or `${…-…}`: its own spelling of the
+        // same two answers.
+        "ready_cmd": shell.contains("fish").then_some("echo RDY(math 40+2)"),
+        "tok_cmd": shell.contains("fish").then_some("echo TOK=(math 40+2)(set -q __TC_TOK; and echo $__TC_TOK; or echo none)"),
+    });
+    let (rc, out, err) = rig_exec(rig, &format!("printf %s {b64} | base64 -d > /tmp/gs-pty.py && python3 /tmp/gs-pty.py"), spec.to_string().as_bytes())?;
+    let v: serde_json::Value = serde_json::from_str(out.trim())
+        .map_err(|e| anyhow::anyhow!("the pty driver gave no result (rc {rc:?}): {e}: {:?} {:?}", out.trim(), err.trim()))?;
+    anyhow::ensure!(v["ready"].as_bool() == Some(true), "the interactive {shell} never answered (premise): {:?}", v["out"]);
+    Ok(PtyRun {
+        reader_ran: v["reader_ran"].as_bool().unwrap_or(false),
+        answered: v["answered"].as_bool().unwrap_or(false),
+        out: v["out"].as_str().unwrap_or_default().to_string(),
+    })
+}
+
+/// REVIEW ROUND 2 — A11 (+ Opus-B L7): the holder trust predicate is the
+/// REAL generated shell, run on the rig against hostile layouts. Every
+/// exec/install path (held bootstrap, side-lane present-check, side-lane
+/// upload, in-band upload) must refuse a home (or any ancestor, or the dir
+/// holding a symlinked home) another account can write, must accept a
+/// symlinked home whose chain is safe, and a holder that cannot run must
+/// fall through to the plain shell instead of ending the login.
+fn case_persist_trust_hostile() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with passwordless sudo)".into()));
+    };
+    const H12: &str = "abc123def456";
+    // A separate test home (never the login home: sshd's StrictModes would
+    // refuse the login, and the rig must stay reachable).
+    const TH: &str = "/srv/th/tester";
+    // (R11, A1: an upload's binary publishes itself — `publish <dir>`.)
+    let dummy = "#!/bin/sh\ncase \"$1\" in version) echo pulse-hold-dummy;; attach) echo ATTACHED-OK;; self-check) echo ok dummy;; publish) mv -f \"$0\" \"$2/pulse-hold\";; *) exit 3;; esac\n";
+    let sha = pulse_hold::sha256_hex(dummy.as_bytes());
+    let reset = format!(
+        "mkdir -p {TH}; chown root:root /srv /srv/th; chmod 755 /srv /srv/th; chown tester:tester {TH}; chmod 755 {TH}; \
+         rm -rf /srv/links /srv/glinks; mkdir -p /srv/links /srv/glinks; chmod 755 /srv/links; chown root:mallory /srv/glinks; chmod 775 /srv/glinks; \
+         ln -s {TH} /srv/links/tlink; ln -s {TH} /srv/glinks/tlink; \
+         rm -rf {TH}/.pulse; mkdir -p {TH}/.pulse/rt/{H12}; \
+         printf %s {} | base64 -d > {TH}/.pulse/rt/{H12}/pulse-hold; \
+         chown -R tester:tester {TH}/.pulse; chmod 700 {TH}/.pulse {TH}/.pulse/rt {TH}/.pulse/rt/{H12} {TH}/.pulse/rt/{H12}/pulse-hold\n",
+        crate::daemon::bootstrap::base64_encode(dummy.as_bytes())
+    );
+    let held = crate::daemon::bootstrap::HeldSpawn {
+        id: Uuid::new_v4(),
+        htok: "feed0001".into(),
+        since: None,
+        hashes: vec![H12.into()],
+        reap_days: 0,
+    };
+    let body = crate::daemon::bootstrap::ssh_remote_command_held(b"echo RC-LOADED\n", &held);
+    // 755: tester can still read and run what is in it — only the
+    // ownership check can refuse it (at 700 the case was vacuous).
+    let chown_build = format!("chown mallory {TH}/.pulse/rt/{H12}; chmod 755 {TH}/.pulse/rt/{H12}");
+    let link_rt = format!(
+        "mkdir -p /srv/rtx; rm -rf /srv/rtx/rt; mv {TH}/.pulse/rt /srv/rtx/rt; ln -s /srv/rtx/rt {TH}/.pulse/rt; chown -h tester:tester {TH}/.pulse/rt; chown tester:tester /srv/rtx"
+    );
+    let garbage = format!("printf ELFgarbage > {TH}/.pulse/rt/{H12}/pulse-hold");
+    let (gw_home, ww_home) = (format!("chmod 775 {TH}"), format!("chmod 777 {TH}"));
+    // (label, root setup on top of the reset, HOME, expect the holder to run)
+    let cases: [(&str, &str, &str, bool); 9] = [
+        ("baseline", "", TH, true),
+        ("group-writable home", &gw_home, TH, false),
+        ("world-writable home", &ww_home, TH, false),
+        // A GRANDPARENT (the home's own parent is also the dir holding its
+        // entry): only the full walk to `/` sees it.
+        ("group-writable ancestor", "chmod 775 /srv", TH, false),
+        ("symlinked home, safe chain", "", "/srv/links/tlink", true),
+        // Round 3 (D6): the logical path is never used after `__PH` is
+        // resolved, so a re-pointable link on the way to a SAFE physical
+        // home no longer matters (the swap cases below prove the exec
+        // cannot be redirected through it).
+        ("symlinked home in a group-writable dir", "", "/srv/glinks/tlink", true),
+        ("build dir owned by another account", &chown_build, TH, false),
+        ("symlinked ~/.pulse/rt", &link_rt, TH, false),
+        ("a holder that cannot run (L7)", &garbage, TH, false),
+    ];
+    let mut bad = Vec::new();
+    for (label, setup, home, want_attach) in cases {
+        rig_script(&rig, &format!("{reset}{setup}\n"), true)?;
+        let out = rig_run(&rig, &format!("env HOME={home} {body}"), b"echo PLAIN-SHELL\nexit\n")?;
+        let attached = out.contains("ATTACHED-OK");
+        let plain = out.contains("PLAIN-SHELL");
+        if attached != want_attach || plain == want_attach {
+            bad.push(format!(
+                "held bootstrap, {label}: attached={attached} plain={plain}: {}",
+                out.trim().chars().take(300).collect::<String>()
+            ));
+        }
+    }
+    // Round 3 (D6): a symlink in the LOGICAL home that its owner (another
+    // account) re-points between the trust checks and the exec. The
+    // holder's own `version` run (the last step before the exec) performs
+    // the swap, so the interleaving is exact; the premise (the link really
+    // was re-pointed) is asserted. The exec must still run the checked
+    // binary — never the one behind the re-pointed link.
+    let evil = "#!/bin/sh\ncase \"$1\" in version) echo v;; attach) echo EVIL-RAN;; *) exit 3;; esac\n";
+    let swaps: [(&str, &str, &str); 2] = [
+        (
+            "intermediate symlink owned by another account",
+            "/srv/aliases/current/tester",
+            "/srv/aliases/current",
+        ),
+        ("home symlink of another account in a sticky dir", "/tmp/pr3-mlink", "/tmp/pr3-mlink"),
+    ];
+    for (label, home, link) in swaps {
+        let target_now = if link.ends_with("current") { "/srv/th" } else { TH };
+        let target_evil = if link.ends_with("current") { "/srv/evil" } else { "/srv/evil/tester" };
+        let swapper = format!(
+            "#!/bin/sh\ncase \"$1\" in version) sudo -n -u mallory ln -sfn {target_evil} {link}; echo v;; attach) echo ATTACHED-OK;; *) exit 3;; esac\n"
+        );
+        let setup = format!(
+            "rm -rf /srv/aliases /srv/evil /tmp/pr3-mlink; mkdir -p /srv/aliases /srv/evil/tester/.pulse/rt/{H12}; \
+             printf %s {} | base64 -d > /srv/evil/tester/.pulse/rt/{H12}/pulse-hold; \
+             chown -R tester:tester /srv/evil/tester; chmod 700 /srv/evil/tester/.pulse /srv/evil/tester/.pulse/rt /srv/evil/tester/.pulse/rt/{H12} /srv/evil/tester/.pulse/rt/{H12}/pulse-hold; \
+             printf %s {} | base64 -d > {TH}/.pulse/rt/{H12}/pulse-hold; chown tester:tester {TH}/.pulse/rt/{H12}/pulse-hold; chmod 700 {TH}/.pulse/rt/{H12}/pulse-hold; \
+             chown mallory:mallory /srv/aliases; chmod 755 /srv/aliases; ln -s {target_now} {link}; chown -h mallory:mallory {link}\n",
+            crate::daemon::bootstrap::base64_encode(evil.as_bytes()),
+            crate::daemon::bootstrap::base64_encode(swapper.as_bytes()),
+        );
+        rig_script(&rig, &format!("{reset}{setup}"), true)?;
+        let out = rig_run(&rig, &format!("env HOME={home} {body}"), b"echo PLAIN-SHELL\nexit\n")?;
+        let swapped = rig_run(&rig, &format!("readlink {link}"), b"")?;
+        if out.contains("EVIL-RAN") {
+            bad.push(format!("{label}: the exec followed the re-pointed link: {}", out.trim().chars().take(300).collect::<String>()));
+        } else if out.contains("PLAIN-SHELL") && !out.contains("ATTACHED-OK") && link.starts_with("/tmp/") {
+            // The kernel refused to follow another account's link in a
+            // sticky dir (fs.protected_symlinks): nothing of ours ran — safe.
+        } else if !swapped.trim().ends_with(target_evil) {
+            bad.push(format!("{label}: premise not met — the link was never re-pointed ({})", swapped.trim()));
+        } else if out.contains("EVIL-RAN") || !out.contains("ATTACHED-OK") {
+            bad.push(format!("{label}: the exec followed the re-pointed link: {}", out.trim().chars().take(300).collect::<String>()));
+        }
+    }
+    rig_script(&rig, "rm -rf /srv/aliases /srv/evil /srv/rtx /tmp/pr3-mlink\n", true)?;
+    // The side lane (present-check run, upload) and the in-band upload:
+    // hostile home vs safe.
+    for (label, setup, ok) in [("baseline", String::new(), true), ("group-writable home", gw_home.clone(), false)] {
+        rig_script(&rig, &format!("{reset}{setup}\n"), true)?;
+        let have = rig_run(&rig, &format!("env HOME={TH} sh -c '{}'", crate::daemon::persist::have_check_body(H12, &sha)), b"")?;
+        if have.contains("ok dummy") != ok {
+            bad.push(format!("side-lane present-check, {label}: {}", have.trim()));
+        }
+        let up = rig_run(
+            &rig,
+            &format!("env HOME={TH} sh -c '{}'", crate::daemon::persist::upload_body("fedcba987654", &sha)),
+            dummy.as_bytes(),
+        )?;
+        if up.contains("ok dummy") != ok {
+            bad.push(format!("side-lane upload, {label}: {}", up.trim()));
+        }
+        let lines = crate::daemon::persist::inband_lines(dummy.as_bytes()).join("\n").replace('\r', "");
+        let script = crate::daemon::bootstrap::inband_upload_script("feed0002", "0a1b2c3d4e5f", &sha);
+        let b64 = crate::daemon::bootstrap::base64_encode(script.as_bytes());
+        let ib = rig_run(
+            &rig,
+            &format!("printf %s {b64} | base64 -d > /tmp/.pr2ib.sh; env HOME={TH} bash /tmp/.pr2ib.sh; rm -f /tmp/.pr2ib.sh"),
+            format!("{lines}\n").as_bytes(),
+        )?;
+        let up_ok = pulse_hold::hex(br#"{"kind":"up","text":"ok"}"#);
+        if ib.contains(&up_ok) != ok {
+            bad.push(format!("in-band upload, {label}: {}", ib.trim().chars().take(300).collect::<String>()));
+        }
+    }
+    rig_script(&rig, "rm -rf /srv/th /srv/links /srv/glinks\n", true)?;
+    anyhow::ensure!(
+        bad.is_empty(),
+        "the trust predicate let a hostile layout through or refused a safe one:\n{}",
+        bad.join("\n")
+    );
+    Ok(())
+}
+
+/// The rig's PASSWORD-auth account (`pwuser`, no key) as a typed opener:
+/// the rig args minus the key and the destination.
+fn rig_pw_opener(rig: &[String]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut it = rig.iter().take(rig.len().saturating_sub(1));
+    while let Some(a) = it.next() {
+        if a == "-i" {
+            let _ = it.next();
+            continue;
+        }
+        out.push(a.clone());
+    }
+    format!("ssh {} -o PubkeyAuthentication=no pwuser@127.0.0.1", out.join(" "))
+}
+
+/// Remainders of REAL streamed upload lines — what reaches the local shell
+/// when ssh dies with a line half-read — cut mid-base64, at the last base64
+/// character, and inside the tail. Each is typed into the local shell as
+/// the dying ssh would leave it; `done` is typed after them so the caller
+/// knows the shell has worked through every one.
+fn type_stream_remainders(c: &mut Conn, ctl: &mut Conn, rid: &mut u64, id: Uuid, done: &[u8], expect: &str) -> anyhow::Result<usize> {
+    let lines = crate::daemon::persist::inband_lines(&(0..6000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 9) as u8).collect::<Vec<_>>());
+    let tail = crate::daemon::bootstrap::INBAND_TAIL.len() + 1;
+    let line = &lines[0];
+    let end = lines.last().expect("the end line");
+    // Data line: mid-base64, at the last base64 character, and each cut
+    // inside the tail (`) <`, ` <`, `<`); the end line: inside its word.
+    let mut pieces: Vec<&[u8]> = [1, 17, line.len() / 2, line.len() - tail - 3, line.len() - tail - 1, line.len() - tail + 1, line.len() - tail + 2, line.len() - tail + 3]
+        .into_iter()
+        .map(|cut| &line.as_bytes()[cut..])
+        .collect();
+    pieces.extend([1, 7].into_iter().map(|cut| &end.as_bytes()[cut..]));
+    for p in &pieces {
+        c.send(&C2D::Input { id, bytes: p.to_vec() })?;
+    }
+    c.send(&C2D::Input { id, bytes: done.to_vec() })?;
+    await_screen(ctl, rid, id, 60, expect, |l| l.iter().any(|x| x.contains(expect)))?;
+    Ok(pieces.len())
+}
+
+/// The longest run of base64 characters on any line.
+fn longest_b64_run(text: &str) -> usize {
+    text.lines()
+        .map(|l| {
+            l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '/'))
+                .map(str::len)
+                .max()
+                .unwrap_or(0)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Log in to the rig's password account from the pwsh tab `id`.
+fn pw_login(c: &mut Conn, ctl: &mut Conn, rid: &mut u64, id: Uuid, opener: &str) -> anyhow::Result<()> {
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    await_screen(ctl, rid, id, 30, "the password prompt", |l| last_nonblank(l).to_lowercase().contains("password"))?;
+    // Let the hook injection see the credential row and stand down (the
+    // unhooked-shell shape a password host gets).
+    std::thread::sleep(Duration::from_millis(2500));
+    c.send(&C2D::Input { id, bytes: b"rig-pass-7731\r".to_vec() })?;
+    Ok(())
+}
+
+/// Round 5 (G5 field run): the WSL-FAMILY in-band upload. A WSL tab (the
+/// disposable `pulse-probe-*` distro) types an ssh to the rig's PASSWORD
+/// account — no ssh.exe exists for the daemon to capture, so the upload is
+/// judged by the shell token alone. Persistence allowed: the holder is
+/// streamed through the typed session, verified, installed and a held
+/// session starts; the promoted prompt works; nothing streamed ran in a
+/// shell (no "command not found").
+fn case_wsl_inband_upload() -> anyhow::Result<()> {
+    let Some(distro) = wsl_probe_distro() else {
+        return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
+    };
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (a disposable rig with the pwuser password account)".into()));
+    };
+    // The rig's sshd listens on the WSL VM's loopback: the probe distro
+    // (WSL2, same VM) reaches it at 127.0.0.1. Port from the rig args.
+    let port = rig.windows(2).find(|w| w[0] == "-p").map(|w| w[1].clone()).unwrap_or_else(|| "22".into());
+    // A clean slate on the rig's password account: no holder installed yet,
+    // so the upload must really run.
+    rig_script(&rig, "pkill -KILL -u pwuser; rm -rf /home/pwuser/.pulse\n", true)?;
+    let opener = format!(
+        "ssh -p {port} -o PubkeyAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+         -o ServerAliveCountMax=9 pwuser@127.0.0.1"
+    );
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_wsl_terminal(&mut c, "__probe_wsl_inband__", &distro)?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 16100u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    // The local shell of this family is bash: a half-read line's remainder
+    // reaching it is a syntax error, never a command.
+    let typed = type_stream_remainders(&mut c, &mut ctl, &mut rid, id, b"echo REM$((3+4))DONE\r", "REM7DONE")?;
+    let rem = {
+        let mut r = Conn::open()?;
+        let _ = r.first_snapshot()?;
+        strip_ansi(&String::from_utf8_lossy(&r.replay(id)?))
+    };
+    anyhow::ensure!(!rem.contains("command not found"), "a remainder RAN in the local bash:\n{rem}");
+    anyhow::ensure!(
+        rem.matches("syntax error").count() >= typed,
+        "the remainders were not all rejected as syntax errors:\n{rem}"
+    );
+    pw_login(&mut c, &mut ctl, &mut rid, id, &opener)?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the remote prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_secs(3));
+    rid += 1;
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: Some("pwuser@127.0.0.1".into()) }, 20)? {
+        CtlBody::Done => {}
+        other => anyhow::bail!("PersistHost returned {other:?}"),
+    }
+    await_log(log0, 150, "streaming the session holder through the ssh session")?;
+    await_log(log0, 300, "the session holder was installed through the ssh session")?;
+    // R12 (the lead's product decision: credentials fail closed). A WSL
+    // tab's typed ssh is a process Pulse cannot observe (`Evidence::
+    // Unknown`): the session credential is WITHHELD — the attach client's
+    // read gets the refusal and falls back to a plain shell, and the
+    // episode is not persistent (said on the tab). The upload itself still
+    // ran and installed (above); no held session starts.
+    await_log(log0, 120, "the session credential was WITHHELD")?;
+    await_log(log0, 60, "the typed session holder did not attach")?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the fallback prompt", |l| last_nonblank(l).ends_with('$'))?;
+    // R15 (B2-1, Astra 2a): the fallback shell gets Pulse's hook injection,
+    // and in a WSL tab nothing proves which shell reads the tty (`Evidence::
+    // Unknown`): what is typed before that injection is acknowledged (or
+    // given up) is DISCARDED and said — never written raw into a reader
+    // still parked in its reads (R14 wrote it). So: wait for the injection
+    // into the fallback shell to resolve, then type.
+    // R16 (A8, Astra 16b): THIS terminal's lines only, anchored on the
+    // injection armed into the fallback shell (the first one armed after
+    // the holder did not attach), and resolved by an ACKNOWLEDGEMENT of
+    // that injection — the shell hooked, or its "no hooks here" stand-down
+    // — the decisions after which typed input is routed to the shell. R15
+    // waited on a global grep that another terminal could satisfy, and took
+    // a "stopped" (no acknowledgement: the input may still be discarded)
+    // for a safe stand-down.
+    wait_injection_acked(log0, id, &format!("terminal {id}: the typed session holder did not attach"), 60)?;
+    let typed_at = daemon_log_len();
+    c.send(&C2D::Input { id, bytes: b"echo UP$((40+2))\r".to_vec() })?;
+    await_screen(&mut ctl, &mut rid, id, 20, "UP42", |l| l.iter().any(|x| x.starts_with("UP42")))?;
+    // The routing decision, witnessed: the line went to the shell, nothing
+    // of it was held back or discarded.
+    let routed = log_since(typed_at);
+    anyhow::ensure!(
+        !routed.lines().any(|l| l.contains(&format!("terminal {id}:")) && (l.contains("DISCARDED") || l.contains("held during the hook injection"))),
+        "the typed line was not routed straight to the shell:\n{routed}"
+    );
+    anyhow::ensure!(!log_since(log0).contains("new held session"), "a held session started although the credential was withheld");
+    let note = c.snapshot_until(10, |s| {
+        s.terminal(id).and_then(|t| t.persist.as_ref()).is_some_and(|p| p.note.contains("not persistent this time"))
+    });
+    anyhow::ensure!(note.is_ok(), "the tab never said why this ssh is not persistent");
+    // No holder runs on the host for the password account.
+    let held = rig_script(&rig, "pgrep -u pwuser -f pulse-hold | head -3; true\n", true)?;
+    anyhow::ensure!(held.trim().is_empty(), "a holder process runs for pwuser although the credential was withheld: {held}");
+    let mut c2 = Conn::open()?;
+    let _ = c2.first_snapshot()?;
+    let replay = strip_ansi(&String::from_utf8_lossy(&c2.replay(id)?));
+    // (Syntax errors are the remainder leg's — rejected, never run.)
+    for bad in ["command not found", "No such file or directory"] {
+        anyhow::ensure!(!replay.contains(bad), "a streamed line RAN in a shell ({bad})");
+    }
+    let log = log_since(log0);
+    println!(
+        "[probe]   WSL-family upload: {} log line(s) about the stream; installed, credential withheld (not persistent, said)",
+        log.lines().filter(|l| l.contains("holder stream") || l.contains("streaming the session holder")).count()
+    );
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, id);
+    let _ = rig_script(&rig, "pkill -KILL -u pwuser\n", true);
+    Ok(())
+}
+
+/// REVIEW ROUND 2 — A7: an in-band holder upload belongs to the spawn it
+/// started in. Restarting the tab while the base64 stream is being typed
+/// must leave the NEW local shell untouched: no base64 line, no end line,
+/// no held input lands in it, and what the user types there is not held.
+fn case_inband_restart_isolated() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (a disposable rig with the pwuser password account)".into()));
+    };
+    // Its OWN host identity (one more option = another host key): an
+    // earlier case in the same daemon may already have installed the holder
+    // for the plain opener, and then no upload would ever start here.
+    let opener = rig_pw_opener(&rig).replacen(" pwuser@", " -o ServerAliveCountMax=7 pwuser@", 1);
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_probe_terminal(&mut c, "__probe_inband_restart__")?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 9700u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    pw_login(&mut c, &mut ctl, &mut rid, id, &opener)?;
+    await_screen(&mut ctl, &mut rid, id, 30, "the remote prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_secs(3));
+    // Freeze the upload in its streaming phase (as a slow link would): the
+    // remote `sed` reading the stream is stopped the moment it starts, so
+    // the host never answers `up` and the upload stays registered.
+    rig_script(
+        &rig,
+        "nohup sh -c 'i=0; while [ $i -lt 4000 ]; do p=$(pgrep -u pwuser -f pulse-up-end); \
+         if [ -n \"$p\" ]; then kill -STOP $p; exit 0; fi; i=$((i+1)); sleep 0.02; done' >/dev/null 2>&1 &\n",
+        true,
+    )?;
+    rid += 1;
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: Some("pwuser@127.0.0.1".into()) }, 20)? {
+        CtlBody::Done => {}
+        other => anyhow::bail!("PersistHost returned {other:?}"),
+    }
+    await_log(log0, 150, "streaming the session holder through the ssh session")?;
+    std::thread::sleep(Duration::from_secs(3));
+    anyhow::ensure!(
+        !log_since(log0).contains("installed through the ssh session"),
+        "the upload finished before the tab could be restarted (the remote sed was not frozen)"
+    );
+    c.send(&C2D::KillTerminal { id })?;
+    c.snapshot_until(15, |s| s.terminal(id).is_some_and(|t| t.status == TermStatus::Dead))?;
+    let log1 = daemon_log_len();
+    c.send(&C2D::RestartTerminal { id })?;
+    c.snapshot_until(15, |s| s.terminal(id).is_some_and(|t| t.status == TermStatus::Running))?;
+    // The user types into the new shell RIGHT AWAY (before its first
+    // prompt: a stale upload would hold these keys and drop them at that
+    // prompt). The keys also stop the relaunch's chain re-establish.
+    ctl_send(&mut ctl, &mut rid, id, b"Write-Output ('NEW' + 'SHELL=' + (6*7))\r")?;
+    await_screen(&mut ctl, &mut rid, id, 30, "NEWSHELL=42 in the restarted tab", |l| l.iter().any(|x| x.contains("NEWSHELL=42")))?;
+    // A stream worker still writing would have typed many more batches by now.
+    std::thread::sleep(Duration::from_secs(8));
+    let screen = screen_lines(&mut ctl, &mut rid, id)?.join("\n");
+    let mut c2 = Conn::open()?;
+    let _ = c2.first_snapshot()?;
+    let replay = strip_ansi(&String::from_utf8_lossy(&c2.replay(id)?));
+    let after = log_since(log1);
+    // What the NEW spawn printed after the check line.
+    let new_part = replay.rsplit("NEWSHELL=42").next().unwrap_or("");
+    let _ = rig_script(&rig, "pkill -KILL -u pwuser\n", true);
+    anyhow::ensure!(
+        longest_b64_run(&screen) < 100 && !screen.contains(crate::daemon::bootstrap::INBAND_END),
+        "the old upload wrote into the restarted tab's new shell:\n{screen}"
+    );
+    anyhow::ensure!(
+        !new_part.contains(crate::daemon::bootstrap::INBAND_END) && !after.contains("the holder stream is written"),
+        "the upload kept writing after its spawn ended:\n{after}"
+    );
+    anyhow::ensure!(
+        !after.contains("typed during the holder install delivered"),
+        "held input of the old upload was delivered into the new shell:\n{after}"
+    );
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// REVIEW ROUND 2 — A10: consent is bound to the host its question named
+/// and to the episode in front, and nothing is ever typed into a shell
+/// Pulse did not identify:
+/// - a late answer to host A's question while host B is in front is
+///   rejected (no consent recorded for either, nothing armed);
+/// - a valid "Allow" for an UNHOOKED shell after a line was submitted
+///   there records the consent only (nothing typed now), and the
+///   credential re-arm window does not reopen on later lines;
+/// - consent withdrawn after a payload was armed stops it under the writer
+///   lock (the guard re-checks consent, not just depth/token).
+fn case_typed_consent_binding() -> anyhow::Result<()> {
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (a disposable rig with tester key auth and the pwuser password account)".into()));
+    };
+    // Their own host identities (an extra harmless option): no consent
+    // another case recorded applies to them.
+    let key_opener = format!("ssh -o ConnectTimeout=22 {}", rig.join(" "));
+    let pw_opener = rig_pw_opener(&rig).replacen("ssh ", "ssh -o ConnectTimeout=21 ", 1);
+    let master = master_token()?;
+    let log0 = daemon_log_len();
+    let mut c = Conn::open()?;
+    let _ = c.first_snapshot()?;
+    let id = create_probe_terminal(&mut c, "__probe_typed_consent__")?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 9800u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    std::thread::sleep(Duration::from_millis(500));
+    // Host A (key auth, hooked): its question is asked.
+    c.send(&C2D::Input { id, bytes: format!("{key_opener}\r").into_bytes() })?;
+    await_log(log0, 60, "asking once")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "host A's prompt", |l| last_nonblank(l).ends_with('$'))?;
+    ctl_send(&mut ctl, &mut rid, id, b"exit\r")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the local prompt", |l| last_nonblank(l).trim_end().ends_with('>'))?;
+    std::thread::sleep(Duration::from_secs(1));
+    // Host B (password, unhooked) in front.
+    pw_login(&mut c, &mut ctl, &mut rid, id, &pw_opener)?;
+    await_screen(&mut ctl, &mut rid, id, 30, "host B's prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_secs(2));
+    let log1 = daemon_log_len();
+    let consent_path = crate::state::data_dir().join("holder-consent.json");
+    let consent_before = std::fs::read_to_string(&consent_path).unwrap_or_default();
+    rid += 1;
+    let stale = ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: Some("tester@127.0.0.1".into()) }, 20)?;
+    anyhow::ensure!(!matches!(stale, CtlBody::Done), "a late answer about host A was applied while host B is in front");
+    std::thread::sleep(Duration::from_secs(4));
+    let consent_after = std::fs::read_to_string(&consent_path).unwrap_or_default();
+    anyhow::ensure!(consent_before == consent_after, "the stale answer changed the consent store: {consent_before} -> {consent_after}");
+    let quiet = log_since(log1);
+    for forbidden in ["hooking the typed ssh first", "nested payload armed", "injecting Pulse hooks", "re-arming the hook injection"] {
+        anyhow::ensure!(!quiet.contains(forbidden), "after a rejected stale answer the daemon logged {forbidden:?}:\n{quiet}");
+    }
+    // A line submitted in B, then a VALID late "Allow" for B: recorded only.
+    ctl_send(&mut ctl, &mut rid, id, b"echo SUBMITTED=$((2+3))\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "SUBMITTED=5", |l| l.iter().any(|x| x.starts_with("SUBMITTED=5")))?;
+    let log2 = daemon_log_len();
+    rid += 1;
+    match ctl.ctl(rid, CtlRequest::PersistHost { id, allow: true, host: Some("pwuser@127.0.0.1".into()) }, 20)? {
+        CtlBody::Done => {}
+        other => anyhow::bail!("a valid answer for the host in front was refused: {other:?}"),
+    }
+    std::thread::sleep(Duration::from_secs(5));
+    ctl_send(&mut ctl, &mut rid, id, b"echo AFTER=$((1+1))\r")?;
+    await_screen(&mut ctl, &mut rid, id, 15, "AFTER=2", |l| l.iter().any(|x| x.starts_with("AFTER=2")))?;
+    std::thread::sleep(Duration::from_secs(5));
+    let late = log_since(log2);
+    anyhow::ensure!(late.contains("takes effect on the next typed ssh"), "the late Allow was not recorded-only:\n{late}");
+    for forbidden in ["hooking the typed ssh first", "nested payload armed", "injecting Pulse hooks", "re-arming the hook injection"] {
+        anyhow::ensure!(!late.contains(forbidden), "a late Allow typed into an unidentified shell ({forbidden:?}):\n{late}");
+    }
+    // Consent withdrawn right after a payload was armed: the guard stops it.
+    ctl_send(&mut ctl, &mut rid, id, b"exit\r")?;
+    await_screen(&mut ctl, &mut rid, id, 20, "the local prompt", |l| last_nonblank(l).trim_end().ends_with('>'))?;
+    std::thread::sleep(Duration::from_secs(1));
+    let log3 = daemon_log_len();
+    pw_login(&mut c, &mut ctl, &mut rid, id, &pw_opener)?;
+    // The password answer re-arms the injection (consent is allowed now) …
+    await_log(log3, 20, "re-arming the hook injection")?;
+    // … and the user withdraws it before the pump got to type anything.
+    rid += 1;
+    let _ = ctl.ctl(rid, CtlRequest::PersistHost { id, allow: false, host: Some("pwuser@127.0.0.1".into()) }, 20)?;
+    await_screen(&mut ctl, &mut rid, id, 30, "host B's prompt", |l| last_nonblank(l).ends_with('$'))?;
+    std::thread::sleep(Duration::from_secs(6));
+    let withdrawn = log_since(log3);
+    anyhow::ensure!(
+        !withdrawn.contains("injecting Pulse hooks"),
+        "a payload armed before consent was withdrawn was still typed:\n{withdrawn}"
+    );
+    let screen = screen_lines(&mut ctl, &mut rid, id)?.join("\n");
+    anyhow::ensure!(!screen.contains(" #pb:") && !screen.contains("__pulse_b"), "Pulse's payload reached the screen:\n{screen}");
+    ctl_send(&mut ctl, &mut rid, id, b"exit\r")?;
+    std::thread::sleep(Duration::from_secs(1));
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+#[cfg(test)]
+mod wsl_isolation_tests {
+    /// H1: no distro but an explicitly named disposable one is ever used.
+    #[test]
+    fn wsl_probes_never_use_a_users_distro() {
+        for bad in ["", "Ubuntu", "Ubuntu-24.04", "docker-desktop", "pulse-probe-", "my-pulse-probe-x"] {
+            assert!(!super::wsl_probe_distro_ok(bad), "{bad:?} must be refused");
+        }
+        assert!(super::wsl_probe_distro_ok("pulse-probe-wsl1"));
+    }
+
+    /// J15 (H1 at the caller): the selection the probe runner makes — with
+    /// the user's distros INSTALLED (a fake list: nothing runs) — never
+    /// picks one of them, named or not; only the named disposable one.
+    #[test]
+    fn the_wsl_probe_runner_never_picks_a_users_distro() {
+        let installed: Vec<String> = ["Ubuntu", "Ubuntu-24.04", "docker-desktop", "pulse-probe-wsl"].iter().map(|s| s.to_string()).collect();
+        for bad in ["Ubuntu", "Ubuntu-24.04", "docker-desktop", "pulse-probe-"] {
+            assert_eq!(super::wsl_probe_pick(Some(bad), &installed), None, "{bad:?} must never be picked");
+        }
+        assert_eq!(super::wsl_probe_pick(None, &installed), None, "nothing named: no distro (never the default)");
+        assert_eq!(super::wsl_probe_pick(Some("pulse-probe-gone"), &installed), None, "not installed: none");
+        assert_eq!(super::wsl_probe_pick(Some("pulse-probe-wsl"), &installed).as_deref(), Some("pulse-probe-wsl"));
+    }
 }

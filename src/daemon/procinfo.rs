@@ -231,6 +231,114 @@ pub struct ProcEntry {
     pub exe: String,
 }
 
+/// A process watched by HANDLE (J1/J7): the handle keeps its pid from being
+/// reused, and liveness is a zero-timeout wait — no snapshot, no lock, no
+/// blocking. A process that could not be opened when watching began (it
+/// was already gone) is never alive.
+pub struct ProcWatch(Option<HANDLE>);
+
+// SAFETY: a process handle is a kernel object reference usable from any
+// thread; it is only waited on (zero timeout) and closed once, on drop.
+unsafe impl Send for ProcWatch {}
+unsafe impl Sync for ProcWatch {}
+
+impl ProcWatch {
+    pub fn new(pid: u32) -> ProcWatch {
+        use windows::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+        // SAFETY: plain OpenProcess; the handle is owned by the watch.
+        ProcWatch(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok())
+    }
+
+    /// Still running (now, without waiting)?
+    pub fn alive(&self) -> bool {
+        use windows::Win32::Foundation::WAIT_TIMEOUT;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: a zero-timeout wait on a handle this watch owns.
+        self.0.is_some_and(|h| unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT)
+    }
+}
+
+/// N8: what runs as a pid now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcImage {
+    /// No process has that pid (or it has exited).
+    Gone,
+    /// A running process; its image file name, lowercased ("" when the
+    /// name cannot be read — it runs, but it is not identified).
+    Running(String),
+    /// A process may exist, but it cannot be inspected (access denied —
+    /// an elevated process — or any other failure): NOT gone.
+    Unknown,
+}
+
+/// N8: what runs as `pid` now. Opened with the query right only
+/// (PROCESS_QUERY_LIMITED_INFORMATION, granted across integrity levels; R8
+/// also asked SYNCHRONIZE, which an elevated process refuses — it then read
+/// as gone); liveness by its exit code. Only "no such process" is `Gone`.
+pub fn process_image(pid: u32) -> ProcImage {
+    use windows::Win32::Foundation::{GetLastError, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+    if pid == 0 {
+        return ProcImage::Gone;
+    }
+    // SAFETY: OpenProcess / query / close on a handle owned here.
+    unsafe {
+        let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(_) => {
+                return if GetLastError() == ERROR_INVALID_PARAMETER { ProcImage::Gone } else { ProcImage::Unknown };
+            }
+        };
+        let mut code = 0u32;
+        let lived = GetExitCodeProcess(h, &mut code).is_ok();
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let named = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if !lived {
+            return ProcImage::Unknown;
+        }
+        if code != STILL_ACTIVE.0 as u32 {
+            return ProcImage::Gone;
+        }
+        if !named {
+            return ProcImage::Running(String::new());
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        ProcImage::Running(path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase())
+    }
+}
+
+/// TEST ONLY: a watch on a process that has EXITED (watched while it ran,
+/// then waited for) — deterministic "the ssh is gone" evidence. (A made-up
+/// pid is not: Windows ignores a pid's low two bits, so 4242 may name a
+/// live process.)
+#[cfg(test)]
+pub fn dead_watch() -> ProcWatch {
+    let mut child = crate::hidden_command("cmd.exe").args(["/d", "/c", "exit 0"]).spawn().expect("child");
+    let w = ProcWatch::new(child.id());
+    let _ = child.wait();
+    assert!(!w.alive(), "premise: the watched process exited");
+    w
+}
+
+impl Drop for ProcWatch {
+    fn drop(&mut self) {
+        if let Some(h) = self.0 {
+            // SAFETY: closed exactly once.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for ProcWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ProcWatch(alive={})", self.alive())
+    }
+}
+
 /// One system-wide process table snapshot: (pid, parent pid, exe name). Taken
 /// once per tracker tick and reused for every session to keep idle CPU low.
 pub fn snapshot_processes() -> Vec<(u32, u32, String)> {

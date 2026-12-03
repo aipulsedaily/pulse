@@ -1,0 +1,37 @@
+# Remote-persistence probes CI runs against the disposable sshd rig
+# (scripts/persist-rig). One case per line; '#' starts a comment.
+# Every listed case must PASS: a FAIL or a SKIP fails the job.
+held_ssh
+typed_held_ssh
+nested_death_reinstate
+# Review round 2 — the invariants, end to end.
+held_restart
+typed_restart
+held_no_checkpoint
+typed_holder_replaced
+held_kill_restart
+typed_aba
+typed_tui_detached_exit
+typed_inband_kill
+persist_trust_hostile
+inband_restart_isolated
+typed_consent_binding
+# Review round 3.
+held_cut_before_checkpoint
+typed_nockpt_history
+held_unconfirmed_retry
+held_elsewhere_retry
+lockorder_soak
+inband_ssh_death
+# Review round 9/10: every generated script, executed (bash, zsh, sh; and typed at interactive bash/zsh prompts through a pty).
+generated_scripts
+# Review round 13: the typed-ssh lane is off by default (PULSE_TYPED_LANE unset: v0.1.22's plain ssh), and the nested reader's "no hooks here" note releases held input at once (dash after sudo su).
+typed_lane_off
+nohook_after_sudo_su
+# Review round 14: the nested reader in fish (its polyglot head): held input released by fish's own "no hooks here" (fish after sudo su).
+nohook_fish
+# Review round 15: plain `sudo su` into root's own busybox ash (Alpine) — the reader line fits its line editor (R14's wedged it).
+nohook_ash
+# Review round 16: the Pulse lane's attach-only command for a known session id, against the REAL holder (attaches; absent → its distinct exit, no shell).
+held_attach_only
+# (update_keeps_sessions — a Pulse update never ends a remote session — needs a NEXT build: run it through update-probe.ps1, which builds one.)

@@ -127,6 +127,302 @@ pub struct Session {
     /// session starts un-muted. One relaxed load per ingest batch — nothing
     /// on the awake path.
     pub mute_fanout: Arc<AtomicBool>,
+    /// The spawn's ingest thread waits on this until launch() has published
+    /// the session (and committed what it staged for it: the journal seam,
+    /// the block-store rotation, a held spawn's fresh-shell effects) —
+    /// holder verbs must never run against a session that is not in the map
+    /// yet. R12 (CD-1): a reconnect attempt's spawn waits too (R11 gated
+    /// held spawns only): publication may give it up while its terminal
+    /// lives (a revoked reservation), and it then never journals, parses or
+    /// hooks a byte into the terminal it was never published to. None for
+    /// every other spawn (ingested from the start: its staged world was
+    /// committed before it spawned).
+    pub publish_gate: Option<Gate>,
+    /// Opened once launch() published this session (or gave it up): the
+    /// exit watcher reports nothing before — an exit can never be finalized
+    /// against a session that is not in the map yet.
+    pub exit_gate: Gate,
+}
+
+/// How a session's output pipeline ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainState {
+    Pending,
+    Drained,
+    Failed,
+}
+
+pub type Drain = Arc<(Mutex<DrainState>, parking_lot::Condvar)>;
+
+pub fn new_drain() -> Drain {
+    Arc::new((Mutex::new(DrainState::Pending), parking_lot::Condvar::new()))
+}
+
+/// Settle the drain: `ok` = everything was ingested. A failure already
+/// recorded (the reader died) stays a failure.
+pub fn drain_settle(d: &Drain, ok: bool) {
+    let mut s = d.0.lock();
+    if *s != DrainState::Failed {
+        *s = if ok { DrainState::Drained } else { DrainState::Failed };
+    }
+    d.1.notify_all();
+}
+
+/// The pipeline broke (its final output may never arrive).
+pub fn drain_fail(d: &Drain) {
+    *d.0.lock() = DrainState::Failed;
+    d.1.notify_all();
+}
+
+/// How long an exit waits for its pipeline to drain (short under test, so
+/// a test can enforce the timeout premise without a 10 s wait).
+pub fn drain_max() -> std::time::Duration {
+    if cfg!(test) {
+        std::time::Duration::from_millis(300)
+    } else {
+        std::time::Duration::from_secs(10)
+    }
+}
+
+/// G4: every spawn generation's exit is FINALIZED exactly once. Its drain
+/// is registered here when it spawns — outside the session map, so a
+/// second exit report (the reader's or the ingest's panic path, the
+/// waiter) can never find "no session" and take that for drained.
+static EXITS: Mutex<Option<std::collections::HashMap<uuid::Uuid, (u64, Drain)>>> = Mutex::new(None);
+
+/// A spawn generation exists: its exit will be finalized once.
+pub fn register_exit(id: uuid::Uuid, gen: u64, drain: Drain) {
+    EXITS.lock().get_or_insert_with(Default::default).insert(id, (gen, drain));
+}
+
+/// Claim the finalization of generation `gen`'s exit: its drain for the
+/// FIRST caller; None for every later caller (already finalized) and for
+/// a generation a newer spawn superseded.
+pub fn claim_exit(id: uuid::Uuid, gen: u64) -> Option<Drain> {
+    let mut g = EXITS.lock();
+    let map = g.get_or_insert_with(Default::default);
+    if map.get(&id).is_some_and(|(g, _)| *g == gen) {
+        map.remove(&id).map(|(_, d)| d)
+    } else {
+        None
+    }
+}
+
+/// TEST ONLY: generation `gen`'s registered drain (still unfinalized).
+#[cfg(test)]
+pub fn exit_drain(id: uuid::Uuid) -> Option<Drain> {
+    EXITS.lock().as_ref().and_then(|m| m.get(&id).map(|(_, d)| d.clone()))
+}
+
+/// Wait (bounded) for the drain to settle; `Pending` = it did not in time.
+pub fn wait_drain(d: &Drain, max: std::time::Duration) -> DrainState {
+    let deadline = Instant::now() + max;
+    let mut s = d.0.lock();
+    while *s == DrainState::Pending {
+        if d.1.wait_until(&mut s, deadline).timed_out() {
+            break;
+        }
+    }
+    *s
+}
+
+/// J8: a spawn's publication, explicit — never inferred from a timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Publication {
+    /// launch() has not decided yet.
+    Pending,
+    /// The session is in the map (and, for a held spawn, its staged effects
+    /// are in place).
+    Published,
+    /// launch() gave the spawn up (the terminal was deleted mid-spawn, the
+    /// launch failed or unwound): nothing will be published.
+    Cancelled,
+}
+
+/// A spawn's publication state, and an exit reported while it was still
+/// pending (finalized by whoever resolves the state — never dropped, never
+/// finalized early).
+pub struct GateState {
+    pub_: Publication,
+    deferred: Option<Option<u32>>,
+}
+
+/// TEST ONLY: terminals whose next reader thread panics at once (a panic
+/// before the spawn is published).
+#[cfg(test)]
+pub static TEST_READER_PANIC: Mutex<Option<std::collections::HashSet<uuid::Uuid>>> = Mutex::new(None);
+
+/// TEST ONLY: terminals whose next HELD spawn connects the pipe lane to a
+/// local `(program, args)` — built from the runtime's holder token (the
+/// one its HELLO carries) — instead of ssh.
+#[cfg(test)]
+pub type TestPipe = Box<dyn FnOnce(&str) -> (String, Vec<String>) + Send>;
+#[cfg(test)]
+pub static TEST_PIPE: Mutex<Option<std::collections::HashMap<uuid::Uuid, TestPipe>>> = Mutex::new(None);
+
+/// TEST ONLY (R15 CD-4, Astra integration): the test suite never reaches a
+/// network — at EVERY process boundary a terminal can spawn through: the
+/// tty lane's ConPTY child (`spawn_with`) and the pipe lane's `ssh -T`
+/// child (`pipelane::connect`), beside the side lanes R14 guarded. One
+/// policy and one counter: `ssh_transport::test_no_network` (R15
+/// integration folded CD's copy into it).
+#[cfg(test)]
+pub(crate) use crate::ssh_transport::test_no_network;
+
+/// A publication signal (see `Session::publish_gate` / `exit_gate`).
+pub type Gate = Arc<(Mutex<GateState>, parking_lot::Condvar)>;
+
+pub fn new_gate() -> Gate {
+    Arc::new((Mutex::new(GateState { pub_: Publication::Pending, deferred: None }), parking_lot::Condvar::new()))
+}
+
+/// Resolve `g` (first resolution wins). Returns an exit reported while it
+/// was pending — the resolver finalizes it.
+pub fn resolve_gate(g: &Gate, to: Publication) -> Option<Option<u32>> {
+    let mut s = g.0.lock();
+    if s.pub_ != Publication::Pending {
+        return None;
+    }
+    s.pub_ = to;
+    g.1.notify_all();
+    s.deferred.take()
+}
+
+/// TEST ONLY: `g`'s publication state now.
+#[cfg(test)]
+pub fn gate_state(g: &Gate) -> Publication {
+    g.0.lock().pub_
+}
+
+/// K7: has an exit already been reported while `g` was pending?
+pub fn gate_deferred(g: &Gate) -> bool {
+    g.0.lock().deferred.is_some()
+}
+
+/// Wait until `g` is resolved (no timeout: every launch path resolves it —
+/// `SpawnGuard` inside `spawn`, then `GateGuard` in launch, cancel on any
+/// early return, failure or unwind).
+pub fn wait_gate(g: &Gate) -> Publication {
+    let mut s = g.0.lock();
+    while s.pub_ == Publication::Pending {
+        g.1.wait(&mut s);
+    }
+    s.pub_
+}
+
+/// An exit of generation `gen` was observed (the waiter, the reader's or
+/// the ingest's panic path). Finalized NOW when the spawn is resolved;
+/// while publication is pending it is recorded and finalized by the
+/// resolver (`launch`) — a reporter never finalizes an exit before the
+/// session is published, and never waits for it either.
+pub fn report_exit(g: &Gate, core: &Core, id: uuid::Uuid, gen: u64, code: Option<u32>) {
+    {
+        let mut s = g.0.lock();
+        if s.pub_ == Publication::Pending {
+            if s.deferred.is_none() {
+                s.deferred = Some(code);
+            }
+            log::info!("terminal {id}: exit of gen {gen} reported before the spawn was published — finalized at publication");
+            drop(s);
+            #[cfg(test)]
+            super::testpoint::hit_for("exit-deferred", id);
+            return;
+        }
+    }
+    #[cfg(test)]
+    super::testpoint::hit_gen("exit-reported", id, gen);
+    core.on_exit(id, gen, code);
+}
+
+/// Cancels its gates on drop unless they were resolved (an early return or
+/// an unwind in launch() can never leave a reporter or the ingest waiting
+/// forever), finalizing any exit reported meanwhile.
+///
+/// K7: EVERY gate is resolved first — the held ingest is released (it
+/// drains without acting on a cancelled spawn) — and only then is the exit
+/// finalized, once, and never on the launching thread (`on_exit` waits on
+/// the drain, and the launching thread may be a GUI connection's).
+pub struct GateGuard {
+    pub core: Arc<Core>,
+    pub id: uuid::Uuid,
+    pub gen: u64,
+    pub gates: Vec<Gate>,
+}
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        let mut code = None;
+        for g in &self.gates {
+            if let Some(c) = resolve_gate(g, Publication::Cancelled) {
+                code.get_or_insert(c);
+            }
+        }
+        if let Some(code) = code {
+            self.core.finalize_exit_async(self.id, self.gen, code);
+        }
+    }
+}
+
+/// K7: cancellation ownership INSIDE `spawn`, from the moment a child
+/// exists and before any worker starts: a spawn that fails part-way (a
+/// worker thread that cannot start, a handle that cannot be duplicated)
+/// kills its child, resolves every gate it created (Cancelled: a started
+/// ingest drains and ends) and withdraws its exit registration. Disarmed
+/// only when the complete `Session` is handed to launch (whose
+/// `GateGuard` owns the gates from there).
+struct SpawnGuard {
+    id: uuid::Uuid,
+    gen: u64,
+    gates: Vec<Gate>,
+    killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+    armed: bool,
+}
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(k) = self.killer.as_mut() {
+            // (portable-pty's Windows `kill` reports success as an error.)
+            let _ = k.kill();
+        }
+        // Never published: nothing of it is ever finalized. M2: its exit is
+        // CLAIMED first — a started worker that reports (a reader or ingest
+        // panic) right after the gates resolve finds it claimed, and
+        // `on_exit` finalizes nothing (R7 resolved first: a racing report
+        // ran full exit teardown for a spawn that never existed).
+        #[cfg(test)]
+        TEST_GUARD_GEN.lock().get_or_insert_with(Default::default).insert(self.id, self.gen);
+        let _ = claim_exit(self.id, self.gen);
+        #[cfg(test)]
+        super::testpoint::hit_for("spawn-guard-between", self.id);
+        for g in &self.gates {
+            resolve_gate(g, Publication::Cancelled);
+        }
+        log::info!("terminal {}: spawn of gen {} failed part-way — its child stopped, its workers released", self.id, self.gen);
+    }
+}
+
+/// TEST ONLY: the generation a `SpawnGuard` gave up (terminal -> gen).
+#[cfg(test)]
+pub static TEST_GUARD_GEN: Mutex<Option<std::collections::HashMap<uuid::Uuid, u64>>> = Mutex::new(None);
+
+/// TEST ONLY: terminal -> the worker whose start fails ("pty-read",
+/// "pty-ingest", "pty-wait"), once.
+#[cfg(test)]
+pub static TEST_FAIL_WORKER: Mutex<Option<std::collections::HashMap<uuid::Uuid, &'static str>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn test_worker_fails(id: uuid::Uuid, which: &str) -> std::io::Result<()> {
+    // (One lock hold: read and consume under it — never re-taken inside.)
+    let mut g = TEST_FAIL_WORKER.lock();
+    let hit = g.as_ref().and_then(|m| m.get(&id)).is_some_and(|w| *w == which);
+    if hit {
+        g.as_mut().map(|m| m.remove(&id));
+        return Err(std::io::Error::other(format!("test: {which} cannot start")));
+    }
+    Ok(())
 }
 
 /// Claude-Code SESSION-LINEAGE markers that must never reach a spawned
@@ -287,6 +583,7 @@ fn resolve_program(program: &str) -> (String, Vec<String>) {
 /// systems diverge on resize (alacritty would pull preface rows from
 /// scrollback that conhost never had) and the shell's DSR-guided drawing
 /// lands rows away from the prompt.
+#[cfg(test)]
 pub fn spawn(
     core: Arc<Core>,
     meta: &TerminalMeta,
@@ -294,18 +591,60 @@ pub fn spawn(
     rows: u16,
     preface: super::serialize::Preface,
     bootstrap: Option<&Path>,
+    held: Option<&super::bootstrap::HeldSpawn>,
 ) -> anyhow::Result<Session> {
+    spawn_with(core, meta, cols, rows, preface, SpawnIo { bootstrap, held, held_mode: super::bootstrap::HeldMode::Create, gate_ingest: held.is_some() })
+}
+
+/// R16 integration (A10 x B3): a held spawn's two remote commands — the tty
+/// lane's and the (opt-in) pipe lane's — both in the plan's `mode`: a
+/// known, settled session is reached attach-only on either lane.
+pub(super) fn held_commands(rc: &[u8], h: &super::bootstrap::HeldSpawn, mode: super::bootstrap::HeldMode) -> (String, String) {
+    (super::bootstrap::ssh_remote_command_held_as(rc, h, mode), super::bootstrap::ssh_pipe_command_held_as(rc, h, mode))
+}
+
+/// What a spawn is wired to: its bootstrap file, its holder (a held spawn),
+/// and whether its ingest waits for publication (`Session::publish_gate`;
+/// always for a held spawn).
+pub struct SpawnIo<'a> {
+    pub bootstrap: Option<&'a Path>,
+    pub held: Option<&'a super::bootstrap::HeldSpawn>,
+    /// R16 integration (A10 x B3, Astra 4): how the held command reaches
+    /// its session — `AttachOnly` for a known, settled session id (the plan
+    /// expects a reattach: the command can create nothing; an absence it
+    /// proves is said, and a creation is a separate, separately authorized
+    /// launch), `Create` otherwise.
+    pub held_mode: super::bootstrap::HeldMode,
+    pub gate_ingest: bool,
+}
+
+/// `spawn`, with its ingest gated as `io` says (R12 CD-1: a reconnect
+/// attempt's is, like a held spawn's).
+pub fn spawn_with(
+    core: Arc<Core>,
+    meta: &TerminalMeta,
+    cols: u16,
+    rows: u16,
+    preface: super::serialize::Preface,
+    io: SpawnIo<'_>,
+) -> anyhow::Result<Session> {
+    let SpawnIo { bootstrap, held, held_mode, gate_ingest } = io;
+    let gate_ingest = gate_ingest || held.is_some();
     let id = meta.id;
-    let pty_system = portable_pty::native_pty_system();
-    let pair = pty_system.openpty(PtySize {
+    let size = PtySize {
         rows,
         cols,
         pixel_width: 0,
         pixel_height: 0,
-    })?;
+    };
+    // remote-persistence Phase 5: the pipe lane's command, when this held
+    // spawn may try it (tried below, before any ConPTY exists).
+    let mut pipe_try: Option<Vec<String>> = None;
 
     let (program, args) = meta.launch_command();
     let (mut resolved, mut full_args) = resolve_program(&program);
+    // (`/c wrapper.cmd` for a .cmd/.bat program: every lane keeps it.)
+    let prefix_len = full_args.len();
     full_args.extend(args);
 
     // Per-family hook injection (argv/env/file only — never typed into the
@@ -394,9 +733,22 @@ pub fn spawn(
                     super::bootstrap::ssh_bootstrap_body(rc_bytes.as_deref().unwrap()),
                 ];
             } else {
-                let remote = rc_bytes
-                    .as_deref()
-                    .map(super::bootstrap::ssh_remote_command);
+                // remote-persistence: a held spawn's remote command first
+                // tries the session holder (reattach or create), then falls
+                // through to exactly today's body.
+                let remote = rc_bytes.as_deref().map(|rc| match held {
+                    Some(h) => held_commands(rc, h, held_mode).0,
+                    None => super::bootstrap::ssh_remote_command(rc),
+                });
+                if let (Some(rc), Some(h)) = (rc_bytes.as_deref(), held) {
+                    if core.pipe_lane_due(meta) {
+                        let body = held_commands(rc, h, held_mode).1;
+                        if !body.is_empty() {
+                            let (prefix, user) = full_args.split_at(prefix_len.min(full_args.len()));
+                            pipe_try = Some(super::persist::pipe_args(prefix, user, &core.pipe_lane_command(body)));
+                        }
+                    }
+                }
                 full_args = synth_ssh_args(&full_args, remote.as_deref());
             }
         }
@@ -468,8 +820,37 @@ pub fn spawn(
         cmd.cwd(&meta.cwd);
     }
 
-    let mut child = pair.slave.spawn_command(cmd)?;
-    drop(pair.slave);
+    // Phase 5: the pipe lane first (worker-routed launches only — the
+    // handshake waits on the network); any failure is the tty lane, now.
+    let piped = pipe_try.and_then(|args| core.pipe_lane_connect(id, &resolved, &args, held, size));
+    // TEST ONLY: a held spawn over a real pipe-lane connection to a local
+    // process (no ssh, no host) — the HELLO carries the runtime's holder
+    // token as production's does; everything after the handshake is the
+    // production lane.
+    #[cfg(test)]
+    let piped = piped.or_else(|| {
+        let make = TEST_PIPE.lock().as_mut()?.remove(&id)?;
+        held?;
+        let htok = super::persist::test_htok(&core, id);
+        let (program, args) = make(&htok);
+        let hello = pulse_hold::wire::pipe::PipeHello { htok, ..Default::default() };
+        super::pipelane::connect(&program, &args, &hello, size, super::pipelane::HANDSHAKE).ok()
+    });
+    let (master, mut child): (Box<dyn portable_pty::MasterPty + Send>, Box<dyn portable_pty::Child + Send + Sync>) =
+        match piped {
+            Some(pc) => (pc.master, pc.child),
+            None => {
+                // R15 (CD-4): the tty lane's spawn point (`cmd`: `resolved`
+                // with `full_args`; `program` names a .cmd/.bat wrapper's
+                // script).
+                #[cfg(test)]
+                test_no_network(&[resolved.as_str(), program.as_str()], &full_args)?;
+                let pair = portable_pty::native_pty_system().openpty(size)?;
+                let child = pair.slave.spawn_command(cmd)?;
+                drop(pair.slave);
+                (pair.master, child)
+            }
+        };
 
     let root_pid = child.process_id();
     // The session's terminal infrastructure runs at High QoS: under a
@@ -492,9 +873,12 @@ pub fn spawn(
     }
     let killer = child.clone_killer();
     let gen = SPAWN_GEN.fetch_add(1, Ordering::Relaxed);
-    let mut reader = pair.master.try_clone_reader()?;
+    // K7: from here every failure path stops the child and releases what
+    // was started (see `SpawnGuard`).
+    let mut spawn_guard = SpawnGuard { id, gen, gates: Vec::new(), killer: Some(child.clone_killer()), armed: true };
+    let mut reader = master.try_clone_reader()?;
     let writer: Arc<Mutex<Box<dyn Write + Send>>> =
-        Arc::new(Mutex::new(pair.master.take_writer()?));
+        Arc::new(Mutex::new(master.take_writer()?));
     let osc_cwd: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let reader_osc = osc_cwd.clone();
     // Per-session path namespace for the OSC cwd scanner: WSL shells report
@@ -509,6 +893,11 @@ pub fn spawn(
     let in_flight = Arc::new(AtomicU64::new(0));
     let reader_in_flight = in_flight.clone();
     let ingest_in_flight = in_flight.clone();
+    // R15 (B2, Opus A L2): this spawn's ingest watermark (cumulative read /
+    // processed counts) — what a delayed held-input release waits for
+    // (`nesthook::IngestMarks`), owned by the reader and ingest threads.
+    let reader_marks = super::nesthook::ingest_marks(id, gen);
+    let ingest_marks = reader_marks.clone();
     let mute_fanout = Arc::new(AtomicBool::new(false));
     let ingest_mute = mute_fanout.clone();
     let spawned_at = Instant::now();
@@ -543,11 +932,25 @@ pub fn spawn(
     // Reader: PTY → channel. Deliberately lean — its per-piece cost is the
     // one thing that cannot be amortized (reads happen at conhost's write
     // granularity no matter what).
+    // J8: the exit gate exists before any thread that can report an exit.
+    let exit_gate: Gate = new_gate();
+    spawn_guard.gates.push(exit_gate.clone());
+    let reader_exit_gate = exit_gate.clone();
+    #[cfg(test)]
+    let reader_test_panic = TEST_READER_PANIC.lock().as_mut().is_some_and(|s| s.remove(&id));
     let reader_panic_core = core.clone();
+    // How this generation's output pipeline ended (see `on_exit`).
+    let drained = new_drain();
+    let reader_drained = drained.clone();
+    register_exit(id, gen, drained.clone());
+    #[cfg(test)]
+    test_worker_fails(id, "pty-read")?;
     std::thread::Builder::new()
         .name(format!("pty-read-{id}"))
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(test)]
+                assert!(!reader_test_panic, "TEST: the reader panics before the spawn is published");
                 let mut buf = vec![0u8; 16 * 1024]; // conhost never delivers >4.3KB/read; 16KiB keeps a wide margin
                 loop {
                     match reader.read(&mut buf) {
@@ -559,6 +962,7 @@ pub fn spawn(
                             // even if either thread stalls >300ms — bytes in
                             // this channel are read but NOT yet journaled.
                             reader_in_flight.fetch_add(n as u64, Ordering::Relaxed);
+                            reader_marks.note_read(n as u64);
                             if chunk_tx.send(buf[..n].to_vec()).is_err() {
                                 break; // ingest thread died; its handler surfaced it
                             }
@@ -572,7 +976,12 @@ pub fn spawn(
             // surface it as an exit so the GUI shows Dead and restore works.
             if let Err(e) = result {
                 log::error!("pty-read-{id} panicked: {:?}", panic_payload(&e));
-                reader_panic_core.on_exit(id, gen, None);
+                // The pipeline is broken (its final output may never come):
+                // say so, and let the ingest drain what it has — the sender
+                // goes NOW, not after on_exit (which waits on that drain).
+                drain_fail(&reader_drained);
+                drop(chunk_tx);
+                report_exit(&reader_exit_gate, &reader_panic_core, id, gen, None);
             }
         })?;
 
@@ -581,9 +990,64 @@ pub fn spawn(
     let ingest_term = term.clone();
     let ingest_writer = writer.clone();
     let panic_core = core.clone();
+    // R12 (CD-1): a held spawn and a reconnect attempt (`gate_ingest`) are
+    // ingested only once launch() publishes them (see
+    // `Session::publish_gate`).
+    let publish_gate: Option<Gate> = gate_ingest.then(new_gate);
+    spawn_guard.gates.extend(publish_gate.clone());
+    let ingest_gate = publish_gate.clone();
+    let ingest_exit_gate = exit_gate.clone();
+    // Raised once THIS generation's ingest thread has consumed everything
+    // the reader delivered (reader EOF, channel drained) — or died. on_exit
+    // classifies an exit only after it (the drain barrier).
+    let ingest_drained = drained.clone();
+    #[cfg(test)]
+    test_worker_fails(id, "pty-ingest")?;
     std::thread::Builder::new()
         .name(format!("pty-ingest-{id}"))
         .spawn(move || {
+            // J8: holder verbs act only on a PUBLISHED session. K7: a
+            // CANCELLED spawn's output is drained to its end (its drain
+            // barrier, its in-flight count) and nothing is decided on it —
+            // no journal, no parser, no hooks, no holder verbs. R10: only a
+            // spawn GIVEN UP is cancelled (its terminal deleted, its spawn
+            // failed part-way, its launch unwound, R12: its reconnect
+            // reservation revoked); a child that merely exited before
+            // publication is published (`launch`), so what it wrote — a
+            // pipe-lane `hexit`, say — is ingested before its exit is
+            // classified. R12 (CD-1): a reconnect attempt's spawn waits here
+            // too, so its launch's staged journal seam precedes its first
+            // byte and a revoked attempt leaves no byte behind.
+            if let Some(g) = &ingest_gate {
+                if wait_gate(g) == Publication::Cancelled {
+                    // The ONE thing still answered: ConPTY's startup cursor
+                    // query (PSEUDOCONSOLE_INHERIT_CURSOR) — unanswered, the
+                    // console never lets its client run or end, and this
+                    // drain would never see the end of the output. (R16,
+                    // B2: the ONE write exempt from the closing contract —
+                    // `respond_to_queries` asks `nesthook::closing`, this
+                    // does not: a deleted terminal's cancelled spawn must
+                    // still drain.)
+                    let mut tail: Vec<u8> = Vec::new();
+                    while let Ok(chunk) = chunk_rx.recv() {
+                        ingest_in_flight.fetch_sub(chunk.len() as u64, Ordering::Release);
+                        ingest_marks.note_done(chunk.len() as u64);
+                        tail.extend_from_slice(&chunk);
+                        if tail.windows(4).any(|w| w == b"\x1b[6n") {
+                            let mut w = ingest_writer.lock();
+                            let _ = w.write_all(b"\x1b[1;1R");
+                            let _ = w.flush();
+                            tail.clear();
+                        } else if tail.len() > 3 {
+                            tail.drain(..tail.len() - 3);
+                        }
+                    }
+                    drain_settle(&ingest_drained, true);
+                    #[cfg(test)]
+                    super::testpoint::hit_for("ingest-cancelled", id);
+                    return;
+                }
+            }
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let mut parser = ImmediateProcessor::new();
                 let mut osc = OscScanner::new(ns);
@@ -641,6 +1105,10 @@ pub fn spawn(
                             Err(_) => break,
                         }
                     };
+                    #[cfg(test)]
+                    if first.windows(10).any(|w| w == b"Permission") {
+                        super::testpoint::hit_for("ingest-rejection", id);
+                    }
                     batch.clear();
                     batch.extend_from_slice(&first);
                     drain(&mut batch, &chunk_rx);
@@ -680,27 +1148,66 @@ pub fn spawn(
                     // (the Attach serialization point) bounded and each Output
                     // frame within the granularity clients already assume.
                     for chunk in batch.chunks(64 * 1024) {
-                        // ingest returns the chunk's absolute stream offset
-                        // (pre-append), anchoring block events to journal
-                        // coordinates.
-                        let chunk_off = ingest_core.ingest(
-                            id,
-                            &ingest_term,
-                            &mut parser,
-                            chunk,
-                            ingest_mute.load(Ordering::Relaxed),
-                        );
-                        // Block hooks are scanned per ingested chunk so each
-                        // event's offset is exact even if a daemon-authored
-                        // append (seam bytes) lands between chunks. Handled
-                        // AFTER ingest returns — the journal lock is released;
-                        // the blocks lock is a leaf. Benign race: an Attach
-                        // between ingest and on_block_event sees the store a
-                        // moment stale — harmless, block frames are
-                        // idempotent upserts.
-                        for ev in super::perf::time(&super::perf::SCAN_NS, || {
-                            block_scan.feed(chunk)
-                        }) {
+                        let events = super::perf::time(&super::perf::SCAN_NS, || block_scan.feed(chunk));
+                        // remote-persistence: a holder verb is handled with
+                        // the mirror parsed EXACTLY up to it — a splice there
+                        // hands everything the mirror held before it to the
+                        // preface. So the chunk is ingested in segments that
+                        // end just past each holder verb; every other event
+                        // is handled, as before, once its whole segment is in
+                        // the mirror. (Without holder verbs: one segment, the
+                        // whole chunk — exactly as before.)
+                        let ends: Vec<usize> = events
+                            .iter()
+                            .filter(|e| matches!(e.verb, super::blocks::HookVerb::Holder { .. }))
+                            .map(|e| e.offset_in_chunk.clamp(1, chunk.len()))
+                            .chain(std::iter::once(chunk.len()))
+                            .collect();
+                        // Bytes of `chunk` ingested, and `base` + i = the
+                        // absolute journal offset of chunk[i] in the segment
+                        // ingested last (ingest returns each segment's offset
+                        // pre-append, so a splice or a daemon-authored append
+                        // between segments is accounted for).
+                        let mut done = 0usize;
+                        let mut base: i64 = 0;
+                        let mut ingest_to = |to: usize, done: &mut usize, base: &mut i64| {
+                            if to > *done {
+                                let off = ingest_core.ingest(
+                                    id,
+                                    &ingest_term,
+                                    &mut parser,
+                                    &chunk[*done..to],
+                                    ingest_mute.load(Ordering::Relaxed),
+                                );
+                                *base = off as i64 - *done as i64;
+                                *done = to;
+                            }
+                        };
+                        // Handled AFTER their segment's ingest returns — the
+                        // journal lock is released; the blocks lock is a
+                        // leaf. Benign race: an Attach between ingest and
+                        // on_block_event sees the store a moment stale —
+                        // harmless, block frames are idempotent upserts.
+                        for ev in events {
+                            let seg_end = ends.iter().copied().find(|&e| e >= ev.offset_in_chunk).unwrap_or(chunk.len());
+                            ingest_to(seg_end, &mut done, &mut base);
+                            let ev_abs = (base + ev.offset_in_chunk as i64).max(0) as u64;
+                            if matches!(ev.verb, super::blocks::HookVerb::Holder { .. }) {
+                                // remote-persistence: the stream's screen mode
+                                // AT this verb (a checkpoint taken inside a
+                                // TUI must splice out of it). The mirror has
+                                // parsed exactly up to here — for every tab,
+                                // including a pwsh/cmd one whose typed ssh was
+                                // promoted long after it spawned.
+                                let at = super::persist::HolderAt {
+                                    abs: ev_abs,
+                                    alt: super::serialize::is_alt_screen(&ingest_term.lock()),
+                                };
+                                // (A splice's shift is picked up by the next
+                                // segment's ingest offset.)
+                                let _shift = ingest_core.on_holder_event(id, gen, at, &ev);
+                                continue;
+                            }
                             // Cold-attach prompt certification: the chunk is
                             // already parsed into the mirror, so at a 133;B
                             // (which the bootstrap's 15ms drain lands alone)
@@ -745,36 +1252,54 @@ pub fn spawn(
                                 super::blocks::HookVerb::Init { .. }
                                 | super::blocks::HookVerb::Beacon { .. }
                                 | super::blocks::HookVerb::PromptStart
-                                | super::blocks::HookVerb::Comp { .. } => {}
+                                | super::blocks::HookVerb::Comp { .. }
+                                | super::blocks::HookVerb::Holder { .. } => {}
                             }
-                            ingest_core.on_block_event(
-                                id,
-                                chunk_off + ev.offset_in_chunk as u64,
-                                ev,
-                            );
+                            ingest_core.on_block_event_of(id, Some(gen), ev_abs, ev);
                         }
+                        ingest_to(chunk.len(), &mut done, &mut base);
                     }
                     // Freshness stamp for the controller's idle_ms and the
                     // Shutdown drain — stamped AFTER ingest, and the in-flight
                     // counter released only now, so "quiet" proves the bytes
                     // are journaled, not merely read (L-7).
                     ingest_last_output.store(super::now_ms(), Ordering::Relaxed);
-                    ingest_in_flight.fetch_sub(batch.len() as u64, Ordering::Relaxed);
+                    // R15 (B2): Release — the batch's effects (blocks,
+                    // the nested world) happen-before a reader of either
+                    // count that sees it; the watermark advances after them.
+                    ingest_in_flight.fetch_sub(batch.len() as u64, Ordering::Release);
+                    ingest_marks.note_done(batch.len() as u64);
+                    #[cfg(test)]
+                    super::testpoint::hit_for("ingest-batch-done", id);
                     super::perf::time(&super::perf::RESPOND_NS, || {
-                        respond_to_queries(&event_rx, &ingest_term, &ingest_writer);
+                        respond_to_queries(id, &event_rx, &ingest_term, &ingest_writer);
                     });
                 }
             }));
+            // Everything this generation produced is ingested (or the thread
+            // died): release on_exit's drain barrier — BEFORE the panic path
+            // below calls on_exit from this very thread.
+            // Probe hook (isolated data dir only): a pipeline that does not
+            // drain in time, deterministically.
+            if super::persist::probe_flag("test-stall-drain") {
+                std::thread::sleep(drain_max() + std::time::Duration::from_secs(2));
+            }
+            drain_settle(&ingest_drained, result.is_ok());
             // A panic here would otherwise silently freeze the terminal; surface
             // it as an exit so the GUI shows Dead and restore is possible.
             if let Err(e) = result {
                 log::error!("pty-ingest-{id} panicked: {:?}", panic_payload(&e));
-                panic_core.on_exit(id, gen, None);
+                report_exit(&ingest_exit_gate, &panic_core, id, gen, None);
             }
         })?;
 
-    // Exit watcher: mark dead, notify clients.
+    // Exit watcher: mark dead, notify clients — finalized only once the
+    // spawn is resolved (J8: an exit reported before that is finalized by
+    // the resolver).
+    let waiter_gate = exit_gate.clone();
     let exit_core = core;
+    #[cfg(test)]
+    test_worker_fails(id, "pty-wait")?;
     std::thread::Builder::new()
         .name(format!("pty-wait-{id}"))
         .spawn(move || {
@@ -782,11 +1307,11 @@ pub fn spawn(
                 let code = child.wait().ok().map(|s| s.exit_code());
                 let fast = spawned_at.elapsed().as_secs() < 3;
                 exit_core.note_fast_exit(id, fast);
-                exit_core.on_exit(id, gen, code);
+                report_exit(&waiter_gate, &exit_core, id, gen, code);
             }));
             if let Err(e) = result {
                 log::error!("pty-wait-{id} panicked: {:?}", panic_payload(&e));
-                exit_core.on_exit(id, gen, None);
+                report_exit(&waiter_gate, &exit_core, id, gen, None);
             }
         })?;
 
@@ -794,9 +1319,11 @@ pub fn spawn(
         "spawned terminal {id}: {resolved} {full_args:?} in {:?}",
         meta.cwd
     );
+    // Complete: launch's `GateGuard` owns the gates from here.
+    spawn_guard.armed = false;
     Ok(Session {
         writer,
-        master: Arc::new(Mutex::new(pair.master)),
+        master: Arc::new(Mutex::new(master)),
         killer,
         gen,
         term,
@@ -808,10 +1335,24 @@ pub fn spawn(
         last_output,
         in_flight,
         mute_fanout,
+        publish_gate,
+        exit_gate,
     })
 }
 
-fn respond_to_queries(
+/// Answer the terminal queries the parser raised (DSR/CPR, DA, colours,
+/// sizes) with ONE write under the PTY writer.
+///
+/// R16 (B2, Astra 1c, Neon 1 F4): the closing contract — a terminal being
+/// deleted (`nesthook::closing`, marked first thing in the deletion) gets no
+/// reply: asked AFTER the writer is taken, like every producer that writes
+/// to its PTY (a reply queued behind a blocked write must not land in a
+/// reader still parked in its reads once the deletion has begun). The ONE
+/// write exempt is the cancelled drain's startup cursor answer in the
+/// ingest (`PSEUDOCONSOLE_INHERIT_CURSOR`): that spawn was given up, and
+/// unanswered its console never lets the drain end.
+pub(super) fn respond_to_queries(
+    id: uuid::Uuid,
     events: &mpsc::Receiver<Event>,
     term: &Arc<FairMutex<Term<EventProxy>>>,
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
@@ -845,6 +1386,9 @@ fn respond_to_queries(
     }
     if !reply.is_empty() {
         let mut w = writer.lock();
+        if super::nesthook::closing(id) {
+            return;
+        }
         let _ = w.write_all(&reply);
         let _ = w.flush();
     }

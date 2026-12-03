@@ -853,6 +853,40 @@ impl Core {
         }
     }
 
+    /// remote-persistence: what the query lane knows about each depth's
+    /// shell — (depth, shell, proved `comp`) — so a REATTACHED session
+    /// (whose shells never re-send `init`) keeps Tab completion.
+    pub(super) fn comp_snapshot(&self, id: Uuid) -> Vec<(usize, String, bool)> {
+        #[cfg(test)]
+        super::testpoint::hit_for("completion", id);
+        let map = self.completion.lock();
+        let Some(st) = map.get(&id) else { return Vec::new() };
+        let mut v: Vec<(usize, String, bool)> = st
+            .shells
+            .iter()
+            .map(|(d, s)| (*d, s.clone(), st.capable.contains(d)))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The other half: re-seed the lane after a reattach, at the CURRENT
+    /// spawn's epoch and the innermost restored depth.
+    pub(super) fn comp_restore(&self, id: Uuid, epoch: u32, depth: usize, shells: &[(usize, String, bool)]) {
+        if shells.is_empty() {
+            return;
+        }
+        let mut map = self.completion.lock();
+        let st = map.entry(id).or_default();
+        st.rebase(epoch, depth);
+        for (d, s, capable) in shells {
+            st.shells.insert(*d, s.clone());
+            if *capable {
+                st.capable.insert(*d);
+            }
+        }
+    }
+
     /// Terminal death / relaunch: drop everything. The next spawn's `init`
     /// rebuilds it from scratch.
     pub(super) fn comp_forget(&self, id: Uuid) {
@@ -974,7 +1008,7 @@ impl Core {
             .completion
             .lock()
             .iter()
-            .filter(|(_, s)| s.parked.is_some())
+            .filter(|(id, s)| super::io_mine(**id) && s.parked.is_some())
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -1011,7 +1045,7 @@ impl Core {
     }
 
     /// Run the gate and, on Arm, type the trigger line.
-    fn comp_arm(
+    pub(super) fn comp_arm(
         &self,
         client: &Arc<ClientConn>,
         id: Uuid,
@@ -1024,10 +1058,12 @@ impl Core {
                 .terminal(id)
                 .is_some_and(|t| t.status == TermStatus::Running && !t.asleep)
         };
+        // M7: the shell IN FRONT must be verified by its own hooks (a
+        // nested/typed shell is never vouched for by the tab's own).
         let (open_block, hooks_live) = {
             let map = self.blocks.lock();
             match map.get(&id) {
-                Some(s) => (s.open.is_some(), s.hooks_live),
+                Some(s) => (s.open.is_some(), s.front_verified()),
                 None => (false, false),
             }
         };
@@ -1043,7 +1079,11 @@ impl Core {
                 crate::gui::composer::AuthPrompt::HostKey
             );
         let at_prompt = !alt && self.cursor_row_is_prompt(id);
-        let quiet_for = self.comp_quiet_for(id, now);
+        // The ONE journal read of an arming, OUTSIDE the completion lock
+        // (global order: journal before completion — never a journal inside
+        // it; the flush tick holds a journal while it commits a checkpoint).
+        let last_len = self.journal_len(id).unwrap_or(0);
+        let quiet_for = self.comp_quiet_at(id, last_len, now);
         let verdict = {
             let mut map = self.completion.lock();
             let st = map.entry(id).or_default();
@@ -1065,7 +1105,7 @@ impl Core {
                     dir: dir.to_string(),
                     phase: ReqPhase::AwaitEcho {
                         sent: now,
-                        last_len: self.journal_len(id).unwrap_or(0),
+                        last_len,
                         last_change: now,
                         rtt: None,
                     },
@@ -1088,6 +1128,26 @@ impl Core {
         CompGate::Arm
     }
 
+    /// TEST ONLY: terminal `id`'s output has been quiet for a while (and
+    /// nothing else about its completion state is seeded).
+    #[cfg(test)]
+    pub(super) fn test_comp_quiet(&self, id: Uuid, journal_len: u64) {
+        self.comp_quiet.lock().insert(id, (journal_len, Instant::now() - Duration::from_secs(30)));
+    }
+
+    /// TEST ONLY: terminal `id`'s shell (depth 0) proved itself a
+    /// completion-capable bash, and its output has been quiet for a while.
+    #[cfg(test)]
+    pub(super) fn test_comp_ready(&self, id: Uuid, journal_len: u64) {
+        let mut map = self.completion.lock();
+        let st = map.entry(id).or_default();
+        st.depth = 0;
+        st.shells.insert(0, "bash".into());
+        st.capable.insert(0);
+        drop(map);
+        self.comp_quiet.lock().insert(id, (journal_len, Instant::now() - Duration::from_secs(30)));
+    }
+
     /// Sample the output-quiescence clock for one terminal, and return how
     /// long it has been quiet.
     ///
@@ -1101,6 +1161,11 @@ impl Core {
     /// next one works.
     fn comp_quiet_for(&self, id: Uuid, now: Instant) -> Duration {
         let len = self.journal_len(id).unwrap_or(0);
+        self.comp_quiet_at(id, len, now)
+    }
+
+    /// How long the journal has stayed at `len` (a leaf lock only).
+    fn comp_quiet_at(&self, id: Uuid, len: u64, now: Instant) -> Duration {
         let mut map = self.comp_quiet.lock();
         let e = map.entry(id).or_insert((len, now));
         if e.0 != len {
@@ -1119,8 +1184,9 @@ impl Core {
             }
             (
                 map.keys().copied().collect(),
+                // R12 (CD-5): this lane's terminals only.
                 map.iter()
-                    .filter(|(_, s)| s.req.is_some())
+                    .filter(|(id, s)| super::io_mine(**id) && s.req.is_some())
                     .map(|(id, _)| *id)
                     .collect(),
             )
@@ -1129,10 +1195,14 @@ impl Core {
         // terminal, so the gate's answer is a measurement rather than a
         // first-sample guess (see `comp_quiet_for`). One in-memory journal
         // length read each, on the 250ms tick `pump_nesthook` already rides.
-        for id in &tracked {
+        for id in tracked.iter().filter(|id| super::io_mine(**id)) {
             let _ = self.comp_quiet_for(*id, now);
         }
-        self.comp_quiet.lock().retain(|id, _| tracked.contains(id));
+        // (Shared upkeep: pruned against EVERY tracked terminal, on the
+        // dispatcher — a lane sees only its own.)
+        if super::io_shared() {
+            self.comp_quiet.lock().retain(|id, _| tracked.contains(id));
+        }
         self.pump_parked(now);
         for id in ids {
             let running = {

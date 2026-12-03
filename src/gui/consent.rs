@@ -69,7 +69,9 @@ pub(super) fn codex_key_label(key: &str) -> String {
 /// codex-visible trust key. Blocking (a single `wsl.exe` call) — worker-thread
 /// only. None ⇒ the distro is unreachable / returned nothing.
 pub(super) fn wsl_home(distro: &str) -> Option<String> {
-    let out = std::process::Command::new("wsl.exe")
+    // R15 integration: never a window (the GUI has no console: wsl.exe got
+    // a visible one of its own for every lookup).
+    let out = crate::hidden_command("wsl.exe")
         .args(["-d", distro, "--", "sh", "-lc", "printf %s \"$HOME\""])
         .output()
         .ok()?;
