@@ -169,7 +169,12 @@ jobs:
 
       - name: Assert pulse.exe embeds exactly these holders
         run: |
-          $m = (& target\release\pulse.exe --holders) | ConvertFrom-Json
+          # pulse.exe is a GUI-subsystem exe in release builds: `&` does not
+          # wait for it, so its output is lost. Wait for it, capture to a file.
+          $out = Join-Path $env:RUNNER_TEMP 'holders.json'
+          $p = Start-Process target\release\pulse.exe -ArgumentList '--holders' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out
+          if ($p.ExitCode -ne 0) { Write-Host "::error::pulse.exe --holders exited $($p.ExitCode)"; exit 1 }
+          $m = Get-Content $out -Raw | ConvertFrom-Json
           foreach ($a in 'x86_64', 'aarch64') {
             $want = (Get-FileHash "target\pulse-hold\$a\pulse-hold" -Algorithm SHA256).Hash.ToLower()
             $e = $m | Where-Object { $_.arch -eq $a }
