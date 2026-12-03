@@ -75,10 +75,16 @@ jobs:
       - name: Smoke-check the aarch64 holder (QEMU user mode)
         # The aarch64 build is otherwise only proven static: run it once.
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static
+          # Newer Ubuntu runners dropped the qemu-user-static package; its
+          # successor qemu-user ships the same qemu-aarch64 (the holder is
+          # static, so a dynamically linked emulator runs it the same way).
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static || sudo apt-get install -y -qq qemu-user
+          q=$(command -v qemu-aarch64-static || command -v qemu-aarch64)
+          test -n "$q" || { echo "::error::no qemu-aarch64 emulator available"; exit 1; }
           b=target/pulse-hold/aarch64/pulse-hold
-          qemu-aarch64-static "$b" version
-          qemu-aarch64-static "$b" self-check "$(sha256sum "$b" | cut -c1-64)"
+          "$q" "$b" version
+          "$q" "$b" self-check "$(sha256sum "$b" | cut -c1-64)"
 
       - name: Upload holders
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -163,7 +169,12 @@ jobs:
 
       - name: Assert pulse.exe embeds exactly these holders
         run: |
-          $m = (& target\release\pulse.exe --holders) | ConvertFrom-Json
+          # pulse.exe is a GUI-subsystem exe in release builds: `&` does not
+          # wait for it, so its output is lost. Wait for it, capture to a file.
+          $out = Join-Path $env:RUNNER_TEMP 'holders.json'
+          $p = Start-Process target\release\pulse.exe -ArgumentList '--holders' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out
+          if ($p.ExitCode -ne 0) { Write-Host "::error::pulse.exe --holders exited $($p.ExitCode)"; exit 1 }
+          $m = Get-Content $out -Raw | ConvertFrom-Json
           foreach ($a in 'x86_64', 'aarch64') {
             $want = (Get-FileHash "target\pulse-hold\$a\pulse-hold" -Algorithm SHA256).Hash.ToLower()
             $e = $m | Where-Object { $_.arch -eq $a }

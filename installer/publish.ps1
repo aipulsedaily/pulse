@@ -76,7 +76,13 @@ if (-not $SkipBuild) {
 
 # -- the shipped pulse.exe must carry both session holders ----------------
 # (a release without them silently keeps no ssh session alive)
-$holders = (& (Join-Path $root 'target\release\pulse.exe') --holders) | ConvertFrom-Json
+# pulse.exe is a GUI-subsystem exe in release builds: `&` does not wait for
+# it, so its output is lost. Wait for it and capture its output to a file.
+$holdersOut = Join-Path ([System.IO.Path]::GetTempPath()) "pulse-holders-$PID.json"
+$hp = Start-Process (Join-Path $root 'target\release\pulse.exe') -ArgumentList '--holders' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $holdersOut
+if ($hp.ExitCode -ne 0) { throw "pulse.exe --holders exited $($hp.ExitCode)" }
+$holders = Get-Content $holdersOut -Raw | ConvertFrom-Json
+Remove-Item $holdersOut -ErrorAction SilentlyContinue
 foreach ($a in 'x86_64', 'aarch64') {
     $e = $holders | Where-Object { $_.arch -eq $a }
     if (-not $e -or $e.len -le 0 -or $e.sha -ne $e.manifest) {
