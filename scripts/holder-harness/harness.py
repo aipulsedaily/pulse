@@ -749,6 +749,13 @@ def s7_ink():
     F.wait(lambda: F.proc.poll() is not None, 15, "exit")
 
 
+def mirror_screen(L):
+    """The holder's mirror screen of `L`'s session (`screen`, which reads the
+    session secret from stdin — never on a command line). Refused or
+    unreachable: empty."""
+    return rsh(f"{BIN} screen --id {L.sid} 2>/dev/null; true", stdin=(L.secret.hex() + "\n").encode())
+
+
 def holder_stat(sid):
     """(ring bytes, VmRSS kB) of the holder of `sid`."""
     ls = rsh(f"{BIN} ls")
@@ -758,6 +765,20 @@ def holder_stat(sid):
     v = json.loads(line[0])
     rss = rsh(f"awk '/VmRSS/{{print $2}}' /proc/{v['holder']}/status").strip()
     return v.get("ring"), int(rss or 0)
+
+
+def seq_report(nums, last):
+    """What a run of numbered lines looks like against `range(first, last+1)`:
+    ok, and a one-line account (count, first, last, the first break and its
+    neighbourhood, duplicates, gaps)."""
+    if not nums:
+        return False, "no numbered lines at all"
+    ok = nums[-1] == last and nums == list(range(nums[0], last + 1))
+    brk = next((i for i in range(1, len(nums)) if nums[i] != nums[i - 1] + 1), None)
+    dup = len(nums) - len(set(nums))
+    gaps = sum(1 for i in range(1, len(nums)) if nums[i] > nums[i - 1] + 1)
+    where = f", first break at #{brk}: {nums[max(0, brk - 3):brk + 3]}" if brk is not None else ""
+    return ok, f"{len(nums)} lines, first {nums[0]}, last {nums[-1]} (want {last}){where}, duplicates {dup}, gaps {gaps}"
 
 
 def s8_flood():
@@ -771,7 +792,19 @@ def s8_flood():
     L.send("sleep 2; seq 1 1500000 | awk '{printf \"\\033[3%dmc%d\\033[0m\\n\", NR%7+1, $1}'; seq 1 1500000; echo FLOODDONE\r")
     time.sleep(1)
     L.kill()
-    time.sleep(20)
+    # R16 (CI): the reattach waits for the HOLDER-side witness that the
+    # flood is over — its mirror shows FLOODDONE (`screen`) — never a fixed
+    # sleep: on a slow runner the flood was still streaming at the reattach
+    # 20 s later, and this check became a seam-under-flood check by accident
+    # (that guarantee is pinned on purpose by S36).
+    t0 = time.time()
+    while "FLOODDONE" not in mirror_screen(L):
+        if time.time() - t0 > 180:
+            check(False, "S8 premise: the detached flood never finished (180 s)")
+            rsh(f"{BIN} kill --id {L.sid}")
+            return
+        time.sleep(1)
+    log(f"[s8] the flood finished {time.time() - t0:.1f}s after the detach")
     ring, rss = holder_stat(L.sid)
     check(ring is not None and ring <= 5 << 20 and rss < 64 * 1024, f"S8 ring {ring} B, holder RSS {rss} kB (4 MiB ring)")
     t0 = time.time()
@@ -782,7 +815,52 @@ def s8_flood():
     check(L.info.get("gap") is True, f"S8 the image reports the evicted output (gap={L.info.get('gap')})")
     txt = render(L.journal(), 120, 35)
     nums = [int(x) for x in re.findall(r"^(\d+)$", txt, re.M)]
-    check(nums and nums[-1] == 1500000 and nums == list(range(nums[0], 1500001)), f"S8 contiguous tail kept ({len(nums)} lines)")
+    ok, why = seq_report(nums, 1500000)
+    if not ok:
+        # Diagnose: the same check on the raw bytes after the reattach seam
+        # (the reattach image and the live stream), no terminal render.
+        raw = [int(x) for x in re.findall(rb"(?:^|\n)(\d+)\r?(?=\n)", bytes(L.after))]
+        log(f"[s8] seam at byte {len(L.base)} of {len(L.journal())}; render: {why}")
+        log(f"[s8] raw after the seam: {seq_report(raw, 1500000)[1]}")
+    check(ok, f"S8 contiguous tail kept: {why}")
+    L.send("exit\r")
+    L.wait(lambda: L.proc.poll() is not None, 15, "exit")
+
+
+def s36_reattach_mid_flood():
+    """The reattach seam UNDER AN ACTIVE FLOOD: detached while a paced flood
+    of numbered lines streams, reattached while it still runs (witness: the
+    flood's own process seen alive before AND after the reattach, and the
+    image ends before its last line), then the rest arrives live. The
+    rendered journal's numbered lines must be exactly contiguous and
+    duplicate-free up to the last line — nothing lost or doubled where the
+    image ends and the live stream begins."""
+    N = 2000000
+    L = Local("a0000000-0000-0000-0000-000000000036")
+    L.extra = " --ring-mb 4"
+    L.connect()
+    L.wait_text("$ ")
+    # Paced (a short pause every 20000 lines): long enough to reattach into.
+    L.send(f"sleep 1; seq 1 {N} | awk '{{print; if (NR % 20000 == 0) system(\"sleep 0.05\")}}'; echo MIDFLOODDONE\r")
+    L.wait_text("\n20000\n", 30)
+    L.kill()
+    time.sleep(1.5)
+    alive = lambda: rsh(f"pgrep -f 'seq 1 {N}' >/dev/null && echo RUNNING || echo GONE").strip()
+    before = alive()
+    L.connect()
+    after = alive()
+    image_done = "MIDFLOODDONE" in bytes(L.after).decode(errors="replace")
+    check(before == "RUNNING" and after == "RUNNING" and not image_done,
+          f"S36 premise: reattached DURING the flood (before {before}, after {after}, done in the image {image_done})")
+    L.wait(lambda: b"MIDFLOODDONE" in bytes(L.after), 180, "the flood's end, live")
+    time.sleep(0.5)
+    txt = render(L.journal(), 120, 35)
+    nums = [int(x) for x in re.findall(r"^(\d+)$", txt, re.M)]
+    ok, why = seq_report(nums, N)
+    if not ok:
+        raw = [int(x) for x in re.findall(rb"(?:^|\n)(\d+)\r?(?=\n)", bytes(L.after))]
+        log(f"[s36] seam at byte {len(L.base)} of {len(L.journal())}; raw after the seam: {seq_report(raw, N)[1]}")
+    check(ok, f"S36 the seam under a flood: {why}")
     L.send("exit\r")
     L.wait(lambda: L.proc.poll() is not None, 15, "exit")
 
@@ -805,7 +883,7 @@ def s13_osc_flood():
         if ring is None:
             break
         peak_ring, peak_rss = max(peak_ring, ring), max(peak_rss, rss)
-        if "OSCDONE" in rsh(f"echo | {BIN} screen --id {L.sid} 2>/dev/null; true") or rsh("pgrep -f 'yes plain log' || echo none").strip() == "none":
+        if "OSCDONE" in mirror_screen(L) or rsh("pgrep -f 'yes plain log' || echo none").strip() == "none":
             break
     ring, rss = holder_stat(L.sid)
     check(ring is not None, "S13 the holder survived the flood")
@@ -1826,6 +1904,7 @@ SCEN = {"h0": h0_harness_self, "s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_b
         "s33": s33_a_running_build_is_held,
         "s34": s34_auth_read_owns_the_tty,
         "s35": s35_refusal_edges,
+        "s36": s36_reattach_mid_flood,
         "exit": exit_kill}
 
 if __name__ == "__main__":
