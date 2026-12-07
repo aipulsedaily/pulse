@@ -934,6 +934,14 @@ struct ActivityState {
     /// r2-03 wiring: the cached `screen_shows_agent_working` verdict (rescanned
     /// with `prompt_sig`, on consumed bytes only).
     screen_working: bool,
+    /// r2-03 wiring: the backend's hook `pre_seen` count when an agent's
+    /// spinner was last seen on screen — the terminal counts as a CLI while
+    /// the count has not moved (no shell prompt has returned since). The
+    /// unattributable case it exists for: claude in a `sudo su` the hooks
+    /// never reached.
+    agent_seen_at_pre: Option<u64>,
+    /// That verdict for the current frame (read by `activity_for`).
+    agent_seen: bool,
 }
 
 impl ActivityState {
@@ -958,6 +966,8 @@ impl ActivityState {
             agent_live: false,
             agent_working: false,
             screen_working: false,
+            agent_seen_at_pre: None,
+            agent_seen: false,
         }
     }
 }
@@ -1059,7 +1069,7 @@ fn activity_for(meta: Option<&TerminalMeta>, sig: Option<&ActivityState>) -> Act
             asleep,
             s.needs_you,
             agent_quiet(s),
-            is_cli || s.agent_live,
+            is_cli || s.agent_live || s.agent_seen,
             s.cli_stream && !s.agent_live,
         ),
         None if asleep => Activity::Asleep,
@@ -1082,6 +1092,19 @@ fn agent_working(
         Some(s) => s == crate::daemon::program_status::AgentState::Working,
         None => screen_working && quiet < term_backend::AGENT_WORKING_STALE,
     }
+}
+
+/// r2-03 wiring (pure, unit-tested): the "agent seen on screen" latch. A
+/// spinner seen now stamps the current hook `pre` count; the terminal stays
+/// a CLI session while that count holds — the next hooked shell prompt ends
+/// it. (An unhooked nested shell never moves the count: there the latch
+/// lasts until the terminal resets, which costs only an output-gap alert on
+/// later commands the user is not watching.)
+fn agent_seen_step(seen_at_pre: &mut Option<u64>, screen_working: bool, pre_seen: u64) -> bool {
+    if screen_working {
+        *seen_at_pre = Some(pre_seen);
+    }
+    *seen_at_pre == Some(pre_seen)
 }
 
 /// r2-03 wiring: the quiet time `derive_activity` sees. An agent that
@@ -4194,23 +4217,31 @@ impl App {
             // task #22 CLI attention: claude-kind terminals and shells whose
             // tracker reports a known inner CLI — and (r2-03) any terminal
             // whose agent reports its own status, attributed or not.
-            let is_cli = matches!(t.kind, crate::state::TermKind::Claude { .. })
+            let attributed = matches!(t.kind, crate::state::TermKind::Claude { .. })
                 || t.inner_cli.is_some()
                 || st.agent_live;
-            let was = st.needs_you;
-            // Drain the bell unconditionally (it must not pile up while
-            // disarmed); step_attention decides whether it latches.
-            let bell = std::mem::take(&mut backend.bell);
             // Prompt-signature scan only when the backend consumed bytes
             // since the last scan (UX HIGH-3); the cached verdict keeps the
             // exact per-frame latch semantics of the unconditional scan.
+            let pre_seen = backend.hook_counters().pre_seen;
             if st.scanned_gen != backend.feed_gen {
                 st.scanned_gen = backend.feed_gen;
                 st.prompt_sig = backend.looks_like_prompt();
                 // r2-03 wiring: the heuristic Working cue (an agent's
-                // spinner line on screen) — CLI terminals only.
-                st.screen_working = is_cli && backend.screen_shows_agent_working();
+                // spinner line on screen) — for CLI terminals, and inside a
+                // nested episode (`sudo su` over ssh), where an agent the
+                // hooks never reached cannot be attributed any other way.
+                st.screen_working = (attributed || t.nested_chain.is_some())
+                    && backend.screen_shows_agent_working();
             }
+            // r2-03 wiring: an agent SEEN working keeps this terminal a CLI
+            // session until a hooked shell prompt returns (pre count moves).
+            st.agent_seen = agent_seen_step(&mut st.agent_seen_at_pre, st.screen_working, pre_seen);
+            let is_cli = attributed || st.agent_seen;
+            let was = st.needs_you;
+            // Drain the bell unconditionally (it must not pile up while
+            // disarmed); step_attention decides whether it latches.
+            let bell = std::mem::take(&mut backend.bell);
             // r2-03 wiring: no status report ⇒ a spinner on screen is the
             // Working evidence (agents in ConPTY tabs never report) — while
             // it still animates: a spinner frozen past the stale window is a
@@ -9198,6 +9229,16 @@ mod tests {
         let working = agent_working(None, true, D::from_secs(5));
         step_attention(&mut st, false, false, !working, D::from_secs(5), false);
         assert!(!st.needs_you, "a 5s pause mid-turn is not done");
+
+        // The seen latch: a spinner makes the terminal a CLI (claude in an
+        // unattributable `sudo su`), the spinner leaving does not end it
+        // (that is the "done" moment the latch exists for), a returning
+        // hooked prompt does.
+        let mut at = None;
+        assert!(!agent_seen_step(&mut at, false, 4));
+        assert!(agent_seen_step(&mut at, true, 4));
+        assert!(agent_seen_step(&mut at, false, 4), "turn over, still claude");
+        assert!(!agent_seen_step(&mut at, false, 5), "the shell's prompt is back");
     }
 
     /// Unread ack machine: the pure verdict table (`unread_should_mark`).
