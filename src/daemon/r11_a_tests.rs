@@ -17,15 +17,17 @@ fn worst_spawn() -> bootstrap::HeldSpawn {
 }
 
 /// R11 (A5, Opus B R10-2): the longest promotion leaves a real margin in
-/// each payload line — pinned at ≥ 800 bytes under `NESTED_LINE_MAX`
+/// each payload line — pinned at ≥ 700 bytes under `NESTED_LINE_MAX`
 /// (itself unchanged, well inside Linux's 4095-byte canonical line). R10's
-/// plain rc left 105.
+/// plain rc left 105. (r2-08: 800 until the hook body grew by the fixes
+/// that keep the user's `$?`, aliases, DEBUG trap, extdebug and exported
+/// PROMPT_COMMAND intact — about 50 bytes of a line; ~745 remain.)
 #[test]
 fn the_longest_promotion_leaves_line_headroom() {
     let s = bootstrap::typed_promotion_script("feedfacecafebeef", "c0ffee00c0ffee00", &worst_spawn(), &bootstrap::TypedExtras { login_root: true, ..Default::default() });
     let longest = bootstrap::nested_injection_with(&s).payload_lines().iter().map(String::len).max().unwrap();
     assert_eq!(bootstrap::NESTED_LINE_MAX, 3800, "the cap itself is not raised");
-    assert!(longest + 800 <= bootstrap::NESTED_LINE_MAX, "the longest promotion line is {longest} bytes: under 800 to spare");
+    assert!(longest + 700 <= bootstrap::NESTED_LINE_MAX, "the longest promotion line is {longest} bytes: under 700 to spare");
 }
 
 /// R11 (for B1-2, Astra 2): an attach-only promotion can never CREATE a

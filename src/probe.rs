@@ -14408,6 +14408,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("typed_lane_off", case_typed_lane_off),
         ("nohook_after_sudo_su", case_nohook_after_sudo_su),
         ("nohook_fish", case_nohook_fish),
+        ("hook_semantics", case_hook_semantics),
         ("nohook_ash", case_nohook_ash),
         ("held_attach_only", case_held_attach_only),
         ("update_keeps_sessions", case_update_keeps_sessions),
@@ -15817,6 +15818,110 @@ fn case_generated_scripts() -> anyhow::Result<()> {
         Ok(())
     } else {
         anyhow::bail!("{} generated script check(s) failed: {}", bad.len(), bad.join("; "))
+    }
+}
+
+/// r2-08: the bash and zsh HOOK BODIES, executed in real interactive shells
+/// on the rig's pty, inside the kind of rc users have — and the stream read
+/// back through the real `BlockScanner`. Each check is a bug the hooks had:
+/// - bash: a theme in PROMPT_COMMAND that reads `$?` and rebuilds PS1
+///   (starship's shape) saw 0 after every failure, and its PS1 carried no
+///   133;A/B (the wrap ran first and was overwritten);
+/// - `(exit 3)` (no DEBUG trap fires for a subshell) had no block at all;
+/// - under stock `HISTCONTROL=ignoreboth`, a REPEATED aliased command
+///   (`ls`, aliased `ls --color=auto` on Ubuntu) had no block, nor did a
+///   space-led one (` claude`);
+/// - the user's own DEBUG trap was replaced (it must still run);
+/// - under `shopt -s extdebug` every command was SKIPPED (the trap returned
+///   non-zero);
+/// - an exported PROMPT_COMMAND made child shells print
+///   "__tc_pre: command not found" at every prompt;
+/// - with `HISTSIZE=-1` a `bind -x` key (fzf's) opened a phantom block and
+///   took the next command's;
+/// - zsh: a precmd theme rebuilding PROMPT stripped 133;A/B.
+fn case_hook_semantics() -> anyhow::Result<()> {
+    use crate::daemon::blocks::{BlockScanner, HookVerb};
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with passwordless sudo)".into()));
+    };
+    const TOK: &str = "0123456789abcdef";
+    rig_script(&rig, "mkdir -p /srv/th/tester; chown tester:tester /srv/th/tester\n", true)?;
+    let put = |path: &str, body: &str| rig_exec(&rig, &format!("printf %s {} | base64 -d > {path}", crate::daemon::bootstrap::base64_encode(body.as_bytes())), b"");
+    let events = |out: &str| -> Vec<HookVerb> {
+        let mut sc = BlockScanner::new();
+        sc.feed(out.as_bytes()).into_iter().filter(|e| e.token.is_empty() || e.token == TOK).map(|e| e.verb).collect()
+    };
+    let execs = |ev: &[HookVerb], cmd: &str| ev.iter().filter(|v| matches!(v, HookVerb::Exec { cmd: c } if c == cmd)).count();
+    let mut bad: Vec<String> = Vec::new();
+    let mut check = |ok: bool, what: String| {
+        println!("[probe]   {} {what}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            bad.push(what);
+        }
+    };
+    // ── bash, inside a themed, aliased, trapped, extdebug rc ──
+    let user_rc = "HISTCONTROL=ignoreboth\nHISTSIZE=-1\nalias ls='ls --color=auto'\n\
+                   __st() { local st=$?; PS1=\"[st=$st]\\$ \"; }\nexport PROMPT_COMMAND=__st\n\
+                   __u=0; trap '__u=$((__u+1))' DEBUG\nshopt -s extdebug\n";
+    let hooks = crate::daemon::bootstrap::bash_hooks_body().replace("{TOKEN}", TOK);
+    put("/tmp/gs-hk.rc", &format!("{user_rc}{hooks}"))?;
+    let run = pty_session_raw(
+        &rig,
+        "bash --noprofile --rcfile /tmp/gs-hk.rc -i",
+        &["bind -x '\"\\C-t\": echo BOUND'".to_string()],
+        &["\x14".to_string()],
+        None,
+        &["echo AFTER-BIND".into(), "false".into(), "(exit 3)".into(), "ls /".into(), "ls /".into(), " echo SPACED-RAN".into(), "echo U=$__u".into(), "bash --norc -i".into(), "echo CHILD-ALIVE".into(), "exit".into()],
+        &[],
+    )?;
+    let ev = events(&run.out);
+    check(run.answered, format!("bash: the session ran to its end (tail {})", run.tail()));
+    check(run.out.contains("[st=1]$"), "bash: a PROMPT_COMMAND theme sees the failed command's $?".into());
+    check(run.out.contains("\x1b]133;A\x07[st="), "bash: a PS1 the theme rebuilt still carries 133;A".into());
+    let sub = ev.iter().position(|v| matches!(v, HookVerb::Exec { cmd } if cmd == "(exit 3)"));
+    check(
+        sub.is_some_and(|i| matches!(ev.get(i + 1), Some(HookVerb::Pre { exit: Some(3), .. }))),
+        "bash: a subshell line has its block, with its exit".into(),
+    );
+    // (The repeat is labelled with what bash runs — the alias expanded.)
+    let ls = execs(&ev, "ls /") + execs(&ev, "ls --color=auto /");
+    check(ls == 2, format!("bash: a repeated aliased command has a block each time ({ls})"));
+    check(execs(&ev, "echo SPACED-RAN") == 1, "bash: a space-led command under ignoreboth has its block".into());
+    // (The first `U=` is the typed line's echo; the answer is the one with digits.)
+    let u = run.out.split("U=").skip(1).find_map(|t| t.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<u32>().ok()));
+    check(u.is_some_and(|n| n >= 2), format!("bash: the user's DEBUG trap still runs, and commands run under extdebug (U={u:?})"));
+    check(!run.out.contains("__tc_pre: command not found") && !run.out.contains("__tc_arm: command not found"), "bash: a child shell of an exported PROMPT_COMMAND prints nothing of ours".into());
+    check(run.out.contains("CHILD-ALIVE"), "bash: (the child shell answered)".into());
+    check(run.out.contains("BOUND") && execs(&ev, "echo AFTER-BIND") == 1, "bash: a bind -x key under HISTSIZE=-1 takes no command's block".into());
+    check(execs(&ev, "bind -x '\"\\C-t\": echo BOUND'") == 1, "bash: and opens no phantom one".into());
+    // The history read, on bash's own expansions: entry number and text,
+    // past the flag column — `  123* cmd` marks an entry edited in place
+    // (the old `${c#*[0-9]  }` kept `123* ` in the label, or cut the text at
+    // its own first `<digit><two spaces>`).
+    let hist_fn = {
+        let at = hooks.find("\n__tc_hist() {\n").expect("__tc_hist") + 1;
+        let f = &hooks[at..];
+        f[..f.find("\n}\n").expect("its end") + 2].replace("$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)", "$__fx")
+    };
+    for (line, want) in [("  123* echo 1  hi", "123|echo 1  hi"), ("    7  ls -la", "7|ls -la"), (" 4242  a\nb", "4242|a\nb")] {
+        let script = format!("{hist_fn}\n__fx='{line}'; __tc_hist; printf '%s|%s' \"$__tc_hk\" \"$__tc_hc\"\n");
+        let b64 = crate::daemon::bootstrap::base64_encode(script.as_bytes());
+        let (_, out, err) = rig_exec(&rig, &format!("printf %s {b64} | base64 -d | bash"), b"")?;
+        check(out == want, format!("bash: history entry {line:?} reads as {want:?} (got {out:?} {:?})", err.trim()));
+    }
+    // ── zsh, inside a precmd theme ──
+    let zrc = "__zt() { local st=$?; PROMPT=\"[zst=$st]%# \"; }\nprecmd_functions+=(__zt)\n";
+    let zhooks = crate::daemon::bootstrap::zsh_hooks_body().replace("{TOKEN}", TOK);
+    rig_exec(&rig, "mkdir -p /tmp/gs-hkz", b"")?;
+    put("/tmp/gs-hkz/.zshrc", &format!("{zrc}{zhooks}"))?;
+    let run = pty_session(&rig, "env ZDOTDIR=/tmp/gs-hkz zsh -i", &[], None, &["false".into(), "true".into()], &[])?;
+    check(run.answered, format!("zsh: the session ran to its end (tail {})", run.tail()));
+    check(run.out.contains("\x1b]133;A\x07[zst=1]"), format!("zsh: a PROMPT the theme rebuilt carries 133;A, and the theme saw $? (tail {})", run.tail()));
+    rig_exec(&rig, "rm -rf /tmp/gs-hk.rc /tmp/gs-hkz", b"")?;
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{} hook check(s) failed: {}", bad.len(), bad.join("; "))
     }
 }
 
