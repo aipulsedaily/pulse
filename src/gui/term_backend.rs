@@ -2110,7 +2110,17 @@ impl TermBackend {
             let row = &grid[Line(line)];
             let mut s = String::with_capacity(cols);
             for col in 0..cols {
-                s.push(row[Column(col)].c);
+                let cell = &row[Column(col)];
+                // r2-07 (r2-09 request): a wide char's spacer cell is not a
+                // character — copying it put a phantom space after every CJK
+                // char and emoji in the dashboard preview.
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                s.push(cell.c);
             }
             let trimmed = s.trim_end();
             if trimmed.is_empty() {
@@ -3167,6 +3177,15 @@ mod tests {
         // Title signature still matches.
         b.title = Some("Do you want to proceed?".into());
         assert!(b.looks_like_prompt());
+    }
+
+    /// r2-07 (r2-09 request): the dashboard preview reads wide chars as
+    /// they display — no phantom space after each CJK char or emoji.
+    #[test]
+    fn preview_lines_skip_wide_char_spacers() {
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance("日本語 ok 🚀!".as_bytes());
+        assert_eq!(b.preview_lines(1), vec!["日本語 ok 🚀!".to_string()]);
     }
 
     #[test]

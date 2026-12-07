@@ -1109,6 +1109,9 @@ struct SearchState {
     /// arbitrary rows while output streams. Drift ⇒ debounced recompute;
     /// until it runs the current-match highlight is withheld.
     matches_history: usize,
+    /// The query `matches` were built for (r2-07): a rebuild for the same
+    /// query keeps `current` on the same match.
+    matches_query: String,
     last_build: Instant,
     /// Last user-driven search interaction (query edit / match step): keys
     /// the adaptive drift debounce — engaged users get the snappy rebuild,
@@ -1125,10 +1128,33 @@ impl SearchState {
             matches: Vec::new(),
             current: 0,
             matches_history: 0,
+            matches_query: String::new(),
             last_build: Instant::now(),
             last_user: Instant::now(),
         }
     }
+}
+
+/// r2-07: the index of the match in `matches` that is the old current match
+/// `old` (a match start, built when history held `old_hist` rows) after the
+/// grid moved to `hist` rows: growth shifted every line up by the delta; a
+/// shrink (a trim or a clear) renumbers nothing. Nearest by line, then
+/// column — exact when nothing else moved, the closest survivor otherwise.
+fn nearest_match(
+    matches: &[Match],
+    old: alacritty_terminal::index::Point,
+    old_hist: usize,
+    hist: usize,
+) -> Option<usize> {
+    let target = old.line.0 - hist.saturating_sub(old_hist) as i32;
+    matches
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, m)| {
+            let p = m.start();
+            ((p.line.0 - target).unsigned_abs(), p.column.0.abs_diff(old.column.0))
+        })
+        .map(|(i, _)| i)
 }
 
 /// One terminal's mirrored block records (P2).
@@ -5812,13 +5838,29 @@ impl App {
         }
         self.central_view = CentralView::Dashboard(folder);
         self.search = None;
+        // r2-07 (r2-09 request): the history popup and the blocks panel
+        // anchor to the terminal card the dashboard just replaced — they
+        // cannot render there, yet they kept the dashboard's Esc blocked
+        // and reappeared on ← Back.
+        self.history = None;
+        self.blocks_panel = None;
     }
 
     /// Rebuild the search regex + full-scrollback match list for `id` after the
     /// query changes (V4). Plain-text search: metacharacters are escaped.
     fn recompute_search(&mut self, id: Uuid) {
-        let query = match &self.search {
-            Some(s) => s.query.clone(),
+        // r2-07 (r2-09 request): a rebuild for the SAME query (the output-
+        // drift rebuild) keeps the user on the match they were on; only a
+        // new query starts again from the first match. It used to reset to
+        // match 1 on every drift rebuild — while a log streamed, the
+        // counter and the highlight kept jumping back to the top.
+        let (query, keep) = match &self.search {
+            Some(s) => (
+                s.query.clone(),
+                (s.matches_query == s.query)
+                    .then(|| s.matches.get(s.current).map(|m| (*m.start(), s.matches_history)))
+                    .flatten(),
+            ),
             None => return,
         };
         let (regex, matches) = if query.is_empty() {
@@ -5837,11 +5879,15 @@ impl App {
             }
         };
         let hist = self.terms.get(&id).map(|b| b.history_size()).unwrap_or(0);
+        let current = keep
+            .and_then(|(old, old_hist)| nearest_match(&matches, old, old_hist, hist))
+            .unwrap_or(0);
         if let Some(s) = self.search.as_mut() {
             s.regex = regex;
             s.matches = matches;
-            s.current = 0;
+            s.current = current;
             s.matches_history = hist;
+            s.matches_query = query;
             s.last_build = Instant::now();
         }
     }
@@ -9514,6 +9560,51 @@ mod tests {
             !app.activity[&y].needs_you,
             "the fresh grid shows no prompt — no amber from the old screen"
         );
+    }
+
+    /// r2-07 (r2-09 request): opening the dashboard closes the popups that
+    /// anchor to the terminal card it replaces (they kept its Esc blocked).
+    #[test]
+    fn the_dashboard_closes_card_anchored_popups() {
+        let (mut app, _peer, _ctx, _x, _y) = two_attached();
+        app.history = Some(HistoryPopup::new());
+        app.blocks_panel = Some(BlocksPanel::new());
+        app.enter_dashboard(None);
+        assert!(app.history.is_none() && app.blocks_panel.is_none());
+    }
+
+    /// r2-07 (r2-09 request): the output-drift rebuild keeps the user on
+    /// the match they stepped to (it reset to match 1 on every rebuild);
+    /// a new query still starts from the first match.
+    #[test]
+    fn a_drift_rebuild_keeps_the_current_match() {
+        let (mut app, peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        peer.deliver(D2C::Output { id: x, bytes: b"foo a\r\nbar\r\nfoo b\r\nfoo c\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.search = Some(SearchState::new());
+        app.search.as_mut().unwrap().query = "foo".into();
+        app.recompute_search(x);
+        app.search_step(x, true); // → "foo b"
+        let text_of = |app: &App| {
+            let s = app.search.as_ref().unwrap();
+            let p = *s.matches[s.current].start();
+            let b = &app.terms[&x];
+            let row = &b.term.grid()[p.line];
+            (0..5).map(|c| row[alacritty_terminal::index::Column(c)].c).collect::<String>()
+        };
+        assert_eq!(text_of(&app), "foo b", "premise");
+        // Output scrolls the grid (history grows); the drift rebuild runs.
+        let more: Vec<u8> = (0..40).flat_map(|i| format!("zz{i}\r\n").into_bytes()).collect();
+        peer.deliver(D2C::Output { id: x, bytes: more });
+        app.drain_ipc(&ctx);
+        assert!(app.terms[&x].history_size() > 0, "premise: the grid scrolled");
+        app.recompute_search(x);
+        assert_eq!(text_of(&app), "foo b", "still on the same match after the rebuild");
+        // A new query starts over.
+        app.search.as_mut().unwrap().query = "zz1".into();
+        app.recompute_search(x);
+        assert_eq!(app.search.as_ref().unwrap().current, 0);
     }
 
     /// r2-07: a deleted terminal's remote listings die with it (the r2-M4
