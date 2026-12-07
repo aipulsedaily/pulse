@@ -97,19 +97,19 @@ fn hosts_from_config(
             // A trailing `# comment` ends the pattern list ('#' can never
             // start a host name): `Host devbox # prod box` used to yield
             // "#", "prod" and "box" rows.
-            for tok in rest.split_whitespace().take_while(|t| !t.starts_with('#')) {
-                let tok = tok.trim_matches('"');
-                if tok.is_empty() || tok.contains(['*', '?', '!']) {
+            for tok in config_args(rest) {
+                // A quoted pattern with a space in it is no destination
+                // ssh could be handed.
+                if tok.is_empty() || tok.contains(['*', '?', '!']) || tok.contains(char::is_whitespace) {
                     continue;
                 }
-                if !out.iter().any(|h| h == tok) {
-                    out.push(tok.to_string());
+                if !out.contains(&tok) {
+                    out.push(tok);
                 }
             }
         } else if kw.eq_ignore_ascii_case("include") && depth == 0 {
-            for inc in rest.split_whitespace().take_while(|t| !t.starts_with('#')) {
-                let inc = inc.trim_matches('"');
-                for body in read_include(inc) {
+            for inc in config_args(rest) {
+                for body in read_include(&inc) {
                     for h in hosts_from_config(&body, &mut |_| Vec::new(), 1) {
                         if !out.contains(&h) {
                             out.push(h);
@@ -122,21 +122,59 @@ fn hosts_from_config(
     out
 }
 
+/// An ssh_config argument list: whitespace-separated, `"…"` keeps a value
+/// with spaces whole (OpenSSH's own argv rule — `Include "C:\Users\John
+/// Doe\.ssh\work.conf"` used to split into two broken paths), and an
+/// unquoted `#` word ends the list (a trailing comment).
+fn config_args(rest: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_tok = false;
+    let mut quoted = false;
+    for c in rest.chars() {
+        if quoted {
+            if c == '"' {
+                quoted = false;
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' {
+            quoted = true;
+            in_tok = true;
+        } else if c.is_whitespace() {
+            if in_tok {
+                out.push(std::mem::take(&mut cur));
+                in_tok = false;
+            }
+        } else if c == '#' && !in_tok {
+            return out;
+        } else {
+            cur.push(c);
+            in_tok = true;
+        }
+    }
+    if in_tok {
+        out.push(cur);
+    }
+    out
+}
+
 /// Resolve one `Include` value against ~/.ssh: absolute paths verbatim,
 /// relative ones under the ssh dir; a single trailing `*` component globs via
 /// one read_dir (the common `Include config.d/*` shape). Unreadable ⇒ empty.
 fn read_include_files(ssh_dir: &Path, value: &str) -> Vec<String> {
     let files = match include_target(ssh_dir, value) {
         IncludeTarget::File(p) => vec![p],
-        IncludeTarget::Glob { dir, prefix } => {
+        IncludeTarget::Glob { dir, prefix, suffix } => {
             let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
                 .map(|rd| {
                     rd.flatten()
                         .map(|e| e.path())
                         .filter(|f| {
                             f.is_file()
-                                && f.file_name()
-                                    .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+                                && f.file_name().is_some_and(|n| {
+                                    glob_name_matches(&n.to_string_lossy(), &prefix, &suffix)
+                                })
                         })
                         .collect()
                 })
@@ -156,11 +194,19 @@ fn read_include_files(ssh_dir: &Path, value: &str) -> Vec<String> {
 #[derive(Debug, PartialEq, Eq)]
 enum IncludeTarget {
     File(PathBuf),
-    /// Every file in `dir` whose name starts with `prefix` (a single
-    /// trailing `*`; `config.d/*` is the whole directory, prefix "").
-    Glob { dir: PathBuf, prefix: String },
+    /// Every file in `dir` whose name is `prefix` + anything + `suffix` (ONE
+    /// `*` in the last component: `config.d/*` is the whole directory,
+    /// `conf.d/*.conf` its `.conf` files, `conf.d/work-*` a prefix). The
+    /// `*.conf` shape used to be skipped outright, so every host in those
+    /// files was missing from the launcher.
+    Glob { dir: PathBuf, prefix: String, suffix: String },
     /// Richer glob shapes: not followed.
     Skip,
+}
+
+/// Does a file name match a one-`*` pattern `prefix*suffix`?
+fn glob_name_matches(name: &str, prefix: &str, suffix: &str) -> bool {
+    name.len() >= prefix.len() + suffix.len() && name.starts_with(prefix) && name.ends_with(suffix)
 }
 
 /// Resolve an `Include` value: `~/` (or `~\`) against the home dir (the
@@ -178,23 +224,20 @@ fn include_target(ssh_dir: &Path, value: &str) -> IncludeTarget {
         None => ssh_dir.join(value),
     };
     let s = base.to_string_lossy().into_owned();
-    match s.strip_suffix('*') {
-        Some(head) if !head.contains(['*', '?']) => {
-            if head.ends_with(['/', '\\']) {
-                IncludeTarget::Glob { dir: PathBuf::from(head), prefix: String::new() }
-            } else {
-                let p = Path::new(head);
-                IncludeTarget::Glob {
-                    dir: p.parent().map(Path::to_path_buf).unwrap_or_default(),
-                    prefix: p
-                        .file_name()
-                        .map(|f| f.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                }
-            }
-        }
-        _ if s.contains(['*', '?']) => IncludeTarget::Skip,
-        _ => IncludeTarget::File(base),
+    if !s.contains(['*', '?']) {
+        return IncludeTarget::File(base);
+    }
+    // Only the LAST component may carry a wildcard, and only one `*`.
+    let cut = s.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let (dir, name) = s.split_at(cut);
+    if dir.contains(['*', '?']) || name.contains('?') || name.matches('*').count() != 1 {
+        return IncludeTarget::Skip;
+    }
+    let (prefix, suffix) = name.split_once('*').unwrap_or((name, ""));
+    IncludeTarget::Glob {
+        dir: PathBuf::from(dir),
+        prefix: prefix.to_string(),
+        suffix: suffix.to_string(),
     }
 }
 
@@ -397,18 +440,27 @@ Include extra.conf nested.conf
         let ssh = Path::new("C:\\Users\\a\\.ssh");
         assert_eq!(
             include_target(ssh, "config.d/*"),
-            IncludeTarget::Glob { dir: PathBuf::from("C:\\Users\\a\\.ssh\\config.d/"), prefix: String::new() }
+            IncludeTarget::Glob {
+                dir: PathBuf::from("C:\\Users\\a\\.ssh\\config.d/"),
+                prefix: String::new(),
+                suffix: String::new()
+            }
         );
         assert_eq!(
             include_target(ssh, "~/.ssh/config.d/*"),
             IncludeTarget::Glob {
                 dir: PathBuf::from("C:\\Users\\a\\.ssh/config.d/"),
-                prefix: String::new()
+                prefix: String::new(),
+                suffix: String::new()
             }
         );
         assert_eq!(
             include_target(ssh, "conf.d/work-*"),
-            IncludeTarget::Glob { dir: PathBuf::from("C:\\Users\\a\\.ssh\\conf.d"), prefix: "work-".into() }
+            IncludeTarget::Glob {
+                dir: PathBuf::from("C:\\Users\\a\\.ssh\\conf.d"),
+                prefix: "work-".into(),
+                suffix: String::new()
+            }
         );
         assert_eq!(
             include_target(ssh, "~\\extra.conf"),
@@ -424,6 +476,66 @@ Include extra.conf nested.conf
         );
         assert_eq!(include_target(ssh, "a*/b*"), IncludeTarget::Skip);
         assert_eq!(include_target(ssh, "c?nf"), IncludeTarget::Skip);
+    }
+
+    /// r2-09: `Include conf.d/*.conf` — the shape most generated configs use
+    /// — was skipped as a "richer glob", so none of those hosts reached the
+    /// launcher. One `*` anywhere in the last component now globs.
+    #[test]
+    fn include_globs_with_a_suffix_are_followed() {
+        let ssh = Path::new("C:\\Users\\a\\.ssh");
+        assert_eq!(
+            include_target(ssh, "conf.d/*.conf"),
+            IncludeTarget::Glob {
+                dir: PathBuf::from("C:\\Users\\a\\.ssh\\conf.d"),
+                prefix: String::new(),
+                suffix: ".conf".into()
+            }
+        );
+        assert_eq!(
+            include_target(ssh, "~/.ssh/hosts-*.cfg"),
+            IncludeTarget::Glob {
+                dir: PathBuf::from("C:\\Users\\a\\.ssh"),
+                prefix: "hosts-".into(),
+                suffix: ".cfg".into()
+            }
+        );
+        assert_eq!(include_target(ssh, "conf.d/*.*"), IncludeTarget::Skip, "two stars");
+        assert!(glob_name_matches("work.conf", "", ".conf"));
+        assert!(!glob_name_matches("work.conf.bak", "", ".conf"));
+        assert!(!glob_name_matches("ab", "ab", "b"), "prefix and suffix may not overlap");
+
+        // End to end over a real directory.
+        let dir = std::env::temp_dir().join(format!("pulse_r2_09_inc_{}", std::process::id()));
+        let confd = dir.join("conf.d");
+        std::fs::create_dir_all(&confd).unwrap();
+        std::fs::write(confd.join("a.conf"), "Host alpha\n").unwrap();
+        std::fs::write(confd.join("b.conf"), "Host beta\n").unwrap();
+        std::fs::write(confd.join("notes.txt"), "Host not-a-host\n").unwrap();
+        let mut inc = |v: &str| read_include_files(&dir, v);
+        let hosts = hosts_from_config("Include conf.d/*.conf\n", &mut inc, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(hosts, vec!["alpha", "beta"]);
+    }
+
+    /// r2-09 (Neon #5): a quoted Include path with a space stays ONE path;
+    /// a quoted Host pattern with a space is no destination.
+    #[test]
+    fn config_arguments_honour_quotes() {
+        assert_eq!(
+            config_args(r#""C:\Users\John Doe\.ssh\work.conf" extra.conf # c"#),
+            vec![r"C:\Users\John Doe\.ssh\work.conf", "extra.conf"]
+        );
+        assert_eq!(config_args("a#b c"), vec!["a#b", "c"], "# inside a word is not a comment");
+        assert_eq!(config_args(r#""" x"#), vec!["", "x"]);
+        let mut reads: Vec<String> = Vec::new();
+        let mut inc = |v: &str| -> Vec<String> {
+            reads.push(v.to_string());
+            Vec::new()
+        };
+        let cfg = "Include \"C:\\Users\\John Doe\\.ssh\\work.conf\"\nHost \"two words\" box\n";
+        assert_eq!(hosts_from_config(cfg, &mut inc, 0), vec!["box"]);
+        assert_eq!(reads, vec![r"C:\Users\John Doe\.ssh\work.conf"]);
     }
 
     /// Polish: PowerShell 7 is offered exactly when `pwsh.exe` resolves on
