@@ -377,29 +377,6 @@ pub(crate) fn nested_shell_line(cursor_row: &str) -> NestedShellLine {
     }
 }
 
-/// PERMANENT-EDITOR exception (the one auto-yield left): a RUNNING command
-/// asking a question on the primary screen — `password:` / passphrase (git
-/// credential, sudo, ssh inside a script), `(yes/no)?` host-key checks, and
-/// apt/pacman-style `(y/n)` / `[Y/n]` confirms — must get the keys, so the
-/// busy-Compose editor steps aside for it. Cursor-row-anchored and
-/// render-only like `detect_auth_prompt`/`nested_shell_line` (which it
-/// reuses): a false negative degrades to the click-to-grid escape hatch, a
-/// false positive degrades to the old always-yield busy behavior — both are
-/// exactly yesterday's UX, never a wrong cover.
-pub(crate) fn inline_interactive_prompt(cursor_row: &str) -> bool {
-    if detect_auth_prompt(cursor_row) != AuthPrompt::None {
-        return true;
-    }
-    let t = cursor_row.trim_end().to_ascii_lowercase();
-    // End-anchored y/n confirm shapes (mirroring the auth classifier's
-    // suffix discipline — mid-row "password" text can never match).
-    [
-        "(y/n)?", "(y/n)", "(y/n):", "[y/n]", "[y/n]?", "[y/n]:",
-    ]
-    .iter()
-    .any(|suf| t.ends_with(suf))
-}
-
 /// D2: grid-observed shell-prompt shape at the cursor (the heuristic
 /// composer's arm signal in markerless nested shells — validated against 20
 /// real captured prompt shapes and 17 adversarial negatives in the D2
@@ -1031,6 +1008,11 @@ pub struct ComposerState {
     /// The row the optimistic cover blanks THIS frame (set by
     /// `maintain_heur_cover` in tick, read by `heur_cover_optimistic`).
     heur_cover_row: Option<i32>,
+    /// r2-02: a quiet-tier question (`Enter a value: `) is on the cursor row
+    /// of a running command, waiting out `prompt_detect::QUESTION_QUIET`:
+    /// the instant to look again. An idle terminal makes no frames, so
+    /// `tick_wakeup` schedules it.
+    prompt_wake: Option<Instant>,
 }
 
 impl ComposerState {
@@ -1094,6 +1076,7 @@ impl Default for ComposerState {
             heur_cover_gen: None,
             heur_cover_revoked: false,
             heur_cover_row: None,
+            prompt_wake: None,
         }
     }
 }
@@ -1745,6 +1728,74 @@ impl ComposerState {
             self.mode = ComposerMode::Raw(RawReason::UserRaw);
             self.want_focus = false;
         }
+    }
+
+    /// r2-02: the inline-prompt yield's decision for this busy-Compose frame
+    /// (the tick's call site). Probes the cursor's logical line and applies
+    /// the tier: an immediate shape yields now, a quiet-tier question yields
+    /// once output has been quiet for `QUESTION_QUIET`, and until then parks
+    /// a wakeup (`prompt_wake`) so an idle terminal still gets the frame.
+    fn prompt_yield_due(&mut self, backend: &TermBackend, now: Instant) -> bool {
+        use super::prompt_detect::{probe, verdict, Verdict};
+        self.prompt_wake = None;
+        match verdict(&probe(backend), backend.last_output_at(), now) {
+            Verdict::Yield(_) => true,
+            Verdict::Pending(at) => {
+                self.prompt_wake = Some(at);
+                false
+            }
+            Verdict::None => false,
+        }
+    }
+
+    /// The busy editor steps aside for the running program (the inline-
+    /// prompt auto-yield and the busy click share it): nothing fires, the
+    /// queue folds into the visible draft (never lost, never blind-run),
+    /// `Raw(Busy)`, focus released. The episode is NOT consumed, so the next
+    /// fresh prompt latch re-arms AutoArm.
+    fn yield_to_program(&mut self, now: Instant) {
+        self.search_close_quiet();
+        self.fold_pending_into_draft();
+        self.mode = ComposerMode::Raw(RawReason::Busy);
+        self.want_focus = false;
+        self.has_focus = false;
+        self.last_activity = Some(now);
+        self.prompt_wake = None;
+    }
+
+    /// BUSY-scoped click-to-yield (salvaged from `fix/interactive-prompt-
+    /// yield` d84bc6b, narrowed): a plain primary click on the LIVE rows of
+    /// the grid while a command runs (open block / the feed-time
+    /// `busy_since` span) and NO prompt latch is live — exactly the
+    /// busy-Compose state, where no cover is painted and no armed episode
+    /// exists — hands the keyboard to the running program. It is the
+    /// mouse-first way to answer every question the detector misses
+    /// (`input()` with no prompt, `cat`, a prompt in a shape nobody
+    /// anticipated). Only `on_live_rows` clicks count (the caller's
+    /// geometry: the cursor's row and below), so a click into scrollback to
+    /// select or read output keeps typing in the editor, and a click AT a
+    /// prompt is a strict no-op (Bug 4: pointer never disarms). Returns
+    /// whether it yielded.
+    pub fn busy_click_yield(
+        &mut self,
+        backend: &TermBackend,
+        recs: &[BlockRec],
+        on_live_rows: bool,
+        now: Instant,
+    ) -> bool {
+        if self.mode != ComposerMode::Compose || self.editor_override() || !on_live_rows {
+            return false;
+        }
+        let at_prompt = self.at_prompt_since.is_some() || self.heur_live(backend);
+        let busy = recs.iter().any(|r| r.end_off.is_none()) || self.busy_since.is_some();
+        if at_prompt || !busy {
+            return false;
+        }
+        if trace_enabled() {
+            log::info!("[composer] grid click while busy → editor yields raw");
+        }
+        self.yield_to_program(now);
+        true
     }
 
     /// Drain composer-authored PTY bytes queued during `tick` (the typeahead
@@ -2462,27 +2513,24 @@ impl ComposerState {
                     self.last_activity = Some(now);
                 } else if !inputs.at_prompt
                     && (inputs.open_block || self.busy_since.is_some())
-                    && inline_interactive_prompt(&backend.cursor_row_text())
+                    && self.prompt_yield_due(backend, now)
                 {
                     // Inline-prompt auto-yield (permanent editor's ONE
                     // exception): the running command is asking a question
-                    // on the primary screen (password / host-key / y-n) —
+                    // on the primary screen (password / host-key / y-n /
+                    // press-any-key / a free-text question gone quiet) —
                     // the keys belong to IT. Yield like a deliberate blur:
                     // nothing fires, the queue folds into the visible draft
                     // (never lost, never blind-run), and the gate re-arms
-                    // clean at the next fresh prompt. One bounded cursor-row
-                    // read per busy-Compose frame (the pre-shell labels'
-                    // cost class).
+                    // clean at the next fresh prompt. One bounded grid probe
+                    // per busy-Compose frame (the pre-shell labels' cost
+                    // class).
                     if trace_enabled() {
                         log::info!(
                             "[composer] inline interactive prompt while busy → editor yields raw"
                         );
                     }
-                    self.fold_pending_into_draft();
-                    self.mode = ComposerMode::Raw(RawReason::Busy);
-                    self.want_focus = false;
-                    self.has_focus = false;
-                    self.last_activity = Some(now);
+                    self.yield_to_program(now);
                 } else {
                     // Certainty-loss demotion (restored-render fix): Compose
                     // whose current-prompt cover can no longer be justified
@@ -2644,6 +2692,16 @@ impl ComposerState {
         if let Some(d) = heur_wake {
             if now < d {
                 wake = Some(wake.map_or(d, |x| x.min(d)));
+            }
+        }
+        // r2-02: a quiet-tier question waiting out its quiet window must be
+        // re-checked on time: the program printed its question and will
+        // print nothing more until answered.
+        if self.mode == ComposerMode::Compose {
+            if let Some(d) = self.prompt_wake {
+                if now < d {
+                    wake = Some(wake.map_or(d, |w| w.min(d)));
+                }
             }
         }
         // A pending certainty-loss demotion must fire on time even on a
@@ -5801,7 +5859,35 @@ pub fn show(
             // (which the peek/alpha decisions had to compute before this
             // match): `state` may have moved since, and the lane paint must
             // describe the state as of THIS point, exactly as it always has.
-            match lane_content(state, running, inputs.alt, open_rec.is_some(), now) {
+            let lane = lane_content(state, running, inputs.alt, open_rec.is_some(), now);
+            // r2-02: the running command is asking (the yield already
+            // happened, or the user handed the keyboard over): the lane says
+            // so and offers the one-click answers. Same verdict as the
+            // tick's yield, so the lane never claims a question the editor
+            // did not step aside for.
+            let lane_prompt = match (lane, open_rec) {
+                (LaneContent::Busy, Some(_)) => {
+                    use super::prompt_detect::{probe, verdict, Verdict};
+                    match verdict(&probe(backend), backend.last_output_at(), now) {
+                        Verdict::Yield(p) => Some(p),
+                        Verdict::Pending(at) => {
+                            ui.ctx()
+                                .request_repaint_after(at.saturating_duration_since(now));
+                            None
+                        }
+                        Verdict::None => None,
+                    }
+                }
+                _ => None,
+            };
+            let lane_nested =
+                heur_episode || open_rec.is_some_and(|r| nested_shell_cmd(&r.cmd));
+            // A nested shell's own password line keeps its lock lane
+            // ("keys go straight to the shell") below.
+            let lane_prompt = lane_prompt.filter(|p| {
+                !(lane_nested && p.kind == super::prompt_detect::PromptKind::Secret)
+            });
+            match lane {
                 LaneContent::Editor => unreachable!("mode is Raw"),
                 LaneContent::SessionEnded => {
                     // TEXT_SECONDARY, not FAINT: on a dead ssh tab this line
@@ -5951,6 +6037,87 @@ pub fn show(
                     if let Some(d) = next {
                         ui.ctx().request_repaint_after(d);
                     }
+                }
+                LaneContent::Busy if lane_prompt.is_some() => {
+                    let p = lane_prompt.expect("guard matched Some");
+                    // Inside a nested shell (`sudo su`, a hookless ssh) the
+                    // open block's command is the shell, not the asker.
+                    let who = open_rec
+                        .filter(|_| !lane_nested)
+                        .and_then(|r| super::prompt_detect::asker(&r.cmd));
+                    let answers = super::prompt_detect::quick_answers(&p);
+                    // A click answers once: the chips stand down until the
+                    // program has produced output again AND 300ms passed, so
+                    // a double click can never answer the NEXT question too.
+                    let gate_id = Id::new(("prompt_answered", terminal_id));
+                    let t = ui.input(|i| i.time);
+                    let answered: Option<(u64, f64)> =
+                        ui.ctx().memory(|m| m.data.get_temp(gate_id));
+                    let armed = answered
+                        .is_none_or(|(g, at)| g != backend.feed_gen && t - at >= 0.3);
+                    let mut chips_left = slot_right;
+                    if armed {
+                        let font = FontId::proportional(12.0);
+                        let mut x = slot_right;
+                        for (i, a) in answers.iter().enumerate().rev() {
+                            let g = painter.layout_no_wrap(
+                                a.label.to_string(),
+                                font.clone(),
+                                super::TEXT,
+                            );
+                            let w = g.size().x;
+                            let r = Rect::from_min_max(
+                                Pos2::new(x - w - 12.0, strip_rect.center().y - 11.0),
+                                Pos2::new(x, strip_rect.center().y + 11.0),
+                            );
+                            let resp = ui
+                                .interact(r, Id::new(("prompt_answer", terminal_id, i)), Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(match a.send {
+                                    "\r" => "Sends Enter to the program".to_string(),
+                                    s => format!(
+                                        "Sends \u{201c}{}\u{201d}{} to the program",
+                                        s.trim_end_matches('\r'),
+                                        if s.ends_with('\r') { " + Enter" } else { "" }
+                                    ),
+                                });
+                            let ht = hover_t(ui, terminal_id, a.label, resp.hovered());
+                            let col = if a.primary {
+                                lerp_col(super::ACCENT.gamma_multiply(0.85), super::ACCENT_HOVER, ht)
+                            } else {
+                                lerp_col(super::TEXT_SECONDARY, super::TEXT, ht)
+                            };
+                            let g = painter.layout_no_wrap(a.label.to_string(), font.clone(), col);
+                            painter.galley(
+                                Pos2::new(r.center().x - w / 2.0, r.center().y - g.size().y / 2.0),
+                                g,
+                                col,
+                            );
+                            if resp.clicked() {
+                                out.write.extend_from_slice(a.send.as_bytes());
+                                ui.ctx()
+                                    .memory_mut(|m| m.data.insert_temp(gate_id, (backend.feed_gen, t)));
+                            }
+                            x = r.min.x - 2.0;
+                            chips_left = r.min.x;
+                        }
+                    }
+                    if p.kind == super::prompt_detect::PromptKind::Secret {
+                        draw_lock(&lp, icon_c, super::TEXT_FAINT);
+                    } else {
+                        draw_keyboard(&lp, icon_c, super::TEXT_FAINT);
+                    }
+                    let lpc = lp.with_clip_rect(lp.clip_rect().intersect(Rect::from_min_max(
+                        strip_rect.min,
+                        Pos2::new((chips_left - 12.0).max(lane_x), strip_rect.max.y),
+                    )));
+                    lpc.text(
+                        Pos2::new(label_x, strip_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        super::prompt_detect::lane_label(&p, who.as_deref()),
+                        FontId::proportional(12.0),
+                        super::TEXT_SECONDARY,
+                    );
                 }
                 LaneContent::Busy
                     if open_rec.is_some()
@@ -11916,6 +12083,298 @@ mod tests {
     /// prompts, percentages, plain output and colons-without-keywords never
     /// match (a false positive is only ever the old always-yield behavior,
     /// but the negatives keep the permanent editor permanent).
+    /// A running command left at `exec` with an open rec: the busy-Compose
+    /// steady state every r2-02 test starts from (`cmd` echoed, the hold and
+    /// the post-submit window resolved).
+    fn busy_compose(cmd: &str, t0: Instant) -> (ComposerState, TermBackend, Vec<BlockRec>) {
+        let none: Vec<BlockRec> = Vec::new();
+        let mut b = backend_full_screen_prompt();
+        let mut st = ComposerState::default();
+        assert_eq!(sim_frame(&mut st, &mut b, &none, t0), Some(5));
+        st.draft = cmd.into();
+        let _ = st.submit(&b, Some(5), Some("C:\\"));
+        let mut exec = hook_bytes("exec", &format!(r#"{{"c":"{cmd}"}}"#));
+        exec.extend_from_slice(cmd.as_bytes());
+        exec.extend_from_slice(b"\r\n");
+        b.advance_live(&exec);
+        pump_counters(&mut st, &b, t0);
+        st.post_submit = None;
+        st.submit_hold = None;
+        let open = vec![BlockRec {
+            epoch: 1,
+            n: 0,
+            cmd: cmd.into(),
+            cwd: None,
+            exit: None,
+            started_ms: 0,
+            ended_ms: None,
+            start_off: 0,
+            end_off: None,
+            truncated: false,
+            shell: 0,
+        }];
+        (st, b, open)
+    }
+
+    /// THE npm/npx field bug (salvaged from be77c35; v0.1.11: `Ok to
+    /// proceed? (y) ` + `y` + Enter → `npm error canceled`): the single-
+    /// option `(y)` confirm must yield the busy editor the same frame, fold
+    /// the queue into the visible draft and release focus. Fails against the
+    /// old fixed-suffix whitelist, which only knew the `(y/n)` families.
+    #[test]
+    fn npm_single_option_confirm_yields_editor() {
+        let t0 = Instant::now();
+        let (mut st, mut b, recs) = busy_compose("npx ccusage@latest", t0);
+        // The user's `y` + Enter landed while npm was still resolving.
+        st.draft = "y".into();
+        st.queue_draft();
+        b.advance_live(b"Need to install the following packages:\r\nccusage@1.3.2\r\n");
+        st.tick(&b, &recs, true, true, false, t0 + Duration::from_millis(400));
+        assert_eq!(st.mode, ComposerMode::Compose, "ordinary output: editor holds");
+        b.advance_live(b"Ok to proceed? (y) ");
+        let ep_before = st.episode_used;
+        st.tick(&b, &recs, true, true, false, t0 + Duration::from_millis(500));
+        assert_eq!(st.mode, ComposerMode::Raw(RawReason::Busy), "steps aside for (y)");
+        assert!(st.take_pending_clear().is_none(), "the queued answer never blind-fires");
+        assert_eq!(st.draft, "y", "queue folded into the visible draft, not lost");
+        assert!(st.pending.is_empty());
+        assert!(!st.want_focus && !st.has_focus, "focus released to the grid");
+        assert_eq!(st.episode_used, ep_before, "the yield never consumes the episode");
+        // npm finishes; the fresh prompt re-arms clean.
+        let mut d = b"y\r\nInstalling...\r\n".to_vec();
+        d.extend(hook_bytes("pre", r#"{"e":0,"n":2,"d":"C:"}"#));
+        d.extend_from_slice(b"PS C:\\> \x1b]133;B\x07");
+        b.advance_live(&d);
+        let t1 = t0 + Duration::from_millis(900);
+        pump_counters(&mut st, &b, t1);
+        st.tick(&b, &recs, true, true, false, t1);
+        assert_eq!(st.mode, ComposerMode::Compose, "re-arms at the fresh prompt");
+    }
+
+    /// git over HTTPS on a server: `Username for 'https://github.com': `.
+    /// The old classifier knew neither the username prompt nor (because of
+    /// the URL's colon inside the quotes) the `Password for 'https://…':`
+    /// that follows: the user's credentials went into the busy editor and
+    /// were QUEUED to run as commands at the next prompt.
+    #[test]
+    fn git_https_credentials_yield_editor() {
+        for row in [
+            &b"Username for 'https://github.com': "[..],
+            &b"Password for 'https://alice@github.com': "[..],
+        ] {
+            let t0 = Instant::now();
+            let (mut st, mut b, recs) = busy_compose("git push", t0);
+            b.advance_live(row);
+            st.tick(&b, &recs, true, true, false, t0 + Duration::from_millis(50));
+            assert_eq!(
+                st.mode,
+                ComposerMode::Raw(RawReason::Busy),
+                "{}",
+                String::from_utf8_lossy(row)
+            );
+        }
+    }
+
+    /// The quiet tier: terraform's `Enter a value: ` is a free-text
+    /// question. It yields once output has been quiet for QUESTION_QUIET,
+    /// and the tick schedules the wakeup itself (terraform prints nothing
+    /// more, so no output frame would arrive to re-check on).
+    #[test]
+    fn quiet_question_yields_after_silence_with_wakeup() {
+        use crate::gui::prompt_detect::QUESTION_QUIET;
+        let t0 = Instant::now();
+        let (mut st, mut b, recs) = busy_compose("terraform apply", t0);
+        b.advance_live(b"  Only 'yes' will be accepted to approve.\r\n\r\n  Enter a value: ");
+        let fed = b.last_output_at().expect("live output stamped");
+        let wake = st.tick(&b, &recs, true, true, false, fed);
+        assert_eq!(st.mode, ComposerMode::Compose, "still streaming: the editor holds");
+        assert_eq!(wake, Some(fed + QUESTION_QUIET), "the tick asks to look again");
+        st.tick(&b, &recs, true, true, false, fed + QUESTION_QUIET);
+        assert_eq!(st.mode, ComposerMode::Raw(RawReason::Busy), "quiet question yields");
+    }
+
+    /// A long cargo build's status line is not a question: no yield, ever,
+    /// however long it stays quiet.
+    #[test]
+    fn quiet_status_line_never_yields() {
+        let t0 = Instant::now();
+        let (mut st, mut b, recs) = busy_compose("cargo build", t0);
+        b.advance_live(b"   Compiling pulse v0.1.23\r\n    Building [=====>    ] 120/300: pulse");
+        let fed = b.last_output_at().unwrap();
+        st.tick(&b, &recs, true, true, false, fed + Duration::from_secs(30));
+        assert_eq!(st.mode, ComposerMode::Compose);
+        b.advance_live(b"\r\nConnecting to exchange: ");
+        let fed = b.last_output_at().unwrap();
+        st.tick(&b, &recs, true, true, false, fed + Duration::from_secs(30));
+        assert_eq!(st.mode, ComposerMode::Compose, "a status label with a colon holds");
+    }
+
+    /// PowerShell's choice prompt is ~95 columns: on a narrow grid only its
+    /// tail `(default is "Y"): ` is on the cursor row. The probe joins the
+    /// soft-wrapped rows into the logical line, so Remove-Item's confirm
+    /// still yields (the old cursor-row read could never see `[Y] Yes`).
+    #[test]
+    fn wrapped_powershell_choice_yields() {
+        let t0 = Instant::now();
+        let (mut st, mut b, recs) = busy_compose("Remove-Item build", t0);
+        b.advance_live(
+            b"[Y] Yes  [A] Yes to All  [N] No  [L] No to All  [S] Suspend  [?] Help (default is \"Y\"): ",
+        );
+        let (row, _) = b.cursor_prefix_gap();
+        assert!(!row.contains("[Y] Yes"), "precondition: the prompt wrapped ({row:?})");
+        st.tick(&b, &recs, true, true, false, t0 + Duration::from_millis(50));
+        assert_eq!(st.mode, ComposerMode::Raw(RawReason::Busy));
+    }
+
+    /// Layer B (salvaged from d84bc6b, narrowed to the live rows): while a
+    /// command runs and no prompt latch is live, a click on the live rows
+    /// yields the busy editor: the mouse-first escape hatch for every
+    /// question the detector misses. A click into scrollback, a click at an
+    /// armed prompt, and a click under the Editor override are no-ops; the
+    /// episode is never consumed.
+    #[test]
+    fn busy_click_yields_editor_then_rearms() {
+        // At an armed clean prompt: a no-op (Bug 4, pointer never disarms).
+        let b = backend_at_clean_prompt();
+        let t0 = Instant::now();
+        let none: Vec<BlockRec> = Vec::new();
+        let mut st = ComposerState::default();
+        pump_counters(&mut st, &b, t0);
+        st.tick(&b, &none, true, true, false, t0);
+        assert_eq!(st.mode, ComposerMode::Compose);
+        assert!(!st.busy_click_yield(&b, &none, true, t0), "at-prompt click never yields");
+        assert_eq!(st.mode, ComposerMode::Compose);
+
+        // Busy with a question the classifier cannot read.
+        let (mut st, mut b, recs) = busy_compose("some-installer", t0);
+        b.advance_live(b"Continue with install [press y then enter] ");
+        let t1 = t0 + Duration::from_secs(2);
+        st.tick(&b, &recs, true, true, false, t1);
+        assert_eq!(st.mode, ComposerMode::Compose, "classifier miss: editor held");
+        st.draft = "queued next".into();
+        st.queue_draft();
+        assert!(
+            !st.busy_click_yield(&b, &recs, false, t1),
+            "a click into scrollback keeps the editor"
+        );
+        assert_eq!(st.mode, ComposerMode::Compose);
+        st.toggle_keyboard_owner(); // Compose -> Raw(UserRaw)
+        st.toggle_keyboard_owner(); // Raw -> Compose with the Editor override
+        assert!(
+            !st.busy_click_yield(&b, &recs, true, t1),
+            "the user's explicit Editor override outranks a click"
+        );
+        st.input_override = None;
+        let ep_before = st.episode_used;
+        assert!(st.busy_click_yield(&b, &recs, true, t1), "live-row click yields");
+        assert_eq!(st.mode, ComposerMode::Raw(RawReason::Busy));
+        assert_eq!(st.draft, "queued next", "queue folded into the visible draft");
+        assert!(st.pending.is_empty());
+        assert!(!st.want_focus && !st.has_focus);
+        assert_eq!(st.episode_used, ep_before);
+        assert!(!st.busy_click_yield(&b, &recs, true, t1), "already Raw: inert");
+
+        // The fresh prompt re-arms AutoArm.
+        let mut d = b"done\r\n".to_vec();
+        d.extend(hook_bytes("pre", r#"{"e":0,"n":2,"d":"C:"}"#));
+        d.extend_from_slice(b"PS C:\\> \x1b]133;B\x07");
+        b.advance_live(&d);
+        let t2 = t1 + Duration::from_millis(500);
+        pump_counters(&mut st, &b, t2);
+        st.tick(&b, &none, true, true, false, t2);
+        assert_eq!(st.mode, ComposerMode::Compose, "fresh latch re-arms AutoArm");
+    }
+
+    /// The live-row geometry: the cursor row (pinned at the grid bottom) and
+    /// the row above count, rows higher up and a scrolled-back view do not.
+    #[test]
+    fn live_rows_geometry() {
+        use crate::gui::prompt_detect::live_rows_contain;
+        let t0 = Instant::now();
+        let (_, mut b, _) = busy_compose("x", t0);
+        b.advance_live(b"Continue? ");
+        let card = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 6.0 * 16.0 + 24.0));
+        let bottom = card.max.y - super::super::term_view::PAD_B;
+        assert!(live_rows_contain(&b, card, bottom - 8.0), "the cursor row");
+        assert!(live_rows_contain(&b, card, bottom - 24.0), "one row above");
+        assert!(!live_rows_contain(&b, card, bottom - 60.0), "scrollback rows");
+    }
+
+    /// The lane's quick answer through the REAL show() path (headless egui):
+    /// yielded at apt's `[Y/n]`, the lane offers Yes / No, and a click on
+    /// Yes sends exactly `y` + Enter to the program, once (a second click
+    /// before the program has answered sends nothing).
+    #[test]
+    fn lane_quick_answer_sends_once() {
+        let t0 = Instant::now();
+        let (mut st, mut b, recs) = busy_compose("sudo apt install nginx", t0);
+        b.advance_live(b"Do you want to continue? [Y/n] ");
+        st.tick(&b, &recs, true, true, false, t0 + Duration::from_millis(50));
+        assert_eq!(st.mode, ComposerMode::Raw(RawReason::Busy));
+        st.busy_since = Some(Instant::now() - Duration::from_secs(2)); // revealed
+
+        let ctx = egui::Context::default();
+        let strip = Rect::from_min_max(Pos2::new(0.0, 564.0), Pos2::new(800.0, 600.0));
+        let grid = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 564.0));
+        let frame = |st: &mut ComposerState, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = None;
+            let _ = ctx.run_ui(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    out = Some(show(
+                        ui,
+                        strip,
+                        grid,
+                        Uuid::nil(),
+                        st,
+                        &b,
+                        &recs,
+                        1,
+                        true,
+                        false,
+                        false,
+                        FontId::monospace(13.0),
+                        None,
+                        None,
+                        None,
+                    ));
+                });
+            });
+            out.unwrap()
+        };
+        let o = frame(&mut st, vec![]);
+        assert!(o.write.is_empty());
+        let yes = ctx
+            .read_response(Id::new(("prompt_answer", Uuid::nil(), 0usize)))
+            .expect("the Yes answer is on the lane");
+        let no = ctx.read_response(Id::new(("prompt_answer", Uuid::nil(), 1usize)));
+        assert!(no.is_some(), "and No beside it");
+        let p = yes.rect.center();
+        let click = |pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = frame(&mut st, vec![egui::Event::PointerMoved(p), click(true)]);
+        let o = frame(&mut st, vec![click(false)]);
+        assert_eq!(o.write, b"y\r", "Yes sends y + Enter");
+        let _ = frame(&mut st, vec![click(true)]);
+        let o = frame(&mut st, vec![click(false)]);
+        assert!(o.write.is_empty(), "a second click before any output sends nothing");
+    }
+
+    /// The immediate tier on a bare cursor-row string: the predicate the
+    /// pre-r2 `inline_interactive_prompt` was (r2-02 moved the classifier to
+    /// `prompt_detect`; the tick reads its richer probe).
+    fn inline_interactive_prompt(row: &str) -> bool {
+        crate::gui::prompt_detect::classify_row(row, 0).is_some_and(|p| p.immediate)
+    }
+
     #[test]
     fn inline_interactive_prompt_table() {
         for row in [

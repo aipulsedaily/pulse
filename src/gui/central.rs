@@ -778,6 +778,28 @@ impl App {
                 if let Some(st) = self.composers.get_mut(&id) {
                     st.want_focus = true;
                 }
+            } else if plain_mods {
+                // r2-02 busy-scoped click-to-yield: WHILE A COMMAND RUNS (no
+                // latch, no cover, no armed episode), a plain click on the
+                // live rows (the cursor's row and below) hands the keyboard
+                // to the program. It is the mouse-first way to answer a
+                // question the detector missed. A click into scrollback
+                // keeps typing in the editor, and `busy_click_yield` is a
+                // strict no-op at a prompt (Bug 4 above).
+                if let (Some(st), Some(b), Some(card), Some(pos)) = (
+                    self.composers.get_mut(&id),
+                    self.terms.get(&id),
+                    grid_resp.as_ref().map(|r| r.rect),
+                    grid_click_pos,
+                ) {
+                    let recs = self
+                        .blocks
+                        .get(&id)
+                        .map(|bl| bl.recs.as_slice())
+                        .unwrap_or(&[]);
+                    let live = super::prompt_detect::live_rows_contain(b, card, pos.y);
+                    st.busy_click_yield(b, recs, live, now);
+                }
             }
         }
         // QOL §6.1: middle-click release pastes the clipboard through the

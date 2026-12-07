@@ -9,6 +9,9 @@ mod bindings;
 /// `gate()` against real session bytes (pure logic, GUI-free).
 pub mod complete;
 pub mod composer;
+/// r2-02: interactive-prompt detection (y/N, passwords, host keys, press-any-key)
+/// and the lane's quick answers. Pure classifiers plus one bounded grid probe.
+pub(crate) mod prompt_detect;
 /// QOL §4: pure drop translation/quoting/routing. ssh-drop (#26) shares its
 /// `bash_single_quote` and replaces the one Ssh arm in `route_file_drop`.
 pub mod drop;
