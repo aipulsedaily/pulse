@@ -426,6 +426,19 @@ pub struct TermBackend {
     /// stale at worst (the Copy event is processed before this frame's
     /// render).
     pub cur_blank_line: Option<i32>,
+    /// r2-07: the view's selection drag is in progress (primary button held
+    /// since a press that started a local selection). Output never clears
+    /// a selection while this is set — see `clear_live_selection_on_output`.
+    /// Written by the view every frame from its own drag latch.
+    pub selection_held: bool,
+}
+
+/// The first `feed_gen` of a new backend: 2^32 apart per backend, so no two
+/// backends of one GUI ever share a generation number (see the field).
+fn next_feed_gen_base() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BASE: AtomicU64 = AtomicU64::new(0);
+    BASE.fetch_add(1 << 32, Ordering::Relaxed)
 }
 
 /// The single Term::Config constructor — `Term::set_options` replaces the
@@ -482,8 +495,19 @@ impl TermBackend {
             jump_flash: None,
             history_cap: history,
             last_output_at: None,
-            feed_gen: 0,
+            // r2-07: every backend counts in its own disjoint range. The
+            // consumers key caches on the bare number across backend SWAPS
+            // (Reset / sleep freeze-frame / reconnect rebuild a fresh grid
+            // under the same terminal id): the fleet's prompt-signature
+            // verdict, the dashboard preview, the unread baseline, the
+            // composer's heuristic latch. A fresh grid restarting at 0
+            // landed on the old grid's number after its Replay, and the
+            // OLD verdict was reused — a restored terminal whose previous
+            // screen showed a permission prompt went amber on a clean
+            // prompt.
+            feed_gen: next_feed_gen_base(),
             cur_blank_line: None,
+            selection_held: false,
         }
     }
 
@@ -492,37 +516,71 @@ impl TermBackend {
     /// rebuilt from a ≤2MB replay (≈ ≤4k lines). Shrink to the replay
     /// ceiling and truly free the rows (alacritty `set_options` →
     /// `update_history` → `shrink_lines`; measured up to ~35MB per
-    /// saturated 158-col terminal). A history shrink moves every
-    /// history-relative coordinate, so the drop-don't-drift doctrine
-    /// applies — the same clear set as ring saturation: anchors, covers,
-    /// prompt_end, incoming_prompt dropped, chrome degraded via `stale`
-    /// (the next Reset/Replay rebuilds all of it from hints). Scrollback
-    /// beyond the kept tail is lost — exactly what wake already does.
-    /// Returns true when it actually shrank (idempotent; the caller then
-    /// invalidates search).
+    /// saturated 158-col terminal). Scrollback beyond the kept tail is lost
+    /// — exactly what wake already does. Returns true when it actually
+    /// shrank (idempotent; the caller then invalidates search).
+    ///
+    /// r2-07: the shrink drops only the OLDEST rows and renumbers nothing
+    /// (see `drop_oldest_history`), so the surviving anchors and covers
+    /// stay exact. It used to stale the whole feed and clear every cover —
+    /// on EVERY dead or asleep terminal, the first Snapshot after the
+    /// transition, even with 40 lines of scrollback and nothing freed: the
+    /// dead terminal's `❯ cwd cmd` history snapped back to raw `PS …>`
+    /// rows, and an asleep terminal lost the covers its freeze-frame
+    /// re-attach had just restored.
     pub fn shrink_history_for_idle(&mut self) -> bool {
         const IDLE_HISTORY: usize = 2_000;
         if self.history_cap <= IDLE_HISTORY {
             return false;
         }
         self.history_cap = IDLE_HISTORY;
-        // Selection coordinates die with the rows under them.
-        self.term.selection = None;
-        self.term.set_options(term_config(IDLE_HISTORY));
-        if let Some(bf) = self.block_feed.as_mut() {
-            bf.stale = true;
-            bf.anchors.clear();
-            bf.prompt_end = None;
-            bf.incoming_prompt = None;
-            bf.covers.clear();
-        }
-        let h = self.history_size();
-        if let Some(bf) = self.block_feed.as_mut() {
-            bf.last_history = h;
-        }
+        self.drop_oldest_history(IDLE_HISTORY, IDLE_HISTORY);
         // Re-key preview/paint caches (they key on feed_gen).
         self.feed_gen = self.feed_gen.wrapping_add(1);
         true
+    }
+
+    /// Free the OLDEST scrollback rows down to `keep` and leave the ring's
+    /// capacity at `cap_after`. Grid lines are screen-relative — `Line(-1)`
+    /// is always the row just above the screen — so every surviving row
+    /// keeps its coordinate: only what pointed INTO the freed rows dies
+    /// (anchors, covers, a selection reaching up there). The scroll tracker
+    /// is re-baselined to the new depth, so the shrink never reads as an
+    /// ED3. Callers bring the tracker up to date first (`track_scroll`).
+    fn drop_oldest_history(&mut self, keep: usize, cap_after: usize) {
+        // Rows at or above `-keep` survive whatever the current depth (and
+        // under alt the active grid's depth is the alt grid's 0, not the
+        // primary's — never derive the floor from it).
+        let floor = -(keep as i32);
+        if self
+            .term
+            .selection
+            .as_ref()
+            .and_then(|s| s.to_range(&self.term))
+            .is_some_and(|r| r.start.line.0 < floor)
+        {
+            self.term.selection = None;
+        }
+        self.term.set_options(term_config(keep));
+        if cap_after != keep {
+            self.term.set_options(term_config(cap_after));
+        }
+        let h = self.history_size();
+        if let Some(bf) = self.block_feed.as_mut() {
+            bf.anchors.retain(|a| a.line >= floor);
+            bf.covers.retain(|c| c.line >= floor);
+            if bf.prompt_end.is_some_and(|(l, _)| l < floor) {
+                bf.prompt_end = None;
+            }
+            if bf.incoming_prompt.is_some_and(|l| l < floor) {
+                bf.incoming_prompt = None;
+            }
+            // Under alt the primary history is the inactive grid's and the
+            // alt-exit resync owns the baseline.
+            if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+                bf.last_history = h;
+            }
+        }
     }
 
     /// Feed daemon output through the VT parser.
@@ -667,6 +725,15 @@ impl TermBackend {
             return;
         }
         if self.term.grid().display_offset() != 0 {
+            return;
+        }
+        // r2-07: never under the user's hand. A drag in progress over a
+        // streaming log (a bot, `tail -f`, a build) lost its selection to
+        // the next output frame — `update_selection` then no-ops on None,
+        // so nothing on a live screen could be selected at all. The view
+        // mirrors its drag latch into `selection_held`; the policy applies
+        // again from the first output after the release.
+        if self.selection_held {
             return;
         }
         let touches_live = self
@@ -935,6 +1002,15 @@ impl TermBackend {
     /// this split-feed point IS where the prompt string ends and PSReadLine's
     /// input area begins (P3 §5.2).
     fn capture_prompt_end(&mut self) {
+        // r2-07: a 133;B parsed while a full-screen app owns the screen (a
+        // program inside tmux / a pager showing raw marks) is not this
+        // shell's prompt: the cursor is the ALT grid's, and capturing it
+        // wrote alt coordinates into the primary world's prompt end, which
+        // survived the alt exit (a cover armed against an arbitrary row).
+        // Every other capture already ignores the alt grid.
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
         let cur = self.term.grid().cursor.point;
         // v0.1.1 (H1 fix): the capture is provisional ONLY when it carries the
         // ConPTY-reorder SIGNATURE — the 133;B arrived before its prompt text,
@@ -2264,7 +2340,7 @@ impl TermBackend {
         self.term.grid_mut().clear_history();
         self.clear_selection(); // its coordinates just died
         self.jump_flash = None;
-        self.feed_gen += 1; // grid changed: activity/prompt rescans re-run
+        self.feed_gen = self.feed_gen.wrapping_add(1); // grid changed: activity/prompt rescans re-run
         if let Some(bf) = self.block_feed.as_mut() {
             bf.anchors.retain(|a| a.line >= 0);
             if bf.prompt_end.is_some_and(|(l, _)| l < 0) {
@@ -3002,13 +3078,54 @@ mod tests {
         assert!(b.shrink_history_for_idle(), "first shrink reports work done");
         assert!(b.history_size() <= 2_000, "rows past the ceiling are freed");
         let f = b.block_feed.as_ref().unwrap();
-        assert!(f.anchors.is_empty() && f.covers.is_empty());
-        assert!(f.prompt_end.is_none());
-        assert!(f.stale, "in-grid chrome degrades honestly until the next Reset");
+        // r2-07: the anchor sat ~3000 rows up — past the kept tail — so it
+        // died with its row; nothing else was touched and the feed is live.
+        assert!(f.anchors.is_empty(), "the anchor on a freed row died with it");
+        assert!(!f.stale, "a shrink renumbers nothing: the feed stays live");
         assert_ne!(b.feed_gen, gen_before, "paint/preview caches re-key");
         assert!(!b.shrink_history_for_idle(), "idempotent");
         // The grid still parses fine at the reduced cap.
         b.advance_live(b"still alive\r\n");
+    }
+
+    /// r2-07: the idle shrink on a SHORT scrollback (the common dead or
+    /// asleep terminal) frees nothing and must change nothing: covers,
+    /// anchors and the selection stay exactly on their rows. It used to
+    /// stale the feed and wipe every cover, so a dead terminal's
+    /// `❯ cwd cmd` history snapped back to raw prompt rows on the first
+    /// Snapshot after it died.
+    #[test]
+    fn idle_shrink_keeps_covers_anchors_and_selection_it_does_not_free() {
+        let mut b = bhist(40, 5, 10_000);
+        b.advance_live(&prompt_frame(1));
+        b.advance_live(b"ls");
+        let row = b.cursor_line();
+        b.add_history_cover(row, 8, None, "ls".into());
+        let mut data = b"\r\n".to_vec();
+        data.extend(exec_hook("ls"));
+        b.advance_live(&data);
+        for i in 0..12 {
+            b.advance_live(format!("out{i}\r\n").as_bytes());
+        }
+        let covers_before: Vec<i32> = b.healthy_covers().iter().map(|c| c.line).collect();
+        let anchors_before: Vec<i32> = anchors(&b).iter().map(|a| a.line).collect();
+        assert_eq!(covers_before.len(), 1, "premise: the history cover is live");
+        assert!(covers_before[0] < 0, "premise: it scrolled into history");
+        assert_eq!(anchors_before.len(), 1, "premise: one anchor");
+        b.start_selection(SelectionType::Lines, 0.0, 16.0 + 1.0);
+        let sel_before = b.selection_text();
+        assert!(sel_before.is_some(), "premise: a selection");
+
+        assert!(b.shrink_history_for_idle());
+        let f = b.block_feed.as_ref().unwrap();
+        assert!(!f.stale, "nothing freed ⇒ nothing degraded");
+        assert_eq!(
+            b.healthy_covers().iter().map(|c| c.line).collect::<Vec<_>>(),
+            covers_before,
+            "the history cover still paints on its row"
+        );
+        assert_eq!(anchors(&b).iter().map(|a| a.line).collect::<Vec<_>>(), anchors_before);
+        assert_eq!(b.selection_text(), sel_before, "the selection is untouched");
     }
 
     /// Restored-history hints (D2C::ReplayAnchors): verified hints mint
@@ -3257,6 +3374,28 @@ mod tests {
         // Shell-echo backspaces (BS SP BS) erase it again.
         b.advance_live(b"\x08 \x08\x08 \x08\x08 \x08");
         assert!(b.cursor_at_prompt_end());
+    }
+
+    /// r2-07: a 133;B parsed on the ALT screen never becomes the primary
+    /// prompt end (it used to capture the alt grid's cursor and keep it
+    /// past the alt exit).
+    #[test]
+    fn alt_screen_prompt_end_is_ignored() {
+        let mut b = bhist(80, 24, 100);
+        let mut data = hook("pre", r#"{"e":0,"n":1,"d":"C:"}"#);
+        data.extend_from_slice(b"PS C:\\> ");
+        data.extend_from_slice(PROMPT_END);
+        b.advance_live(&data);
+        let pe = b.block_feed.as_ref().unwrap().prompt_end;
+        assert_eq!(pe, Some((0, 8)), "premise: the real prompt end");
+        b.advance_live(b"\x1b[?1049h\x1b[6;11H");
+        b.advance_live(PROMPT_END);
+        b.advance_live(b"\x1b[?1049l");
+        assert_eq!(
+            b.block_feed.as_ref().unwrap().prompt_end,
+            pe,
+            "an alt-screen 133;B never moves the primary prompt end"
+        );
     }
 
     #[test]
@@ -3869,6 +4008,28 @@ mod tests {
             b.term.selection.is_some(),
             "a scrolled-up selection is never touched by output"
         );
+    }
+
+    /// r2-07: a selection being DRAGGED over a streaming primary screen
+    /// survives the output that lands mid-drag; once released, the live
+    /// policy applies again.
+    #[test]
+    fn held_selection_survives_streaming_output() {
+        let mut b = bhist(40, 4, 100);
+        for i in 0..8 {
+            b.advance_live(format!("l{i}\r\n").as_bytes());
+        }
+        b.selection_held = true; // the view's drag latch
+        b.start_selection(SelectionType::Simple, 0.0, 16.0);
+        b.advance_live(b"tick\r\n"); // a log line lands mid-drag
+        b.update_selection(20.0 * 8.0, 16.0 + 1.0);
+        assert!(
+            b.selection_text().is_some_and(|t| !t.is_empty()),
+            "the drag kept its selection through the output"
+        );
+        b.selection_held = false; // released
+        b.advance_live(b"tock\r\n");
+        assert!(b.term.selection.is_none(), "released: the live policy applies again");
     }
 
     /// The alt-screen exemption (the copy-out-of-claude fix): a full-screen

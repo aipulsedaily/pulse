@@ -3099,6 +3099,21 @@ impl App {
                 self.unread.clear();
                 self.activity.clear();
                 self.attention_flashed.clear();
+                // r2-07: everything else keyed to the old connection's grids
+                // and sessions goes with them. A Delete still in flight when
+                // the connection died may never have reached the daemon —
+                // left in `deleting`, a terminal the new snapshot still has
+                // was attached and shown yet refused every later Reset
+                // (`wants_attached`) for the rest of the GUI's life. Search
+                // matches index grids that no longer exist; the remote
+                // listings describe shells a restarted daemon re-spawned;
+                // the blocks panel lists records just cleared; the preview
+                // cache keys would collide with the fresh grids' counters.
+                self.deleting.clear();
+                self.search = None;
+                self.blocks_panel = None;
+                self.comp_cache.clear();
+                self.previews.clear();
                 // Composers are NOT cleared — drafts survive a reconnect
                 // (D8) — but every latch resets so arming waits for live
                 // hooks from the new connection.
@@ -3877,6 +3892,8 @@ impl App {
         // for the GUI's lifetime.
         self.activity.retain(|id, _| ids.contains(id));
         self.attention_flashed.retain(|id| ids.contains(id));
+        // r2-07: the same leak class for the remote-completion listings.
+        self.comp_cache.retain(|id, _| ids.contains(id));
         // r4 perf-gui L3: a snapshot can change a terminal's program/args/
         // inner_cli (its consent lane) — drop the settled skip cache and let
         // the next scan re-derive it (one linear pass, snapshots are rare).
@@ -9406,5 +9423,94 @@ mod tests {
             !app.unread.contains(&x),
             "output already read on screen never marks once the dashboard opens"
         );
+    }
+
+    /// r2-07: a reconnect forgets everything keyed to the old connection.
+    /// The field-shaped consequence: a Delete in flight as the daemon went
+    /// away never reached it, the new snapshot still has the terminal, the
+    /// GUI attaches and shows it — and with its id left in `deleting` it
+    /// refused every later Reset (wake, restore, reconnect) for good.
+    #[test]
+    fn a_reconnect_forgets_the_old_connections_state() {
+        let (mut app, _peer, ctx, x, y) = two_attached();
+        app.deleting.insert(y); // the Delete that never arrived
+        app.search = Some(SearchState::new());
+        app.blocks_panel = Some(BlocksPanel::new());
+        app.comp_cache.entry(x).or_default();
+        app.previews.entry(x).or_default();
+
+        let (client, peer) = crate::gui::ipc::IpcClient::for_test(4243, crate::protocol::PROTO);
+        app.apply_connect(&ctx, Ok(client));
+        assert!(app.deleting.is_empty(), "no Delete survives the connection it was sent on");
+        assert!(app.search.is_none(), "matches into the dropped grids are gone");
+        assert!(app.blocks_panel.is_none());
+        assert!(app.comp_cache.is_empty(), "listings from the old shells are gone");
+        assert!(app.previews.is_empty(), "no preview of a dropped grid");
+
+        // End to end: y is still there, gets attached, and is WANTED — a
+        // Reset of it is acted on (re-attach sent), not ignored.
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![shell_meta(x, 0), shell_meta(y, 1)], ..Default::default() },
+        });
+        app.drain_ipc(&ctx);
+        assert!(app.wants_attached(y), "the surviving terminal is wanted again");
+    }
+
+    /// r2-07: a Reset swaps in a fresh grid; its prompt verdict must come
+    /// from THAT grid. The fresh backend's generation counter used to
+    /// restart at 0 and land, after its Replay, on exactly the number the
+    /// old grid's verdict was cached under — so the old screen's permission
+    /// prompt was "still there", and the re-armed latch went amber over a
+    /// clean restored prompt.
+    #[test]
+    fn a_reset_judges_the_new_grid_not_the_old_verdict() {
+        let (mut app, peer, ctx) = reducer_app();
+        let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![shell_meta(x, 0), shell_meta(y, 1)], ..Default::default() },
+        });
+        peer.deliver(D2C::Replay { id: x, bytes: b"PS C:\\> ".to_vec() });
+        peer.deliver(D2C::StreamPos { id: x, off: 0 });
+        peer.deliver(D2C::Replay { id: y, bytes: b"Do you want to proceed?\r\n".to_vec() });
+        peer.deliver(D2C::StreamPos { id: y, off: 0 });
+        for _ in 0..6 {
+            app.drain_ipc(&ctx);
+        }
+        assert_eq!(app.selected, Some(x), "premise: x shown, y in the background");
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].needs_you, "premise: the waiting prompt latched");
+        // The user looks at it (ack) and goes back to x.
+        app.select_terminal(y);
+        app.update_activity(&ctx, true);
+        app.select_terminal(x);
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&y].needs_you, "premise: acked");
+
+        // y's world is rewritten (a restore): the new screen is a clean prompt.
+        peer.deliver(D2C::Reset { id: y, sub: 1 });
+        app.drain_ipc(&ctx);
+        peer.deliver(D2C::Replay { id: y, bytes: b"PS C:\\> ".to_vec() });
+        peer.deliver(D2C::StreamPos { id: y, off: 0 });
+        app.drain_ipc(&ctx);
+        app.drain_ipc(&ctx);
+        assert!(app.activity[&y].armed, "premise: a Reset re-arms the latch");
+        app.update_activity(&ctx, true);
+        assert!(
+            !app.activity[&y].needs_you,
+            "the fresh grid shows no prompt — no amber from the old screen"
+        );
+    }
+
+    /// r2-07: a deleted terminal's remote listings die with it (the r2-M4
+    /// leak class, missed for `comp_cache`).
+    #[test]
+    fn a_deleted_terminals_listings_are_dropped() {
+        let (mut app, peer, ctx, x, y) = two_attached();
+        app.comp_cache.entry(y).or_default();
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![shell_meta(x, 0)], ..Default::default() },
+        });
+        app.drain_ipc(&ctx);
+        assert!(!app.comp_cache.contains_key(&y));
     }
 }
