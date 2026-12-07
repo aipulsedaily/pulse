@@ -1712,7 +1712,15 @@ impl ComposerState {
             .map(|f| (f.pre_seen, f.exec_seen))
             .unwrap_or((0, 0));
         if pre_shell(running, false, pre_seen, exec_seen, false) {
-            return false;
+            // r2-01: a hooked spawn whose shell NEVER spoke this lifetime
+            // (the remote bootstrap fell back to a hookless `sh -i`: no bash
+            // or no base64 on BusyBox/Alpine/routers). Its prompt never
+            // produces a hook, so it would sit pre-shell (raw, "ssh is
+            // asking") forever. The heuristic latch is exactly the tool for
+            // a markerless shell, and the auth phase cannot false-mint: the
+            // classifier refuses every `password:` / `(yes/no)?` / `code:`
+            // shape. The first real hook edge ends the episode as usual.
+            return true;
         }
         let open = recs.iter().any(|r| r.end_off.is_none());
         open && (self.heur_episode
@@ -2929,7 +2937,11 @@ impl ComposerState {
         if self.heur.is_some() && !self.heur_live(backend) {
             self.heur = None;
         }
-        if self.heur_episode && !recs.iter().any(|r| r.end_off.is_none()) {
+        // r2-01: a hookless lifetime's episode has no opener rec to close
+        // (see `heur_gate`): it lasts until the first hook edge instead.
+        let c = backend.hook_counters();
+        let hookless = pre_shell(running, false, c.pre_seen, c.exec_seen, self.at_prompt_since.is_some());
+        if self.heur_episode && !hookless && !recs.iter().any(|r| r.end_off.is_none()) {
             self.heur_episode = false;
             self.heur = None;
         }

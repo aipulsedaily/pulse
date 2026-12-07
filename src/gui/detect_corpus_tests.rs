@@ -455,7 +455,7 @@ fn corpus_composer_gating() {
             shown(bytes),
             Dest::Editor,
             s.dest(),
-            Some("B01-hookless-login-shell"),
+            None,
         );
     }
 

@@ -654,6 +654,43 @@ fn shell_prompt_classifier_refuses_repl_prompts() {
 
 // ── Neon / corpus findings adopted (r2-01) ──────────────────────────────
 
+/// A hooked ssh spawn whose remote bootstrap fell back to a hookless
+/// `sh -i` never produces a hook: it used to sit pre-shell (raw, "ssh is
+/// asking") for its whole life. The auth phase still never arms (every
+/// credential shape refuses), the shell's prompt does (heuristic latch), and
+/// the episode survives ticks with no opener rec to keep it alive.
+#[test]
+fn a_hookless_login_shell_arms_after_auth() {
+    let mut b = TermBackend::new(GridSize {
+        cols: 60,
+        rows: 8,
+        cell_width: 8.0,
+        cell_height: 16.0,
+    });
+    b.set_stream_pos(0);
+    b.enable_block_scan();
+    let mut st = ComposerState {
+        is_ssh: true,
+        ..Default::default()
+    };
+    let t = out(&mut st, &mut b, b"u@vps's password: ");
+    st.tick(&b, &[], true, true, false, settled(t) + Duration::from_secs(2));
+    assert!(matches!(st.mode, ComposerMode::Raw(_)), "never over a password");
+    assert!(!st.heur_live(&b));
+    let t2 = out(&mut st, &mut b, b"\r\nWelcome to Alpine!\r\n~ $ ");
+    st.tick(&b, &[], true, true, false, settled(t2));
+    assert!(st.heur_live(&b), "the hookless prompt mints");
+    assert_eq!(st.mode, ComposerMode::Compose);
+    assert!(st.heur_episode);
+    // A blur consumes the episode and STAYS consumed across ticks (no
+    // re-mint loop resetting `episode_used` every frame).
+    st.blur_to_grid();
+    for i in 1..5 {
+        st.tick(&b, &[], true, true, false, settled(t2) + Duration::from_millis(16 * i));
+    }
+    assert!(matches!(st.mode, ComposerMode::Raw(_)), "the user's blur holds");
+}
+
 /// Leading-glyph prompts: only the theme's own words after `➜`/`❯`.
 #[test]
 fn leading_glyph_prompts_refuse_typed_text_and_menus() {
