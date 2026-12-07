@@ -3435,12 +3435,27 @@ fn relative_path_token(fam: &complete::Family, raw: &str) -> bool {
 /// Both sides known and naming the same directory (trailing separators
 /// trimmed, ASCII case folded — Windows paths dominate and hook feeds vary
 /// drive-letter case). Either side unknown ⇒ NOT the same (conservative).
+///
+/// r2-04 (Neon #21): a POSIX path (a WSL or remote shell's `$PWD`) is
+/// compared EXACTLY — `/srv/Bot` and `/srv/bot` are two directories there —
+/// and `/` stays `/` (trimmed to "" it matched an empty recorded cwd).
 fn same_cwd(rec: Option<&std::path::Path>, cur: Option<&str>) -> bool {
     let (Some(rec), Some(cur)) = (rec, cur) else {
         return false;
     };
+    let rec = rec.to_string_lossy();
+    if rec.is_empty() || cur.is_empty() {
+        return false;
+    }
+    if rec.starts_with('/') || cur.starts_with('/') {
+        let norm = |s: &str| match s.trim_end_matches('/') {
+            "" => "/".to_string(),
+            t => t.to_string(),
+        };
+        return norm(&rec) == norm(cur);
+    }
     let norm = |s: &str| s.trim_end_matches(['\\', '/']).to_ascii_lowercase();
-    norm(&rec.to_string_lossy()) == norm(cur)
+    norm(&rec) == norm(cur)
 }
 
 /// The grid row the CURRENT-PROMPT cover should BLANK this frame, if any
@@ -5025,10 +5040,17 @@ pub fn show(
                 let ups = if line == 0 { consume_presses(ui, Key::ArrowUp, plain_arrow) } else { 0 };
                 if ups > 0 {
                     let before = state.draft.clone();
+                    // r2-04 (Neon #15): the line being typed when a walk
+                    // STARTS is an undo point — Ctrl+Z after an Up brings it
+                    // back (it used to skip straight past it).
+                    let starting = state.recall.is_none();
                     for _ in 0..ups {
                         state.recall_prev(hrecs);
                     }
                     if state.draft != before {
+                        if starting {
+                            push_undo_point(ui.ctx(), ed_id, &before);
+                        }
                         set_caret_chars(ui.ctx(), ed_id, state.draft.chars().count());
                     }
                 }

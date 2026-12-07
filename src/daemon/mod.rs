@@ -1854,7 +1854,7 @@ impl Core {
         // r2-04: a shell's own history report (side-channel data, like a
         // listing), filed with the blocks lock released.
         let hist_payload = match &ev.verb {
-            blocks::HookVerb::Hist { shell, user, host, list, .. } => Some(remote_hist::HistIn {
+            blocks::HookVerb::Hist { shell, user, host, list } => Some(remote_hist::HistIn {
                 shell: shell.clone(),
                 user: user.clone(),
                 host: host.clone(),
@@ -2286,7 +2286,7 @@ impl Core {
                 client.enqueue(&f);
             }
             // r2-04: the shell worlds the composer scopes its Up arrow by,
-            // read in this same hold (`rhist_on_hook` publishes under it).
+            // read in this same hold (`rhist_on_hook` enqueues under it too).
             if let Some(f) = remote_hist::attach_frame(id, client.proto) {
                 client.enqueue(&f);
             }

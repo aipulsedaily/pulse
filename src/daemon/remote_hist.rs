@@ -221,16 +221,18 @@ pub(crate) fn on_hook(
     hist: Option<&HistIn>,
     live: Option<&HashSet<u64>>,
 ) -> Option<ShellHistView> {
-    let out = {
+    let (out, seq) = {
         let mut g = STORE.lock();
         let map = g.get_or_insert_with(HashMap::new);
         let view = map.entry(id).or_insert_with(|| load(id));
         if !apply(view, shell, nested, hist, live) || view.idents.is_empty() {
             return None;
         }
-        view.clone()
+        // The save's serial is taken in the same hold the view is made in:
+        // saves are ordered exactly as the views were.
+        (view.clone(), SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1)
     };
-    save(id, out.clone());
+    save(id, out.clone(), seq);
     Some(out)
 }
 
@@ -281,8 +283,7 @@ static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// never overwrites a newer one.
 static WRITTEN: Mutex<Option<HashMap<Uuid, u64>>> = Mutex::new(None);
 
-fn save(id: Uuid, view: ShellHistView) {
-    let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+fn save(id: Uuid, view: ShellHistView, seq: u64) {
     // Off the ingest thread: a durable write syncs to disk.
     let write = move || {
         let mut g = WRITTEN.lock();
@@ -492,7 +493,7 @@ mod tests {
     }
 
     fn hist_verb(user: &str, list: &str) -> blocks::HookVerb {
-        blocks::HookVerb::Hist { shell: "bash".into(), user: user.into(), host: "prod".into(), trunc: false, list: list.into() }
+        blocks::HookVerb::Hist { shell: "bash".into(), user: user.into(), host: "prod".into(), list: list.into() }
     }
 
     fn pre() -> blocks::HookVerb {
@@ -585,7 +586,7 @@ mod tests {
         assert!(!path.exists(), "Delete removes the sidecar");
         assert_eq!(view_of(id), None);
         // A save in flight for the deleted terminal never writes it back.
-        save(id, ShellHistView { front: 1, idents: vec![(1, "a@b".into())], ..Default::default() });
+        save(id, ShellHistView { front: 1, idents: vec![(1, "a@b".into())], ..Default::default() }, SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1);
         let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
             assert!(!path.exists(), "a fenced save recreated the sidecar");

@@ -118,8 +118,8 @@ pub enum HookVerb {
     /// read-only, nothing typed. `shell` is the family the body was written
     /// for (`bash`/`zsh`: it decides how `list` is parsed), `user`/`host` the
     /// world the history belongs to (`id -un`, `$HOSTNAME`/`$HOST`), `list`
-    /// the builtin's numbered listing, `trunc` = the newest bytes only (the
-    /// first, partial line already dropped by the shell).
+    /// the builtin's numbered listing — its newest bytes only, a cut's
+    /// first, partial line already dropped by the shell.
     ///
     /// Token-checked like `comp`: a spoofed `hist` never reaches the store,
     /// so nothing a program prints can put a command into the Up arrow.
@@ -128,7 +128,6 @@ pub enum HookVerb {
         shell: String,
         user: String,
         host: String,
-        trunc: bool,
         list: String,
     },
 }
@@ -308,7 +307,7 @@ struct PrePayload {
 /// remote-completion (`bootstrap::COMP_FN`): `d` = the absolute directory the
 /// shell listed, `t` = over-cap flag, `l` = `ls -A -p -L` output.
 /// r2-04 (`bootstrap::HIST_FN`): `s` shell family, `u` user, `h` host,
-/// `t` cut flag, `l` the numbered listing.
+/// `l` the numbered listing.
 #[derive(serde::Deserialize)]
 struct HistPayload {
     #[serde(default)]
@@ -317,8 +316,6 @@ struct HistPayload {
     u: String,
     #[serde(default)]
     h: String,
-    #[serde(default)]
-    t: u8,
     #[serde(default)]
     l: String,
 }
@@ -480,7 +477,6 @@ fn parse_hook(body: &[u8], offset_after: usize) -> Option<BlockEvent> {
                 shell: p.s,
                 user: p.u,
                 host: p.h,
-                trunc: p.t != 0,
                 list: p.l,
             }),
         _ => None,
@@ -2186,14 +2182,13 @@ mod tests {
                 shell: "bash".into(),
                 user: "root".into(),
                 host: "prod".into(),
-                trunc: false,
                 list: "    1  ls\n    2  make".into(),
             })
         );
         let mut damaged = br#"{"s":"bash","u":"u","h":"h","t":1,"l":"    1  printf '"#.to_vec();
         damaged.extend_from_slice(b"\x1b[31m\xff'\\n    2  ok\"}");
         match parse(&damaged) {
-            Some(HookVerb::Hist { list, trunc: true, .. }) => {
+            Some(HookVerb::Hist { list, .. }) => {
                 assert_eq!(
                     super::super::remote_hist::parse_listing("bash", &list),
                     vec!["ok".to_string()],
@@ -2213,7 +2208,7 @@ mod tests {
         let mut l = String::new();
         let mut i = 0usize;
         while l.len() < cap {
-            l.push(if i % 25 == 24 { '\n' } else if i % 8 == 0 { '"' } else { 'x' });
+            l.push(if i % 25 == 24 { '\n' } else if i.is_multiple_of(8) { '"' } else { 'x' });
             i += 1;
         }
         let esc = l.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");

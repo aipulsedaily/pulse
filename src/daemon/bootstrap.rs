@@ -578,20 +578,25 @@ __tc_emit init "{\"v\":1,\"pid\":$$,\"shell\":\"bash\",\"home\":\"$(__tc_json_st
 ///     uses them to tell an entry from a multi-line entry's continuation;
 ///   - `tail -c` keeps the NEWEST bytes. One byte past the cap is read so a
 ///     cut is detected exactly (`wc -c` counts bytes); a cut listing drops
-///     its first, partial line here (so it never starts mid-character) and is
-///     reported `t:1`. `HIST_MAX_BYTES` keeps the hex-encoded OSC body under
+///     its first, partial line here (so it never starts mid-character).
+///     `HIST_MAX_BYTES` keeps the hex-encoded OSC body under
 ///     `blocks::BODY_CAP` with room for JSON escapes;
-///   - the user is `id -un` (an `su` keeps `$USER` from before it), and the
-///     host is the shell's own `$HOSTNAME` / `$HOST`: together the "world"
-///     the history belongs to;
-///   - `command -p` on every utility, like the rest of the hooks.
+///   - the user is `id -un` (an `su` keeps `$USER` from before it; `$USER`
+///     is only the fallback), and the host is the shell's own `$HOSTNAME` /
+///     `$HOST`: together the "world" the history belongs to;
+///   - `command -p` on every utility, like the rest of the hooks; the
+///     listing lines mirror `COMP_FN`'s own (the same `wc -c` cut test) —
+///     the bash body also rides the typed promotion's gzip-packed rc, whose
+///     tty line budget (`r11_a_tests`) the repetition keeps intact;
+///   - every expansion has a default (`${USER-}`, `${HOSTNAME-}`): `set -u`
+///     safe, like the rest of the hooks.
 const HIST_FN: &str = r#"__tc_hist() {
-  local l n u
-  u=$(command -p id -un 2>/dev/null)
+  local l n
   l=$({HCMD} 2>/dev/null | command -p tail -c {HBYTES1} 2>/dev/null; echo x)
-  l=${l%x}; n=$(printf %s "$l" | command -p wc -c 2>/dev/null); n=$((n+0))
-  if [ "$n" -gt {HBYTES} ]; then l=${l#*$'\n'}; n=1; else n=0; fi
-  __tc_emit hist "{\"s\":\"{HSH}\",\"u\":\"$(__tc_json_str "${u:-${USER-}}")\",\"h\":\"$(__tc_json_str "${{HHOST}-}")\",\"t\":$n,\"l\":\"$(__tc_json_str "$l")\"}"
+  l=${l%x}
+  n=$(printf %s "$l" | command -p wc -c 2>/dev/null)
+  [ "$((n+0))" -gt {HBYTES} ] && l=${l#*$'\n'}
+  __tc_emit hist "{\"s\":\"{HSH}\",\"u\":\"$(__tc_json_str "$(command -p id -un 2>/dev/null || printf %s "${USER-}")")\",\"h\":\"$(__tc_json_str "${{HHOST}-}")\",\"l\":\"$(__tc_json_str "$l")\"}"
 }
 "#;
 

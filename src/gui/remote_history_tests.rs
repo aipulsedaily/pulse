@@ -264,7 +264,42 @@ fn every_queued_press_is_a_step() {
     assert_eq!(r.st.draft, "b");
 }
 
+/// Neon #15: Ctrl+Z right after an Up brings back the line that was being
+/// typed (the walk's start is an undo point).
+#[test]
+fn ctrl_z_after_up_restores_the_typed_line() {
+    let mut r = Rig::new(vec![rec(0, "git status")], None, None);
+    r.typed("half");
+    r.press(Key::ArrowUp);
+    assert_eq!(r.st.draft, "git status");
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    r.frame(vec![egui::Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: ctrl }]);
+    assert_eq!(r.st.draft, "half");
+}
+
 // ── The ghost and Ctrl-R follow the same scope ───────────────────────────
+
+/// Neon #21: on a POSIX filesystem `/srv/Bot` and `/srv/bot` are two
+/// directories — a relative command recorded in one is never ghosted in
+/// the other (it was: the comparison folded case). The same directory
+/// still matches, and `/` is `/`.
+#[test]
+fn the_ghost_compares_posix_cwds_exactly() {
+    let mut cat = rec(LOGIN, "cat ./config.yaml");
+    cat.cwd = Some("/srv/Bot".into());
+    let v = ShellHistView { front: LOGIN, front_nested: false, idents: vec![(LOGIN, WORLD.into())], worlds: vec![] };
+    let mut r = Rig::new(vec![cat.clone()], Some(v.clone()), Some("/srv/bot"));
+    r.typed("cat ./c");
+    r.press(Key::ArrowRight);
+    assert_eq!(r.st.draft, "cat ./c", "another directory: no ghost");
+    let mut r = Rig::new(vec![cat], Some(v), Some("/srv/Bot/"));
+    r.typed("cat ./c");
+    r.press(Key::ArrowRight);
+    assert_eq!(r.st.draft, "cat ./config.yaml", "the same directory: ghosted");
+    assert!(same_cwd(Some(std::path::Path::new("/")), Some("/")));
+    assert!(!same_cwd(Some(std::path::Path::new("")), Some("/")));
+    assert!(same_cwd(Some(std::path::Path::new("C:\\Users\\A")), Some("c:\\users\\a\\")), "Windows paths still fold");
+}
 
 /// The history ghost suggests from the front world: inside the server the
 /// server's own history (`up` → `uptime`), at PowerShell never a remote

@@ -1168,7 +1168,7 @@ mod mixed_version_fixture {
             Ok(C2D::PersistHostAnswer { id: got, allow: false, host, nonce: 77 }) => assert_eq!((got, host.as_str()), (id, "u@h")),
             other => panic!("{other:?}"),
         }
-        assert!(PROTO >= 16, "the answer's shape changed in generation 16");
+        const { assert!(PROTO >= 16, "the answer's shape changed in generation 16") };
     }
 
     /// The proto-15 PersistStatus, frozen.

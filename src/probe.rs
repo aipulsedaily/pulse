@@ -7807,40 +7807,6 @@ fn case_nested_completion() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// typed-ssh-nested `pwsh_typed_nested_hooks` — the regression pin for the
-/// FIELD REPORT this branch exists for: in an ordinary hooked LOCAL
-/// PowerShell terminal the user typed `ssh 203.0.113.10`, the remote login
-/// succeeded, and Pulse treated the whole thing as one long-running command —
-/// the local cwd in the composer, `ssh 203.0.113.10 . 7.5 s - Enter queues`
-/// in the lane, and no integration at all in the remote shell.
-///
-/// The root cause was that `tracker::nested_shell_argv` never classified
-/// `ssh`, so no episode opened and v0.1.14's injection never armed. The fix
-/// needed more than a classifier arm, though: the terminal's OWN family is
-/// pwsh, which is not hook-fed, so the exec-hook router returned early, the
-/// injection's family gate refused, and the Win32 tracker would have stamped
-/// the local `C:\...` back over the remote cwd on every tick.
-///
-/// This case exercises exactly that path with `wsl` standing in for `ssh` —
-/// the SAME crossing-opener class (a pwsh terminal one step from a POSIX
-/// world), with no network, no host key and no password, so it runs wherever
-/// `wsl_hooks` does. The ssh argv grammar itself is pinned exhaustively by
-/// `tracker::tests::nested_shell_cmd_truth_table`, and the real ssh link is
-/// field-proven on a disposable rig.
-///
-/// Asserts, end to end through a real ConPTY:
-///   - a TYPED crossing opener in a PWSH terminal opens an episode and arms
-///     an injection (pre-fix: `ArmVerdict::WrongFamily`, nothing at all);
-///   - the POSIX shell one hop away reports its OWN token-checked init;
-///   - the composer gets a PROMPT back, not a forever-Busy span: the opener
-///     rec CLOSES and `at_prompt` certifies;
-///   - the strip shows the INNER cwd — `live_cwd` is a POSIX path and STAYS
-///     one across tracker ticks (the Win32 suppression);
-///   - blocks work inside it, with real exit codes and POSIX cwds;
-///   - DEPTH 2: a `bash` typed inside the crossed world hooks as well and
-///     EXTENDS the chain (the `ssh` -> `sudo su` shape);
-///   - `exit` all the way out retires the breadcrumb and hands the local
-///     shell back, with no stale-token rejection anywhere.
 /// r2-04: the next `D2C::ShellHistory` for `id` that `ok` accepts.
 fn await_shell_view(
     c: &mut Conn,
@@ -8009,6 +7975,43 @@ fn case_remote_history() -> anyhow::Result<()> {
     anyhow::ensure!(seed_at.is_some(), "the shell's own history is beneath: {walked:?}");
     anyhow::ensure!(!walked.iter().any(|c| c.contains("R204_LOCAL_PWSH")), "a PowerShell command inside ssh: {walked:?}");
 
+    // ── zsh: `fc -l`, its own history, a multi-line entry dropped ────────
+    // ZDOTDIR in /tmp: an empty-but-present rc (no newuser wizard) that
+    // names its own history file — no home file of any account is touched.
+    let have_zsh = matches!(
+        ctl_run_retry(&mut ctl, &mut rid, id, "command -v zsh >/dev/null && echo HAVE-ZSH || echo NO-ZSH",
+            Some(RunWait { timeout_ms: 30_000, tail_bytes: 1024 }), 60)?,
+        CtlBody::RunDone { ref output, .. } if output.lines().any(|l| l.trim() == "HAVE-ZSH")
+    );
+    if have_zsh {
+        match ctl_run_retry(
+            &mut ctl,
+            &mut rid,
+            id,
+            "mkdir -p /tmp/r204z && printf 'HISTSIZE=100\\nHISTFILE=/tmp/r204z/hist\\n' > /tmp/r204z/.zshrc && \
+             printf 'echo z204-one\\nfor i in 1 2; do\\\\\\necho $i\\\\\\ndone\\necho z204-two\\n' > /tmp/r204z/hist && echo R204_Z",
+            Some(RunWait { timeout_ms: 30_000, tail_bytes: 1024 }),
+            60,
+        )? {
+            CtlBody::RunDone { output, .. } if output.lines().any(|l| l.trim() == "R204_Z") => {}
+            other => anyhow::bail!("the zsh setup returned {other:?}"),
+        }
+        c.send(&C2D::Input { id, bytes: b"ZDOTDIR=/tmp/r204z zsh\r".to_vec() })?;
+        let z = await_shell_view(&mut c, id, 60, "the nested zsh's history", |v| {
+            v.worlds.iter().any(|(w, e)| *w == world && e.iter().any(|c| c == "echo z204-two"))
+        })?;
+        let ztail = &z.worlds.iter().find(|(w, _)| *w == world).unwrap().1;
+        anyhow::ensure!(
+            ztail.ends_with(&["echo z204-one".to_string(), "echo z204-two".to_string()]),
+            "zsh's own history, the multi-line entry dropped: {ztail:?}"
+        );
+        c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+        await_shell_view(&mut c, id, 60, "bash back in front after zsh", |v| v.front == nested.front)?;
+        let _ = ctl_run_retry(&mut ctl, &mut rid, id, "rm -rf /tmp/r204z", Some(RunWait { timeout_ms: 30_000, tail_bytes: 512 }), 60)?;
+    } else {
+        println!("[probe]   (no zsh on the rig: zsh leg skipped)");
+    }
+
     // ── sudo su: root's world, without the login user's commands ─────────
     let sudo_free = matches!(
         ctl_run_retry(&mut ctl, &mut rid, id, "sudo -n true >/dev/null 2>&1 && echo SUDO-FREE || echo SUDO-GATED",
@@ -8112,6 +8115,40 @@ fn case_remote_history() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// typed-ssh-nested `pwsh_typed_nested_hooks` — the regression pin for the
+/// FIELD REPORT this branch exists for: in an ordinary hooked LOCAL
+/// PowerShell terminal the user typed `ssh 203.0.113.10`, the remote login
+/// succeeded, and Pulse treated the whole thing as one long-running command —
+/// the local cwd in the composer, `ssh 203.0.113.10 . 7.5 s - Enter queues`
+/// in the lane, and no integration at all in the remote shell.
+///
+/// The root cause was that `tracker::nested_shell_argv` never classified
+/// `ssh`, so no episode opened and v0.1.14's injection never armed. The fix
+/// needed more than a classifier arm, though: the terminal's OWN family is
+/// pwsh, which is not hook-fed, so the exec-hook router returned early, the
+/// injection's family gate refused, and the Win32 tracker would have stamped
+/// the local `C:\...` back over the remote cwd on every tick.
+///
+/// This case exercises exactly that path with `wsl` standing in for `ssh` —
+/// the SAME crossing-opener class (a pwsh terminal one step from a POSIX
+/// world), with no network, no host key and no password, so it runs wherever
+/// `wsl_hooks` does. The ssh argv grammar itself is pinned exhaustively by
+/// `tracker::tests::nested_shell_cmd_truth_table`, and the real ssh link is
+/// field-proven on a disposable rig.
+///
+/// Asserts, end to end through a real ConPTY:
+///   - a TYPED crossing opener in a PWSH terminal opens an episode and arms
+///     an injection (pre-fix: `ArmVerdict::WrongFamily`, nothing at all);
+///   - the POSIX shell one hop away reports its OWN token-checked init;
+///   - the composer gets a PROMPT back, not a forever-Busy span: the opener
+///     rec CLOSES and `at_prompt` certifies;
+///   - the strip shows the INNER cwd — `live_cwd` is a POSIX path and STAYS
+///     one across tracker ticks (the Win32 suppression);
+///   - blocks work inside it, with real exit codes and POSIX cwds;
+///   - DEPTH 2: a `bash` typed inside the crossed world hooks as well and
+///     EXTENDS the chain (the `ssh` -> `sudo su` shape);
+///   - `exit` all the way out retires the breadcrumb and hands the local
+///     shell back, with no stale-token rejection anywhere.
 fn case_pwsh_typed_nested_hooks() -> anyhow::Result<()> {
     let Some(distro) = wsl_probe_distro() else {
         return Err(skip("no disposable WSL distro (TC_PROBE_WSL_DISTRO=pulse-probe-<name>, imported for the run)".into()));
