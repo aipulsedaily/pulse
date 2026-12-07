@@ -306,8 +306,15 @@ pub fn default_spawn(seed_cwd: &str) -> SpawnSpec {
 
 /// Tooltip preview of what a spawn spec launches (§3.1: the tooltip IS the
 /// name/kind feedback).
+/// A directory-less spec (ssh) previews as its kind alone — no dangling
+/// " · " separator.
 pub fn spawn_preview(s: &SpawnSpec) -> String {
-    format!("{} · {}", display_kind(&s.kind_tag, &s.program), s.cwd.display())
+    let kind = display_kind(&s.kind_tag, &s.program);
+    if s.cwd.as_os_str().is_empty() {
+        kind
+    } else {
+        format!("{kind} · {}", s.cwd.display())
+    }
 }
 
 /// Map a `SpawnSpec` to a concrete `NewTerminal` (auto-named + uniquified).
@@ -430,12 +437,29 @@ pub fn claude_dir_spec(
 /// its own row (`claude_dir_spec`).
 pub fn shell_last(last: &SpawnSpec) -> SpawnSpec {
     if last.kind_tag == "claude" {
-        SpawnSpec {
-            kind_tag: "powershell".into(),
-            program: "powershell.exe".into(),
-            args: Vec::new(),
-            cwd: last.cwd.clone(),
-        }
+        powershell_at(&last.cwd)
+    } else {
+        dir_base(last)
+    }
+}
+
+fn powershell_at(cwd: &Path) -> SpawnSpec {
+    SpawnSpec {
+        kind_tag: "powershell".into(),
+        program: "powershell.exe".into(),
+        args: Vec::new(),
+        cwd: cwd.to_path_buf(),
+    }
+}
+
+/// The effective sticky base for a DIRECTORY row (recent dir / typed path):
+/// an ssh `last_spawn` has no local directory to open — `spec_from_spawn`
+/// ignores the cwd for ssh and would silently connect to the host instead of
+/// opening the clicked folder — so it heals to the PowerShell default. Every
+/// other kind passes through (directory rows use last_spawn's shell, §4.4).
+pub fn dir_base(last: &SpawnSpec) -> SpawnSpec {
+    if ssh_tag_host(&last.kind_tag).is_some() {
+        powershell_at(&last.cwd)
     } else {
         last.clone()
     }
@@ -571,7 +595,7 @@ pub fn spec_for(
             s.cwd = heal_cwd(&s.kind_tag, &s.cwd);
             Some((nt, s))
         }
-        CandKind::RecentDir { cwd } => dir_spec(cwd, last, folder, taken),
+        CandKind::RecentDir { cwd } => dir_spec(cwd, &dir_base(last), folder, taken),
         CandKind::ClaudeNew => {
             let s = SpawnSpec {
                 kind_tag: "claude".into(),
@@ -683,20 +707,38 @@ pub fn build(
 
     // Recent directories: union of terminal cwd/live_cwd + block-rec cwds,
     // case-insensitive dedupe, MRU by block started_ms, cap 12 (§4.3).
-    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    // An ssh terminal's directories are REMOTE paths (and its spawn cwd is
+    // empty by design): offered here they were a blank row plus remote dirs
+    // posing as local ones that no local shell can open. Skipped, as is any
+    // empty path.
+    let remote: HashSet<Uuid> = state
+        .terminals
+        .iter()
+        .filter(|t| {
+            matches!(
+                crate::state::shell_family(&t.kind, &t.program, &t.args),
+                crate::state::ShellFamily::Ssh { .. }
+            )
+        })
+        .map(|t| t.id)
+        .collect();
     let mut dirs: HashMap<String, (PathBuf, u64)> = HashMap::new();
     let mut counts: HashMap<String, u32> = HashMap::new();
-    for t in &state.terminals {
+    for t in state.terminals.iter().filter(|t| !remote.contains(&t.id)) {
         let eff = t.live_cwd.as_ref().unwrap_or(&t.cwd);
-        *counts.entry(key(eff)).or_default() += 1;
+        if !eff.as_os_str().is_empty() {
+            *counts.entry(dir_key(eff)).or_default() += 1;
+        }
         for p in [Some(&t.cwd), t.live_cwd.as_ref()].into_iter().flatten() {
-            dirs.entry(key(p)).or_insert_with(|| (p.clone(), 0));
+            if !p.as_os_str().is_empty() {
+                dirs.entry(dir_key(p)).or_insert_with(|| (p.clone(), 0));
+            }
         }
     }
-    for (_, recs) in blocks {
+    for (_, recs) in blocks.iter().filter(|(id, _)| !remote.contains(id)) {
         for r in recs.iter() {
-            if let Some(c) = &r.cwd {
-                let e = dirs.entry(key(c)).or_insert_with(|| (c.clone(), 0));
+            if let Some(c) = r.cwd.as_ref().filter(|c| !c.as_os_str().is_empty()) {
+                let e = dirs.entry(dir_key(c)).or_insert_with(|| (c.clone(), 0));
                 e.1 = e.1.max(r.started_ms);
             }
         }
@@ -751,6 +793,19 @@ pub fn build(
         String::new(),
     ));
     out
+}
+
+/// Recent-directory dedupe key: case-insensitive, and blind to a trailing
+/// separator (`C:\dev` and `C:\dev\` were two rows, splitting the
+/// "N terminals" count). A root (`C:\`, `/`) keeps its separator.
+fn dir_key(p: &Path) -> String {
+    let s = p.to_string_lossy().to_lowercase();
+    let t = s.trim_end_matches(['\\', '/']);
+    if t.is_empty() || t.ends_with(':') {
+        s
+    } else {
+        t.to_string()
+    }
 }
 
 /// history::filter's exact rules over label+secondary (§4.3): tokenized
@@ -825,19 +880,29 @@ pub enum EscAct {
     CloseFolderMenu,
     CollapseCustom,
     CollapseSsh,
+    /// A typed filter is the next layer: the first Esc empties it (the
+    /// palette convention), the next one closes.
+    ClearQuery,
     Close,
 }
 
 /// Esc peels one layer at a time (§4.6/§8): folder menu, then whichever
-/// inline expansion is open (custom / ssh — mutually exclusive), then the
-/// palette itself.
-pub fn esc_act(folder_menu_open: bool, custom_open: bool, ssh_open: bool) -> EscAct {
+/// inline expansion is open (custom / ssh — mutually exclusive), then a
+/// non-empty query, then the palette itself.
+pub fn esc_act(
+    folder_menu_open: bool,
+    custom_open: bool,
+    ssh_open: bool,
+    query_nonempty: bool,
+) -> EscAct {
     if folder_menu_open {
         EscAct::CloseFolderMenu
     } else if custom_open {
         EscAct::CollapseCustom
     } else if ssh_open {
         EscAct::CollapseSsh
+    } else if query_nonempty {
+        EscAct::ClearQuery
     } else {
         EscAct::Close
     }
@@ -862,12 +927,39 @@ pub fn enter_act(custom_open: bool, ssh_open: bool) -> EnterAct {
     }
 }
 
-/// Does the query parse as an absolute path (§4.5)?
+/// Does the query parse as an absolute path (§4.5)? Accepts Explorer's
+/// "Copy as path" quotes and forward slashes (`C:/dev`). A UNC path needs
+/// its `\\host\share` shape before it counts: a bare `\\host` would send the
+/// probe into a network lookup while the user is still typing.
 pub fn query_is_pathish(q: &str) -> bool {
-    let q = q.trim();
+    let q = clean_typed_path(q);
     let bytes = q.as_bytes();
-    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\')
-        || q.starts_with("\\\\")
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || q
+            .strip_prefix("\\\\")
+            .and_then(|r| r.split_once('\\'))
+            .is_some_and(|(host, share)| !host.is_empty() && !share.is_empty())
+}
+
+/// The typed query as a path: trimmed, outer quotes dropped, and a drive
+/// path's forward slashes turned into backslashes (so the spawned cwd and
+/// the recorded recent read like every other Windows directory).
+pub fn clean_typed_path(q: &str) -> String {
+    let q = q.trim();
+    let q = q
+        .strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .unwrap_or(q)
+        .trim();
+    let b = q.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        q.replace('/', "\\")
+    } else {
+        q.to_string()
+    }
 }
 
 // ─────────────────────────── state ───────────────────────────
@@ -963,10 +1055,16 @@ impl LauncherState {
 
 // ─────────────────────────── egui view (§4.2/§7) ───────────────────────────
 
-use egui::{Align2, CornerRadius, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, UiBuilder, Vec2};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Id, Key, Modifiers, Painter, Pos2, Rect, Sense, Stroke,
+    UiBuilder, Vec2,
+};
 
 use super::{draw_icon, lerp_col, semibold, Icon};
-use super::{ACCENT, ACCENT_HOVER, OV_HOVER, SURFACE_2, SURFACE_3, SURFACE_4, TEXT, TEXT_FAINT, TEXT_MUTED, TEXT_SECONDARY};
+use super::{
+    ACCENT, ACCENT_HOVER, BG, HOVER_T, OV_HOVER, SURFACE, SURFACE_2, SURFACE_3, SURFACE_4, TEXT,
+    TEXT_FAINT, TEXT_MUTED, TEXT_SECONDARY,
+};
 
 pub struct ViewCtx<'a> {
     pub folders: &'a [crate::state::Folder],
@@ -1022,6 +1120,26 @@ pub fn apply_folder_pick(st: &mut LauncherState, pick: FolderPick, out: &mut Lau
     st.folder_menu = false;
 }
 
+/// Empty the query (first Esc, or the × in the query row): every row comes
+/// back, selection returns to the top, the typed-path probe is dropped.
+/// Pure — unit-tested.
+pub fn clear_query(st: &mut LauncherState) {
+    st.query.clear();
+    st.hits = filter(&st.cands, "");
+    st.sel = 0;
+    st.typed = None;
+}
+
+/// Close both inline expansions and drop any focus intent aimed at their
+/// fields (which are about to stop being painted). Pure — unit-tested.
+pub fn collapse_expansions(st: &mut LauncherState) {
+    if st.custom_open || st.ssh_open {
+        st.custom_open = false;
+        st.ssh_open = false;
+        st.focus_req.clear();
+    }
+}
+
 enum RowRef {
     Typed,
     /// "New Claude session in <typed path>" — rides the same §4.5 probe.
@@ -1032,12 +1150,28 @@ enum RowRef {
 enum Item {
     Label(&'static str),
     Row(RowRef),
+    /// A quiet "no matches" line: the query filtered every real row away
+    /// (only the always-present Custom escape hatch would remain, which
+    /// otherwise reads as if the palette ignored the typing). Never shown
+    /// for a path-shaped query — a nonexistent path gets no chrome (§4.5).
+    Empty,
 }
 
 const ROW_H: f32 = 34.0;
 const LABEL_TOP: f32 = 12.0;
 const LABEL_H: f32 = 16.0;
 const LABEL_BOTTOM: f32 = 4.0;
+/// Right-edge lane reserved on EVERY row for the kb-selection ↩ hint, so a
+/// row's secondary text stays put as the selection moves (it used to jump
+/// 20px left whenever its row became selected).
+const HINT_W: f32 = 22.0;
+/// Inset of the hint lane's glyph centre from the row's right edge (the
+/// query row's clear × sits on the same column).
+const HINT_CX: f32 = 20.0;
+/// The label/secondary inset from the row's left edge (after the glyph).
+const TEXT_X: f32 = 36.0;
+/// Height of the soft edge fade painted where the row list scrolls on.
+const FADE_H: f32 = 18.0;
 
 fn glyph_for(kind: &CandKind) -> Icon {
     match kind {
@@ -1062,8 +1196,10 @@ fn build_plan(st: &LauncherState) -> Vec<Item> {
         items.push(Item::Row(RowRef::Typed));
         items.push(Item::Row(RowRef::TypedClaude));
     }
+    let typed_rows = !items.is_empty();
     let empty_q = st.query.trim().is_empty();
     let mut custom_seen = false;
+    let mut other_rows = false;
     for sec in SECTION_ORDER {
         let cap = if empty_q {
             match sec {
@@ -1090,9 +1226,14 @@ fn build_plan(st: &LauncherState) -> Vec<Item> {
         for i in rows {
             if sec == Section::Custom {
                 custom_seen = true;
+            } else {
+                other_rows = true;
             }
             items.push(Item::Row(RowRef::Cand(i)));
         }
+    }
+    if !empty_q && !typed_rows && !other_rows && !custom_seen && !query_is_pathish(&st.query) {
+        items.push(Item::Empty);
     }
     if !custom_seen {
         // The escape hatch never filters away.
@@ -1127,7 +1268,7 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
                 let elapsed = td.at.elapsed();
                 if elapsed >= Duration::from_millis(250) {
                     td.checked = true;
-                    let p = PathBuf::from(td.q.trim());
+                    let p = PathBuf::from(clean_typed_path(&td.q));
                     td.dir = p.is_dir().then_some(p);
                 } else {
                     ui.ctx()
@@ -1152,35 +1293,84 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
         (false, false, false)
     };
     let esc = vc.keys_enabled
-        && (st.folder_menu || st.custom_open || st.ssh_open || !vc.embedded)
+        && (st.folder_menu
+            || st.custom_open
+            || st.ssh_open
+            || !st.query.is_empty()
+            || !vc.embedded)
         && ui
             .ctx()
             .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+    let esc_a = esc.then(|| esc_act(st.folder_menu, st.custom_open, st.ssh_open, !st.query.is_empty()));
+    // Clearing applies BEFORE the field paints, so the emptied query (and
+    // its hint) shows on this very frame.
+    if esc_a == Some(EscAct::ClearQuery) {
+        clear_query(st);
+    }
 
     // ── query row (36px): ❯ + borderless TextEdit, no input well ──
     let (qrect, _) = ui.allocate_exact_size(Vec2::new(vc.width, 36.0), Sense::hover());
     ui.painter().text(
-        Pos2::new(qrect.min.x + 12.0, qrect.center().y),
-        Align2::LEFT_CENTER,
+        Pos2::new(qrect.min.x + 20.0, qrect.center().y),
+        Align2::CENTER_CENTER,
         "\u{276f}",
         FontId::monospace(13.0),
         ACCENT,
     );
+    // Clear (×): signal-only — present while there is a query to clear,
+    // the mouse twin of the first Esc. Its 24px lane is reserved always so
+    // the field never changes width as the query empties/fills.
+    let clear_rect = Rect::from_center_size(
+        Pos2::new(qrect.max.x - HINT_CX, qrect.center().y),
+        Vec2::splat(20.0),
+    );
+    if !st.query.is_empty() {
+        let cresp = ui.interact(clear_rect, Id::new("launcher_q_clear"), Sense::click());
+        let ct = ui
+            .ctx()
+            .animate_bool_with_time(cresp.id, cresp.hovered(), HOVER_T);
+        if ct > 0.0 {
+            ui.painter()
+                .rect_filled(clear_rect, CornerRadius::same(4), SURFACE_2.gamma_multiply(ct));
+        }
+        draw_icon(
+            ui.painter(),
+            Rect::from_center_size(clear_rect.center(), Vec2::splat(10.0)),
+            Icon::Close,
+            lerp_col(TEXT_MUTED, TEXT, ct),
+        );
+        if cresp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Clear")
+            .clicked()
+        {
+            clear_query(st);
+        }
+    }
+    // The query text starts on the rows' label column (TEXT_X) and the ❯ sits
+    // on their glyph column: one grid from the query down (the text used to
+    // start ~6px left of every label below it).
     let te_rect = Rect::from_min_max(
-        Pos2::new(qrect.min.x + 30.0, qrect.min.y + 7.0),
-        Pos2::new(qrect.max.x - 10.0, qrect.max.y - 7.0),
+        Pos2::new(qrect.min.x + TEXT_X, qrect.min.y + 7.0),
+        Pos2::new(clear_rect.min.x - 6.0, qrect.max.y - 7.0),
     );
     let mut tui = ui.new_child(
         UiBuilder::new()
             .max_rect(te_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
+    let hint = if vc.width < 380.0 {
+        "type to filter\u{2026}"
+    } else {
+        "type to filter \u{2014} shells, folders, paths, sessions"
+    };
     let te = tui.add(
         egui::TextEdit::singleline(&mut st.query)
             .id(Id::new("launcher_q"))
-            .hint_text("type to filter \u{2014} shells, folders, paths, sessions")
+            .hint_text(hint)
             .font(FontId::proportional(13.0))
             .frame(egui::Frame::NONE)
+            .margin(egui::Margin::ZERO)
             .desired_width(te_rect.width()),
     );
     // A focus intent armed when the launcher was opened is claimed here, on
@@ -1200,6 +1390,10 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
     if te.changed() {
         st.hits = filter(&st.cands, &st.query);
         st.sel = 0;
+        // Refining the query retires an open inline expansion: its row may
+        // have just filtered away, and a hidden-but-open expansion froze
+        // Up/Down and made Enter create from fields no longer on screen.
+        collapse_expansions(st);
     }
 
     // ── display plan + keyboard application ──
@@ -1220,11 +1414,12 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
             kb_moved = true;
         }
     }
-    if esc {
+    if let Some(act) = esc_a {
         // Collapsing an expansion must also drop any focus intent aimed at a
         // field inside it: that field is about to stop being painted.
-        match esc_act(st.folder_menu, st.custom_open, st.ssh_open) {
+        match act {
             EscAct::CloseFolderMenu => st.folder_menu = false,
+            EscAct::ClearQuery => {} // applied before the query row painted
             EscAct::CollapseCustom => {
                 st.custom_open = false;
                 st.focus_req.clear();
@@ -1246,7 +1441,9 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
     let ssh_ready = crate::state::ssh_destination(&split_args(&st.ssh_host)).is_some();
     let mut toggle_custom = false;
     let mut toggle_ssh = false;
-    if enter {
+    // An open folder popup owns Enter like it owns Up/Down: Enter used to
+    // spawn the row hidden behind the popup.
+    if enter && !st.folder_menu {
         match enter_act(st.custom_open, st.ssh_open) {
             EnterAct::CreateCustom => {
                 if custom_ready {
@@ -1301,13 +1498,26 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
 
     // ── rows ──
     let width = vc.width;
-    egui::ScrollArea::vertical()
-        .max_height(vc.max_h)
+    let scroll = egui::ScrollArea::vertical()
+        // Floor: a tiny host window must still show a few rows (the embed's
+        // budget can go to ~0 or below on a short window).
+        .max_height(vc.max_h.max(80.0))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             let mut sel_i = 0usize;
             for item in &plan {
                 match item {
+                    Item::Empty => {
+                        let (erect, _) =
+                            ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::hover());
+                        ui.painter().text(
+                            Pos2::new(erect.min.x + TEXT_X, erect.center().y),
+                            Align2::LEFT_CENTER,
+                            "No matching shells, directories or sessions",
+                            FontId::proportional(12.0),
+                            TEXT_MUTED,
+                        );
+                    }
                     Item::Label(lbl) => {
                         ui.add_space(LABEL_TOP);
                         let (lrect, _) = ui
@@ -1361,10 +1571,32 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
                                 )
                             }
                         };
+                        let label_is_path = match rref {
+                            RowRef::Typed | RowRef::TypedClaude => true,
+                            RowRef::Cand(i) => matches!(
+                                st.cands[*i as usize].kind,
+                                CandKind::RecentDir { .. }
+                            ),
+                        };
+                        // The Custom row has no section label of its own:
+                        // a little air keeps it from reading as the last
+                        // row of whatever section precedes it.
+                        if is_custom && this_sel > 0 {
+                            ui.add_space(6.0);
+                        }
                         let (rect, resp) = ui
                             .allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        // An open expansion owns Enter (it creates from the
+                        // fields), so its row stops advertising ↩.
+                        let expanded =
+                            (is_custom && st.custom_open) || (is_ssh_to && st.ssh_open);
                         let p = ui.painter().clone();
+                        // Hover eases in/out (HOVER_T, the app-wide hover
+                        // timing) instead of snapping on and off.
+                        let ht = ui
+                            .ctx()
+                            .animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
                         if selected {
                             // Same selection grammar as the sidebar (§4.2).
                             p.rect_filled(rect, CornerRadius::same(6), super::ACCENT_SUBTLE);
@@ -1374,32 +1606,46 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
                             );
                             p.rect_filled(bar, CornerRadius::same(1), ACCENT);
                         }
-                        if resp.hovered() {
-                            p.rect_filled(rect, CornerRadius::same(6), OV_HOVER);
+                        if ht > 0.0 {
+                            // SURFACE_2 like the history popup and ghost
+                            // buttons (the bare OV_HOVER tint was all but
+                            // invisible); over the selection only the faint
+                            // overlay, so the accent fill keeps its identity.
+                            let fill = if selected { OV_HOVER } else { SURFACE_2 };
+                            p.rect_filled(rect, CornerRadius::same(6), fill.gamma_multiply(ht));
                         }
                         let grect = Rect::from_center_size(
                             Pos2::new(rect.min.x + 20.0, rect.center().y),
                             Vec2::splat(16.0),
                         );
-                        draw_icon(&p, grect.shrink(1.0), glyph, TEXT_MUTED);
-                        // Secondary, right-aligned; the ↩ hint takes the far
-                        // right on the kb-selected row (silent accelerator).
-                        let mut right_x = rect.max.x - 12.0;
-                        if selected {
-                            p.text(
-                                Pos2::new(rect.max.x - 12.0, rect.center().y),
-                                Align2::RIGHT_CENTER,
-                                "\u{21a9}",
-                                FontId::proportional(11.0),
-                                TEXT_FAINT,
+                        // The glyph brightens with the row's emphasis (hover
+                        // or kb selection), like the sidebar's icon buttons.
+                        let emph = if selected { 1.0 } else { ht };
+                        draw_icon(&p, grect.shrink(1.0), glyph, lerp_col(TEXT_MUTED, TEXT_SECONDARY, emph));
+                        // Secondary, right-aligned against a FIXED hint lane;
+                        // the ↩ hint fills that lane on the kb-selected row
+                        // (silent accelerator), so no text shifts as the
+                        // selection moves.
+                        let right_x = rect.max.x - 12.0 - HINT_W;
+                        if selected && !expanded {
+                            paint_return_hint(
+                                &p,
+                                Pos2::new(rect.max.x - HINT_CX, rect.center().y),
+                                TEXT_MUTED,
                             );
-                            right_x -= 20.0;
                         }
                         let mut sec_w = 0.0;
                         if !secondary.is_empty() {
+                            // At most half the text lane, middle-ellipsized
+                            // to fit (head + tail of a path are the useful
+                            // parts): on a narrow palette a long path no
+                            // longer runs over the glyph or squeezes the
+                            // label down to a lone "…".
+                            let max_sec = (right_x - (rect.min.x + TEXT_X)) * 0.5;
+                            let font = FontId::proportional(11.0);
                             let sg = p.layout_no_wrap(
-                                super::middle_ellipsize(&secondary, 44),
-                                FontId::proportional(11.0),
+                                super::ellipsize_to_px(&p, &secondary, &font, max_sec),
+                                font,
                                 TEXT_MUTED,
                             );
                             sec_w = sg.size().x;
@@ -1412,8 +1658,16 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
                         // Label: one line, ending in an ellipsis at its
                         // lane (a long Claude-session title used to be cut
                         // mid-glyph against the secondary text).
-                        let lane_end = right_x - sec_w - 8.0;
-                        let lane_w = (lane_end - (rect.min.x + 36.0)).max(4.0);
+                        let lane_end = right_x - sec_w - 12.0;
+                        let lane_w = (lane_end - (rect.min.x + TEXT_X)).max(4.0);
+                        // Directory labels lose their MIDDLE instead: the
+                        // leaf folder (the part that tells rows apart)
+                        // always survives.
+                        let label = if label_is_path {
+                            super::ellipsize_to_px(&p, &label, &FontId::proportional(13.0), lane_w)
+                        } else {
+                            label
+                        };
                         let mut job = egui::text::LayoutJob::single_section(
                             label,
                             egui::TextFormat::simple(FontId::proportional(13.0), TEXT),
@@ -1421,12 +1675,27 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
                         job.wrap = egui::text::TextWrapping::truncate_at_width(lane_w);
                         let lg = p.layout_job(job);
                         p.galley(
-                            Pos2::new(rect.min.x + 36.0, rect.center().y - lg.size().y / 2.0),
+                            Pos2::new(rect.min.x + TEXT_X, rect.center().y - lg.size().y / 2.0),
                             lg,
                             TEXT,
                         );
                         if kb_moved && selected {
-                            resp.scroll_to_me(None);
+                            // Keep a little context around the kb row (it
+                            // used to stop flush against the clip edge), and
+                            // returning to the first row brings its section
+                            // label back into view too.
+                            let above = if this_sel == 0 {
+                                LABEL_TOP + LABEL_H + LABEL_BOTTOM
+                            } else {
+                                8.0
+                            };
+                            ui.scroll_to_rect(
+                                Rect::from_min_max(
+                                    Pos2::new(rect.min.x, rect.min.y - above),
+                                    Pos2::new(rect.max.x, rect.max.y + 8.0),
+                                ),
+                                None,
+                            );
                         }
                         if resp.clicked() {
                             st.sel = this_sel;
@@ -1468,6 +1737,28 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
                 }
             }
         });
+    // Soft edge fades where the list continues past the viewport: an
+    // overflowing list used to end on a row (or a lone section label) cut
+    // mid-height. Spacing-and-shadow structure, never a divider line.
+    {
+        let vis = scroll.inner_rect;
+        let off = scroll.state.offset.y;
+        let more_above = off > 0.5;
+        let more_below = off + vis.height() < scroll.content_size.y - 0.5;
+        let host = if vc.embedded { BG } else { SURFACE };
+        let p = ui.painter().with_clip_rect(vis);
+        if more_above {
+            edge_fade(&p, Rect::from_min_size(vis.min, Vec2::new(vis.width(), FADE_H)), host, true);
+        }
+        if more_below {
+            edge_fade(
+                &p,
+                Rect::from_min_max(Pos2::new(vis.min.x, vis.max.y - FADE_H), vis.max),
+                host,
+                false,
+            );
+        }
+    }
 
     // Toggles are applied AFTER the body above, so the expansion they open
     // paints for the first time on the NEXT frame. Focus is therefore armed,
@@ -1512,36 +1803,68 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
             .and_then(|id| vc.folders.iter().find(|f| f.id == id))
             .map(|f| f.name.clone())
             .unwrap_or_else(|| "(no folder)".into());
-        let chip_txt = format!("in: {fname} \u{25be}");
-        let cg = p.layout_no_wrap(chip_txt, FontId::proportional(12.0), TEXT_SECONDARY);
+        let hint_font = FontId::proportional(11.0);
+        let hint_w = p
+            .layout_no_wrap(footer_hint(vc.embedded).into(), hint_font.clone(), TEXT_FAINT)
+            .size()
+            .x;
+        // A long folder name is middle-ellipsized to the room left of the
+        // hint: the chip must never paint over it.
+        let chip_font = FontId::proportional(12.0);
+        let chip_budget =
+            (frect.width() - 16.0 - 20.0 - 16.0 - hint_w - (12.0 + HINT_W)).max(60.0);
+        let chip_txt =
+            super::ellipsize_to_px(&p, &format!("in: {fname}"), &chip_font, chip_budget);
+        // Laid out with the PLACEHOLDER colour so `galley`'s colour argument
+        // really tints it (a baked colour made the hover lerp a no-op).
+        let cg = p.layout_no_wrap(chip_txt, chip_font, Color32::PLACEHOLDER);
+        // Text + a painted chevron (the old "▾" text glyph came from a
+        // fallback face: undersized and off the text baseline).
         let chip_rect = Rect::from_min_size(
-            Pos2::new(frect.min.x + 12.0, frect.center().y - 10.0),
-            Vec2::new(cg.size().x + 8.0, 20.0),
+            Pos2::new(frect.min.x + 8.0, frect.center().y - 11.0),
+            Vec2::new(cg.size().x + 8.0 + 14.0 + 6.0, 22.0),
         );
         let chip = ui.interact(chip_rect, Id::new("launcher_folder_chip"), Sense::click());
+        // The pill holds while its menu is open: the chip reads as the
+        // menu's anchor, not as a dead label under an open popup.
         let ct = ui
             .ctx()
-            .animate_bool_with_time(chip.id, chip.hovered(), 0.12);
+            .animate_bool_with_time(chip.id, chip.hovered() || st.folder_menu, HOVER_T);
+        if ct > 0.0 {
+            p.rect_filled(chip_rect, CornerRadius::same(6), SURFACE_2.gamma_multiply(ct));
+        }
+        let fg = lerp_col(TEXT_SECONDARY, TEXT, ct);
+        let text_x = chip_rect.min.x + 8.0;
         p.galley(
-            Pos2::new(chip_rect.min.x + 4.0, chip_rect.center().y - cg.size().y / 2.0),
-            cg,
-            lerp_col(TEXT_SECONDARY, TEXT, ct),
+            Pos2::new(text_x, chip_rect.center().y - cg.size().y / 2.0),
+            cg.clone(),
+            fg,
+        );
+        // The menu opens ABOVE the chip, so the open state points up.
+        let chev = Rect::from_center_size(
+            Pos2::new(text_x + cg.size().x + 4.0 + 5.0, chip_rect.center().y),
+            Vec2::splat(10.0),
+        );
+        draw_icon(
+            &p,
+            chev,
+            if st.folder_menu { Icon::ChevronUp } else { Icon::ChevronDown },
+            lerp_col(TEXT_MUTED, TEXT_SECONDARY, ct),
         );
         if chip
             .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Folder new terminals go into")
             .clicked()
         {
             st.folder_menu = !st.folder_menu;
         }
+        // Right edge on the rows' secondary column (the ↩ lane and the query
+        // row's × share the column to its right): one grid, top to bottom.
         p.text(
-            Pos2::new(frect.max.x - 12.0, frect.center().y),
+            Pos2::new(frect.max.x - 12.0 - HINT_W, frect.center().y),
             Align2::RIGHT_CENTER,
-            if vc.embedded {
-                "Enter creates"
-            } else {
-                "Enter creates  \u{00b7}  Esc"
-            },
-            FontId::proportional(11.0),
+            footer_hint(vc.embedded),
+            hint_font,
             TEXT_FAINT,
         );
 
@@ -1550,8 +1873,50 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
             folder_menu(ui.ctx(), st, vc, chip_rect, &mut out);
         }
     }
-    ui.add_space(6.0);
+    // (No trailing space: the overlay frame's 6px margin already closes the
+    // palette — the extra 6 left the bottom edge twice as deep as the top.)
     out
+}
+
+/// The footer's quiet key hint. The embed never closes on Esc, so it only
+/// names Enter.
+fn footer_hint(embedded: bool) -> &'static str {
+    if embedded {
+        "Enter creates"
+    } else {
+        "Enter creates  \u{00b7}  Esc closes"
+    }
+}
+
+/// The kb-selected row's "Enter" hint as a painted return arrow (⏎ shape,
+/// same 1.5px stroke family as the icon set). The "↩" text glyph it
+/// replaces resolved through a fallback face and read as a stray "⊃".
+fn paint_return_hint(p: &Painter, c: Pos2, col: Color32) {
+    let s = Stroke::new(1.3, col);
+    let (l, r) = (c.x - 4.5, c.x + 4.5);
+    let (top, mid) = (c.y - 4.0, c.y + 2.0);
+    p.line_segment([Pos2::new(r, top), Pos2::new(r, mid)], s);
+    p.line_segment([Pos2::new(r, mid), Pos2::new(l, mid)], s);
+    p.line_segment([Pos2::new(l, mid), Pos2::new(l + 3.0, mid - 3.0)], s);
+    p.line_segment([Pos2::new(l, mid), Pos2::new(l + 3.0, mid + 3.0)], s);
+}
+
+/// A vertical fade from the host background to transparent (`solid_top`:
+/// opaque edge at the top) — the scroll-edge shadow of the row list.
+fn edge_fade(p: &Painter, rect: Rect, host: Color32, solid_top: bool) {
+    let (top, bottom) = if solid_top {
+        (host, Color32::TRANSPARENT)
+    } else {
+        (Color32::TRANSPARENT, host)
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    p.add(mesh);
 }
 
 /// One borderless expansion field on a SURFACE_2 well (shared by the custom
@@ -1570,16 +1935,29 @@ fn expansion_field(
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
     let well = Rect::from_min_max(
-        Pos2::new(rect.min.x + 36.0, rect.min.y + 2.0),
+        Pos2::new(rect.min.x + TEXT_X, rect.min.y + 2.0),
         Pos2::new(rect.max.x - 12.0, rect.max.y - 2.0),
     );
-    ui.painter().rect_filled(well, CornerRadius::same(4), SURFACE_2);
+    let wid = Id::new(id);
+    // Focus lifts the well one surface step (eased) — which of the two
+    // fields has the caret is visible at a glance, with no focus ring.
+    let focused = ui.memory(|m| m.has_focus(wid));
+    let ft = ui
+        .ctx()
+        .animate_bool_with_time(wid.with("focus"), focused, HOVER_T);
+    ui.painter()
+        .rect_filled(well, CornerRadius::same(6), lerp_col(SURFACE_2, SURFACE_3, ft));
+    // The whole well is the field: its padding (outside the TextEdit's own
+    // rect) used to swallow clicks. Registered BEFORE the TextEdit so the
+    // TextEdit stays on top wherever the two overlap.
+    let well_resp = ui
+        .interact(well, wid.with("well"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::Text);
     let mut fui = ui.new_child(
         UiBuilder::new()
             .max_rect(well.shrink2(Vec2::new(8.0, 3.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    let wid = Id::new(id);
     let resp = fui.add(
         egui::TextEdit::singleline(text)
             .id(wid)
@@ -1588,39 +1966,58 @@ fn expansion_field(
             .frame(egui::Frame::NONE)
             .desired_width(well.width() - 16.0),
     );
-    if focus.take_if(wid) {
+    // Both requests name the TextEdit that was just painted above — never a
+    // not-yet-existing id (see `LauncherState::focus_req`).
+    if focus.take_if(wid) || well_resp.clicked() {
         resp.request_focus();
     }
     ui.add_space(2.0);
 }
 
 /// The accent "Create" text-button row (Run ▸ grammar). Returns true when a
-/// ready click landed.
-fn expansion_create(ui: &mut egui::Ui, width: f32, id: &str, ready: bool) -> bool {
+/// ready click landed. `why_not`: shown on hover while not ready, so a
+/// rejected line says what is wrong instead of just looking dead.
+fn expansion_create(
+    ui: &mut egui::Ui,
+    width: f32,
+    id: &str,
+    ready: bool,
+    why_not: Option<&str>,
+) -> bool {
     let (crect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
     let p = ui.painter().clone();
-    let cg = p.layout_no_wrap("Create".into(), FontId::proportional(12.0), ACCENT);
+    // PLACEHOLDER so `galley`'s colour argument applies: a baked ACCENT made
+    // a not-ready Create look exactly as clickable as a ready one.
+    let cg = p.layout_no_wrap("Create".into(), FontId::proportional(12.0), Color32::PLACEHOLDER);
     let brect = Rect::from_min_size(
         Pos2::new(crect.max.x - 12.0 - cg.size().x - 8.0, crect.min.y),
         Vec2::new(cg.size().x + 8.0, 22.0),
     );
     let bresp = ui.interact(brect, Id::new(id), Sense::click());
-    let col = if !ready {
-        TEXT_FAINT
-    } else if bresp.hovered() {
-        ACCENT_HOVER
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(bresp.id, ready && bresp.hovered(), HOVER_T);
+    if t > 0.0 {
+        p.rect_filled(brect, CornerRadius::same(6), SURFACE_2.gamma_multiply(t));
+    }
+    let col = if ready {
+        lerp_col(ACCENT, ACCENT_HOVER, t)
     } else {
-        ACCENT
+        TEXT_FAINT
     };
     p.galley(
         Pos2::new(brect.min.x + 4.0, brect.center().y - cg.size().y / 2.0),
         cg,
         col,
     );
-    bresp
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-        && ready
+    // A not-ready Create is inert: no hand cursor promising a click that
+    // does nothing.
+    let bresp = match (ready, why_not) {
+        (true, _) => bresp.on_hover_cursor(egui::CursorIcon::PointingHand),
+        (false, Some(why)) => bresp.on_hover_text(why),
+        (false, None) => bresp,
+    };
+    bresp.clicked() && ready
 }
 
 /// The §4.6 inline custom-command editor: two borderless fields on SURFACE_2
@@ -1649,7 +2046,7 @@ fn custom_expansion(
         "arguments",
         &mut st.focus_req,
     );
-    if expansion_create(ui, width, "launcher_custom_create", ready) {
+    if expansion_create(ui, width, "launcher_custom_create", ready, None) {
         out.activate = Some(Activation::Custom {
             prog: st.custom_prog.clone(),
             args: st.custom_args.clone(),
@@ -1691,9 +2088,9 @@ fn ssh_expansion(
     } else {
         "\u{00b7} remote hooks off"
     };
-    let tg = p.layout_no_wrap(label.into(), FontId::proportional(12.0), ACCENT);
+    let tg = p.layout_no_wrap(label.into(), FontId::proportional(12.0), Color32::PLACEHOLDER);
     let brect = Rect::from_min_size(
-        Pos2::new(trect.min.x + 36.0, trect.min.y),
+        Pos2::new(trect.min.x + TEXT_X, trect.min.y),
         Vec2::new(tg.size().x + 8.0, 18.0),
     );
     let bresp = ui.interact(brect, Id::new("launcher_ssh_hooks"), Sense::click());
@@ -1715,19 +2112,28 @@ fn ssh_expansion(
         st.ssh_hooks = !st.ssh_hooks;
     }
     // The one-line explanation (§9 RemoteHooks field contract).
+    // Ellipsized at the palette edge: on a narrow window the long sentence
+    // used to run straight off the right side.
     let (erect, _) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::hover());
-    p.text(
-        Pos2::new(erect.min.x + 36.0, erect.center().y),
-        Align2::LEFT_CENTER,
+    let mut job = egui::text::LayoutJob::single_section(
         if st.ssh_hooks {
             "blocks + composer via a one-shot bash bootstrap on the remote; nothing persists there"
         } else {
             "plain ssh \u{2014} no blocks, no composer, no remote cwd tracking"
-        },
-        FontId::proportional(11.0),
+        }
+        .to_string(),
+        egui::TextFormat::simple(FontId::proportional(11.0), TEXT_FAINT),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((width - TEXT_X - 12.0).max(4.0));
+    let eg = p.layout_job(job);
+    p.galley(
+        Pos2::new(erect.min.x + TEXT_X, erect.center().y - eg.size().y / 2.0),
+        eg,
         TEXT_FAINT,
     );
-    if expansion_create(ui, width, "launcher_ssh_create", ready) {
+    let why_not = (!st.ssh_host.trim().is_empty())
+        .then_some("Put the host last \u{2014} ssh flags before it, no remote command after it");
+    if expansion_create(ui, width, "launcher_ssh_create", ready, why_not) {
         out.activate = Some(Activation::Ssh {
             host_line: st.ssh_host.clone(),
             remote_hooks: st.ssh_hooks,
@@ -1737,6 +2143,19 @@ fn ssh_expansion(
     if std::mem::take(&mut st.ssh_reveal) {
         ui.scroll_to_cursor(None);
     }
+}
+
+/// Width of the footer folder-target popup's rows.
+const MENU_W: f32 = 200.0;
+
+/// A small painted check mark (the folder menu's current-target marker).
+fn paint_check(p: &Painter, c: Pos2, col: Color32) {
+    let s = Stroke::new(1.5, col);
+    let a = Pos2::new(c.x - 4.0, c.y);
+    let b = Pos2::new(c.x - 1.0, c.y + 3.0);
+    let d = Pos2::new(c.x + 4.5, c.y - 3.5);
+    p.line_segment([a, b], s);
+    p.line_segment([b, d], s);
 }
 
 /// Footer folder-target popup: "(no folder)", every folder, "New folder…".
@@ -1766,12 +2185,15 @@ fn folder_menu(
             })
             .inner_margin(egui::Margin::same(4))
             .show(ui, |ui| {
-                ui.set_width(200.0);
+                ui.set_width(MENU_W);
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let mut pick: Option<FolderPick> = None;
-                let row = |ui: &mut egui::Ui, key: usize, label: &str, dim: bool| -> bool {
+                // `current`: the row naming today's target carries an accent
+                // check, so the menu answers "where do new terminals go?"
+                // before anything is clicked.
+                let row = |ui: &mut egui::Ui, label: &str, dim: bool, current: bool| -> bool {
                     let (rect, resp) = ui
-                        .allocate_exact_size(Vec2::new(200.0, 24.0), Sense::click());
+                        .allocate_exact_size(Vec2::new(MENU_W, 24.0), Sense::click());
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     if resp.hovered() {
                         // SURFACE_4, not OV_HOVER: on the SURFACE_3 popup the
@@ -1780,25 +2202,46 @@ fn folder_menu(
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(4), SURFACE_4);
                     }
-                    ui.painter().text(
-                        Pos2::new(rect.min.x + 8.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        label,
-                        FontId::proportional(12.0),
-                        if dim { TEXT_SECONDARY } else { TEXT },
+                    let col = if dim { TEXT_SECONDARY } else { TEXT };
+                    // One line, ellipsized before the check lane: a long
+                    // folder name used to paint past the popup's edge.
+                    let mut job = egui::text::LayoutJob::single_section(
+                        label.to_string(),
+                        egui::TextFormat::simple(FontId::proportional(12.0), col),
                     );
-                    let _ = key;
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(MENU_W - 8.0 - 26.0);
+                    let g = ui.painter().layout_job(job);
+                    ui.painter().galley(
+                        Pos2::new(rect.min.x + 8.0, rect.center().y - g.size().y / 2.0),
+                        g,
+                        col,
+                    );
+                    if current {
+                        paint_check(
+                            ui.painter(),
+                            Pos2::new(rect.max.x - 13.0, rect.center().y),
+                            ACCENT,
+                        );
+                    }
                     resp.clicked()
                 };
-                if row(ui, 0, "(no folder)", st.folder.is_some()) {
+                if row(ui, "(no folder)", st.folder.is_some(), st.folder.is_none()) {
                     pick = Some(FolderPick::None_);
                 }
-                for (i, f) in folders.iter().enumerate() {
-                    if row(ui, i + 1, &f.name, false) {
-                        pick = Some(FolderPick::Folder(f.id));
-                    }
-                }
-                if row(ui, usize::MAX, "New folder\u{2026}", true) {
+                // Many folders scroll inside the popup instead of growing it
+                // off the top of the window.
+                egui::ScrollArea::vertical()
+                    .id_salt("launcher_folder_menu_scroll")
+                    .max_height(240.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for f in &folders {
+                            if row(ui, &f.name, false, st.folder == Some(f.id)) {
+                                pick = Some(FolderPick::Folder(f.id));
+                            }
+                        }
+                    });
+                if row(ui, "New folder\u{2026}", true, false) {
                     pick = Some(FolderPick::New);
                 }
                 if let Some(pick) = pick {
@@ -2395,12 +2838,14 @@ mod tests {
     // §12.1-7: key consumption order truth table.
     #[test]
     fn key_plan_truth_table() {
-        // Esc peels: folder menu > custom expansion > ssh expansion > close.
-        assert_eq!(esc_act(true, true, false), EscAct::CloseFolderMenu);
-        assert_eq!(esc_act(true, false, true), EscAct::CloseFolderMenu);
-        assert_eq!(esc_act(false, true, false), EscAct::CollapseCustom);
-        assert_eq!(esc_act(false, false, true), EscAct::CollapseSsh);
-        assert_eq!(esc_act(false, false, false), EscAct::Close);
+        // Esc peels: folder menu > custom expansion > ssh expansion >
+        // a non-empty query > close.
+        assert_eq!(esc_act(true, true, false, true), EscAct::CloseFolderMenu);
+        assert_eq!(esc_act(true, false, true, false), EscAct::CloseFolderMenu);
+        assert_eq!(esc_act(false, true, false, true), EscAct::CollapseCustom);
+        assert_eq!(esc_act(false, false, true, true), EscAct::CollapseSsh);
+        assert_eq!(esc_act(false, false, false, true), EscAct::ClearQuery);
+        assert_eq!(esc_act(false, false, false, false), EscAct::Close);
         // Enter creates from the open expansion's fields, else activates.
         assert_eq!(enter_act(true, false), EnterAct::CreateCustom);
         assert_eq!(enter_act(false, true), EnterAct::CreateSsh);
@@ -2459,7 +2904,7 @@ mod tests {
 
         // Esc layering in the embed: an open folder popup consumes the Esc
         // (CloseFolderMenu) — the embed itself still never closes.
-        assert_eq!(esc_act(true, false, false), EscAct::CloseFolderMenu);
+        assert_eq!(esc_act(true, false, false, false), EscAct::CloseFolderMenu);
     }
 
     /// Shiro report #2 ("the dropdown does nothing on the main screen until
@@ -2559,6 +3004,182 @@ mod tests {
         assert!(!plan
             .iter()
             .any(|i| matches!(i, Item::Row(RowRef::Typed | RowRef::TypedClaude))));
+    }
+
+    fn plan_has_empty(st: &LauncherState) -> bool {
+        build_plan(st).iter().any(|i| matches!(i, Item::Empty))
+    }
+
+    /// Polish: a query that filters every real row away shows ONE quiet
+    /// "no matches" line (above the always-present Custom row) — but never
+    /// for an empty query, a query that still matches something, a query
+    /// matching Custom itself, or a path-shaped query (no chrome for a
+    /// nonexistent typed path, §4.5).
+    #[test]
+    fn no_match_line_only_when_everything_filtered() {
+        let state = SharedState::default();
+        let mut st = LauncherState::new(None, false, Vec::new(), Vec::new());
+        st.cands = build(&state, &[], &degraded_shells(), &[], &[], Path::new("C:\\Work"));
+
+        st.query = String::new();
+        st.hits = filter(&st.cands, &st.query);
+        assert!(!plan_has_empty(&st), "empty query: every row shows");
+
+        st.query = "power".into();
+        st.hits = filter(&st.cands, &st.query);
+        assert!(!plan_has_empty(&st), "a match exists");
+
+        st.query = "zzqx".into();
+        st.hits = filter(&st.cands, &st.query);
+        let plan = build_plan(&st);
+        assert!(matches!(plan[0], Item::Empty), "the line leads");
+        assert!(
+            matches!(plan.last(), Some(Item::Row(RowRef::Cand(i))) if matches!(st.cands[*i as usize].kind, CandKind::Custom)),
+            "the Custom escape hatch still follows it"
+        );
+        assert_eq!(plan.len(), 2);
+
+        st.query = "custom".into();
+        st.hits = filter(&st.cands, &st.query);
+        assert!(!plan_has_empty(&st), "Custom itself matched");
+
+        st.query = "C:\\nope\\nowhere".into();
+        st.hits = filter(&st.cands, &st.query);
+        assert!(!plan_has_empty(&st), "path-shaped: no chrome");
+    }
+
+    /// Polish: the first Esc (or the × in the query row) empties the query
+    /// and restores the full list with the selection back on top.
+    #[test]
+    fn clear_query_restores_the_full_list() {
+        let state = SharedState::default();
+        let mut st = LauncherState::new(None, false, Vec::new(), Vec::new());
+        st.cands = build(&state, &[], &degraded_shells(), &[], &[], Path::new("C:\\Work"));
+        st.query = "C:\\Some".into();
+        st.hits = filter(&st.cands, &st.query);
+        st.sel = 3;
+        st.typed = Some(TypedDir {
+            q: st.query.clone(),
+            at: Instant::now(),
+            checked: true,
+            dir: Some(PathBuf::from("C:\\Some")),
+        });
+        clear_query(&mut st);
+        assert!(st.query.is_empty());
+        assert_eq!(st.hits.len(), st.cands.len(), "every row is back");
+        assert_eq!(st.sel, 0);
+        assert!(st.typed.is_none(), "typed-path rows go with the query");
+        // With the query gone the next Esc closes (overlay).
+        assert_eq!(esc_act(false, false, false, !st.query.is_empty()), EscAct::Close);
+    }
+
+    /// Polish (Neon #3): an ssh terminal contributes no RECENT DIRECTORIES
+    /// row — neither its empty spawn cwd (a blank row) nor its remote cwds /
+    /// block cwds (remote paths no local shell can open) — and `C:\dev` vs
+    /// `C:\dev\` is ONE row whose terminal count is not split.
+    #[test]
+    fn recent_dirs_skip_ssh_and_dedupe_trailing_separators() {
+        let mut state = SharedState::default();
+        let mut ssh = term("box", "", TermKind::Shell);
+        ssh.program = "ssh.exe".into();
+        ssh.args = vec!["devbox".into()];
+        ssh.live_cwd = Some(PathBuf::from("/var/www"));
+        let ssh_id = ssh.id;
+        state.terminals.push(ssh);
+        state.terminals.push(term("a", "C:\\dev", TermKind::Shell));
+        state.terminals.push(term("b", "C:\\dev\\", TermKind::Shell));
+        let ssh_recs = vec![rec("/srv/app", 50)];
+        let blocks: Vec<(Uuid, &[BlockRec])> = vec![(ssh_id, &ssh_recs)];
+        let cands = build(&state, &blocks, &degraded_shells(), &[], &[], Path::new("C:\\Work"));
+        let dirs: Vec<&Candidate> = cands
+            .iter()
+            .filter(|c| matches!(c.kind, CandKind::RecentDir { .. }))
+            .collect();
+        assert_eq!(dirs.len(), 1, "one local dir row: {:?}", dirs.iter().map(|c| &c.label).collect::<Vec<_>>());
+        assert_eq!(dirs[0].secondary, "2 terminals", "the count is not split by the trailing '\\'");
+
+        assert_eq!(dir_key(Path::new("C:\\Dev\\")), dir_key(Path::new("c:\\dev")));
+        assert_eq!(dir_key(Path::new("C:\\")), "c:\\", "a drive root keeps its separator");
+        assert_eq!(dir_key(Path::new("/")), "/");
+    }
+
+    /// Polish (Neon #3): after an ssh spawn, a directory row (recent dir or
+    /// typed path) opens a LOCAL shell in that directory — it used to connect
+    /// to the ssh host and ignore the clicked folder.
+    #[test]
+    fn directory_rows_never_inherit_an_ssh_last_spawn() {
+        let last = SpawnSpec {
+            kind_tag: "ssh:devbox".into(),
+            program: "ssh.exe".into(),
+            args: vec!["devbox".into()],
+            cwd: PathBuf::new(),
+        };
+        let cand = Candidate::new(
+            CandKind::RecentDir { cwd: PathBuf::from("C:\\proj") },
+            "C:\\proj".into(),
+            String::new(),
+        );
+        let (nt, sp) = spec_for(&cand, &last, None, &[]).unwrap();
+        assert_eq!(nt.program, "powershell.exe");
+        assert_eq!(nt.cwd, PathBuf::from("C:\\proj"));
+        assert_eq!(sp.kind_tag, "powershell");
+        // The typed-path shell row heals the same way.
+        let (nt, _) = dir_spec(Path::new("C:\\typed"), &shell_last(&last), None, &[]).unwrap();
+        assert_eq!(nt.program, "powershell.exe");
+        assert_eq!(nt.cwd, PathBuf::from("C:\\typed"));
+        // Non-ssh stickies are untouched (directory rows use last's shell).
+        let wsl = spawn("wsl:Ubuntu", "C:\\x");
+        assert_eq!(dir_base(&wsl), wsl);
+    }
+
+    #[test]
+    fn spawn_preview_has_no_dangling_separator() {
+        let ssh = SpawnSpec {
+            kind_tag: "ssh:devbox".into(),
+            program: "ssh.exe".into(),
+            args: Vec::new(),
+            cwd: PathBuf::new(),
+        };
+        assert_eq!(spawn_preview(&ssh), "devbox (ssh)");
+        assert_eq!(spawn_preview(&spawn("cmd", "C:\\w")), "cmd · C:\\w");
+    }
+
+    /// Polish (Neon #14/#15): Explorer's quoted "Copy as path" and forward
+    /// slashes count as typed paths; a bare `\\host` does not (yet).
+    #[test]
+    fn typed_path_cleaning() {
+        assert!(query_is_pathish("\"C:\\Program Files\""));
+        assert!(query_is_pathish("C:/dev/work"));
+        assert_eq!(clean_typed_path("  \"C:\\Program Files\" "), "C:\\Program Files");
+        assert_eq!(clean_typed_path("C:/dev/work"), "C:\\dev\\work");
+        assert_eq!(clean_typed_path("\\\\srv\\share"), "\\\\srv\\share");
+        assert!(!query_is_pathish("\\\\srv"));
+        assert!(!query_is_pathish("\\\\srv\\"));
+        assert!(query_is_pathish("\\\\srv\\share"));
+    }
+
+    /// Polish (Neon #4): refining the query retires an open expansion and
+    /// its pending focus intent, so Up/Down and Enter act on the visible
+    /// list again.
+    #[test]
+    fn collapse_expansions_drops_their_focus_intent() {
+        let mut st = LauncherState::new(None, false, Vec::new(), Vec::new());
+        st.ssh_open = true;
+        st.focus_req.arm(Id::new("launcher_ssh_host"));
+        collapse_expansions(&mut st);
+        assert!(!st.ssh_open && !st.custom_open);
+        assert!(!st.focus_req.is_armed());
+        assert_eq!(enter_act(st.custom_open, st.ssh_open), EnterAct::ActivateSel);
+        // Nothing open: an armed QUERY-focus intent is left alone.
+        st.focus_req.arm(Id::new("launcher_q"));
+        collapse_expansions(&mut st);
+        assert!(st.focus_req.is_armed());
+    }
+
+    #[test]
+    fn footer_hint_names_esc_only_where_esc_closes() {
+        assert_eq!(footer_hint(true), "Enter creates");
+        assert!(footer_hint(false).ends_with("Esc closes"));
     }
 
     /// The New-Claude row displays the directory it would actually open in
