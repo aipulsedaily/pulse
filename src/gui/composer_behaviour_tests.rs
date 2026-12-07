@@ -783,3 +783,38 @@ fn shell_kill_chords_work_in_the_editor() {
     r.press(Key::U, CTRL);
     assert_eq!(r.st.draft, "");
 }
+
+/// Neon #15 (via polish-03): leading query whitespace is ignored, entries
+/// dedupe on trimmed text, and a trailing query space still narrows.
+#[test]
+fn search_query_trim_and_trimmed_dedupe() {
+    let recs: Vec<BlockRec> = ["git status", "ls ", "ls", "git stash"].iter().map(|c| rec(c)).collect();
+    let cmds = |q: &str| -> Vec<String> {
+        search_results(&recs, q, SEARCH_MAX).into_iter().map(|h| h.cmd).collect()
+    };
+    assert_eq!(cmds("  git"), cmds("git"), "leading spaces ignored");
+    assert_eq!(cmds("   "), cmds(""), "an all-space query is the recency list");
+    let all = cmds("");
+    assert_eq!(all, vec!["git stash", "ls", "git status"], "`ls`/`ls ` are one row, newest spelling");
+    assert_eq!(cmds("git stat"), vec!["git status"]);
+}
+
+/// The memo returns the very same result while nothing changed, and
+/// recomputes the moment the query or the history does.
+#[test]
+fn search_results_cache_hits_and_invalidates() {
+    let ctx = egui::Context::default();
+    let id = Id::new("p02-cache");
+    let mut recs: Vec<BlockRec> = ["git a", "git b"].iter().map(|c| rec(c)).collect();
+    let a = search_results_cached(&ctx, id, &recs, "git", SEARCH_MAX);
+    let b = search_results_cached(&ctx, id, &recs, "git", SEARCH_MAX);
+    assert!(std::sync::Arc::ptr_eq(&a, &b), "cache hit");
+    let c = search_results_cached(&ctx, id, &recs, "git b", SEARCH_MAX);
+    assert!(!std::sync::Arc::ptr_eq(&a, &c), "query change recomputes");
+    assert_eq!(c[0].cmd, "git b");
+    let mut newer = rec("git c");
+    newer.n = 9;
+    recs.push(newer);
+    let d = search_results_cached(&ctx, id, &recs, "git", SEARCH_MAX);
+    assert_eq!(d[0].cmd, "git c", "history change recomputes");
+}

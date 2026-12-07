@@ -3063,11 +3063,19 @@ pub(crate) struct SearchHit {
 /// see fuzzy.rs). The sort is stable, so equal scores keep recency order,
 /// and an empty query is simply the most-recent-first list. Pure derivation
 /// — recomputed per frame while the overlay is open, never stored.
+///
+/// polish-02 (Neon #15 via polish-03): LEADING whitespace in the query is
+/// ignored (it can only knock prefix matches out; an all-space query is the
+/// plain recency list), and entries dedupe on their TRIMMED text, so `ls`
+/// and `ls ` are one row (the newest spelling wins). A trailing query space
+/// still counts: `git ` deliberately means "git followed by a word".
 pub(crate) fn search_results(recs: &[BlockRec], query: &str, cap: usize) -> Vec<SearchHit> {
+    let query = query.trim_start();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut scored: Vec<(i32, SearchHit)> = Vec::new();
     for r in recs.iter().rev() {
-        if r.cmd.trim().is_empty() || !seen.insert(r.cmd.as_str()) {
+        let key = r.cmd.trim();
+        if key.is_empty() || !seen.insert(key) {
             continue;
         }
         let disp = r.cmd.replace(['\r', '\n'], " ");
@@ -3085,6 +3093,41 @@ pub(crate) fn search_results(recs: &[BlockRec], query: &str, cap: usize) -> Vec<
     scored.sort_by_key(|s| std::cmp::Reverse(s.0));
     scored.truncate(cap);
     scored.into_iter().map(|(_, h)| h).collect()
+}
+
+/// `search_results`, memoized per editor in egui temp data (polish-02, Neon
+/// #15): the overlay used to rank the whole history TWICE per frame (key
+/// handling + paint). The cache key covers the query, the cap and a cheap
+/// identity fingerprint of every record (epoch, seq, offsets, cmd length),
+/// so any history change — append, resync, trim — recomputes; nothing
+/// stale is ever shown.
+pub(crate) fn search_results_cached(
+    ctx: &egui::Context,
+    id: Id,
+    recs: &[BlockRec],
+    query: &str,
+    cap: usize,
+) -> std::sync::Arc<Vec<SearchHit>> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    query.hash(&mut h);
+    cap.hash(&mut h);
+    recs.len().hash(&mut h);
+    for r in recs {
+        (r.epoch, r.n, r.start_off, r.end_off, r.cmd.len()).hash(&mut h);
+    }
+    let key = h.finish();
+    let slot = id.with("polish02_search_cache");
+    if let Some((k, hits)) =
+        ctx.data(|d| d.get_temp::<(u64, std::sync::Arc<Vec<SearchHit>>)>(slot))
+    {
+        if k == key {
+            return hits;
+        }
+    }
+    let hits = std::sync::Arc::new(search_results(recs, query, cap));
+    ctx.data_mut(|d| d.insert_temp(slot, (key, hits.clone())));
+    hits
 }
 
 /// Predictive history ghost (Tier-2a #2, PSReadLine-prediction parity — the
@@ -4298,7 +4341,8 @@ pub fn show(
             // recomputes so the painted rows are never stale.
             if !overlay_open {
                 if state.search_active() {
-                    let hits = search_results(recs, &state.draft, SEARCH_MAX);
+                    let hits =
+                        search_results_cached(ui.ctx(), ed_id, recs, &state.draft, SEARCH_MAX);
                     // polish-02: Ctrl+Shift+R walks the other way (wrapping)
                     // — read FIRST, since the logical Ctrl+R match below
                     // would swallow the shifted press as a forward step.
