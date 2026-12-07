@@ -94,7 +94,12 @@ impl TerminalTheme {
                 _ => ansi256(i),
             },
             Color::Named(named) => match named {
-                NamedColor::Foreground | NamedColor::BrightForeground => self.foreground,
+                NamedColor::Foreground => self.foreground,
+                // Bold default-fg text (`bold_variant` promotes Foreground
+                // here) takes the top of the TEXT ramp — it used to fold
+                // back into `foreground`, making that promotion a no-op and
+                // leaving bold prose in man/git/cargo without its pop.
+                NamedColor::BrightForeground => self.bright[7],
                 NamedColor::Background => self.background,
                 NamedColor::Cursor => self.foreground,
                 NamedColor::Black => self.normal[0],
@@ -266,6 +271,19 @@ mod tests {
             t.get_color(Color::Indexed(4)),
             "SGR 44 must not paint the vivid fg ACCENT as a cell fill"
         );
+    }
+
+    /// Bold default-fg text is a visible step brighter than plain default
+    /// fg (classic bold-as-bright for the default slot), while plain
+    /// default fg stays exactly the composer lane's TEXT.
+    #[test]
+    fn bold_default_fg_is_brighter() {
+        let t = TerminalTheme::default();
+        let plain = t.get_color(Color::Named(NamedColor::Foreground));
+        let bold = t.get_color(t.bold_variant(Color::Named(NamedColor::Foreground)));
+        assert_eq!(plain, c(0xe7, 0xe9, 0xef), "default fg is the lane's TEXT");
+        assert!(lum(bold) > lum(plain), "bold default fg must pop: {bold:?} vs {plain:?}");
+        assert_eq!(bold, t.get_color(Color::Indexed(15)), "it is the bright-white slot");
     }
 
     /// Apps that pick exact colors get exact colors, in both roles.
