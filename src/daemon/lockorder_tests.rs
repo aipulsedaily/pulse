@@ -195,7 +195,7 @@ fn completion_arming_never_waits_on_the_journal_while_holding_completion() {
     let client = Arc::new(ClientConn {
         tx,
         attached: Mutex::new(HashSet::new()),
-        alive: AtomicBool::new(true),
+        alive: AtomicBool::new(true), sock: None, token: None,
         scope: 0,
         self_session: None,
         proto: 15,
@@ -427,7 +427,7 @@ fn a_stopped_late_payload_releases_its_kill_phase_and_promotion() {
 /// scope; the reply body.
 fn ctl_call(core: &Arc<Core>, req: CtlRequest) -> CtlBody {
     let (tx, rx) = sync_channel(64);
-    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto: 16 });
+    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), sock: None, token: None, scope: SCOPE_FULL, self_session: None, proto: 16 });
     core.handle_ctl(&client, 1, req);
     for f in rx.try_iter() {
         if let Ok(D2C::Ctl { body, .. }) = crate::protocol::read_frame::<_, D2C>(&mut &f[..]) {
@@ -444,7 +444,7 @@ fn ctl_run(core: &Arc<Core>, id: Uuid) -> CtlBody {
 /// A GUI client of protocol `proto` (full scope).
 fn gui_client(proto: u32) -> Arc<ClientConn> {
     let (tx, _rx) = sync_channel(64);
-    Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto })
+    Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), sock: None, token: None, scope: SCOPE_FULL, self_session: None, proto })
 }
 
 /// A pwsh tab whose typed ssh in front is `opener`.
@@ -1339,7 +1339,7 @@ fn automation_asks_the_shell_in_front() {
     let core = test_core();
     let id = Uuid::new_v4();
     let (tx, _rx) = sync_channel(16);
-    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: 0, self_session: None, proto: 15 });
+    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), sock: None, token: None, scope: 0, self_session: None, proto: 15 });
     add_ssh_terminal(&core, id);
     add_session(&core, id, 7);
     add_journal(&core, id);
@@ -2314,11 +2314,11 @@ fn an_early_exit_never_detaches_an_attached_gui() {
     let id = Uuid::new_v4();
     quick_exit_terminal(&core, id);
     let (tx, rx) = sync_channel::<Arc<[u8]>>(256);
-    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::from([id])), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto: crate::protocol::PROTO });
+    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::from([id])), alive: AtomicBool::new(true), sock: None, token: None, scope: SCOPE_FULL, self_session: None, proto: crate::protocol::PROTO });
     core.clients.lock().push(client.clone());
     // N3: a LEGACY client too (proto < 12: pushed a Replay, re-attached).
     let (ltx, lrx) = sync_channel::<Arc<[u8]>>(256);
-    let legacy = Arc::new(ClientConn { tx: ltx, attached: Mutex::new(HashSet::from([id])), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto: 11 });
+    let legacy = Arc::new(ClientConn { tx: ltx, attached: Mutex::new(HashSet::from([id])), alive: AtomicBool::new(true), sock: None, token: None, scope: SCOPE_FULL, self_session: None, proto: 11 });
     core.clients.lock().push(legacy.clone());
     let (at, go) = testpoint::pause_for("publish", id);
     let deferred = testpoint::arm_for("exit-deferred", id);
@@ -2622,7 +2622,7 @@ fn an_idle_reattach_keeps_automation_and_completion() {
     idle_held(&core, id, true);
     idle_reattach(&core, id);
     let (tx, _rx) = sync_channel(16);
-    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: 0, self_session: None, proto: 15 });
+    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), sock: None, token: None, scope: 0, self_session: None, proto: 15 });
     assert_eq!(core.comp_arm(&client, id, "/etc", Instant::now()), completion::CompGate::Arm, "completion arms right after an idle reattach");
     let run = ctl_run(&core, id);
     assert!(!matches!(&run, CtlBody::Err { code, .. } if code == "hooks_unverified"), "run is not refused after an idle reattach: {run:?}");

@@ -1157,12 +1157,7 @@ pub fn spawn_with(
                         // is handled, as before, once its whole segment is in
                         // the mirror. (Without holder verbs: one segment, the
                         // whole chunk — exactly as before.)
-                        let ends: Vec<usize> = events
-                            .iter()
-                            .filter(|e| matches!(e.verb, super::blocks::HookVerb::Holder { .. }))
-                            .map(|e| e.offset_in_chunk.clamp(1, chunk.len()))
-                            .chain(std::iter::once(chunk.len()))
-                            .collect();
+                        let ends = segment_ends(&events, chunk.len());
                         // Bytes of `chunk` ingested, and `base` + i = the
                         // absolute journal offset of chunk[i] in the segment
                         // ingested last (ingest returns each segment's offset
@@ -1397,10 +1392,38 @@ pub(super) fn respond_to_queries(
 /// Raw-byte scanner for OSC cwd reports that vte 0.15 drops (OSC 7 and 9;9).
 /// Carries a partial sequence across reads, capped so a malformed stream can't
 /// grow it unbounded.
+/// Where the ingest splits one chunk so an event is handled with the
+/// mirror parsed EXACTLY up to it: just past each holder verb (a splice
+/// there hands the mirror's content to the preface) and, r2-06, just past
+/// each prompt end (133;B): its handler latches the mirror's cursor column
+/// as the prompt-end column. Without its own boundary the latch read the
+/// cursor at the END of the chunk, so type-ahead echoed in the same read
+/// (or anything else drawn after the prompt) moved the certified prompt
+/// end: a dirty prompt could certify clean at the wrong column. Ascending
+/// (events come in stream order); the chunk's end closes the list.
+fn segment_ends(events: &[super::blocks::BlockEvent], len: usize) -> Vec<usize> {
+    events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.verb,
+                super::blocks::HookVerb::Holder { .. } | super::blocks::HookVerb::PromptEnd
+            )
+        })
+        .map(|e| e.offset_in_chunk.clamp(1, len))
+        .chain(std::iter::once(len))
+        .collect()
+}
+
 struct OscScanner {
     body: Vec<u8>,
     in_osc: bool,
     pending_esc: bool,
+    /// r2-06: inside an OSC, a chunk ended on ESC — the first half of an ST
+    /// (`ESC \`) whose `\` is the next chunk's first byte. cmd's own hook
+    /// prompt ends its OSC 9;9 with ST, and a PTY read can end anywhere: the
+    /// split used to ABORT the sequence, so that prompt's cwd was lost.
+    pending_st: bool,
     /// Which world this session's reported paths live in (P6 §4).
     ns: PathNamespace,
 }
@@ -1411,6 +1434,7 @@ impl OscScanner {
             body: Vec::new(),
             in_osc: false,
             pending_esc: false,
+            pending_st: false,
             ns,
         }
     }
@@ -1453,6 +1477,21 @@ impl OscScanner {
                     }
                 }
                 i += 1;
+            } else if self.pending_st {
+                // The ESC that ended the previous chunk: `\` completes the
+                // ST; anything else aborts the sequence and is looked at
+                // again from ground state (exactly the in-chunk behavior).
+                self.pending_st = false;
+                if b == b'\\' {
+                    self.finish(out);
+                    i += 1;
+                } else {
+                    // Aborted; that ESC may open the next sequence
+                    // (`ESC ]`): ground state sees it as a pending ESC.
+                    self.in_osc = false;
+                    self.body.clear();
+                    self.pending_esc = true;
+                }
             } else {
                 match b {
                     0x07 => {
@@ -1464,10 +1503,17 @@ impl OscScanner {
                         if i + 1 < data.len() && data[i + 1] == b'\\' {
                             self.finish(out);
                             i += 2;
+                        } else if i + 1 == data.len() {
+                            // Split ST: decided by the next chunk.
+                            self.pending_st = true;
+                            i += 1;
                         } else {
+                            // r2-06: aborted, and the ESC is looked at again
+                            // from ground state: an unterminated report
+                            // followed by `ESC ]` no longer swallows the
+                            // next report too.
                             self.in_osc = false;
                             self.body.clear();
-                            i += 1;
                         }
                     }
                     _ => {
@@ -1501,6 +1547,18 @@ impl OscScanner {
 fn parse_osc_cwd(body: &[u8], ns: PathNamespace) -> Option<PathBuf> {
     let s = String::from_utf8_lossy(body);
     if let Some(rest) = s.strip_prefix("9;9;") {
+        // r2-06: ConEmu's documented form QUOTES the path (`9;9;"C:\x"`),
+        // and so do Windows Terminal's own shell-integration snippets and
+        // the prompt themes built on them; WT strips the quotes. Kept, they
+        // made the tracked cwd `"C:\x"`: shown with its quotes, not a
+        // directory (a restore fell back to the launch dir), and in the
+        // POSIX namespace refused outright. The user's prompt renders
+        // AFTER Pulse's own unquoted report, so the quoted one won.
+        let t = rest.trim();
+        let rest = t
+            .strip_prefix('"')
+            .and_then(|r| r.strip_suffix('"'))
+            .unwrap_or(t);
         return match ns {
             PathNamespace::Win => normalize_win_path(rest),
             PathNamespace::Posix => normalize_posix_path(rest),
@@ -1797,5 +1855,109 @@ mod path_tests {
             Some(Path::new("C:\\"))
         );
         assert_eq!(parse_osc_cwd(b"7;file://host/x", PathNamespace::Posix), None);
+    }
+
+    /// r2-06: ConEmu's documented OSC 9;9 quotes the path, and Windows
+    /// Terminal's shell-integration snippets emit it that way (WT strips the
+    /// quotes): the tracked cwd is the path, never `"C:\x"` with its quotes
+    /// (a non-directory, so a restore fell back to the launch dir), and a
+    /// quoted POSIX path is not refused. Unquoted reports are unchanged.
+    #[test]
+    fn quoted_osc_9_9_paths_lose_their_quotes() {
+        use super::parse_osc_cwd;
+        use crate::state::PathNamespace;
+        assert_eq!(
+            parse_osc_cwd(b"9;9;\"C:\\Users\\alice\\proj\"", PathNamespace::Win).as_deref(),
+            Some(Path::new("C:\\Users\\alice\\proj"))
+        );
+        assert_eq!(
+            parse_osc_cwd(b"9;9;\"C:\\\"", PathNamespace::Win).as_deref(),
+            Some(Path::new("C:\\")),
+            "a quoted drive root keeps its root backslash"
+        );
+        assert_eq!(
+            parse_osc_cwd(b"9;9;\"/home/alice\"", PathNamespace::Posix).as_deref(),
+            Some(Path::new("/home/alice"))
+        );
+        assert_eq!(
+            parse_osc_cwd(b"9;9;C:\\Users\\alice", PathNamespace::Win).as_deref(),
+            Some(Path::new("C:\\Users\\alice"))
+        );
+    }
+
+    /// r2-06: the ingest splits a chunk just past each prompt end (133;B)
+    /// as well as each holder verb, so the prompt-end latch reads the
+    /// cursor AT the prompt end, not after type-ahead echoed in the same
+    /// read. Without either, one segment: the whole chunk.
+    #[test]
+    fn a_chunk_splits_just_past_each_prompt_end() {
+        let mut sc = crate::daemon::blocks::BlockScanner::new();
+        let prompt: &[u8] = b"\x1b]133;A\x07PS C:\\> \x1b]133;B\x07";
+        let chunk = [prompt, b"git status"].concat();
+        let events = sc.feed(&chunk);
+        assert_eq!(super::segment_ends(&events, chunk.len()), vec![prompt.len(), chunk.len()]);
+        let plain: &[u8] = b"just output\r\n";
+        let events = sc.feed(plain);
+        assert_eq!(super::segment_ends(&events, plain.len()), vec![plain.len()]);
+    }
+
+    fn scan(chunks: &[&[u8]], ns: crate::state::PathNamespace) -> Option<std::path::PathBuf> {
+        let out = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let mut sc = super::OscScanner::new(ns);
+        for c in chunks {
+            sc.feed(c, &out);
+        }
+        let got = out.lock().clone();
+        got
+    }
+
+    /// r2-06: an OSC 9;9 ended by ST (`ESC \` — cmd's own hook prompt ends
+    /// it that way) whose ESC is the LAST byte of a PTY read: the `\` opens
+    /// the next read. The split used to abort the sequence, losing that
+    /// prompt's cwd (and the synthetic block's cwd fill with it). Every
+    /// split point of the sequence yields the cwd.
+    #[test]
+    fn an_st_split_across_reads_still_reports_the_cwd() {
+        use crate::state::PathNamespace;
+        let seq: &[u8] = b"x\x1b]9;9;C:\\work\\proj\x1b\\\x1b]7717;tok;pre;7b7d\x1b\\$ ";
+        for cut in 0..=seq.len() {
+            let (a, b) = seq.split_at(cut);
+            assert_eq!(
+                scan(&[a, b], PathNamespace::Win).as_deref(),
+                Some(Path::new("C:\\work\\proj")),
+                "split at byte {cut}"
+            );
+        }
+        // Byte by byte, too.
+        let bytes: Vec<&[u8]> = seq.chunks(1).collect();
+        assert_eq!(scan(&bytes, PathNamespace::Win).as_deref(), Some(Path::new("C:\\work\\proj")));
+        // A split ESC that is NOT an ST still aborts, exactly as within one
+        // read: the aborted body is never reported, and the byte after it is
+        // judged from ground state (a later report still lands).
+        for tail in [&b"x\x07"[..], b"]9;9;C:\\x\x07", b"x\x1b]9;9;C:\\later\x07"] {
+            let whole = [&b"\x1b]9;9;C:\\bad\x1b"[..], tail].concat();
+            assert_eq!(
+                scan(&[b"\x1b]9;9;C:\\bad\x1b", tail], PathNamespace::Win),
+                scan(&[&whole], PathNamespace::Win),
+                "tail {tail:?}"
+            );
+        }
+        assert_eq!(scan(&[b"\x1b]9;9;C:\\bad\x1b", b"x\x07"], PathNamespace::Win), None);
+        // An unterminated report followed by `ESC ]`: the ESC that aborts
+        // it opens the next one (it used to be swallowed with the abort,
+        // losing the next report too), within one read and across two.
+        let back_to_back: &[u8] = b"\x1b]9;9;C:\\bad\x1b]9;9;C:\\good\x07";
+        for cut in 0..=back_to_back.len() {
+            let (a, b) = back_to_back.split_at(cut);
+            assert_eq!(
+                scan(&[a, b], PathNamespace::Win).as_deref(),
+                Some(Path::new("C:\\good")),
+                "back to back, split at byte {cut}"
+            );
+        }
+        assert_eq!(
+            scan(&[b"\x1b]9;9;C:\\bad\x1b", b"x\x1b]9;9;C:\\later\x07"], PathNamespace::Win).as_deref(),
+            Some(Path::new("C:\\later"))
+        );
     }
 }

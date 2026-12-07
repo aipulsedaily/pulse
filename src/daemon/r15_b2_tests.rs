@@ -129,7 +129,7 @@ fn prefix_writer(core: &Core, id: Uuid, pat: &'static [u8], prefix: usize) -> Ar
 /// A GUI connection: every snapshot the daemon broadcasts reaches it.
 fn gui(core: &Core) -> Receiver<Arc<[u8]>> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<[u8]>>(4096);
-    let c = Arc::new(ClientConn { tx, attached: parking_lot::Mutex::new(Default::default()), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto: 15 });
+    let c = Arc::new(ClientConn { tx, attached: parking_lot::Mutex::new(Default::default()), alive: AtomicBool::new(true), sock: None, token: None, scope: SCOPE_FULL, self_session: None, proto: 15 });
     core.clients.lock().push(c);
     rx
 }

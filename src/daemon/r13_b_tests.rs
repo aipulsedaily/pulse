@@ -119,7 +119,7 @@ fn subscribed_client(core: &Core, id: Uuid) -> std::sync::mpsc::Receiver<Arc<[u8
     let (tx, rx) = std::sync::mpsc::sync_channel(64);
     let mut attached = HashSet::new();
     attached.insert(id);
-    let c = Arc::new(ClientConn { tx, attached: Mutex::new(attached), alive: AtomicBool::new(true), scope: 0, self_session: None, proto: 12 });
+    let c = Arc::new(ClientConn { tx, attached: Mutex::new(attached), alive: AtomicBool::new(true), sock: None, token: None, scope: 0, self_session: None, proto: 12 });
     core.clients.lock().push(c);
     rx
 }
