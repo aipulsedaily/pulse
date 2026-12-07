@@ -13,14 +13,16 @@
 //!   the peek is inert and reset.
 //! - **Collapsed**: pointer dwells `OPEN_DELAY` on the rail → open. Pointer
 //!   away from rail ∪ flyout for `CLOSE_DELAY` → close. A press outside both
-//!   closes at once. A drag, an inline rename, or an open popup (row context
-//!   menu) holds it open.
+//!   closes at once, and so does typing (the keys go to the terminal the
+//!   flyout covers). A drag, an inline rename, or an open popup (row context
+//!   menu, update popover) holds it open.
 //! - **Just collapsed**: no peek until the pointer has left the old 240px
 //!   footprint once, so collapsing never immediately re-opens under the
 //!   pointer.
 //!
 //! Motion is ONE scalar timeline `t` (0 = closed, 1 = open): the flyout's
-//! width occupies `WIDTH_SPAN`, the labels' fade `LABEL_SPAN`. Opening runs
+//! width occupies `WIDTH_SPAN`, the rail glyphs' fade-out `RAIL_SPAN`, the
+//! labels' fade-in `LABEL_SPAN` (which starts where the rail's ends). Opening runs
 //! it forward (width first, labels after); closing runs the same timeline
 //! backward, so labels fade out before the width folds — symmetric by
 //! construction, no separate close choreography to drift.
@@ -70,6 +72,12 @@ const WIDTH_SPAN: (f32, f32) = (0.0, 0.6);
 /// 0.45..0.6 keeps the hand-off continuous) and, run backward, are almost
 /// gone (≈18%) by the time the width starts to fold.
 const LABEL_SPAN: (f32, f32) = (0.45, 1.0);
+/// The rail's own glyphs dissolve while the width grows and are gone
+/// exactly where the tree's labels start (`LABEL_SPAN.0`). The rail's dots
+/// and the tree's rows sit at different heights in the same column, so a
+/// shared cross-fade double-exposed both lists for ~110ms of every open
+/// and close; handed off end-to-start, one list shows at any moment.
+const RAIL_SPAN: (f32, f32) = (0.0, LABEL_SPAN.0);
 
 /// DIAGNOSTIC (staging rigs): `TC_DIAG_RAIL_PEEK=open` holds a virtual
 /// pointer on the rail; `=cycle` alternates on/off every `DIAG_HALF` seconds
@@ -116,6 +124,12 @@ pub(super) struct PeekInput {
     /// Any pointer button is down (never ARM mid-gesture, e.g. a text
     /// selection sweeping left across the rail).
     pub buttons_down: bool,
+    /// Keyboard input this frame (text or a key press). The user picked a
+    /// terminal from the flyout and started typing: the flyout folds out of
+    /// the way at once instead of covering the terminal's left edge until
+    /// the pointer wanders off, and stays down until the pointer has left
+    /// the footprint (same re-arm guard as a fresh collapse).
+    pub typed: bool,
 }
 
 /// What the frame should draw and schedule.
@@ -125,6 +139,10 @@ pub(super) struct PeekFrame {
     pub width_t: f32,
     /// Label/content opacity, eased, 0..1.
     pub label_t: f32,
+    /// The rail's own glyph opacity while the flyout is `visible()`, eased,
+    /// 1..0. Never overlaps `label_t`: one of the two is always zero.
+    /// (Closed, the rail simply paints at full opacity.)
+    pub rail_t: f32,
     /// Animation in flight: repaint next frame.
     pub animating: bool,
     /// A delay timer is pending: repaint after this many seconds (the
@@ -206,7 +224,13 @@ impl RailPeek {
         let mut wake_in = None;
         if self.open {
             self.enter_at = None;
-            if i.hold || i.in_rail || i.in_flyout {
+            if i.typed && !i.hold {
+                // Typing goes to the terminal the flyout is covering: fold
+                // now, and no re-peek under the resting pointer.
+                self.open = false;
+                self.leave_at = None;
+                self.rearm = true;
+            } else if i.hold || i.in_rail || i.in_flyout {
                 self.leave_at = None;
             } else if i.pressed_outside {
                 self.open = false;
@@ -223,9 +247,17 @@ impl RailPeek {
             }
         } else {
             self.leave_at = None;
-            if self.t > 0.0 && i.in_flyout && !i.pressed_outside {
+            if self.t > 0.0
+                && i.in_flyout
+                && !i.pressed_outside
+                && !i.buttons_down
+                && !self.rearm
+            {
                 // Caught mid-fold: the pointer came back onto the visible
-                // flyout — reverse at once, no second dwell.
+                // flyout — reverse at once, no second dwell. Not mid-gesture
+                // (a text selection sweeping left across the folding sheet
+                // must not drag it back open), and not after a fold the user
+                // asked for (typing, which re-arms).
                 self.open = true;
                 self.enter_at = None;
             } else if i.in_arm_zone && !self.rearm && !i.buttons_down {
@@ -256,6 +288,7 @@ impl RailPeek {
         PeekFrame {
             width_t: ease_out_cubic(span(self.t, WIDTH_SPAN)),
             label_t: smoothstep(span(self.t, LABEL_SPAN)),
+            rail_t: 1.0 - smoothstep(span(self.t, RAIL_SPAN)),
             animating,
             wake_in,
         }
@@ -600,6 +633,96 @@ mod tests {
         assert!(f.visible() && !p.is_open());
         p.step(on_flyout(0.61 + 2.0 * FRAME));
         assert!(p.is_open(), "pointer back on the visible flyout reverses the fold");
+    }
+
+    /// The rail's glyphs and the tree's labels never show at once: the rail
+    /// is gone exactly where the labels begin, on open and on close.
+    #[test]
+    fn rail_and_labels_never_double_expose() {
+        let mut p = RailPeek::default();
+        p.step(on_rail(0.0));
+        let mut now = OPEN_DELAY;
+        let mut saw_rail_fading = false;
+        loop {
+            let f = p.step(on_rail(now));
+            assert!(
+                f.rail_t == 0.0 || f.label_t == 0.0,
+                "double exposure: rail {} labels {}",
+                f.rail_t,
+                f.label_t
+            );
+            if f.rail_t > 0.0 && f.rail_t < 1.0 {
+                saw_rail_fading = true;
+            }
+            if !f.animating {
+                assert_eq!((f.rail_t, f.label_t), (0.0, 1.0));
+                break;
+            }
+            now += FRAME;
+        }
+        assert!(saw_rail_fading, "the rail fades, it does not blink out");
+        let mut f = p.step(PeekInput {
+            pressed_outside: true,
+            ..idle(now + FRAME)
+        });
+        while f.animating {
+            now += FRAME;
+            f = p.step(idle(now));
+            assert!(f.rail_t == 0.0 || f.label_t == 0.0);
+        }
+        assert_eq!(f.rail_t, 1.0, "closed: the rail is fully back");
+    }
+
+    /// Typing while the flyout is up folds it at once, and it does not
+    /// re-peek under the resting pointer (not even by the mid-fold catch)
+    /// until the pointer has left the footprint. A hold (context menu,
+    /// rename) keeps it: those keys belong to the flyout.
+    #[test]
+    fn typing_folds_the_flyout_until_the_pointer_leaves() {
+        let mut p = RailPeek::default();
+        run(&mut p, 0.0, 0.6, on_flyout_and_rail);
+        assert!(p.is_open());
+        p.step(PeekInput {
+            typed: true,
+            hold: true,
+            ..on_flyout_and_rail(0.61)
+        });
+        assert!(p.is_open(), "a held flyout (rename, menu) keeps its keys");
+        p.step(PeekInput {
+            typed: true,
+            ..on_flyout_and_rail(0.62)
+        });
+        assert!(!p.is_open(), "typing folds it the same frame");
+        let f = run(&mut p, 0.63, 1.0, on_flyout_and_rail);
+        assert!(!p.is_open() && !f.visible(), "no re-peek under the resting pointer");
+        // Out past the footprint and back: peeks normally again.
+        p.step(idle(1.7));
+        run(&mut p, 1.8, 0.4, on_rail);
+        assert!(p.is_open());
+    }
+
+    /// A drag sweeping back over a folding flyout (a terminal text
+    /// selection) does not catch it open again.
+    #[test]
+    fn mid_fold_catch_ignores_a_held_button() {
+        let mut p = RailPeek::default();
+        run(&mut p, 0.0, 0.6, on_rail);
+        p.step(PeekInput {
+            pressed_outside: true,
+            ..idle(0.61)
+        });
+        p.step(PeekInput {
+            buttons_down: true,
+            ..on_flyout(0.61 + FRAME)
+        });
+        assert!(!p.is_open());
+    }
+
+    fn on_flyout_and_rail(now: f64) -> PeekInput {
+        PeekInput {
+            in_flyout: true,
+            ..on_rail(now)
+        }
     }
 
     #[test]
