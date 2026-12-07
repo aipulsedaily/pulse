@@ -824,6 +824,16 @@ pub(super) fn update_row_label(state: &UpdateUiState, auto_download: bool) -> Op
     }
 }
 
+/// polish-10 (pure): where the update popover's BOTTOM-left corner goes (the
+/// Area pivots on it): 8px above the launching row, its left edge on the
+/// row's, clamped so a `w`-wide card stays 8px inside the window. Anchoring
+/// the bottom means the card never covers the row, whatever its height.
+pub(super) fn update_popover_pos(anchor: Rect, content: Rect, w: f32) -> Pos2 {
+    let min_x = content.min.x + 8.0;
+    let max_x = (content.max.x - w - 8.0).max(min_x);
+    Pos2::new(anchor.min.x.clamp(min_x, max_x), anchor.min.y - 8.0)
+}
+
 /// Runtime state of the update popover (never persisted).
 pub(super) struct UpdatePopover {
     /// The launching row/glyph rect — the popover anchors above it and the
@@ -913,7 +923,7 @@ impl App {
         };
         let t = ui
             .ctx()
-            .animate_bool_with_time(resp.id, interactive && resp.hovered(), 0.12);
+            .animate_bool_with_time(resp.id, interactive && resp.hovered(), HOVER_T);
         let painter = ui.painter();
         if t > 0.0 {
             painter.rect_filled(rect, CornerRadius::same(6), OV_HOVER.gamma_multiply(t.min(1.0)));
@@ -924,7 +934,9 @@ impl App {
             Vec2::splat(11.0),
         );
         draw_icon(painter, glyph, Icon::UpdateArrow, color);
-        painter.text(
+        // polish-10: clipped to the row — a long pre-release tag must not
+        // run out of the sidebar into the terminal.
+        painter.with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)).intersect(painter.clip_rect())).text(
             Pos2::new(rect.min.x + 24.0, rect.center().y),
             Align2::LEFT_CENTER,
             &label,
@@ -950,11 +962,20 @@ impl App {
         else {
             return;
         };
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), if interactive { Sense::click() } else { Sense::hover() });
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), if interactive { Sense::click() } else { Sense::hover() });
         let t = ui
             .ctx()
-            .animate_bool_with_time(resp.id, interactive && resp.hovered(), 0.12);
+            .animate_bool_with_time(resp.id, interactive && resp.hovered(), HOVER_T);
         let painter = ui.painter();
+        // polish-10: hover is a fill shift like every rail glyph, not just a
+        // tint on a 12px stroke; 24px tall to match the rail's hit targets.
+        if t > 0.0 {
+            painter.rect_filled(
+                Rect::from_center_size(rect.center(), Vec2::splat(24.0)),
+                CornerRadius::same(6),
+                SURFACE_2.gamma_multiply(t),
+            );
+        }
         let glyph = Rect::from_center_size(rect.center(), Vec2::splat(12.0));
         let color = if interactive {
             lerp_col(ACCENT, ACCENT_HOVER, t)
@@ -979,7 +1000,10 @@ impl App {
     /// The anchored popover (Axis 5): NOT a modal — no backdrop, no focus
     /// steal; Esc and click-away close it. Two choices + one checkbox.
     pub(super) fn update_popover_ui(&mut self, ctx: &egui::Context) {
+        let fade_id = egui::Id::new("update-popover-fade");
         let Some(popover) = &self.update_popover else {
+            // Closed: snap the fade back to 0 so the next open fades in.
+            ctx.animate_bool_with_time(fade_id, false, 0.0);
             return;
         };
         // Only meaningful against a clickable state; mid-apply the row
@@ -994,7 +1018,12 @@ impl App {
                 return;
             }
         };
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        // polish-10: Esc belongs to a modal or the settings page while one
+        // is up — never to the popover underneath it.
+        if self.modal.is_none()
+            && self.settings.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             self.update_popover = None;
             return;
         }
@@ -1003,20 +1032,28 @@ impl App {
         let staged = matches!(state, UpdateUiState::Ready { .. });
         let notes = self.updates.release_notes_url();
 
-        const W: f32 = 290.0;
-        let est_h = 128.0;
+        // polish-10: 320 (the toast width) — at 290 the unstaged action row
+        // ("What's new" + Later + "Download & restart", ~276px) overran the
+        // 262px inner width.
+        const W: f32 = 320.0;
         let content = ctx.content_rect();
-        let pos = Pos2::new(
-            anchor.min.x.clamp(content.min.x + 8.0, (content.max.x - W - 8.0).max(content.min.x + 8.0)),
-            (anchor.min.y - est_h - 8.0).max(content.min.y + 8.0),
-        );
+        let pos = update_popover_pos(anchor, content, W);
 
         let mut apply_clicked = false;
         let mut later_clicked = false;
+        // polish-10: bottom-anchored by pivot on its REAL height. The old
+        // fixed 128px height guess was short of the actual card (the
+        // three-line sessions copy wraps), so the card's bottom sat over
+        // the very row that opened it.
         let area = egui::Area::new(egui::Id::new("update-popover"))
             .order(egui::Order::Foreground)
+            .pivot(Align2::LEFT_BOTTOM)
             .fixed_pos(pos);
+        // polish-10: fades in like the launcher, dialogs and toasts (it
+        // used to pop).
+        let alpha = ctx.animate_bool_with_time(fade_id, true, 0.09);
         let aresp = area.show(ctx, |ui| {
+            ui.multiply_opacity(alpha);
             egui::Frame::new()
                 .fill(SURFACE)
                 .corner_radius(CornerRadius::same(10))
@@ -1047,26 +1084,32 @@ impl App {
                     if cresp.clicked() {
                         backup = !backup;
                     }
+                    // polish-10: the row answers hover (box and label lift
+                    // a step) — it was the one popover control with no
+                    // hover state at all.
+                    let ht = ui
+                        .ctx()
+                        .animate_bool_with_time(cresp.id, cresp.hovered(), HOVER_T);
                     let box_rect = Rect::from_center_size(
                         Pos2::new(crect.min.x + 8.0, crect.center().y),
                         Vec2::splat(15.0),
                     );
                     let cp = ui.painter();
                     if backup {
-                        cp.rect_filled(box_rect, CornerRadius::same(4), ACCENT);
+                        cp.rect_filled(box_rect, CornerRadius::same(4), lerp_col(ACCENT, ACCENT_HOVER, ht));
                         let c = box_rect.center();
                         let s = Stroke::new(1.8, ON_ACCENT);
                         cp.line_segment([c + Vec2::new(-3.5, 0.0), c + Vec2::new(-1.0, 2.6)], s);
                         cp.line_segment([c + Vec2::new(-1.0, 2.6), c + Vec2::new(3.6, -2.8)], s);
                     } else {
-                        cp.rect_filled(box_rect, CornerRadius::same(4), SURFACE_4);
+                        cp.rect_filled(box_rect, CornerRadius::same(4), lerp_col(SURFACE_4, TEXT_FAINT, ht * 0.6));
                     }
                     cp.text(
                         Pos2::new(box_rect.max.x + 8.0, crect.center().y),
                         Align2::LEFT_CENTER,
                         "Back up current layout first",
                         FontId::proportional(12.0),
-                        TEXT_SECONDARY,
+                        lerp_col(TEXT_SECONDARY, TEXT, ht),
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -1078,26 +1121,7 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             // First added = rightmost: primary, then Later.
                             let primary = if staged { "Update & restart" } else { "Download & restart" };
-                            let pg = ui.painter().layout_no_wrap(
-                                primary.to_string(),
-                                semibold(12.0),
-                                ON_ACCENT,
-                            );
-                            let (prect, presp) = ui.allocate_exact_size(
-                                Vec2::new(pg.size().x + 22.0, 26.0),
-                                Sense::click(),
-                            );
-                            let presp = presp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let pfill = if presp.hovered() { ACCENT_HOVER } else { ACCENT };
-                            ui.painter().rect_filled(prect, CornerRadius::same(7), pfill);
-                            ui.painter().text(
-                                prect.center(),
-                                Align2::CENTER_CENTER,
-                                primary,
-                                semibold(12.0),
-                                ON_ACCENT,
-                            );
-                            if presp.clicked() {
+                            if lifecycle_ui::compact_primary(ui, primary).clicked() {
                                 apply_clicked = true;
                             }
                             if row_ghost_button(ui, "Later", TEXT_SECONDARY).clicked() {
@@ -1197,6 +1221,27 @@ mod tests {
             update_row_label(&Downloading { percent: 43 }, false),
             Some(("Downloading\u{2026} 43%".into(), false))
         );
+    }
+
+    /// polish-10: the popover's bottom-left corner sits 8px above the row
+    /// that opened it (the card can never cover its own anchor), its x
+    /// follows the row and is clamped 8px inside the window on both sides.
+    #[test]
+    fn update_popover_pos_table() {
+        let content = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let row = Rect::from_min_size(Pos2::new(12.0, 740.0), Vec2::new(216.0, 24.0));
+        let p = update_popover_pos(row, content, 290.0);
+        assert_eq!(p, Pos2::new(12.0, 732.0));
+        assert!(p.y < row.min.y, "the card's bottom is above the row");
+        // Rail glyph hugging the left edge: clamped to the 8px margin.
+        let glyph = Rect::from_min_size(Pos2::new(2.0, 760.0), Vec2::new(40.0, 20.0));
+        assert_eq!(update_popover_pos(glyph, content, 290.0).x, 8.0);
+        // Too far right for the card: pulled back inside.
+        let far = Rect::from_min_size(Pos2::new(1100.0, 700.0), Vec2::new(60.0, 20.0));
+        assert_eq!(update_popover_pos(far, content, 290.0).x, 1200.0 - 290.0 - 8.0);
+        // A window narrower than the card: the left margin wins.
+        let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 400.0));
+        assert_eq!(update_popover_pos(row, tiny, 290.0).x, 8.0);
     }
 
     /// B6: a failed check must never eat a surfaced offer. Manual failures

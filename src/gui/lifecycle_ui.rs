@@ -22,10 +22,19 @@
 
 use super::*;
 
+/// Helper card width, shared by both standalone surfaces.
+const CARD_W: f32 = 430.0;
+/// The uninstall card: copy block plus its bottom button row.
+const UNINSTALL_CARD_H: f32 = 190.0;
+/// polish-10: the update card has no button row, so it is sized to its copy
+/// block (mark + title + two-line subtitle, even margins) instead of
+/// carrying ~100px of dead space under the text.
+const UPDATING_CARD_H: f32 = 112.0;
+
 /// Helper-window shell shared by the two standalone surfaces.
-fn helper_options() -> eframe::NativeOptions {
+fn helper_options(height: f32) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([430.0, 190.0])
+        .with_inner_size([CARD_W, height])
         .with_decorations(false)
         .with_resizable(false)
         .with_always_on_top()
@@ -101,9 +110,49 @@ pub(super) fn draw_mark(painter: &egui::Painter, center: Pos2, size: f32) {
     );
 }
 
+/// The status glyph a helper card shows beside its title.
+#[derive(Clone, Copy, PartialEq)]
+enum CardMark {
+    /// Live progress: the shared toast spinner (the one sanctioned
+    /// animation in the brand).
+    Working,
+    /// The moment landed: a success check.
+    Done,
+    None,
+}
+
+/// Compact accent primary button for the lifecycle surfaces and the update
+/// popover (26px, semibold 12). polish-10: one helper instead of three
+/// hand-painted copies that had drifted (26/27px tall, 22/26px padding),
+/// and it gains what they lacked — a faded hover, a pressed state, and the
+/// pointing-hand cursor everywhere (the uninstall card's Close had none).
+pub(super) fn compact_primary(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), semibold(12.0), ON_ACCENT);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 24.0, 26.0), Sense::click());
+    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
+    let fill = if resp.is_pointer_button_down_on() {
+        ACCENT_PRESSED
+    } else {
+        lerp_col(ACCENT, ACCENT_HOVER, t)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        ON_ACCENT,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Shared card chrome: background, mark, title/sub, drag-to-move, ✕.
 /// Returns true when the ✕ was clicked.
-fn card_chrome(ui: &mut egui::Ui, title: &str, sub: &str, spinning: bool) -> bool {
+fn card_chrome(ui: &mut egui::Ui, title: &str, sub: &str, mark: CardMark) -> bool {
     let rect = ui.max_rect();
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::ZERO, BG);
@@ -111,7 +160,7 @@ fn card_chrome(ui: &mut egui::Ui, title: &str, sub: &str, spinning: bool) -> boo
     draw_mark(painter, Pos2::new(rect.min.x + 46.0, rect.min.y + 52.0), 34.0);
     // Copy block.
     let tx = rect.min.x + 84.0;
-    painter.text(
+    let title_rect = painter.text(
         Pos2::new(tx, rect.min.y + 40.0),
         Align2::LEFT_CENTER,
         title,
@@ -125,22 +174,23 @@ fn card_chrome(ui: &mut egui::Ui, title: &str, sub: &str, spinning: bool) -> boo
         rect.max.x - tx - 18.0,
     );
     painter.galley(Pos2::new(tx, rect.min.y + 56.0), sub_galley, TEXT_MUTED);
-    // Spinner: a rotating accent arc beside the title while active. This is
-    // live progress — the one sanctioned animation in the brand.
-    if spinning {
-        let c = Pos2::new(rect.max.x - 60.0, rect.min.y + 40.0);
-        let t = ui.input(|i| i.time) as f32;
-        let r = 7.0;
-        let start = t * 3.4;
-        let pts: Vec<Pos2> = (0..=24)
-            .map(|i| {
-                let a = start + i as f32 * 0.09;
-                Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
-            })
-            .collect();
-        ui.painter()
-            .add(egui::Shape::line(pts, Stroke::new(2.0, ACCENT)));
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    // polish-10: the status glyph sits right after the title it qualifies
+    // (it used to float alone 60px from the right edge, detached from the
+    // copy), and the landed beat gets a check instead of nothing.
+    let gc = Pos2::new(title_rect.max.x + 14.0, title_rect.center().y);
+    match mark {
+        CardMark::Working => {
+            toast::spinner(painter, gc, 5.5, ui.input(|i| i.time), ACCENT);
+            // Full frame rate for the one live animation (30fps stuttered);
+            // a 430px window costs nothing to repaint.
+            ui.ctx().request_repaint();
+        }
+        CardMark::Done => {
+            let s = Stroke::new(2.0, SUCCESS);
+            painter.line_segment([gc + Vec2::new(-5.0, 0.5), gc + Vec2::new(-1.5, 4.0)], s);
+            painter.line_segment([gc + Vec2::new(-1.5, 4.0), gc + Vec2::new(5.5, -3.5)], s);
+        }
+        CardMark::None => {}
     }
     // Drag anywhere (frameless window).
     let bg_resp = ui.interact(rect, Id::new("lc-drag"), Sense::click_and_drag());
@@ -155,7 +205,16 @@ fn card_chrome(ui: &mut egui::Ui, title: &str, sub: &str, spinning: bool) -> boo
     let cresp = ui.interact(close, Id::new("lc-close"), Sense::click());
     let hov = ui
         .ctx()
-        .animate_bool_with_time(cresp.id, cresp.hovered(), 0.12);
+        .animate_bool_with_time(cresp.id, cresp.hovered(), HOVER_T);
+    // polish-10: hover reads as a fill shift too, like every app caption
+    // and icon button (it was a colour change only).
+    if hov > 0.0 {
+        ui.painter()
+            .rect_filled(close, CornerRadius::same(6), SURFACE_2.gamma_multiply(hov));
+    }
+    let cresp = cresp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Close");
     draw_icon(
         ui.painter(),
         close.shrink(7.0),
@@ -243,20 +302,20 @@ impl eframe::App for UpdatingUi {
         if done_beat || timed_out {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        let (title, sub, spinning) = if self.landed.is_some() {
+        let (title, sub, mark) = if self.landed.is_some() {
             (
                 "Updated".to_string(),
                 format!("Pulse v{} is ready.", self.to),
-                false,
+                CardMark::Done,
             )
         } else {
             (
                 "Updating Pulse".to_string(),
                 updating_line(&self.from, &self.to),
-                true,
+                CardMark::Working,
             )
         };
-        if card_chrome(ui, &title, &sub, spinning) {
+        if card_chrome(ui, &title, &sub, mark) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if self.landed.is_some() {
@@ -284,7 +343,7 @@ pub fn run_updating(from: String, to: String, root: String) -> anyhow::Result<()
     };
     let result = eframe::run_native(
         "tc-updating",
-        helper_options(),
+        helper_options(UPDATING_CARD_H),
         Box::new(|cc| {
             install_fonts(&cc.egui_ctx);
             style(&cc.egui_ctx);
@@ -371,9 +430,11 @@ impl eframe::App for UninstallUi {
             ),
             UnPhase::Done => (
                 "Uninstalled".to_string(),
+                // polish-10: middle-ellipsized — a long profile path wrapped
+                // the copy into the button row below it.
                 format!(
                     "Your sessions and settings were kept at {} \u{2014} reinstalling brings every terminal back.",
-                    data_dir.display()
+                    middle_ellipsize(&data_dir.display().to_string(), 46)
                 ),
             ),
         };
@@ -387,7 +448,12 @@ impl eframe::App for UninstallUi {
         let mut close = false;
         // Spinner only while genuinely working — a Failed card must not
         // keep animating progress that is not happening.
-        if card_chrome(ui, &title, &sub, phase == UnPhase::Working) {
+        let mark = match phase {
+            UnPhase::Working => CardMark::Working,
+            UnPhase::Done => CardMark::Done,
+            UnPhase::Failed => CardMark::None,
+        };
+        if card_chrome(ui, &title, &sub, mark) {
             close = true;
         }
         if phase != UnPhase::Working {
@@ -403,21 +469,7 @@ impl eframe::App for UninstallUi {
                     .max_rect(brow)
                     .layout(Layout::right_to_left(Align::Center)),
             );
-            let pg = bui
-                .painter()
-                .layout_no_wrap("Close".into(), semibold(12.0), ON_ACCENT);
-            let (prect, presp) =
-                bui.allocate_exact_size(Vec2::new(pg.size().x + 26.0, 26.0), Sense::click());
-            let pfill = if presp.hovered() { ACCENT_HOVER } else { ACCENT };
-            bui.painter().rect_filled(prect, CornerRadius::same(7), pfill);
-            bui.painter().text(
-                prect.center(),
-                Align2::CENTER_CENTER,
-                "Close",
-                semibold(12.0),
-                ON_ACCENT,
-            );
-            if presp.clicked() {
+            if compact_primary(&mut bui, "Close").clicked() {
                 close = true;
             }
             if done && !self.data_deleted {
@@ -476,7 +528,7 @@ pub fn run_uninstall(root: String) -> anyhow::Result<()> {
     };
     let result = eframe::run_native(
         "tc-uninstalling",
-        helper_options(),
+        helper_options(UNINSTALL_CARD_H),
         Box::new(|cc| {
             install_fonts(&cc.egui_ctx);
             style(&cc.egui_ctx);
@@ -494,22 +546,38 @@ impl App {
     /// install (Velopack on_first_run). One panel, one button, dismissed by
     /// Esc/click-away/button — never seen again (the latch is run-once).
     pub(super) fn welcome_card_ui(&mut self, ctx: &egui::Context) {
-        if !self.welcome_card {
+        let fade_id = egui::Id::new("welcome-card-fade");
+        // polish-10: the card waits for the first daemon snapshot, so it
+        // fades in over the real window rather than over the cold-start
+        // blank that the terminals replace a moment later.
+        if !self.welcome_card || !self.first_snapshot_applied {
+            ctx.animate_bool_with_time(fade_id, false, 0.0);
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        // polish-10: Esc belongs to a modal or the settings page while one
+        // is up, not to the card beneath it.
+        if self.modal.is_none()
+            && self.settings.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             self.welcome_card = false;
             return;
         }
-        let content = ctx.content_rect();
+        // polish-10: centered over the terminal area, not the whole window
+        // (it straddled the sidebar seam), and it fades in.
+        let content = self.central_rect.unwrap_or_else(|| ctx.content_rect());
+        let alpha = ctx.animate_bool_with_time(fade_id, true, 0.12);
         const W: f32 = 400.0;
-        const H: f32 = 150.0;
-        let pos = content.center() - Vec2::new(W / 2.0, H / 2.0 + 40.0);
+        // polish-10: centered by pivot on its REAL size (the old fixed
+        // 150px height guess put it off-center whenever the copy wrapped
+        // differently), still a little above the middle.
         let mut dismiss = false;
         let area = egui::Area::new(egui::Id::new("welcome-card"))
             .order(egui::Order::Foreground)
-            .fixed_pos(pos);
+            .pivot(Align2::CENTER_CENTER)
+            .fixed_pos(content.center() - Vec2::new(0.0, 40.0));
         let aresp = area.show(ctx, |ui| {
+            ui.multiply_opacity(alpha);
             egui::Frame::new()
                 .fill(SURFACE)
                 .corner_radius(CornerRadius::same(12))
@@ -545,26 +613,7 @@ impl App {
                     });
                     ui.add_space(12.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let pg = ui.painter().layout_no_wrap(
-                            "Get started".into(),
-                            semibold(12.0),
-                            ON_ACCENT,
-                        );
-                        let (prect, presp) = ui.allocate_exact_size(
-                            Vec2::new(pg.size().x + 26.0, 27.0),
-                            Sense::click(),
-                        );
-                        let presp = presp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let pfill = if presp.hovered() { ACCENT_HOVER } else { ACCENT };
-                        ui.painter().rect_filled(prect, CornerRadius::same(7), pfill);
-                        ui.painter().text(
-                            prect.center(),
-                            Align2::CENTER_CENTER,
-                            "Get started",
-                            semibold(12.0),
-                            ON_ACCENT,
-                        );
-                        if presp.clicked() {
+                        if compact_primary(ui, "Get started").clicked() {
                             dismiss = true;
                         }
                     });
