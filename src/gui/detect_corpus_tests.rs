@@ -2021,9 +2021,31 @@ fn ssh_session_recs() -> Vec<BlockRec> {
     ]
 }
 
+/// The daemon's view of `ssh_session_recs`'s terminal at the root prompt
+/// (`D2C::ShellHistory`, r2-04): root's shell is in front (nested), each
+/// remote shell reported its world; PowerShell never reports one.
+fn root_prompt_view() -> crate::protocol::ShellHistView {
+    crate::protocol::ShellHistView {
+        front: REMOTE_ROOT,
+        front_nested: true,
+        idents: vec![(REMOTE_UBUNTU, "ubuntu@vps-trader".into()), (REMOTE_ROOT, "root@vps-trader".into())],
+        worlds: Vec::new(),
+    }
+}
+
 /// ArrowUp `n` times from an empty draft; every draft shown, in order.
+/// r2-04: through the composer's own history source — the records scoped
+/// to the front shell's world by the daemon's view (`scoped_recs`, what
+/// `show()` hands the walk), or every record when there is no view.
 fn walk_up(recs: &[BlockRec], n: usize) -> Vec<String> {
+    walk_up_in(recs, None, n)
+}
+
+fn walk_up_in(recs: &[BlockRec], view: Option<crate::protocol::ShellHistView>, n: usize) -> Vec<String> {
     let mut st = ComposerState::default();
+    st.shell_hist = view.map(std::sync::Arc::new);
+    let scoped = st.scoped_recs(recs);
+    let recs: &[BlockRec] = scoped.as_deref().map_or(recs, |v| v.as_slice());
     let mut shown = Vec::new();
     for _ in 0..n {
         st.recall_prev(recs);
@@ -2038,7 +2060,7 @@ fn walk_up(recs: &[BlockRec], n: usize) -> Vec<String> {
 fn corpus_history_scoping() {
     let mut l = Ledger::new("history scoping (04)");
     let recs = ssh_session_recs();
-    let walked = walk_up(&recs, 20);
+    let walked = walk_up_in(&recs, Some(root_prompt_view()), 20);
     let local: Vec<&str> = ["dir", "cd C:\\code\\pulse", "cargo build --release"].into();
 
     // The newest entries at the root prompt are root's own.
@@ -2059,7 +2081,7 @@ fn corpus_history_scoping() {
         format!("walk {walked:?}"),
         Vec::<&String>::new(),
         leaked,
-        Some("B04-history-crosses-hosts"),
+        None,
     );
     // The world openers themselves (`ssh …`, `sudo su`) are outer-world
     // commands, not something to re-run inside the world they opened.
@@ -2072,7 +2094,7 @@ fn corpus_history_scoping() {
         format!("walk {walked:?}"),
         Vec::<&String>::new(),
         openers,
-        Some("B04-history-crosses-hosts"),
+        None,
     );
     // Per-user scoping inside one host (root vs ubuntu): a design call for
     // section 04 — pinned as the stricter reading the brief asks for.
@@ -2085,11 +2107,16 @@ fn corpus_history_scoping() {
         format!("walk {walked:?}"),
         Vec::<&String>::new(),
         ubuntu_cmds,
-        Some("B04-history-per-user"),
+        None,
     );
 
     // Ctrl-R over the same terminal at the root prompt.
-    let hits: Vec<String> = search_results(&recs, "cd", 10)
+    let scoped = {
+        let mut st = ComposerState::default();
+        st.shell_hist = Some(std::sync::Arc::new(root_prompt_view()));
+        st.scoped_recs(&recs).expect("a front shell is known")
+    };
+    let hits: Vec<String> = search_results(&scoped, "cd", 10)
         .into_iter()
         .map(|h| h.cmd)
         .collect();
@@ -2098,7 +2125,7 @@ fn corpus_history_scoping() {
         format!("hits {hits:?}"),
         false,
         hits.iter().any(|c| c == "cd C:\\code\\pulse"),
-        Some("B04-history-crosses-hosts"),
+        None,
     );
 
     // Back in local pwsh after `wsl` exited: bash commands must not be
@@ -2109,13 +2136,21 @@ fn corpus_history_scoping() {
         closed_rec("ls -la /mnt/c", WSL_BASH, "/home/alice"),
         closed_rec("sudo apt update", WSL_BASH, "/home/alice"),
     ];
-    let walked = walk_up(&wsl, 1);
+    // The view: PowerShell (no world) is in front again; the WSL bash
+    // reported its own.
+    let pwsh_front = crate::protocol::ShellHistView {
+        front: LOCAL_PWSH,
+        front_nested: false,
+        idents: vec![(WSL_BASH, "alice@DESKTOP".into())],
+        worlds: Vec::new(),
+    };
+    let walked = walk_up_in(&wsl, Some(pwsh_front), 1);
     l.eq(
         "pwsh prompt after wsl exited: first ↑ is a pwsh command",
         format!("walk {walked:?}"),
         Some("wsl".to_string()),
         walked.first().cloned(),
-        Some("B04-history-crosses-hosts"),
+        None,
     );
 
     // ↑ dedupe (Neon 05 #23): alternating commands, one with a trailing
@@ -2137,20 +2172,27 @@ fn corpus_history_scoping() {
         format!("walk {walked:?}"),
         seen.len(),
         walked.len(),
-        Some("B04-recall-dedupe"),
+        None,
     );
 
     // A fresh ssh terminal (or the first prompt after a reconnect into a new
     // epoch with no records): the user's complaint — ↑ has nothing, while
     // the server's own shell history exists. Needs 04's read-only remote
     // history source wired into the recall walk.
-    let walked = walk_up(&[], 1);
+    // r2-04: the login shell's first prompt reported its own history.
+    let fresh = crate::protocol::ShellHistView {
+        front: REMOTE_UBUNTU,
+        front_nested: false,
+        idents: vec![(REMOTE_UBUNTU, "ubuntu@vps-trader".into())],
+        worlds: vec![("ubuntu@vps-trader".into(), vec!["cd ~/bot".into(), "tail -n 50 bot.log".into()])],
+    };
+    let walked = walk_up_in(&[], Some(fresh), 1);
     l.eq(
         "fresh ssh session: ↑ offers the remote shell's own history",
         "recs = [] (remote ~/.bash_history has entries)",
         true,
         walked.iter().any(|c| !c.is_empty()),
-        Some("B04-no-remote-history-source"),
+        None,
     );
     l.finish();
 }

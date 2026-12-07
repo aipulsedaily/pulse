@@ -27,6 +27,7 @@ use nesthook::{NestHook, NestState};
 mod reestablish;
 use reestablish::Reestablish;
 mod remote_probe;
+mod remote_hist;
 pub mod serialize;
 mod session;
 pub(crate) mod tracker;
@@ -1919,6 +1920,17 @@ impl Core {
             }
             _ => None,
         };
+        // r2-04: a shell's own history report (side-channel data, like a
+        // listing), filed with the blocks lock released.
+        let hist_payload = match &ev.verb {
+            blocks::HookVerb::Hist { shell, user, host, list } => Some(remote_hist::HistIn {
+                shell: shell.clone(),
+                user: user.clone(),
+                host: host.clone(),
+                list: list.clone(),
+            }),
+            _ => None,
+        };
         let mut hook_cwd: Option<std::path::PathBuf> = None;
         // P6b §3.3.1: cmd's static PROMPT pre carries no cwd payload ($P
         // cannot be hex-encoded by PROMPT macros), but the adjacent tokenless
@@ -2044,6 +2056,9 @@ impl Core {
                 // lock is released.
                 blocks::HookVerb::Comp { .. } => None,
                 blocks::HookVerb::Holder { .. } => None, // early-returned above
+                // r2-04: a history report touches nothing in the block store
+                // either — it is filed below (`rhist_on_hook`).
+                blocks::HookVerb::Hist { .. } => None,
             }
         };
         // remote-persistence: on a typed-ssh tab the outer (local) shell
@@ -2076,6 +2091,10 @@ impl Core {
                 self.persist_sync_held(id);
             }
         }
+        // r2-04: which shell is in front now (the one whose token-checked
+        // hook this is) and, from a `hist`, that shell's world and its own
+        // history — the composer's Up-arrow scope.
+        self.rhist_on_hook(id, &ev.token, scope, hist_payload);
         // ANY token-checked hook (init/exec/pre) proves the link is
         // interactive again — a CLI-resume trailing occupies the shell
         // BEFORE its first prompt, so waiting for a `pre` alone left a
@@ -2333,6 +2352,11 @@ impl Core {
             // recover them for the hint job — one recs clone per attach.
             let msg = D2C::Blocks { id, epoch, full: true, recs };
             if let Some(f) = frame_bytes(&msg) {
+                client.enqueue(&f);
+            }
+            // r2-04: the shell worlds the composer scopes its Up arrow by,
+            // read in this same hold (`rhist_on_hook` enqueues under it too).
+            if let Some(f) = remote_hist::attach_frame(id, client.proto) {
                 client.enqueue(&f);
             }
             let D2C::Blocks { recs, .. } = msg else { unreachable!() };
@@ -5296,6 +5320,7 @@ impl Core {
         reconnect::shown_forget(id);
         blocks::BlockStore::delete_sidecar(id);
         remote_probe::delete_sidecar(id);
+        remote_hist::forget(id);
         bootstrap::delete_script(id);
         frame::remove(id);
         Journal::delete(id);
@@ -7573,6 +7598,9 @@ pub fn run() -> anyhow::Result<()> {
         port,
         token: token.clone(),
         pid: std::process::id(),
+        // 17 = REMOTE HISTORY (r2-04): D2C::ShellHistory appended (the
+        //      composer's Up arrow scoped to the shell in front, with that
+        //      shell's own history tail);
         // 16 = REMOTE PERSISTENCE R3: C2D::PersistHostAnswer appended (the
         //      answer carries its question's nonce; the proto-15
         //      PersistHostConsent stays decodable and is refused) +

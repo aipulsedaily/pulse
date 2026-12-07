@@ -970,6 +970,10 @@ impl App {
             let mut cancel_reconnect_clicked = false;
             let mut retry_reconnect_clicked = false;
             self.history_btn_rect = None;
+            // r2-04: the shell worlds the composer's Up arrow is scoped by.
+            if let Some(st) = self.composers.get_mut(&id) {
+                st.shell_hist = self.shell_hist.get(&id).cloned();
+            }
             // remote-completion: disjoint field borrows — the cache is read
             // beside the composer it serves, never through it.
             if let (Some(st), Some(backend), Some(bl), remote) = (

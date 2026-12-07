@@ -1059,7 +1059,8 @@ impl TermBackend {
                 HookVerb::Init { .. }
                 | HookVerb::Beacon { .. }
                 | HookVerb::Comp { .. }
-                | HookVerb::Holder { .. } => None,
+                | HookVerb::Holder { .. }
+                | HookVerb::Hist { .. } => None,
             };
             let Some(cap) = cap else { continue };
             // A DECSET-2026 sync block is pending: the grid hasn't applied

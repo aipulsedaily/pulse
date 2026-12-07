@@ -118,6 +118,23 @@ pub enum HookVerb {
     /// the htok of the CURRENT spawn instead, before trusting a byte of it.
     /// `json` is the decoded payload. APPENDED last.
     Holder { verb: String, json: Vec<u8> },
+    /// r2-04 (remote history): the hooked shell's OWN history tail, reported
+    /// once per hook install from its first prompt (`bootstrap::HIST_FN`) —
+    /// read-only, nothing typed. `shell` is the family the body was written
+    /// for (`bash`/`zsh`: it decides how `list` is parsed), `user`/`host` the
+    /// world the history belongs to (`id -un`, `$HOSTNAME`/`$HOST`), `list`
+    /// the builtin's numbered listing — its newest bytes only, a cut's
+    /// first, partial line already dropped by the shell.
+    ///
+    /// Token-checked like `comp`: a spoofed `hist` never reaches the store,
+    /// so nothing a program prints can put a command into the Up arrow.
+    /// APPENDED last.
+    Hist {
+        shell: String,
+        user: String,
+        host: String,
+        list: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -303,6 +320,33 @@ struct PrePayload {
 
 /// remote-completion (`bootstrap::COMP_FN`): `d` = the absolute directory the
 /// shell listed, `t` = over-cap flag, `l` = `ls -A -p -L` output.
+/// r2-04 (`bootstrap::HIST_FN`): `s` shell family, `u` user, `h` host,
+/// `l` the numbered listing.
+#[derive(serde::Deserialize)]
+struct HistPayload {
+    #[serde(default)]
+    s: String,
+    #[serde(default)]
+    u: String,
+    #[serde(default)]
+    h: String,
+    #[serde(default)]
+    l: String,
+}
+
+/// r2-04: a `hist` payload as JSON text, made parseable whatever a history
+/// entry held. The emitter escapes backslash, quote, LF, CR and TAB only, so
+/// another raw control byte (a Ctrl-V'd ESC in an old command) would fail
+/// the WHOLE listing; it is turned into DEL here, and invalid UTF-8 (a
+/// latin-1 entry) into U+FFFD — both mark only their own entry, which
+/// `remote_hist::parse_listing` then drops (it could not be recalled
+/// faithfully). Raw control bytes can only ever sit inside a string here:
+/// the emitter's JSON has no whitespace between tokens.
+fn hist_json_text(json: &[u8]) -> String {
+    let clean: Vec<u8> = json.iter().map(|&b| if b < 0x20 { 0x7f } else { b }).collect();
+    String::from_utf8_lossy(&clean).into_owned()
+}
+
 #[derive(serde::Deserialize)]
 struct CompPayload {
     #[serde(default)]
@@ -444,6 +488,16 @@ fn parse_hook(body: &[u8], offset_after: usize) -> Option<BlockEvent> {
                 } else {
                     p.l
                 },
+            }),
+        // r2-04: the shell's own history tail. Lenient like the rest: a
+        // payload the parser cannot read is dropped whole, never half-filed.
+        "hist" => serde_json::from_str::<HistPayload>(&hist_json_text(&json))
+            .ok()
+            .map(|p| HookVerb::Hist {
+                shell: p.s,
+                user: p.u,
+                host: p.h,
+                list: p.l,
             }),
         _ => None,
     };
@@ -2256,6 +2310,60 @@ mod tests {
         assert_eq!(collect(1), whole);
         assert_eq!(collect(7), whole);
         assert_eq!(collect(64), whole);
+    }
+
+    /// r2-04: the `hist` payload parser. A raw control byte or invalid
+    /// UTF-8 inside ONE history entry must not lose the whole listing (the
+    /// emitter escapes only backslash, quote, LF, CR, TAB): they arrive
+    /// marked, and `remote_hist::parse_listing` drops just that entry.
+    #[test]
+    fn hist_payload_parser_survives_damaged_entries() {
+        let parse = |json: &[u8]| {
+            let hex = crate::strip::hex_lower(json);
+            let mut sc = BlockScanner::new();
+            sc.feed(format!("\x1b]7717;{TOK};hist;{hex}\x07").as_bytes()).into_iter().next().map(|e| e.verb)
+        };
+        assert_eq!(
+            parse(br#"{"s":"bash","u":"root","h":"prod","t":0,"l":"    1  ls\n    2  make"}"#),
+            Some(HookVerb::Hist {
+                shell: "bash".into(),
+                user: "root".into(),
+                host: "prod".into(),
+                list: "    1  ls\n    2  make".into(),
+            })
+        );
+        let mut damaged = br#"{"s":"bash","u":"u","h":"h","t":1,"l":"    1  printf '"#.to_vec();
+        damaged.extend_from_slice(b"\x1b[31m\xff'\\n    2  ok\"}");
+        match parse(&damaged) {
+            Some(HookVerb::Hist { list, .. }) => {
+                assert_eq!(
+                    super::super::remote_hist::parse_listing("bash", &list),
+                    vec!["ok".to_string()],
+                    "only the damaged entry is lost"
+                );
+            }
+            other => panic!("a damaged entry lost the whole listing: {other:?}"),
+        }
+    }
+
+    /// r2-04: a maximal `hist` report fits the OSC body cap — the cap
+    /// (`HIST_MAX_BYTES`) with an entry every 25 bytes (one `\n` escape
+    /// each) and one byte in eight a quote, the longest world names.
+    #[test]
+    fn hist_payload_fits_the_osc_body_cap() {
+        let cap = super::super::bootstrap::HIST_MAX_BYTES;
+        let mut l = String::new();
+        let mut i = 0usize;
+        while l.len() < cap {
+            l.push(if i % 25 == 24 { '\n' } else if i.is_multiple_of(8) { '"' } else { 'x' });
+            i += 1;
+        }
+        let esc = l.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+        let json = format!(r#"{{"s":"bash","u":"{}","h":"{}","t":1,"l":"{esc}"}}"#, "u".repeat(32), "h".repeat(64));
+        let body = 5 + TOK.len() + 1 + "hist".len() + 1 + json.len() * 2;
+        assert!(body < BODY_CAP, "a maximal hist body is {body} bytes, over the {BODY_CAP}-byte cap");
+        let mut sc = BlockScanner::new();
+        assert_eq!(sc.feed(&hook("hist", &json, TOK)).len(), 1, "a maximal report must survive the scanner");
     }
 
     /// remote-completion: the `comp` payload parser — every shape the wire

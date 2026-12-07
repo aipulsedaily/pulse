@@ -579,9 +579,9 @@ __tc_pre() {
   __TC_N=$((__TC_N+1))
   __tc_emit pre "{\"e\":$e,\"n\":$__TC_N,\"d\":\"$(__tc_json_str "$PWD")\"}"
   printf '\033]9;9;%s\007' "$PWD"
-{COMP_PREFETCH}  return $e
+{COMP_PREFETCH}{HIST_PRE}  return $e
 }
-{COMP_FN}{COMP_QUERY_FN}
+{COMP_FN}{HIST_FN}{COMP_QUERY_FN}
 __tc_hist() {
   local h; h=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null); h=${h#"${h%%[! ]*}"}
   __tc_hk=${h%%[!0-9]*}; h=${h#"$__tc_hk"}; h=${h#?}; __tc_hc=${h# }
@@ -625,11 +625,89 @@ __tc_t() { trap -- "${3:+$3
 __tc_emit init "{\"v\":1,\"pid\":$$,\"shell\":\"bash\",\"home\":\"$(__tc_json_str "${HOME-}")\",\"user\":\"$(__tc_json_str "${USER-}")\"}"
 "#;
 
+/// r2-04 (remote history): the shell's OWN history tail, reported ONCE per
+/// hook install on the hook channel, so the composer's Up arrow inside an
+/// ssh / `sudo su` / WSL shell offers what that shell's Up arrow would.
+///
+/// READ-ONLY, and nothing is typed: it is called from the prompt hook
+/// (`HIST_PRE`), exactly like the completion prefetch — no echo, no erase,
+/// no history entry, no file written or read by Pulse. The shell's own
+/// history builtin answers (bash `history`, zsh `fc -l`), so whatever the
+/// user's shell keeps out of its history (`ignorespace`, `HISTIGNORE`,
+/// `HISTSIZE=0`, `history -c`) stays out here too.
+///
+/// Every piece is load-bearing:
+///   - it runs at the FIRST prompt after the hook body installs
+///     (`__TC_N` = 1), never inside the rcfile: bash loads `$HISTFILE` only
+///     AFTER its startup files ran, so a history read in the rcfile is empty
+///     in every Pulse ssh/WSL spawn. A nested (injected) shell reports at the
+///     prompt right after its injection, the reader line already scrubbed;
+///   - `HISTTIMEFORMAT=` (a prefix assignment, never exported or kept)
+///     keeps timestamps out of the listing; the numbers stay — the daemon
+///     uses them to tell an entry from a multi-line entry's continuation;
+///   - `tail -c` keeps the NEWEST bytes. One byte past the cap is read so a
+///     cut is detected exactly (`wc -c` counts bytes); a cut listing drops
+///     its first, partial line here (so it never starts mid-character).
+///     `HIST_MAX_BYTES` keeps the hex-encoded OSC body under
+///     `blocks::BODY_CAP` with room for JSON escapes;
+///   - the user is `id -un` (an `su` keeps `$USER` from before it; `$USER`
+///     is only the fallback), and the host is the shell's own `$HOSTNAME` /
+///     `$HOST`: together the "world" the history belongs to;
+///   - `command -p` on every utility, like the rest of the hooks; the
+///     listing lines mirror `COMP_FN`'s own (the same `wc -c` cut test) —
+///     the bash body also rides the typed promotion's gzip-packed rc, whose
+///     tty line budget (`r11_a_tests`) the repetition keeps intact;
+///   - every expansion has a default (`${USER-}`, `${HOSTNAME-}`): `set -u`
+///     safe, like the rest of the hooks.
+const HIST_FN: &str = r#"__tc_hrep() {
+  local l n
+  l=$({HCMD} 2>/dev/null | command -p tail -c {HBYTES1} 2>/dev/null; echo x)
+  l=${l%x}
+  n=$(printf %s "$l" | command -p wc -c 2>/dev/null)
+  [ "$((n+0))" -gt {HBYTES} ] && l=${l#*$'\n'}
+  __tc_emit hist "{\"s\":\"{HSH}\",\"u\":\"$(__tc_json_str "$(command -p id -un 2>/dev/null || printf %s "${USER-}")")\",\"h\":\"$(__tc_json_str "${{HHOST}-}")\",\"l\":\"$(__tc_json_str "$l")\"}"
+}
+"#;
+
+/// r2-04: the one-shot call, spliced into both prompt hooks after the
+/// completion prefetch (`__TC_N` was just incremented: 1 = the first prompt
+/// since this hook body installed).
+const HIST_PRE: &str = "  if [ \"$__TC_N\" = 1 ]; then __tc_hrep; fi\n";
+
+/// r2-04: the byte cap on one `hist` listing (see `HIST_FN`). Hex doubles
+/// the JSON, and the JSON escapes `\n` (one per entry), `"` and `\`: 5000
+/// raw bytes leave ~3000 bytes of escapes under `blocks::BODY_CAP` — pinned
+/// by `hist_payload_fits_the_osc_body_cap`.
+pub const HIST_MAX_BYTES: usize = 5000;
+
+/// r2-04: how many entries the shell is asked for before the byte cap cuts
+/// (the newest win).
+pub const HIST_COUNT: usize = 1000;
+
+fn hist_fn(shell: &str) -> String {
+    let (cmd, host) = if shell == "zsh" {
+        (format!("fc -l -{HIST_COUNT}"), "HOST")
+    } else {
+        (format!("HISTTIMEFORMAT= builtin history {HIST_COUNT}"), "HOSTNAME")
+    };
+    HIST_FN
+        .replace("{HCMD}", &cmd)
+        .replace("{HBYTES1}", &(HIST_MAX_BYTES + 1).to_string())
+        .replace("{HBYTES}", &HIST_MAX_BYTES.to_string())
+        .replace("{HSH}", shell)
+        .replace("{HHOST}", host)
+}
+
 /// Resolve the remote-completion placeholders in a hook body. `query` adds
 /// the on-demand reader (`COMP_QUERY_FN`) — bash only; zsh gets the lister
 /// and the prefetch and is never typed into (`comp_query_supported`).
+/// r2-04: the remote-history pieces (`HIST_FN`, `HIST_PRE`) are resolved
+/// here too, for the shell the body is written in.
 fn splice_comp(body: &str, query: bool) -> String {
-    body.replace("{COMP_PREFETCH}", COMP_PREFETCH)
+    let shell = if query { "bash" } else { "zsh" };
+    body.replace("{HIST_PRE}", HIST_PRE)
+        .replace("{HIST_FN}", &hist_fn(shell))
+        .replace("{COMP_PREFETCH}", COMP_PREFETCH)
         .replace(
             "{COMP_FN}",
             &COMP_FN
@@ -1508,11 +1586,11 @@ __tc_pre() {
   __TC_N=$((__TC_N+1))
   __tc_emit pre "{\"e\":$e,\"n\":$__TC_N,\"d\":\"$(__tc_json_str "$PWD")\"}"
   printf '\033]9;9;%s\007' "$PWD"
-{COMP_PREFETCH}}
+{COMP_PREFETCH}{HIST_PRE}}
 __tc_ps1() {
   [[ $PROMPT == *$'\033]133;A'* ]] || PROMPT=$'%{\033]133;A\a%}'"$PROMPT"$'%{\033]133;B\a%}'
 }
-{COMP_FN}__tc_preexec() {
+{COMP_FN}{HIST_FN}__tc_preexec() {
   case ${1## } in __tc_*) return ;; esac
   local c=${1:0:2000}
   __tc_emit exec "{\"c\":\"$(__tc_json_str "$c")\"}"
@@ -2064,6 +2142,55 @@ mod tests {
             );
             assert!(!body.contains('\r'), "bash rejects CRLF");
         }
+    }
+
+    /// r2-04 — the shell-side contract of the remote-history report: in
+    /// BOTH hook bodies and BOTH deliveries; called ONCE, from the prompt
+    /// hook, right after the prompt counter moved (the first prompt is the
+    /// first moment bash has loaded `$HISTFILE` — never the rcfile); and
+    /// read-only: it asks the shell's own history builtin and writes,
+    /// deletes, exports and types nothing.
+    #[test]
+    fn hist_snippet_goldens() {
+        let bash = bash_hooks_body();
+        let zsh = zsh_hooks_body();
+        let rc = bash_template();
+        let inj = nested_injection("cafebabe12345678");
+        for (name, body) in [("bash", &bash), ("zsh", &zsh), ("rcfile", &rc)] {
+            assert_eq!(body.matches("__tc_hrep() {").count(), 1, "{name}: one reporter");
+            assert_eq!(body.matches(HIST_PRE).count(), 1, "{name}: one call");
+            assert_eq!(body.matches("__tc_hrep;").count(), 1, "{name}: called from nowhere else");
+            let pre_at = body.find("__tc_pre() {").expect("prompt hook");
+            let pre_end = pre_at + body[pre_at..].find("\n}\n").expect("hook end");
+            let inc_at = body.find("__TC_N=$((__TC_N+1))").expect("counter");
+            let call_at = body.find(HIST_PRE).unwrap();
+            assert!(
+                pre_at < inc_at && inc_at < call_at && call_at < pre_end,
+                "{name}: called inside the prompt hook, after the counter"
+            );
+            assert!(body.contains("__tc_emit hist "), "{name}: the verb");
+            // Read-only, and nothing kept: no history edit, no file, no
+            // option, no export.
+            let f = &body[body.find("__tc_hrep() {").unwrap()..];
+            let f = &f[..f.find("\n}\n").unwrap()];
+            let redirect_out = [" ", ">", " "].concat();
+            let append_out = [">", ">"].concat();
+            for bad in [
+                "history -", "fc -W", "fc -A", "fc -R", "fc -p", "HISTFILE", "export", "setopt", "shopt", "stty",
+                redirect_out.as_str(), append_out.as_str(),
+            ] {
+                assert!(!f.contains(bad), "{name}: the reporter must not contain {bad:?}");
+            }
+            assert!(f.contains(&format!("tail -c {}", HIST_MAX_BYTES + 1)), "{name}: newest bytes, one past the cap");
+            assert!(f.contains("command -p id -un"), "{name}: the real user, not a stale $USER");
+        }
+        assert!(bash.contains(&format!("HISTTIMEFORMAT= builtin history {HIST_COUNT} ")), "bash: numbered, no timestamps");
+        assert!(bash.contains(r#"\"h\":\"$(__tc_json_str "${HOSTNAME-}")"#), "bash: its host");
+        assert!(zsh.contains(&format!("fc -l -{HIST_COUNT} ")), "zsh: fc, not the 16-entry `history`");
+        assert!(zsh.contains(r#"\"h\":\"$(__tc_json_str "${HOST-}")"#), "zsh: its host");
+        assert!(!zsh.contains("builtin history"));
+        // The injection that carries both still fits the tty's line budget.
+        assert!(inj.within_line_limit(), "the nested injection outgrew the canonical-mode cap");
     }
 
     /// remote-completion — the shell-side contract: the lister is in BOTH

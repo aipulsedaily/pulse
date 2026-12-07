@@ -36,4 +36,6 @@ nohook_ash
 held_attach_only
 # Round 2 (r2-08): the bash and zsh hook bodies inside real users' rc shapes (themes, aliases, traps, extdebug, exported PROMPT_COMMAND, bind -x).
 hook_semantics
+# Round 2 (r2-04): the composer's Up arrow in a remote shell — each shell's own history (read-only, nothing typed), scoped to the shell in front, kept across a held reattach.
+remote_history
 # (update_keeps_sessions — a Pulse update never ends a remote session — needs a NEXT build: run it through update-probe.ps1, which builds one.)
