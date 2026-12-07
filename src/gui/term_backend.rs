@@ -276,7 +276,7 @@ pub struct BlockFeed {
     /// they were recorded against (any later prompt-end change or shift
     /// invalidates them). It cannot be typed input, so `reclaim_text` looks
     /// past it.
-    prompt_tail: Option<((i32, usize), Vec<(usize, char)>)>,
+    prompt_tail: Option<PromptTail>,
     /// Local input was sent since the current prompt end was captured. The
     /// tail is recorded only before that: once the user has typed, the
     /// cursor can sit at the prompt end with INPUT to its right (Home).
@@ -587,6 +587,10 @@ pub struct TermBackend {
     /// Written by the view every frame from its own drag latch.
     pub selection_held: bool,
 }
+
+/// r2-07: the prompt end a tail was recorded against, and the decoration
+/// cells (column, char) right of it (see `BlockFeed::prompt_tail`).
+type PromptTail = ((i32, usize), Vec<(usize, char)>);
 
 /// One feed-time grid capture a hook asks for (r2-07: deferrable across a
 /// DECSET-2026 block — see `TermBackend::settle_deferred`).
