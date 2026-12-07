@@ -165,29 +165,38 @@ fn content_y_offset(backend: &TermBackend, avail_h: f32, cover_line: Option<i32>
 // frame-synchronized with the content change (see `show`), so rows march up
 // rigidly like normal terminal scrolling.
 
+// Shared palette tokens (mod.rs / theme section): never redeclared here, so
+// a palette refinement reaches the toolbar, pill, chips and tooltips too.
+use super::{
+    ACCENT, DANGER, HOVER_T, OV_HOVER, SURFACE_2, SURFACE_3, TEXT, TEXT_FAINT, TEXT_MUTED,
+    TEXT_SECONDARY,
+};
+
 const SEL_OVERLAY: Color32 = Color32::from_rgba_premultiplied(31, 33, 64, 64);
-const SURFACE_2: Color32 = Color32::from_rgb(0x1B, 0x1F, 0x2A);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA9, 0xAF, 0xC0);
 // Search highlights (V4): all matches faint, the current match stronger.
-const SEARCH_HL: Color32 = Color32::from_rgba_premultiplied(50, 53, 103, 90);
-const SEARCH_CURRENT: Color32 = Color32::from_rgba_premultiplied(96, 101, 197, 170);
+// ACCENT (0x7C,0x83,0xFF) premultiplied at a=90 / a=170. The old values had
+// blue ABOVE alpha (103 > 90, 197 > 170) — not valid premultiplied colour,
+// so the blend ADDED light: an over-bright blue glow behind the matches.
+const SEARCH_HL: Color32 = Color32::from_rgba_premultiplied(44, 46, 90, 90);
+const SEARCH_CURRENT: Color32 = Color32::from_rgba_premultiplied(83, 87, 170, 170);
 
 // Block chrome (P2, restyled for the seamless doctrine): NO lines at rest —
 // success is completely quiet (the absence of red IS the success state) and
 // a block's bounds appear only as a faint hover tint behind its rows.
-const DANGER: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x6C);
 // Premultiplied consts (from_rgba_unmultiplied is not a const fn):
-// white @ a=7, DANGER (0xFF,0x5C,0x6C) @ a=140 / a=26.
-const HOVER_TINT: Color32 = Color32::from_rgba_premultiplied(7, 7, 7, 7);
+// white @ a=10, DANGER (0xFF,0x5C,0x6C) @ a=140 / a=26. (The tint was a=7:
+// a 7-level shift that many panels simply don't show — the hover band is
+// the block's only bounds cue, so it must actually be seen. Still faint.)
+const HOVER_TINT: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
+/// How far the hover tint bleeds left of column 0 (inside PAD_L, clear of
+/// the failure gutter at PAD_L-3..PAD_L-6 from the grid edge).
+const HOVER_TINT_BLEED: f32 = 5.0;
+/// Failure gutter stripe width, and its left inset inside the padding.
+const GUTTER_W: f32 = 3.0;
+const GUTTER_INSET: f32 = 3.0;
 const DANGER_GUTTER: Color32 = Color32::from_rgba_premultiplied(140, 51, 59, 140);
 const CHIP_BG: Color32 = Color32::from_rgba_premultiplied(26, 9, 11, 26);
-const TEXT_FAINT: Color32 = Color32::from_rgb(0x4A, 0x4F, 0x60);
-const TEXT: Color32 = Color32::from_rgb(0xE7, 0xE9, 0xEF);
-const TEXT_MUTED: Color32 = Color32::from_rgb(0x6B, 0x71, 0x85);
-const ACCENT: Color32 = Color32::from_rgb(0x7C, 0x83, 0xFF);
-const SURFACE_3: Color32 = Color32::from_rgb(0x22, 0x26, 0x34);
-const OV_HOVER: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
-const ACCENT_SUBTLE: Color32 = Color32::from_rgba_premultiplied(15, 15, 30, 30);
+
 
 /// Everything the widget needs to draw + interact with blocks (P2).
 /// None ⇒ zero block work anywhere in the widget.
@@ -228,12 +237,19 @@ struct HoveredBlock {
     btns: [(Rect, BlockBtn); 4],
     rerun_enabled: bool,
     caption: String,
+    /// "exit N" for a FAILED block (non-zero exit), painted in DANGER ahead
+    /// of the caption: the toolbar sits where the block's exit chip would,
+    /// so the hovered block's chip folds into the toolbar instead of being
+    /// half-covered by it.
+    exit_label: Option<String>,
 }
 
 #[derive(Clone, Default)]
 struct ViewState {
     dragging: bool,
     scroll_accum: f32,
+    /// Fractional `MouseWheelUnit::Line` remainder (see the wheel arm).
+    line_accum: f32,
     mouse_grid: GridPoint,
     /// Cache of the ctrl-hover URL match, keyed by (cell, display_offset) so we
     /// don't rerun the regex every frame while the mouse is still.
@@ -271,6 +287,23 @@ struct ViewState {
     tip: Option<(u8, f64)>,
     /// The jump-flash instant last animated, so a new jump snaps alpha to 1.
     flash_seen: Option<std::time::Instant>,
+    /// The hover chrome (tint + toolbar) was showing last frame: its fade-in
+    /// restarts only when it appears from nothing, never when the pointer
+    /// moves block to block (that would flicker the toolbar per block).
+    hover_shown: bool,
+    /// Last frame's toolbar (block start_off, rect): a pointer on it keeps
+    /// that block hovered (see hovered_block_layout).
+    toolbar_pin: Option<(u64, Rect)>,
+    /// Press-side multi-click tracking for word/line selection: (press time,
+    /// press position, click count 1..=3). egui only reports double/triple
+    /// clicks at RELEASE, so a press-time check never saw them.
+    last_press: Option<(f64, Pos2, u8)>,
+    /// A toolbar copy button was just clicked: (button index, time) — the
+    /// tooltip says "Copied" for a moment (mouse-first click feedback).
+    copied: Option<(u8, f64)>,
+    /// The backend this widget state last rendered (address): a terminal
+    /// switch resets the per-terminal transients riding the shared id.
+    last_backend: usize,
 }
 
 /// What the widget wants the app to do after this frame.
@@ -384,6 +417,19 @@ pub fn show(
             .get_temp::<ViewState>(widget_id)
             .unwrap_or_default()
     });
+    // Every terminal renders through the SAME widget id (one card slot), so
+    // a terminal switch must reset the per-terminal transients riding it:
+    // a half-accumulated wheel, a cached link, a tooltip timer, a multi-
+    // click streak — and the cursor must snap, not glide over from the
+    // previous terminal's cell.
+    let backend_key = std::ptr::from_ref::<TermBackend>(backend) as usize;
+    let switched = vs.last_backend != backend_key;
+    if switched {
+        vs = ViewState {
+            last_backend: backend_key,
+            ..ViewState::default()
+        };
+    }
 
     // Re-request only when focus is actually elsewhere: egui's request_focus
     // fires interrupt_ime() even on an already-focused widget, which tears down
@@ -440,8 +486,10 @@ pub fn show(
             content_rect,
             block_pointer,
             vs.dragging,
+            vs.toolbar_pin,
         )
     });
+    vs.toolbar_pin = chrome.as_ref().map(|c| (c.start_off, c.toolbar));
 
     process_input(
         &response,
@@ -472,6 +520,7 @@ pub fn show(
         vs.pill_press = false;
         vs.link_press = false;
         vs.deferred_click = None;
+        vs.toolbar_press = None;
     }
     // Same class for a stranded right-click-forward latch (release lost to
     // focus loss / pointer leaving the grid mid-press): the app already
@@ -500,6 +549,25 @@ pub fn show(
         vs.link_match = None;
         None
     };
+    // Pointer shape says what a press will do: an I-beam over selectable
+    // text (not over a mouse-capturing app, unless Shift makes the drag
+    // local), the plain arrow over the floating chrome and scrollbar lane
+    // (its buttons/pill raise the hand themselves in render).
+    if response.hovered() {
+        if let Some(p) = ui.ctx().pointer_latest_pos() {
+            let shift = ui.input(|i| i.modifiers.shift);
+            let icon = if vs.scrollbar_drag.is_some()
+                || on_overlay_chrome(backend, grid_rect, chrome.as_ref(), p)
+            {
+                egui::CursorIcon::Default
+            } else if !backend.mode().intersects(TermMode::MOUSE_MODE) || shift {
+                egui::CursorIcon::Text
+            } else {
+                egui::CursorIcon::Default
+            };
+            ui.ctx().set_cursor_icon(icon);
+        }
+    }
     // The one unlinked-looking affordance used to be the underline alone —
     // the pointer now says "clickable" too (QOL §6.5).
     if hovered_link.is_some() {
@@ -531,7 +599,7 @@ pub fn show(
         chrome.as_ref(),
         &mut vs,
         cover_line,
-        shift_moving,
+        shift_moving || switched,
     );
 
     // ── Asleep dim wash (sleep-freeze): one subtle whole-grid darkening
@@ -584,10 +652,14 @@ pub fn show(
         let grid = backend.term.grid();
         let cur = grid.cursor.point;
         let line = (cur.line.0 + grid.display_offset() as i32) as f32;
+        // Clamped into the grid: scrolled back, the live cursor row is far
+        // below the view and the candidate window followed it off-screen.
         let cursor_rect = Rect::from_min_size(
             Pos2::new(
-                content_rect.min.x + cell_w * cur.column.0 as f32,
-                content_rect.min.y + cell_h * line,
+                (content_rect.min.x + cell_w * cur.column.0 as f32)
+                    .clamp(grid_rect.min.x, (grid_rect.max.x - cell_w).max(grid_rect.min.x)),
+                (content_rect.min.y + cell_h * line)
+                    .clamp(grid_rect.min.y, (grid_rect.max.y - cell_h).max(grid_rect.min.y)),
             ),
             Vec2::new(cell_w, cell_h),
         );
@@ -653,6 +725,7 @@ fn hovered_block_layout(
     content_rect: Rect,
     pointer: Option<Pos2>,
     dragging: bool,
+    pin: Option<(u64, Rect)>,
 ) -> Option<HoveredBlock> {
     if dragging || backend.mode().intersects(TermMode::MOUSE_MODE) {
         return None;
@@ -662,18 +735,38 @@ fn hovered_block_layout(
         return None;
     }
     let feed = backend.block_feed.as_ref()?;
-    let rel = pos - content_rect.min;
-    let row = backend.selection_point(rel.x, rel.y).line.0;
-    let idx = feed.anchors.partition_point(|a| a.line <= row).checked_sub(1)?;
+    // A pointer ON last frame's toolbar keeps that toolbar's block: the
+    // 24px pill overhangs a one-row block into the next block's rows, and
+    // resolving by row there teleported the toolbar to the next block the
+    // moment the pointer reached its lower buttons — unclickable.
+    let pinned = pin
+        .filter(|(_, r)| r.contains(pos))
+        .and_then(|(off, _)| feed.anchors.binary_search_by_key(&off, |a| a.start_off).ok());
+    let (idx, end_bound) = match pinned {
+        Some(i) => {
+            let a = feed.anchors[i];
+            let end = failure_end_bound(a.end_line, feed.anchors.get(i + 1).map(|n| n.line))
+                .unwrap_or(a.line + 1);
+            (i, end)
+        }
+        None => {
+            let rel = pos - content_rect.min;
+            let row = backend.selection_point(rel.x, rel.y).line.0;
+            let idx = feed.anchors.partition_point(|a| a.line <= row).checked_sub(1)?;
+            let a = feed.anchors[idx];
+            // A CLOSED block never claims an unbounded hover region: with the
+            // bound unresolved, map hover to the command row ALONE
+            // (`a.line + 1`), never the live cursor row (which would
+            // over-extend the hover span on scroll).
+            let end = failure_end_bound(a.end_line, feed.anchors.get(idx + 1).map(|n| n.line))
+                .unwrap_or(a.line + 1);
+            if row >= end && row != a.line {
+                return None;
+            }
+            (idx, end)
+        }
+    };
     let a = feed.anchors[idx];
-    // A CLOSED block never claims an unbounded hover region: with the bound
-    // unresolved, map hover to the command row ALONE (`a.line + 1`), never the
-    // live cursor row (which would over-extend the hover span on scroll).
-    let end_bound = failure_end_bound(a.end_line, feed.anchors.get(idx + 1).map(|n| n.line))
-        .unwrap_or(a.line + 1);
-    if row >= end_bound && row != a.line {
-        return None;
-    }
     let ri = blocks
         .recs
         .binary_search_by_key(&a.start_off, |r| r.start_off)
@@ -687,28 +780,45 @@ fn hovered_block_layout(
     let display_offset = backend.term.grid().display_offset() as i32;
     let cell_h = backend.size.cell_height;
     let sep_y = content_rect.min.y + cell_h * (a.line + display_offset) as f32;
-    let h = 24.0;
-    let y = (sep_y + 4.0).max(grid_rect.min.y + 4.0);
+    let h = TOOLBAR_H;
+    let y = toolbar_top(sep_y, grid_rect);
 
+    let exit_label = rec
+        .exit
+        .filter(|e| *e != 0)
+        .map(|e| format!("exit {e}"));
     let dur = fmt_duration(
         rec.ended_ms
             .unwrap_or(rec.started_ms)
             .saturating_sub(rec.started_ms),
     );
-    let caption = match rec.cwd.as_ref() {
+    let cap_width = |s: &str| {
+        painter
+            .layout_no_wrap(s.to_owned(), FontId::proportional(11.0), TEXT_SECONDARY)
+            .size()
+            .x
+    };
+    let exit_w = exit_label
+        .as_ref()
+        .map_or(0.0, |l| cap_width(l) + TOOLBAR_EXIT_GAP);
+    const BTN: f32 = 18.0;
+    const GAP: f32 = 4.0;
+    let fixed_w = 10.0 + exit_w + 8.0 + 4.0 * BTN + 3.0 * GAP + 8.0;
+    let mut caption = match rec.cwd.as_ref() {
         Some(p) => format!(
             "{dur} · {}",
             super::middle_ellipsize(&p.to_string_lossy(), 28)
         ),
-        None => dur,
+        None => dur.clone(),
     };
-    let cap_w = painter
-        .layout_no_wrap(caption.clone(), FontId::proportional(11.0), TEXT_SECONDARY)
-        .size()
-        .x;
-    const BTN: f32 = 18.0;
-    const GAP: f32 = 4.0;
-    let w = 10.0 + cap_w + 8.0 + 4.0 * BTN + 3.0 * GAP + 8.0;
+    let mut cap_w = cap_width(&caption);
+    // Narrow pane: drop the cwd before the pill outgrows the grid and clips
+    // its own left edge (the duration stays; the buttons always fit first).
+    if fixed_w + cap_w > grid_rect.width() - 16.0 && caption != dur {
+        caption = dur;
+        cap_w = cap_width(&caption);
+    }
+    let w = fixed_w + cap_w;
     let right = grid_rect.max.x - 12.0;
     let toolbar = Rect::from_min_max(Pos2::new(right - w, y), Pos2::new(right, y + h));
     let kinds = [
@@ -734,7 +844,44 @@ fn hovered_block_layout(
         btns,
         rerun_enabled: blocks.can_rerun,
         caption,
+        exit_label,
     })
+}
+
+/// Block hover toolbar height.
+const TOOLBAR_H: f32 = 24.0;
+/// Space between the toolbar's DANGER "exit N" and its caption.
+const TOOLBAR_EXIT_GAP: f32 = 8.0;
+
+/// Toolbar top: just under the block's top edge, docked to the viewport top
+/// while the block's header is scrolled away (sticky header), and kept
+/// whole at the BOTTOM too — a block whose command row is the last visible
+/// row used to hang its toolbar half outside the view (clipped pill, half
+/// a row of buttons). Bottom wins only when the view is shorter than the
+/// toolbar itself (there is no whole placement then).
+fn toolbar_top(sep_y: f32, grid_rect: Rect) -> f32 {
+    (sep_y + 4.0)
+        .min(grid_rect.max.y - TOOLBAR_H - 4.0)
+        .max(grid_rect.min.y + 4.0)
+}
+
+/// Exit-chip height.
+const CHIP_H: f32 = 15.0;
+/// Gap between the exit chip's right edge and the grid's right edge.
+const CHIP_RIGHT: f32 = 12.0;
+
+/// Exit chip geometry: right-aligned, vertically CENTRED on the failed
+/// block's command row (`row_top` .. `row_top + cell_h`). It used to be
+/// centred on the row's TOP edge — straddling the previous block's last
+/// output row, so "exit 1" read as belonging to the command above it.
+fn exit_chip_rect(grid_rect: Rect, row_top: f32, cell_h: f32, text_w: f32) -> Rect {
+    let cy = row_top + cell_h / 2.0;
+    let w = text_w + 12.0;
+    let right = grid_rect.max.x - CHIP_RIGHT;
+    Rect::from_min_max(
+        Pos2::new(right - w, cy - CHIP_H / 2.0),
+        Pos2::new(right, cy + CHIP_H / 2.0),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -755,7 +902,17 @@ fn process_input(
     let ctx = &response.ctx;
     let hovered = response.hovered();
     let has_focus = response.has_focus();
-    if !has_focus && !hovered {
+    // A pointer gesture this widget owns (drag-select, thumb drag, a
+    // consumed press awaiting its release) keeps its events flowing even
+    // when the pointer has left the grid and the composer holds focus —
+    // each arm below is still gated on its own latch.
+    let pointer_latched = vs.dragging
+        || vs.scrollbar_drag.is_some()
+        || vs.pill_press
+        || vs.toolbar_press.is_some()
+        || vs.link_press
+        || vs.rclick_forward;
+    if !has_focus && !hovered && !pointer_latched {
         return;
     }
 
@@ -879,7 +1036,15 @@ fn process_input(
                     continue;
                 }
                 let lines = match unit {
-                    MouseWheelUnit::Line => delta.y,
+                    // Fractional line deltas (smooth-scroll drivers send
+                    // ±0.5 and smaller) accumulate like point deltas — a
+                    // bare `as i32` dropped them, so such wheels felt dead.
+                    MouseWheelUnit::Line => {
+                        vs.line_accum += delta.y;
+                        let l = vs.line_accum.trunc();
+                        vs.line_accum -= l;
+                        l
+                    }
                     MouseWheelUnit::Point => {
                         vs.scroll_accum += delta.y;
                         let cell_h = backend.size.cell_height.max(1.0);
@@ -937,7 +1102,7 @@ fn process_input(
                     if !mode.contains(TermMode::ALT_SCREEN) && in_scrollbar_lane(grid_rect, pos) {
                         if let Some(geom) = ScrollbarGeom::compute(backend, grid_rect) {
                             let off = backend.term.grid().display_offset();
-                            let thumb = geom.thumb(grid_rect, off, 8.0);
+                            let thumb = geom.thumb(grid_rect, off, THUMB_W_HOT);
                             let grab = if thumb.y_range().contains(pos.y) {
                                 pos.y - thumb.min.y
                             } else {
@@ -966,11 +1131,17 @@ fn process_input(
                         backend.scroll_to_bottom();
                     }
                     continue;
-                } else if vs.toolbar_press.take().is_some() {
+                } else if let Some(press) = vs.toolbar_press.take() {
                     if let Some(c) = chrome {
-                        for (rect, btn) in &c.btns {
-                            if !rect.contains(pos) {
+                        for (bi, (rect, btn)) in c.btns.iter().enumerate() {
+                            // Press AND release on the same button: a press
+                            // on the caption (or another button) dragged
+                            // onto Run again used to fire it.
+                            if !rect.contains(pos) || !rect.contains(press) {
                                 continue;
+                            }
+                            if matches!(btn, BlockBtn::CopyCmd | BlockBtn::CopyOutput) {
+                                vs.copied = Some((bi as u8, ctx.input(|i| i.time)));
                             }
                             match btn {
                                 BlockBtn::CopyCmd => {
@@ -1042,13 +1213,22 @@ fn process_input(
                 if pressed {
                     vs.deferred_click = defer_click(mode, click_mods.shift, vs.mouse_grid);
                     vs.dragging = true;
-                    let ty = if response.double_clicked() {
-                        SelectionType::Semantic
-                    } else if response.triple_clicked() {
-                        SelectionType::Lines
-                    } else {
-                        backend.clear_selection();
-                        SelectionType::Simple
+                    let now = ctx.input(|i| i.time);
+                    let count = press_click_count(vs.last_press, now, pos);
+                    vs.last_press = Some((now, pos, count));
+                    // Counted at PRESS (egui reports double/triple only at
+                    // release — the old press-time check never saw one, so
+                    // double-click word / triple-click line selection never
+                    // happened). Over a MOUSE_MODE app a plain press is the
+                    // app's click (deferred_click): its double-click stays
+                    // the app's too — Shift+double-click selects locally.
+                    let ty = match (count, vs.deferred_click.is_some()) {
+                        (2, false) => SelectionType::Semantic,
+                        (3, false) => SelectionType::Lines,
+                        _ => {
+                            backend.clear_selection();
+                            SelectionType::Simple
+                        }
                     };
                     backend.start_selection(ty, rel.x, rel.y);
                     // Copy-on-select (§6.2), word/line commit edges: a
@@ -1169,7 +1349,9 @@ fn process_input(
                         pressed,
                         &mut out.write,
                     );
-                } else if !pressed {
+                } else if !pressed && !on_overlay_chrome(backend, grid_rect, chrome, pos) {
+                    // (A middle-click on the toolbar / pill / scrollbar is a
+                    // miss on chrome, never a paste into the shell.)
                     out.middle_paste = true;
                 }
             }
@@ -1199,6 +1381,37 @@ fn process_input(
             _ => {}
         }
     }
+}
+
+/// Max gap between presses of one multi-click (seconds; Windows' default
+/// double-click time is 0.5) and max pointer travel between them (points).
+const MULTI_CLICK_S: f64 = 0.45;
+const MULTI_CLICK_DIST: f32 = 6.0;
+
+/// Press-side click counting: 1 = single, 2 = double (word), 3 = triple
+/// (line); a fourth quick press starts over at 1.
+fn press_click_count(prev: Option<(f64, Pos2, u8)>, now: f64, pos: Pos2) -> u8 {
+    match prev {
+        Some((t, p, n))
+            if n < 3 && now - t <= MULTI_CLICK_S && p.distance(pos) <= MULTI_CLICK_DIST =>
+        {
+            n + 1
+        }
+        _ => 1,
+    }
+}
+
+/// `pos` lands on floating chrome (block toolbar, jump pill, scrollbar
+/// lane) — such a click is aimed at the chrome, never at the shell.
+fn on_overlay_chrome(
+    backend: &TermBackend,
+    grid_rect: Rect,
+    chrome: Option<&HoveredBlock>,
+    pos: Pos2,
+) -> bool {
+    chrome.is_some_and(|c| c.toolbar.contains(pos))
+        || (backend.term.grid().display_offset() > 0 && jump_pill_rect(grid_rect).contains(pos))
+        || (backend.term.grid().history_size() > 0 && in_scrollbar_lane(grid_rect, pos))
 }
 
 /// Typing jumps the viewport back to the live bottom, like every terminal.
@@ -1500,6 +1713,12 @@ fn visible_regex_match_iter<'a>(
         .take_while(move |rm| rm.start().line <= viewport_end)
 }
 
+/// A continuity-fill row whose top sits at `row_top` is drawn only when it
+/// fits WHOLE under the grid's top edge (half a pixel of rounding slack).
+fn fill_row_fits(row_top: f32, grid_top: f32) -> bool {
+    row_top >= grid_top - 0.5
+}
+
 /// A coalesced horizontal fill run (T3): consecutive same-color cells on a line
 /// become one rectangle.
 struct Run {
@@ -1568,7 +1787,9 @@ impl ScrollbarGeom {
         let rows = backend.size.rows.max(1) as usize;
         let total = (history + rows) as f32;
         let track_h = grid_rect.height();
-        let thumb_h = (track_h * rows as f32 / total).max(24.0);
+        // Never taller than the track (a tiny pane used to get a 24px thumb
+        // in a shorter track, overflowing it).
+        let thumb_h = (track_h * rows as f32 / total).max(24.0).min(track_h);
         Some(Self {
             track_top: grid_rect.min.y,
             scrollable: (track_h - thumb_h).max(0.0),
@@ -1578,12 +1799,17 @@ impl ScrollbarGeom {
     }
 
     /// Thumb rect for the current display offset. `w` = visual width.
+    ///
+    /// Centred in the right PADDING lane (`PAD_R` exists for exactly this):
+    /// the thumb used to sit inside the character grid's last pixels, over
+    /// the final column's glyphs whenever a line ran full width.
     fn thumb(&self, grid_rect: Rect, display_offset: usize, w: f32) -> Rect {
         let frac_from_top = 1.0 - (display_offset as f32 / self.history as f32);
         let top = self.track_top + self.scrollable * frac_from_top;
+        let cx = grid_rect.max.x + PAD_R / 2.0;
         Rect::from_min_max(
-            Pos2::new(grid_rect.max.x - w, top),
-            Pos2::new(grid_rect.max.x, top + self.thumb_h),
+            Pos2::new(cx - w / 2.0, top),
+            Pos2::new(cx + w / 2.0, top + self.thumb_h),
         )
     }
 
@@ -1597,12 +1823,48 @@ impl ScrollbarGeom {
     }
 }
 
-/// The pointer x-lane owned by the scrollbar (slightly wider than the 8px
-/// hover-widened thumb, matching its hover-reveal affordance).
+/// Scrollbar thumb widths: at rest, and while the pointer is near / dragging.
+const THUMB_W_REST: f32 = 4.0;
+const THUMB_W_HOT: f32 = 6.0;
+
+/// The pointer x-lane owned by the scrollbar: the padding lane the thumb
+/// lives in plus a little grid-side slack (a 6px target is too thin to
+/// hit reliably on its own).
 fn in_scrollbar_lane(grid_rect: Rect, pos: Pos2) -> bool {
     pos.x >= grid_rect.max.x - 10.0
         && pos.x <= grid_rect.max.x + PAD_R
         && grid_rect.y_range().contains(pos.y)
+}
+
+/// Hover dwell before a toolbar button's tooltip shows (seconds).
+const TIP_DWELL: f64 = 0.3;
+/// How long a copy button's tooltip reads "Copied" after the click.
+const COPIED_FOR: f64 = 1.0;
+const TIP_H: f32 = 20.0;
+
+/// Tooltip under its button, clamped inside the grid horizontally — and
+/// flipped ABOVE the button when there's no room below (a toolbar docked at
+/// the view's bottom used to push its tooltip off the clip, invisible).
+fn tooltip_rect(btn: Rect, w: f32, grid_rect: Rect) -> Rect {
+    let x = (btn.center().x - w / 2.0)
+        .min(grid_rect.max.x - w - 4.0)
+        .max(grid_rect.min.x + 4.0);
+    let below = btn.max.y + 6.0;
+    let y = if below + TIP_H > grid_rect.max.y {
+        btn.min.y - 6.0 - TIP_H
+    } else {
+        below
+    };
+    Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, TIP_H))
+}
+
+/// Jump pill content placement: (chevron centre x, label left x), the
+/// chevron + gap + label group centred in the pill.
+fn pill_content_x(pill: Rect, label_w: f32) -> (f32, f32) {
+    const CHEV_W: f32 = 8.0;
+    const CHEV_GAP: f32 = 7.0;
+    let left = pill.center().x - (CHEV_W + CHEV_GAP + label_w) / 2.0;
+    (left + CHEV_W / 2.0, left + CHEV_W + CHEV_GAP)
 }
 
 fn jump_pill_rect(grid_rect: Rect) -> Rect {
@@ -1641,7 +1903,9 @@ fn render(
     let cell_w = backend.size.cell_width;
     let cell_h = backend.size.cell_height;
     let global_bg = backend.theme.background;
-    let line_w = (font.size / 12.0).round().max(1.0);
+    // Whole PHYSICAL pixels: a 1pt line at 125%/150% scaling straddled
+    // pixel rows and smeared.
+    let line_w = ((font.size / 12.0).round().max(1.0) * ppp).round().max(1.0) / ppp;
     // Glyphs are placed from the (possibly shifted) content rect; while a
     // drag-resize outruns the committed grid, rows can overflow the padded
     // rect, so scissor everything to it (chrome all lies inside it too).
@@ -1655,8 +1919,30 @@ fn render(
     } else {
         grid_rect
     };
+    // The scrollbar lives in the right padding lane, outside the grid clip.
+    let lane_painter = painter.with_clip_rect(Rect::from_min_max(
+        clip.min,
+        Pos2::new(grid_rect.max.x + PAD_R, clip.max.y),
+    ));
     let painter = painter.with_clip_rect(clip);
     let painter = &painter;
+    let ctx = painter.ctx().clone();
+    // Hover chrome fade-in (tint + toolbar): 0→1 over 120ms when the chrome
+    // APPEARS; block-to-block moves keep it fully shown (no per-block
+    // flicker). It used to pop in at full strength on the first hover pixel.
+    let hover_a = {
+        let id = widget_id.with("blk_hover");
+        if chrome.is_some() {
+            if !vs.hover_shown {
+                ctx.animate_value_with_time(id, 0.0, 0.0); // snap to hidden
+            }
+            vs.hover_shown = true;
+            ctx.animate_value_with_time(id, 1.0, HOVER_T)
+        } else {
+            vs.hover_shown = false;
+            0.0
+        }
+    };
     let origin = Pos2::new(px(content_rect.min.x), px(content_rect.min.y));
     // Persistent scratch buckets (capacity survives across frames; every
     // bucket is drained into the painter below, so they arrive empty).
@@ -1687,7 +1973,11 @@ fn render(
         let history = grid.history_size() as i32;
         let offset = grid.display_offset() as i32;
         let mut i = 1i32;
-        while origin.y - cell_h * i as f32 + cell_h > grid_rect.min.y {
+        // WHOLE rows only: bottom-pinning parks the sub-cell remainder at
+        // the top, and the partial row that used to be drawn there was
+        // clipped mid-glyph — a line of decapitated letters along the top
+        // edge of every pinned terminal. The remainder stays plain padding.
+        while fill_row_fits(origin.y - cell_h * i as f32, grid_rect.min.y) {
             let line_idx = -offset - i;
             if line_idx < -history {
                 break;
@@ -1893,7 +2183,12 @@ fn render(
                         CornerRadius::ZERO,
                         cur_col,
                     )));
-                    glyph_fg = global_bg; // invert glyph under the filled block
+                    // Invert the glyph under the filled block — once the
+                    // block has ARRIVED: mid-glide it isn't over this cell
+                    // yet, and a bg-coloured glyph there blinked invisible.
+                    if off.x.abs() < cell_w * 0.5 && off.y.abs() < cell_h * 0.5 {
+                        glyph_fg = global_bg;
+                    }
                 }
                 (true, CursorShape::Beam) => {
                     cursor_shapes.push(Shape::Rect(RectShape::filled(
@@ -1939,14 +2234,16 @@ fn render(
         }
 
         // Underline / strikethrough as crisp filled rects (T7).
-        if flags.contains(Flags::UNDERLINE)
-            || hovered_link.as_ref().is_some_and(|m| m.contains(&point))
-        {
+        let on_link = hovered_link.as_ref().is_some_and(|m| m.contains(&point));
+        if flags.contains(Flags::UNDERLINE) || on_link {
             let uy = px(y + cell_h - line_w - 1.0);
             deco_shapes.push(Shape::Rect(RectShape::filled(
                 Rect::from_min_max(Pos2::new(x, uy), Pos2::new(x_next, uy + line_w)),
                 CornerRadius::ZERO,
-                glyph_fg,
+                // The Ctrl+hover link underline is ACCENT: on text the app
+                // already underlined (cargo, gh, claude links) a same-colour
+                // underline showed no change at all.
+                if on_link { ACCENT } else { glyph_fg },
             )));
         }
         if flags.contains(Flags::STRIKEOUT) {
@@ -1983,13 +2280,16 @@ fn render(
         let y0 = px(origin.y + cell_h * (c.line + off) as f32).max(grid_rect.min.y);
         let y1 = px(origin.y + cell_h * (c.end_bound + off) as f32).min(grid_rect.max.y);
         if y1 > y0 {
+            // Reaches HOVER_TINT_BLEED px into the left padding so column-0
+            // glyphs don't sit flush against the band's rounded edge (the
+            // failure gutter stays clear of it, further left).
             bg_shapes.push(Shape::Rect(RectShape::filled(
                 Rect::from_min_max(
-                    Pos2::new(grid_rect.min.x, y0),
+                    Pos2::new(grid_rect.min.x - HOVER_TINT_BLEED, y0),
                     Pos2::new(grid_rect.max.x, y1),
                 ),
                 CornerRadius::same(4),
-                HOVER_TINT,
+                HOVER_TINT.gamma_multiply(hover_a),
             )));
         }
     }
@@ -2007,11 +2307,18 @@ fn render(
             // Visible grid-line window, including the continuity-fill region.
             let lo = ((grid_rect.min.y - origin.y) / cell_h).floor() as i32 - off - 1;
             let hi = ((grid_rect.max.y - origin.y) / cell_h).ceil() as i32 - off + 1;
-            let first = feed.anchors.partition_point(|a| a.line < lo);
+            // ONE anchor before the window too: a failed block whose header
+            // scrolled above the view still owns the rows below it — its
+            // gutter used to vanish the moment its command row left the top.
+            let first = feed.anchors.partition_point(|a| a.line < lo).saturating_sub(1);
+            let history_top = -(grid.history_size() as i32);
             for i in first..feed.anchors.len() {
                 let a = feed.anchors[i];
                 if a.line > hi {
                     break;
+                }
+                if a.line < history_top {
+                    continue; // row already left scrollback: nothing to read
                 }
                 // Join by start_off; a spoofed hook's orphan anchor matches
                 // no record and draws nothing.
@@ -2032,7 +2339,7 @@ fn render(
                 // are revealed only on hover (tint below) and by the red
                 // failure chrome. `sep_y` survives as the failure chrome's
                 // top anchor.
-                let sep_y = px(origin.y + cell_h * (a.line + off) as f32) - 0.5;
+                let sep_y = px(origin.y + cell_h * (a.line + off) as f32);
                 // Failure chrome — completed failures only. Open blocks get
                 // NOTHING (a live TUI may own those rows); success stays
                 // completely quiet.
@@ -2050,37 +2357,54 @@ fn render(
                         a.end_line,
                         feed.anchors.get(i + 1).map(|n| n.line),
                     ) {
-                        let y_end = px(origin.y + cell_h * (end_bound + off) as f32);
-                        let gy0 = sep_y.max(grid_rect.min.y);
+                        // 1px in at each end so back-to-back failures read
+                        // as separate segments instead of one fused bar.
+                        let y_end = px(origin.y + cell_h * (end_bound + off) as f32) - 1.0;
+                        let gy0 = (sep_y + 1.0).max(grid_rect.min.y);
                         if y_end > gy0 {
-                            let gx = grid_rect.min.x - PAD_L + 3.0;
+                            let gx = grid_rect.min.x - PAD_L + GUTTER_INSET;
+                            // Soft pill ends, like every other chrome radius
+                            // here (a square-cut 3px bar read as a hairline).
                             bg_shapes.push(Shape::Rect(RectShape::filled(
                                 Rect::from_min_max(
                                     Pos2::new(gx, gy0),
-                                    Pos2::new(gx + 3.0, y_end),
+                                    Pos2::new(gx + GUTTER_W, y_end),
                                 ),
-                                CornerRadius::ZERO,
+                                CornerRadius::same((GUTTER_W / 2.0).round() as u8),
                                 DANGER_GUTTER,
                             )));
                         }
                     }
-                    // Exit chip, riding ON the separator line (right-aligned,
-                    // clear of the scrollbar lane).
+                    // The hovered block's toolbar carries its "exit N" and
+                    // sits right where this chip would — skip the chip
+                    // rather than half-bury it under the toolbar.
+                    if chrome.is_some_and(|c| c.start_off == a.start_off) {
+                        continue;
+                    }
+                    // Exit chip, right-aligned and centred on the command
+                    // row (clear of the scrollbar lane).
                     let galley = painter.layout_no_wrap(
                         format!("exit {}", rec.exit.unwrap_or(0)),
                         FontId::proportional(10.0),
                         DANGER,
                     );
-                    let cw = galley.size().x + 12.0;
-                    let chh = 15.0;
-                    let chip = Rect::from_min_max(
-                        Pos2::new(grid_rect.max.x - 20.0 - cw, sep_y - chh / 2.0),
-                        Pos2::new(grid_rect.max.x - 20.0, sep_y + chh / 2.0),
-                    );
+                    let chip = exit_chip_rect(grid_rect, sep_y, cell_h, galley.size().x);
+                    let chip = chip.translate(Vec2::new(
+                        px(chip.min.x) - chip.min.x,
+                        px(chip.min.y) - chip.min.y,
+                    ));
                     // Whole-chip-or-nothing at BOTH edges: a block whose
                     // anchor sits on the last visible row would otherwise
                     // paint a half-cut chip against the view's bottom.
                     if chip.min.y >= grid_rect.min.y && chip.max.y <= grid_rect.max.y {
+                        // Opaque base under the translucent danger wash: a
+                        // chip over a long command row used to let the
+                        // glyphs beneath show through its label.
+                        chip_shapes.push(Shape::Rect(RectShape::filled(
+                            chip,
+                            CornerRadius::same(4),
+                            global_bg,
+                        )));
                         chip_shapes.push(Shape::Rect(RectShape::filled(
                             chip,
                             CornerRadius::same(4),
@@ -2122,6 +2446,29 @@ fn render(
         .selection
         .as_ref()
         .and_then(|s| s.to_range(&backend.term));
+    // Display-stable selection/search over covers (§6): re-apply the tints
+    // the cover background just erased — BETWEEN the cover's background and
+    // its `❯ cwd cmd` text (painted over the text, the 67% current-match
+    // wash turned the command into an unreadable blue banner). Both tints
+    // are full-row washes: column-accurate rects would advertise raw grid
+    // columns that mean nothing against the painted galleys, and copy takes
+    // the WHOLE synthesized row whenever the selection touches it
+    // (TermBackend::selection_text) — the highlight now says exactly that.
+    let tint_cover_row = |line: i32, rect: Rect| {
+        if sel_range.is_some_and(|r| line >= r.start.line.0 && line <= r.end.line.0) {
+            painter.rect_filled(rect, CornerRadius::ZERO, SEL_OVERLAY);
+        }
+        if search_by_line.contains_key(&line) {
+            let cur = current_match
+                .as_ref()
+                .is_some_and(|m| line >= m.start().line.0 && line <= m.end().line.0);
+            painter.rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                if cur { SEARCH_CURRENT } else { SEARCH_HL },
+            );
+        }
+    };
 
     // ── Current-prompt cover (static-input architecture): paint the theme
     // background over the shell's latched prompt row — the grid is
@@ -2149,6 +2496,7 @@ fn render(
                 Pos2::new(grid_rect.max.x, px(y + cell_h)),
             );
             painter.rect_filled(rect, CornerRadius::ZERO, global_bg);
+            tint_cover_row(line, rect);
             covered_rows.push((line, rect));
             cover = Some(rect);
         }
@@ -2172,6 +2520,9 @@ fn render(
         // Visible grid-line window (same formula family as block chrome),
         // extended upward into the continuity-fill region.
         let fill_rows = ((origin.y - grid_rect.min.y) / cell_h).ceil() as i32;
+        // A cover on a fill row the fill pass skipped (partial, see
+        // fill_row_fits) must not paint there either — a half `❯ cmd`.
+        let fill_top = |y: f32| y < origin.y - 0.5 && !fill_row_fits(y, grid_rect.min.y);
         let lo = -off - fill_rows - 1;
         let hi = ((grid_rect.max.y - origin.y) / cell_h).ceil() as i32 - off + 1;
         for i in backend.healthy_covers_in(lo, hi) {
@@ -2186,7 +2537,7 @@ fn render(
                 continue; // the current-prompt cover owns this row
             }
             let y = px(origin.y + cell_h * (c.line + off) as f32);
-            if y + cell_h <= grid_rect.min.y || y >= grid_rect.max.y {
+            if y + cell_h <= grid_rect.min.y || y >= grid_rect.max.y || fill_top(y) {
                 continue;
             }
             let rect = Rect::from_min_max(
@@ -2194,6 +2545,7 @@ fn render(
                 Pos2::new(grid_rect.max.x, px(y + cell_h)),
             );
             painter.rect_filled(rect, CornerRadius::ZERO, global_bg);
+            tint_cover_row(c.line, rect);
             covered_rows.push((c.line, rect));
             if let Some(cmd) = &c.cmd {
                 let x = super::composer::paint_prompt_prefix(
@@ -2202,52 +2554,18 @@ fn render(
                     c.cwd.as_deref(),
                     &font,
                 );
-                let g = painter.layout_no_wrap(cmd.clone(), font.clone(), TEXT);
+                // One row, one line: a multi-line command record must never
+                // spill its galley onto the neighbouring rows. Pixel-snapped
+                // like every grid glyph (an unsnapped baseline rendered the
+                // covered rows a touch softer than the output around them).
+                let first = cmd.lines().next().unwrap_or("");
+                let g = painter.layout_no_wrap(first.to_owned(), font.clone(), TEXT);
                 painter.galley(
-                    Pos2::new(x, rect.center().y - g.size().y / 2.0),
+                    Pos2::new(px(x), px(rect.center().y - g.size().y / 2.0)),
                     g,
                     TEXT,
                 );
             }
-        }
-    }
-
-    // ── Display-stable selection/search over covers (§6): re-apply the
-    // tints the cover backgrounds just erased, in main-pass geometry —
-    // selection as the exact column span (full width on interior lines),
-    // search as a full-row wash (cell-accurate rects would advertise raw
-    // column positions that mean nothing against the painted galleys).
-    // Copy matches via TermBackend::selection_text's synthesis.
-    for (line, rect) in &covered_rows {
-        if let Some(r) = sel_range {
-            if *line >= r.start.line.0 && *line <= r.end.line.0 {
-                let cols = backend.size.cols as f32;
-                let c0 = if *line == r.start.line.0 { r.start.column.0 as f32 } else { 0.0 };
-                let c1 = if *line == r.end.line.0 {
-                    (r.end.column.0 + 1) as f32
-                } else {
-                    cols
-                };
-                let x0 = px(origin.x + cell_w * c0).max(rect.min.x);
-                let x1 = px(origin.x + cell_w * c1).min(rect.max.x);
-                if x1 > x0 {
-                    painter.rect_filled(
-                        Rect::from_min_max(Pos2::new(x0, rect.min.y), Pos2::new(x1, rect.max.y)),
-                        CornerRadius::ZERO,
-                        SEL_OVERLAY,
-                    );
-                }
-            }
-        }
-        if search_by_line.contains_key(line) {
-            let cur = current_match
-                .as_ref()
-                .is_some_and(|m| *line >= m.start().line.0 && *line <= m.end().line.0);
-            painter.rect_filled(
-                *rect,
-                CornerRadius::ZERO,
-                if cur { SEARCH_CURRENT } else { SEARCH_HL },
-            );
         }
     }
 
@@ -2262,7 +2580,7 @@ fn render(
     if let Some(c) = chrome {
         for (line, rect) in &covered_rows {
             if *line >= c.line && *line < c.end_bound {
-                painter.rect_filled(*rect, CornerRadius::ZERO, HOVER_TINT);
+                painter.rect_filled(*rect, CornerRadius::ZERO, HOVER_TINT.gamma_multiply(hover_a));
             }
         }
     }
@@ -2280,11 +2598,22 @@ fn render(
                     f.anchors
                         .binary_search_by_key(&f_off, |a| a.start_off)
                         .ok()
-                        .map(|i| f.anchors[i].line)
+                        .map(|i| {
+                            let a = f.anchors[i];
+                            // Flash the block's first two rows — or ONE for
+                            // a one-row block (the second row is the next
+                            // block's, and lit it read as a 2-row block).
+                            let end = failure_end_bound(
+                                a.end_line,
+                                f.anchors.get(i + 1).map(|n| n.line),
+                            );
+                            let rows = end.map_or(2, |e| (e - a.line).clamp(1, 2));
+                            (a.line, rows)
+                        })
                 });
             if t0.elapsed().as_secs_f32() > 0.6 || anchor_line.is_none() {
                 backend.jump_flash = None;
-            } else if let Some(line) = anchor_line {
+            } else if let Some((line, rows)) = anchor_line {
                 let ctx = painter.ctx();
                 let fid = widget_id.with("blk_flash");
                 if vs.flash_seen != Some(t0) {
@@ -2294,13 +2623,17 @@ fn render(
                 let alpha = ctx.animate_value_with_time(fid, 0.0, 0.5);
                 if alpha > 0.02 {
                     let y = px(origin.y + cell_h * (line + display_offset as i32) as f32);
+                    // Same footprint as the hover band (left bleed, soft
+                    // corners): the flash reads as that band lighting up.
                     painter.rect_filled(
                         Rect::from_min_max(
-                            Pos2::new(grid_rect.min.x, y),
-                            Pos2::new(grid_rect.max.x, y + 2.0 * cell_h),
+                            Pos2::new(grid_rect.min.x - HOVER_TINT_BLEED, y),
+                            Pos2::new(grid_rect.max.x, px(y + rows as f32 * cell_h)),
                         ),
-                        CornerRadius::ZERO,
-                        ACCENT_SUBTLE.gamma_multiply(alpha),
+                        CornerRadius::same(4),
+                        // Peak ~18% accent (was ACCENT_SUBTLE, ~12% of a
+                        // dark indigo: a barely-there landing cue).
+                        ACCENT.gamma_multiply(0.18 * alpha),
                     );
                 }
             }
@@ -2310,94 +2643,125 @@ fn render(
     // Exit chips (signal chrome — must win over covers).
     painter.extend(chip_shapes.drain(..));
 
-    // Floating scrollbar (T9): thin overlay on the grid's right edge. Same
+    // Floating scrollbar (T9): a thin thumb in the right padding lane. Same
     // geometry as the process_input hit-test (UX MEDIUM-7: the widened thumb
     // is grabbable, press-in-lane jumps, drag scrolls). Painted after the
-    // covers so the thumb is never notched.
+    // covers so the thumb is never notched. Width and brightness EASE
+    // between rest / near / drag (they used to snap 4px→8px on the first
+    // hover pixel) — quiet at rest, clearly grabbable when approached.
     if let Some(geom) = ScrollbarGeom::compute(backend, grid_rect) {
-        let near = vs.scrollbar_drag.is_some()
-            || painter
-                .ctx()
-                .pointer_latest_pos()
-                .is_some_and(|p| (grid_rect.max.x - p.x).abs() <= 16.0 && grid_rect.y_range().contains(p.y));
-        let w = if near { 8.0 } else { 4.0 };
+        let dragging = vs.scrollbar_drag.is_some();
+        // "Near" IS the press lane (it used to widen 6px before the lane
+        // started, so a click on the visibly-widened thumb selected text
+        // instead), and only for a pointer on the grid's own layer — not one
+        // resting on a popup above it.
+        let near = dragging
+            || ctx.pointer_latest_pos().is_some_and(|p| {
+                in_scrollbar_lane(grid_rect, p)
+                    && ctx.layer_id_at(p).is_none_or(|l| l == painter.layer_id())
+            });
+        let t = ctx.animate_bool_with_time(widget_id.with("sb_near"), near, HOVER_T);
+        let w = THUMB_W_REST + (THUMB_W_HOT - THUMB_W_REST) * t;
+        let alpha = if dragging { 84.0 } else { 36.0 + (64.0 - 36.0) * t };
         let thumb = geom.thumb(grid_rect, display_offset, w);
-        painter.rect_filled(
+        lane_painter.rect_filled(
             thumb,
-            CornerRadius::same((w / 2.0) as u8),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 41),
+            CornerRadius::same((w / 2.0).round() as u8),
+            Color32::from_white_alpha(alpha as u8),
         );
     }
 
     // Jump-to-bottom pill (T9 / D33) replaces the old "N lines back" box.
-    // Depth by shadow alone — no border stroke (seamless doctrine).
-    if display_offset > 0 {
-        let pill = jump_pill_rect(grid_rect);
+    // Depth by shadow alone — no border stroke (seamless doctrine). Fades +
+    // rises in over 120ms (it used to pop), lifts on hover, and its chevron
+    // + label are CENTRED in the pill (they sat left-heavy with a wide
+    // empty right side). Hit-testing stays on `display_offset > 0` only.
+    let pill_a =
+        ctx.animate_bool_with_time(widget_id.with("jump_pill"), display_offset > 0, HOVER_T);
+    if pill_a > 0.01 {
+        let pill = jump_pill_rect(grid_rect).translate(Vec2::new(0.0, (1.0 - pill_a) * 6.0));
+        let hot = display_offset > 0
+            && vs.scrollbar_drag.is_none()
+            && ctx.pointer_latest_pos().is_some_and(|p| pill.contains(p));
+        if hot {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let fg = if hot { TEXT } else { TEXT_SECONDARY }.gamma_multiply(pill_a);
         let shadow = egui::epaint::Shadow {
             offset: [0, 4],
             blur: 16,
             spread: 0,
-            color: Color32::from_black_alpha(120),
+            color: Color32::from_black_alpha((120.0 * pill_a) as u8),
         };
         let mut pill_shapes: Vec<Shape> = Vec::new();
         pill_shapes.push(Shape::Rect(shadow.as_shape(pill, CornerRadius::same(12))));
         pill_shapes.push(Shape::Rect(RectShape::filled(
             pill,
             CornerRadius::same(12),
-            SURFACE_2,
+            if hot { SURFACE_3 } else { SURFACE_2 }.gamma_multiply(pill_a),
         )));
-        // Down chevron.
-        let cy = pill.center().y;
-        let cx = pill.min.x + 18.0;
-        painter_chevron_down(&mut pill_shapes, Pos2::new(cx, cy), TEXT_SECONDARY);
-        let galley = painter.layout_no_wrap(
-            "Jump to bottom".into(),
-            FontId::proportional(11.0),
-            TEXT_SECONDARY,
-        );
+        let galley =
+            painter.layout_no_wrap("Jump to bottom".into(), FontId::proportional(11.0), fg);
+        let (chev_x, text_x) = pill_content_x(pill, galley.size().x);
+        painter_chevron_down(&mut pill_shapes, Pos2::new(chev_x, pill.center().y), fg);
         let gy = pill.center().y - galley.size().y / 2.0;
-        pill_shapes.push(Shape::galley(
-            Pos2::new(cx + 12.0, gy),
-            galley,
-            TEXT_SECONDARY,
-        ));
+        pill_shapes.push(Shape::galley(Pos2::new(text_x, gy), galley, fg));
         painter.extend(pill_shapes);
     }
 
     // ── Block hover toolbar (P2): painted LAST so it floats above text like
     // the jump pill. Exists only under the pointer, so transient occlusion
-    // of one text row is acceptable and standard.
+    // of one text row is acceptable and standard. Fades in with the hover
+    // tint (`hover_a`).
     if let Some(c) = chrome {
         let pill = c.toolbar;
+        let fade = |col: Color32| col.gamma_multiply(hover_a);
         let shadow = egui::epaint::Shadow {
             offset: [0, 4],
             blur: 16,
             spread: 0,
-            color: Color32::from_black_alpha(120),
+            color: Color32::from_black_alpha((120.0 * hover_a) as u8),
         };
         painter.add(Shape::Rect(shadow.as_shape(pill, CornerRadius::same(6))));
         // Depth by shadow alone — no border stroke (seamless doctrine).
         painter.add(Shape::Rect(RectShape::filled(
             pill,
             CornerRadius::same(6),
-            SURFACE_2,
+            fade(SURFACE_2),
         )));
+        let mut cap_x = pill.min.x + 10.0;
+        if let Some(label) = &c.exit_label {
+            // (The fade rides the LAYOUT colour: a galley's text colour is
+            // baked at layout, `painter.galley`'s colour is only a fallback.)
+            let g =
+                painter.layout_no_wrap(label.clone(), FontId::proportional(11.0), fade(DANGER));
+            let gy = pill.center().y - g.size().y / 2.0;
+            let gw = g.size().x;
+            painter.galley(Pos2::new(cap_x, gy), g, fade(DANGER));
+            cap_x += gw + TOOLBAR_EXIT_GAP;
+        }
         let cap = painter.layout_no_wrap(
             c.caption.clone(),
             FontId::proportional(11.0),
-            TEXT_SECONDARY,
+            fade(TEXT_SECONDARY),
         );
         let cap_y = pill.center().y - cap.size().y / 2.0;
-        painter.galley(Pos2::new(pill.min.x + 10.0, cap_y), cap, TEXT_SECONDARY);
+        painter.galley(Pos2::new(cap_x, cap_y), cap, fade(TEXT_SECONDARY));
 
-        let pointer = painter.ctx().pointer_latest_pos();
-        let now = painter.ctx().input(|i| i.time);
+        let pointer = ctx.pointer_latest_pos();
+        let now = ctx.input(|i| i.time);
         let mut hovered_btn: Option<usize> = None;
         for (i, (r, btn)) in c.btns.iter().enumerate() {
             let over = pointer.is_some_and(|p| r.contains(p));
+            let enabled = !matches!(btn, BlockBtn::Rerun) || c.rerun_enabled;
             if over {
                 hovered_btn = Some(i);
-                painter.rect_filled(*r, CornerRadius::same(4), OV_HOVER);
+                // A disabled button gets no hover plate and no hand: it
+                // must not look pressable (its tooltip still explains it).
+                if enabled {
+                    painter.rect_filled(*r, CornerRadius::same(4), fade(OV_HOVER));
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
             }
             let col = match btn {
                 BlockBtn::Rerun if !c.rerun_enabled => TEXT_FAINT, // visibly disabled, still discoverable
@@ -2410,7 +2774,7 @@ fn render(
                 BlockBtn::Rerun => super::Icon::Rerun,
                 BlockBtn::Jump => super::Icon::ChevronUp,
             };
-            super::draw_icon(painter, r.shrink(3.0), icon, col);
+            super::draw_icon(painter, r.shrink(3.0), icon, fade(col));
         }
         // Dwell tooltip (0.3s) — manual: egui 0.35 dropped show_tooltip_at,
         // and a real tooltip widget would join egui's hit-test order which
@@ -2424,8 +2788,28 @@ fn render(
                         now
                     }
                 };
-                if now - t0 > 0.3 {
+                let waited = now - t0;
+                // Just clicked a copy button: say so right away — the click
+                // gave no sign that anything reached the clipboard.
+                let copied = vs
+                    .copied
+                    .filter(|(ci, ct)| *ci == i as u8 && now - ct < COPIED_FOR);
+                if let Some((_, ct)) = copied {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                        COPIED_FOR - (now - ct) + 0.01,
+                    ));
+                }
+                if waited <= TIP_DWELL && copied.is_none() {
+                    // egui repaints only on input: with the pointer held
+                    // still on a button, nothing else would ever paint the
+                    // frame that crosses the dwell, and the tooltip never
+                    // appeared until the mouse twitched.
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                        TIP_DWELL - waited + 0.01,
+                    ));
+                } else {
                     let label = match c.btns[i].1 {
+                        _ if copied.is_some() => "Copied",
                         BlockBtn::CopyCmd => "Copy command",
                         BlockBtn::CopyOutput => "Copy output",
                         BlockBtn::Rerun => {
@@ -2442,17 +2826,14 @@ fn render(
                         FontId::proportional(11.0),
                         TEXT,
                     );
-                    let br = c.btns[i].0;
-                    let tw = g.size().x + 12.0;
-                    let tip = Rect::from_min_size(
-                        Pos2::new(
-                            (br.center().x - tw / 2.0)
-                                .min(grid_rect.max.x - tw - 4.0)
-                                .max(grid_rect.min.x + 4.0),
-                            br.max.y + 6.0,
-                        ),
-                        Vec2::new(tw, 20.0),
-                    );
+                    let tip = tooltip_rect(c.btns[i].0, g.size().x + 12.0, grid_rect);
+                    let shadow = egui::epaint::Shadow {
+                        offset: [0, 2],
+                        blur: 8,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    };
+                    painter.add(Shape::Rect(shadow.as_shape(tip, CornerRadius::same(4))));
                     painter.rect_filled(tip, CornerRadius::same(4), SURFACE_3);
                     painter.galley(
                         Pos2::new(tip.min.x + 6.0, tip.center().y - g.size().y / 2.0),
@@ -2461,7 +2842,10 @@ fn render(
                     );
                 }
             }
-            None => vs.tip = None,
+            None => {
+                vs.tip = None;
+                vs.copied = None;
+            }
         }
     }
 
@@ -2514,6 +2898,110 @@ mod tests {
         assert_eq!(failure_end_bound(None, Some(9)), Some(9), "successor anchor");
         assert_eq!(failure_end_bound(None, None), None, "unresolved ⇒ no bound");
         assert_eq!(failure_end_bound(Some(3), None), Some(3), "own end, no successor");
+    }
+
+    fn grid() -> Rect {
+        Rect::from_min_max(Pos2::new(12.0, 12.0), Pos2::new(812.0, 612.0))
+    }
+
+    /// Polish 05: the exit chip is centred on the failed command's OWN row,
+    /// never straddling the boundary with the previous block's output.
+    #[test]
+    fn exit_chip_centres_on_command_row() {
+        let row_top = 300.0;
+        let chip = exit_chip_rect(grid(), row_top, CELL_H, 30.0);
+        assert_eq!(chip.center().y, row_top + CELL_H / 2.0);
+        assert!(chip.min.y >= row_top && chip.max.y <= row_top + CELL_H);
+        assert_eq!(chip.max.x, grid().max.x - CHIP_RIGHT);
+        assert_eq!(chip.width(), 42.0);
+    }
+
+    /// Polish 05: the hover toolbar stays WHOLE inside the view at both
+    /// edges — sticky at the top, and no longer hanging off the bottom when
+    /// the block's command row is the last visible row.
+    #[test]
+    fn toolbar_stays_inside_the_view() {
+        let g = grid();
+        assert_eq!(toolbar_top(100.0, g), 104.0, "rides just under the row top");
+        assert_eq!(toolbar_top(-500.0, g), g.min.y + 4.0, "docks to the top");
+        let y = toolbar_top(g.max.y - 2.0, g);
+        assert!(y + TOOLBAR_H <= g.max.y, "whole at the bottom edge");
+    }
+
+    /// Polish 05: a tooltip with no room under its button flips above it;
+    /// horizontally it never leaves the grid.
+    #[test]
+    fn tooltip_flips_above_at_the_bottom_edge() {
+        let g = grid();
+        let btn = Rect::from_min_size(Pos2::new(400.0, 100.0), Vec2::splat(18.0));
+        let t = tooltip_rect(btn, 80.0, g);
+        assert!(t.min.y > btn.max.y, "below by default");
+        let low = Rect::from_min_size(Pos2::new(400.0, g.max.y - 20.0), Vec2::splat(18.0));
+        let t = tooltip_rect(low, 80.0, g);
+        assert!(t.max.y < low.min.y && t.max.y <= g.max.y, "flipped above");
+        let edge = Rect::from_min_size(Pos2::new(g.max.x - 10.0, 100.0), Vec2::splat(18.0));
+        assert!(tooltip_rect(edge, 80.0, g).max.x <= g.max.x - 4.0);
+    }
+
+    /// Polish 05: the jump pill's chevron + label group is centred.
+    #[test]
+    fn jump_pill_content_is_centred() {
+        let pill = jump_pill_rect(grid());
+        let label_w = 70.0;
+        let (chev, text) = pill_content_x(pill, label_w);
+        let left_pad = (chev - 4.0) - pill.min.x;
+        let right_pad = pill.max.x - (text + label_w);
+        assert!((left_pad - right_pad).abs() < 0.01, "{left_pad} vs {right_pad}");
+    }
+
+    /// Polish 05: the scrollbar thumb lives in the right padding lane — it
+    /// never overlaps the character grid (it used to cover the last
+    /// column's glyphs) — and the press lane still contains it.
+    #[test]
+    fn scrollbar_thumb_lives_in_the_padding_lane() {
+        let b = backend_with_lines(10, 200);
+        let g = grid();
+        let geom = ScrollbarGeom::compute(&b, g).expect("history exists");
+        for w in [THUMB_W_REST, THUMB_W_HOT] {
+            let t = geom.thumb(g, 0, w);
+            assert!(t.min.x >= g.max.x, "thumb clear of the grid at w={w}");
+            assert!(t.max.x <= g.max.x + PAD_R, "thumb inside the card at w={w}");
+            assert!(in_scrollbar_lane(g, t.center()), "grabbable at w={w}");
+        }
+    }
+
+    /// Polish 05: double/triple clicks are counted at PRESS (egui reports
+    /// them only at release, which the press-time selection never saw).
+    #[test]
+    fn press_click_count_table() {
+        let p = Pos2::new(100.0, 100.0);
+        assert_eq!(press_click_count(None, 1.0, p), 1, "first press");
+        assert_eq!(press_click_count(Some((1.0, p, 1)), 1.2, p), 2, "double");
+        assert_eq!(press_click_count(Some((1.2, p, 2)), 1.4, p), 3, "triple");
+        assert_eq!(press_click_count(Some((1.4, p, 3)), 1.5, p), 1, "4th starts over");
+        assert_eq!(press_click_count(Some((1.0, p, 1)), 2.0, p), 1, "too slow");
+        let far = Pos2::new(120.0, 100.0);
+        assert_eq!(press_click_count(Some((1.0, p, 1)), 1.1, far), 1, "moved away");
+    }
+
+    /// Polish 05: the continuity fill draws whole rows only — the partial
+    /// row the sub-cell remainder left at the top edge was clipped mid-glyph.
+    #[test]
+    fn fill_draws_whole_rows_only() {
+        assert!(fill_row_fits(12.0, 12.0), "flush with the top");
+        assert!(fill_row_fits(11.6, 12.0), "rounding slack");
+        assert!(!fill_row_fits(5.0, 12.0), "partial row: not drawn");
+    }
+
+    /// Polish 05: every translucent overlay colour is VALID premultiplied
+    /// RGBA (no channel above alpha) — the old search colours were not, and
+    /// blended as additive glow.
+    #[test]
+    fn overlay_colours_are_valid_premultiplied() {
+        for c in [SEL_OVERLAY, SEARCH_HL, SEARCH_CURRENT, HOVER_TINT, DANGER_GUTTER, CHIP_BG] {
+            let [r, g, b, a] = c.to_array();
+            assert!(r <= a && g <= a && b <= a, "{c:?}");
+        }
     }
 
     /// R4-F2: the AltGr-synthesis polarity table. `true` must cover exactly
