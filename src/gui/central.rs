@@ -11,6 +11,68 @@ pub(super) fn asleep_wash(p: PresentedStatus) -> bool {
     matches!(p, PresentedStatus::Asleep | PresentedStatus::Sleeping)
 }
 
+/// egui temp-data key: whether the dashboard's Esc accelerator was blocked
+/// LAST frame (an overlay, a rename or a focused field was up). An Esc that
+/// just closed one of those must not also leave the dashboard.
+const DASH_ESC_BLOCKED: &str = "dashboard-esc-blocked";
+
+/// Dashboard card text inset, left and right (px).
+const CARD_PAD_X: f32 = 16.0;
+
+/// Whether an OSC window title says anything. Shells that never set one
+/// leave conhost's default, the program's own path
+/// (`C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe`): a card
+/// line of pure noise, painted brighter than the meta line above it.
+pub(super) fn informative_title(t: &str) -> bool {
+    let t = t.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let is_exe = t.to_ascii_lowercase().ends_with(".exe");
+    !(is_exe && (t.contains('\\') || t.contains('/') || !t.contains(' ')))
+}
+
+/// A command / title flattened to one line (a multi-line composer command
+/// used to paint 2–3 rows over the card's title and preview).
+pub(super) fn one_line(s: &str) -> String {
+    s.split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The exit code a dashboard card shows as a failure chip: only for a
+/// CLOSED block that exited non-zero. A running block, a success or an
+/// unknown exit shows nothing.
+pub(super) fn failure_code(closed: bool, exit: Option<i64>) -> Option<i64> {
+    exit.filter(|&e| closed && e != 0)
+}
+
+/// How many preview rows fit between `top` and `bottom` at `row_h` each,
+/// capped at `max` and never below one.
+pub(super) fn preview_rows_fit(top: f32, bottom: f32, row_h: f32, max: usize) -> usize {
+    if row_h <= 0.0 {
+        return max.max(1);
+    }
+    (((bottom - top) / row_h).floor().max(1.0) as usize).min(max).max(1)
+}
+
+/// One dashboard preview row cut to the card's width in monospace cells.
+/// A cut row ends in `…` so it reads as "continues", never as the row's
+/// real last character.
+pub(super) fn clip_preview_line(l: &str, max: usize) -> String {
+    if l.chars().count() <= max {
+        return l.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut s: String = l.chars().take(max - 1).collect();
+    s.push('\u{2026}');
+    s
+}
+
 impl App {
     pub(super) fn central(&mut self, root: &mut egui::Ui) {
         egui::CentralPanel::default()
@@ -25,6 +87,9 @@ impl App {
                 }
                 // Keep the dashboard fade reset so it scales in on next entry.
                 ui.ctx().animate_bool_with_time(Id::new("dashboard-fade"), false, 0.0);
+                // And re-block its Esc accelerator: the entry frame never
+                // honors an Esc (see `dashboard`).
+                ui.ctx().data_mut(|d| d.insert_temp(Id::new(DASH_ESC_BLOCKED), true));
                 let Some(id) = self.selected else {
                     self.empty_state(ui);
                     return;
@@ -209,6 +274,11 @@ impl App {
         let running =
             self.state.terminal(id).map(|t| t.status) == Some(TermStatus::Running);
         let overlay_open = self.modal.is_some()
+            // The settings dialog is an egui::Modal drawn later this frame,
+            // outside `modal`: without it here the grid kept keyboard focus
+            // under the dialog, so the Esc that closes Settings also reached
+            // the shell (and the composer's focus re-request ran under it).
+            || self.settings.is_some()
             || self.search.is_some()
             || self.blocks_panel.is_some()
             || self.history.is_some()
@@ -324,6 +394,7 @@ impl App {
         // modal > launcher > search > blocks panel = history popup >
         // composer > grid).
         let no_surface = self.modal.is_none()
+            && self.settings.is_none()
             && self.search.is_none()
             && self.blocks_panel.is_none()
             && self.history.is_none()
@@ -484,7 +555,14 @@ impl App {
         // An open modal / popup / rename owns the keyboard (selector D14):
         // the strip's toggle stands down under it, exactly like the editor's
         // focus grab above.
-        if strip_on && (!strip_collapsed || cli_collapsed) && !overlay_open {
+        // An open context menu owns the click too: a menu item that happens
+        // to overlap the ⌨ corner must not also flip keyboard ownership
+        // underneath (the raw pointer test below sees no layers).
+        if strip_on
+            && (!strip_collapsed || cli_collapsed)
+            && !overlay_open
+            && !egui::Popup::is_any_open(ui.ctx())
+        {
             let kbd = composer::kbd_rect_for(Rect::from_min_max(
                 Pos2::new(full.min.x, full.max.y - composer::STRIP_H),
                 full.max,
@@ -776,7 +854,9 @@ impl App {
                     }
                     let rerun_label = match &last_closed {
                         Some((_, cmd)) => {
-                            format!("Rerun last: {}", middle_ellipsize(cmd, 32))
+                            // One line: a multi-line command's `\n` made a
+                            // tall menu row that read as several items.
+                            format!("Rerun last: {}", middle_ellipsize(&one_line(cmd), 32))
                         }
                         None => "Rerun last".to_string(),
                     };
@@ -1020,14 +1100,18 @@ impl App {
                 Pos2::new(full.center().x + w / 2.0, full.max.y - 12.0),
             );
             let mut st = self.launcher.take().expect("just ensured");
-            let keys_enabled = self.modal.is_none();
+            // The embedded launcher's keys stand down under any dialog —
+            // the settings dialog included (it is not a `modal`).
+            let keys_enabled = self.modal.is_none() && self.settings.is_none();
             let out = {
                 let vc = launcher::ViewCtx {
                     folders: &self.state.folders,
                     keys_enabled,
                     embedded: true,
                     width: w,
-                    max_h: body.height() - 60.0,
+                    // Never negative on a short window (banners up, min
+                    // height): the list keeps a usable few rows.
+                    max_h: (body.height() - 60.0).max(80.0),
                 };
                 let mut child = ui.new_child(
                     UiBuilder::new()
@@ -1069,11 +1153,56 @@ impl App {
         // Scale-in / fade-in for the whole surface (V6).
         let anim = ui
             .ctx()
-            .animate_bool_with_time(Id::new("dashboard-fade"), true, 0.12);
+            .animate_bool_with_time_and_easing(
+                Id::new("dashboard-fade"),
+                true,
+                0.14,
+                egui::emath::easing::cubic_out,
+            );
         ui.multiply_opacity(anim);
         if anim < 1.0 {
             ui.ctx().request_repaint();
         }
+
+        // Esc = ← Back (a silent accelerator for the visible button). Only
+        // when nothing else could own that Esc, this frame AND last frame:
+        // several Esc handlers read `key_pressed` without consuming it, so
+        // an Esc that just closed a launcher / rename / popup must not also
+        // leave the dashboard.
+        let esc_blocked_now = self.modal.is_some()
+            || self.launcher.is_some()
+            || self.renaming.is_some()
+            || self.search.is_some()
+            || self.history.is_some()
+            || self.blocks_panel.is_some()
+            || self.settings.is_some()
+            || self.drag.is_some()
+            || egui::Popup::is_any_open(ui.ctx())
+            || ui.ctx().memory(|m| m.focused().is_some());
+        let esc_key = Id::new(DASH_ESC_BLOCKED);
+        let esc_blocked_prev = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(esc_key))
+            .unwrap_or(true);
+        ui.ctx().data_mut(|d| d.insert_temp(esc_key, esc_blocked_now));
+        if !esc_blocked_now
+            && !esc_blocked_prev
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            // Like ← Back: this frame still paints the dashboard (no blank
+            // frame), the next one the terminal.
+            self.central_view = CentralView::Terminal;
+        }
+
+        // A folder deleted while its dashboard is up: fall back to the
+        // all-terminals view instead of a ghost "Folder · 0" screen.
+        let folder = match folder {
+            Some(f) if !self.state.folders.iter().any(|x| x.id == f) => {
+                self.central_view = CentralView::Dashboard(None);
+                None
+            }
+            other => other,
+        };
 
         // r4 perf-gui L2: derive the card order from the state_gen-keyed row
         // cache — same order as the old sorted_terminal_ids() by
@@ -1101,9 +1230,11 @@ impl App {
         };
 
         // Header strip: Back + title + count. Spans the full central width
-        // (§6.2 — the shrink-to-content chip read as floating debris).
+        // (§6.2 — the shrink-to-content chip read as floating debris). It
+        // sits on the canvas (BG), not on SURFACE: a SURFACE band here fused
+        // with the titlebar above into one heavy 76px slab.
         let hr = egui::Frame::new()
-            .fill(SURFACE)
+            .fill(BG)
             // 12 = the card grid's gutter: Back's left edge lines up with
             // the first card column instead of sitting 4px outside it.
             .inner_margin(Margin { left: 12, right: 12, top: 0, bottom: 0 })
@@ -1115,12 +1246,27 @@ impl App {
                         self.central_view = CentralView::Terminal;
                     }
                     ui.add_space(4.0);
-                    ui.label(RichText::new(&scope_name).font(semibold(15.0)).color(TEXT));
-                    ui.label(
-                        RichText::new(format!("\u{B7} {}", ids.len()))
-                            .size(12.0)
-                            .color(TEXT_MUTED),
+                    // Title + count as ONE single-line job: the two sizes
+                    // share a baseline (two centered labels left the count
+                    // floating high), and a long folder name ellipsizes
+                    // instead of wrapping inside the fixed 40px strip.
+                    let title_font = semibold(15.0);
+                    let count_font = FontId::proportional(12.0);
+                    let count = format!("  \u{B7} {}", ids.len());
+                    let count_w = ui
+                        .painter()
+                        .layout_no_wrap(count.clone(), count_font.clone(), TEXT_MUTED)
+                        .size()
+                        .x;
+                    let room = (ui.available_width() - count_w - 8.0).max(40.0);
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(
+                        &ellipsize_to_px(ui.painter(), &scope_name, &title_font, room),
+                        0.0,
+                        egui::TextFormat::simple(title_font, TEXT),
                     );
+                    job.append(&count, 0.0, egui::TextFormat::simple(count_font, TEXT_MUTED));
+                    ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
                 });
             });
         // No divider under the dashboard header (seamless doctrine).
@@ -1129,18 +1275,47 @@ impl App {
         let time = ui.input(|i| i.time);
         let mut clicked: Option<Uuid> = None;
         let mut restore: Option<Uuid> = None;
+        let mut new_here = false;
         egui::ScrollArea::vertical()
+            // Per scope: switching folders never inherits another view's
+            // scroll offset.
+            .id_salt(("dashboard-scroll", folder))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(12.0);
                 if ids.is_empty() {
+                    // The same grammar as the no-selection empty state: icon,
+                    // title, one line, and the visible way forward (mouse-
+                    // first — the old bare sentence was a dead end).
                     ui.vertical_centered(|ui| {
-                        ui.add_space(40.0);
+                        ui.add_space((ui.available_height() * 0.22).max(40.0));
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+                        draw_icon(ui.painter(), rect, Icon::Terminal, TEXT_FAINT);
+                        ui.add_space(14.0);
                         ui.label(
-                            RichText::new("No terminals in this view.")
-                                .size(13.0)
-                                .color(TEXT_MUTED),
+                            RichText::new(if folder.is_some() {
+                                "This folder is empty"
+                            } else {
+                                "No terminals yet"
+                            })
+                            .font(semibold(15.0))
+                            .color(TEXT_SECONDARY),
                         );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(if folder.is_some() {
+                                "Start a terminal here, or drag one in from the sidebar."
+                            } else {
+                                "Start a terminal to see it here."
+                            })
+                            .size(13.0)
+                            .color(TEXT_MUTED),
+                        );
+                        ui.add_space(16.0);
+                        let label = if folder.is_some() { "New terminal here" } else { "New terminal" };
+                        if primary_button(ui, label, false, true).clicked() {
+                            new_here = true;
+                        }
                     });
                     return;
                 }
@@ -1148,9 +1323,18 @@ impl App {
                 let avail = (ui.available_width() - 2.0 * gap).max(200.0);
                 let min_card = 300.0;
                 let cols = (((avail + gap) / (min_card + gap)).floor() as usize).max(1);
-                let card_w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
+                // Whole pixels: a fractional width left the gutters
+                // alternating 12/13px and the card edges soft.
+                let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
                 let card_h = 168.0;
-                let max_chars = ((card_w - 28.0) / 6.6) as usize;
+                // Preview width in REAL monospace cells (the old 6.6px guess
+                // cut rows short or let them run under the card's edge,
+                // depending on the font and DPI).
+                let mono_w = ui
+                    .ctx()
+                    .fonts_mut(|f| f.glyph_width(&FontId::monospace(11.0), 'm'))
+                    .max(1.0);
+                let max_chars = (((card_w - 2.0 * CARD_PAD_X) / mono_w).floor() as usize).max(4);
 
                 ui.horizontal(|ui| {
                     ui.add_space(gap);
@@ -1176,6 +1360,9 @@ impl App {
                 });
             });
 
+        if new_here {
+            self.open_launcher(ui.ctx(), folder);
+        }
         if let Some(id) = restore {
             self.send(C2D::RestartTerminal { id });
         }
@@ -1195,13 +1382,41 @@ impl App {
         max_chars: usize,
         time: f64,
     ) -> Option<CardAction> {
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+        // The card's interaction (and so its hover animation) is keyed on
+        // the TERMINAL, not on its grid slot: a reorder, a delete or a
+        // column-count change used to hand one card's hover state to
+        // whichever card landed in its slot. The whole card is one click
+        // target (select) — say so like every other clickable row.
+        let resp = ui
+            .interact(rect, Id::new(("dash-card", id)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let hover_t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
-        let painter = ui.painter();
-        // Card body: background shift only (hover brightens it) — no border
-        // stroke (seamless doctrine).
+        // Card body: background shift (hover brightens it) plus, on hover, a
+        // soft lift shadow — depth, never a border stroke (seamless
+        // doctrine). The shadow fades with the same hover curve.
         let fill = lerp_col(SURFACE, SURFACE_2, hover_t);
-        painter.rect_filled(rect, CornerRadius::same(10), fill);
+        if hover_t > 0.0 {
+            let shadow = egui::epaint::Shadow {
+                offset: [0, 4],
+                blur: 18,
+                spread: 0,
+                color: Color32::from_black_alpha((90.0 * hover_t) as u8),
+            };
+            ui.painter()
+                .add(shadow.as_shape(rect, CornerRadius::same(10)));
+        }
+        ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
+        // Every line of card text is clipped to the card's inner column:
+        // nothing (a wide-glyph name, a long cwd, a preview row) can run
+        // past the rounded edge, whatever the font or DPI.
+        let text_clip = Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.max.x - CARD_PAD_X + 4.0, rect.max.y),
+        )
+        .intersect(ui.clip_rect());
+        let painter = ui.painter().with_clip_rect(text_clip);
+        let text_w = (w - 2.0 * CARD_PAD_X).max(10.0);
 
         let meta = self.state.terminal(id);
         let name = meta.map(|m| m.name.as_str()).unwrap_or("(gone)");
@@ -1210,10 +1425,28 @@ impl App {
             .unwrap_or_else(|| self.activity_of(id));
         let dead = meta.map(|m| m.status) == Some(TermStatus::Dead);
         let asleep = meta.is_some_and(|m| m.asleep);
+        let reconnecting = meta.is_some_and(|m| m.reconnecting);
+
+        // Left-edge signal bar, the sidebar row's grammar (V-A / task #22):
+        // NeedsYou wins the edge with a faint amber bar while latched, else
+        // the user's color tag. Inset past the 10px corner radius so it
+        // rides the card's straight edge. Untagged, settled cards: nothing.
+        let edge = |wd: f32| {
+            Rect::from_min_max(
+                Pos2::new(rect.min.x, rect.min.y + 12.0),
+                Pos2::new(rect.min.x + wd, rect.max.y - 12.0),
+            )
+        };
+        if act == Activity::NeedsYou {
+            painter.rect_filled(edge(2.0), CornerRadius::same(1), ATTENTION.gamma_multiply(0.55));
+        } else if let Some(col) = tag_color(meta.and_then(|m| m.color_tag)) {
+            painter.rect_filled(edge(3.0), CornerRadius::same(1), col);
+        }
 
         // Header row: activity dot + name (asleep = the moon, S14; its bite
-        // takes the card's hover-lerped fill).
-        let dot_c = Pos2::new(rect.min.x + 16.0, rect.min.y + 18.0);
+        // takes the card's hover-lerped fill). The dot's LEFT edge sits on
+        // the text column (x+16), like every line below it.
+        let dot_c = Pos2::new(rect.min.x + CARD_PAD_X + 4.0, rect.min.y + 18.0);
         match act {
             // Same dot grammar as the sidebar row (halo on the two live
             // signals), so a state reads identically on both surfaces.
@@ -1230,62 +1463,101 @@ impl App {
                 painter.circle_filled(dot_c, 4.0, ATTENTION);
             }
             Activity::Asleep => {
-                draw_moon(painter, dot_c, 4.5, TEXT_MUTED, fill);
+                draw_moon(&painter, dot_c, 4.5, TEXT_MUTED, fill);
             }
             Activity::Dead => {
                 painter.circle_stroke(dot_c, 3.5, Stroke::new(1.5, TEXT_MUTED));
             }
         }
+        // Name: ellipsized to its real pixel room (a char-count guess let
+        // wide names run off the card). Asleep cards read dormant like the
+        // sidebar row (S14/§7.1): muted, hover lifts only to secondary.
+        let name_font = semibold(13.0);
+        let name_x = rect.min.x + CARD_PAD_X + 16.0;
+        let name_col = if asleep {
+            lerp_col(TEXT_MUTED, TEXT_SECONDARY, hover_t)
+        } else {
+            TEXT
+        };
+        // The newest block: the command running now, or the last one run.
+        let last_rec = self.blocks.get(&id).and_then(|b| b.recs.last());
+        // Failure chip, header right (doctrine rule 3: success shows
+        // nothing; a failure stays visible until the next command). The
+        // history popup's grammar: `✕ code`, a bare `✕` for wide codes
+        // (NTSTATUS, Ctrl+C) that would crowd the name.
+        let mut name_right = rect.max.x - CARD_PAD_X;
+        if let Some(code) = last_rec.and_then(|r| failure_code(r.end_off.is_some(), r.exit)) {
+            let txt = if (-99..=999).contains(&code) {
+                format!("\u{2715} {code}")
+            } else {
+                "\u{2715}".to_string()
+            };
+            let g = painter.layout_no_wrap(txt, FontId::proportional(11.0), DANGER);
+            let pos = Pos2::new(name_right - g.size().x, rect.min.y + 18.0 - g.size().y / 2.0);
+            name_right = pos.x - 10.0;
+            painter.galley(pos, g, DANGER);
+        }
         painter.text(
-            Pos2::new(rect.min.x + 28.0, rect.min.y + 18.0),
+            Pos2::new(name_x, rect.min.y + 18.0),
             Align2::LEFT_CENTER,
-            middle_ellipsize(name, max_chars),
-            semibold(13.0),
-            TEXT,
+            ellipsize_to_px(&painter, name, &name_font, (name_right - name_x).max(20.0)),
+            name_font,
+            name_col,
         );
 
-        // Meta line (§6.2): `cwd · last command` — the card names where it
-        // is and what it last did. Omitted entirely when both are unknown.
+        // Meta line (§6.2): `cwd · command` — the card names where it is
+        // and what it is running / last ran (an open block IS the live
+        // command: a running build used to show the one before it).
+        // Omitted entirely when both are unknown. Each part is budgeted on
+        // its own (the cwd to at most half the line), so the `·` and the
+        // command's head always survive a long path.
+        let small = FontId::proportional(11.0);
         let mut line_y = rect.min.y + 36.0;
         let meta_line = {
             // v0.1.1: the shared display rule (display_cwd) — POSIX-namespace
             // sessions never show a `C:\` string.
-            let cwd = meta.map(|m| m.display_cwd());
-            let last_cmd = self
-                .blocks
-                .get(&id)
-                .and_then(|b| b.recs.iter().rev().find(|r| r.end_off.is_some()))
-                .map(|r| r.cmd.clone());
-            match (cwd.filter(|c| !c.is_empty()), last_cmd) {
-                (Some(c), Some(cmd)) => Some(format!(
-                    "{} \u{B7} {}",
-                    middle_ellipsize(&c, max_chars / 2),
-                    cmd
-                )),
-                (Some(c), None) => Some(middle_ellipsize(&c, max_chars)),
-                (None, Some(cmd)) => Some(cmd),
+            let cwd = meta.map(|m| m.display_cwd()).filter(|c| !c.is_empty());
+            let cmd = last_rec.map(|r| one_line(&r.cmd)).filter(|c| !c.is_empty());
+            match (cwd, cmd) {
+                (Some(c), Some(cmd)) => {
+                    let head = format!(
+                        "{} \u{B7} ",
+                        ellipsize_to_px(&painter, &c, &small, text_w / 2.0)
+                    );
+                    let head_w = painter
+                        .layout_no_wrap(head.clone(), small.clone(), TEXT_MUTED)
+                        .size()
+                        .x;
+                    Some(head + &ellipsize_to_px(&painter, &cmd, &small, text_w - head_w))
+                }
+                (Some(c), None) => Some(ellipsize_to_px(&painter, &c, &small, text_w)),
+                (None, Some(cmd)) => Some(ellipsize_to_px(&painter, &cmd, &small, text_w)),
                 (None, None) => None,
             }
         };
         if let Some(m) = meta_line {
+            // TEXT_MUTED, the app's subline color (sidebar, titlebar cwd):
+            // TEXT_FAINT left the card's "where / what" line near-illegible.
             painter.text(
-                Pos2::new(rect.min.x + 16.0, line_y),
+                Pos2::new(rect.min.x + CARD_PAD_X, line_y),
                 Align2::LEFT_TOP,
-                middle_ellipsize(&m, max_chars),
-                FontId::proportional(11.0),
-                TEXT_FAINT,
+                m,
+                small.clone(),
+                TEXT_MUTED,
             );
             line_y += 14.0;
         }
 
-        // OSC title line (slides down when the meta line is present).
+        // OSC title line (slides down when the meta line is present). A
+        // shell that never set a title leaves the program path — noise, so
+        // it is not shown (`informative_title`).
         let title = self.terms.get(&id).and_then(|b| b.title.clone());
-        if let Some(t) = title.filter(|s| !s.is_empty()) {
+        if let Some(t) = title.filter(|s| informative_title(s)) {
             painter.text(
-                Pos2::new(rect.min.x + 16.0, line_y),
+                Pos2::new(rect.min.x + CARD_PAD_X, line_y),
                 Align2::LEFT_TOP,
-                middle_ellipsize(&t, max_chars),
-                FontId::proportional(11.0),
+                ellipsize_to_px(&painter, &one_line(&t), &small, text_w),
+                small,
                 TEXT_SECONDARY,
             );
             line_y += 14.0;
@@ -1294,16 +1566,25 @@ impl App {
         // Preview: last non-blank grid rows, mono 11px. Composed text is
         // cached per card (see preview_key) — trim semantics identical:
         // trim_end + blank-row skip live in preview_lines, the per-line
-        // max_chars cut here.
+        // max_chars cut (with a `…` on cut rows) here. The preview gets a
+        // 4px breath under the text lines above it and only as many rows
+        // as fit above the card's bottom padding — the NEWEST rows, so a
+        // card with a meta line AND a title no longer runs its last row
+        // into the bottom edge.
+        let preview_top = (line_y + 4.0).max(rect.min.y + 54.0);
         if let Some(backend) = self.terms.get(&id) {
-            let key = preview_key(backend, max_chars);
+            let row_h = ui.ctx().fonts_mut(|f| f.row_height(&FontId::monospace(11.0)));
+            let rows = preview_rows_fit(preview_top, rect.max.y - 12.0, row_h, 6);
+            // The row count rides the cache key's width slot (rows <= 6 < 8),
+            // so a card whose header grows a title line re-cuts its preview.
+            let key = preview_key(backend, max_chars * 8 + rows);
             let ppp = ui.ctx().pixels_per_point().to_bits();
             let cache = self.previews.entry(id).or_default();
             if cache.key != Some(key) {
                 cache.text = backend
-                    .preview_lines(6)
+                    .preview_lines(rows)
                     .iter()
-                    .map(|l| l.chars().take(max_chars).collect::<String>())
+                    .map(|l| clip_preview_line(l, max_chars))
                     .collect::<Vec<_>>()
                     .join("\n");
                 cache.key = Some(key);
@@ -1325,49 +1606,71 @@ impl App {
                 }
             };
             painter.galley(
-                Pos2::new(rect.min.x + 16.0, line_y.max(rect.min.y + 54.0)),
+                Pos2::new(rect.min.x + CARD_PAD_X, preview_top),
                 galley,
                 TEXT_MUTED,
             );
         }
 
-        // Dead card: a ↻ Restore text-button bottom-right (§6.2) — text
-        // that brightens, no box. ALWAYS visible on a plainly-dead card
-        // (dead-relaunch fix a: a dead card is signal, not idle chrome —
-        // doctrine rule 3 "failure … stays"); an asleep card (status Dead +
-        // flag) is deliberate shelving, so its `↻ Wake` keeps the quiet
-        // hover-reveal. The wire verb is the same RestartTerminal either
-        // way (S3).
-        let mut over_restore = false;
-        if dead && (!asleep || hover_t > 0.02) {
+        // Bottom-right status corner. A reconnecting card (ssh supervision
+        // between attempts, or mid-attempt) says so quietly and offers no
+        // Restore: its status flaps Dead/Running per attempt, which used to
+        // blink the Restore in and out, and a click there would race the
+        // supervision the sidebar row leaves alone.
+        let corner_rect = |size: Vec2| {
+            Rect::from_min_size(
+                Pos2::new(rect.max.x - size.x - CARD_PAD_X, rect.max.y - size.y - 12.0),
+                size,
+            )
+        };
+        // Mask the preview under the corner label with the card's own fill
+        // (invisible as a shape) so a long last row never runs beneath the
+        // text. `alpha` follows the label's own fade, so it never pops.
+        let mask = |rr: Rect, alpha: f32| {
+            painter.rect_filled(
+                rr.expand2(Vec2::new(8.0, 2.0)),
+                CornerRadius::same(4),
+                fill.gamma_multiply(alpha),
+            );
+        };
+        let mut pressed_restore = false;
+        if reconnecting {
+            let galley = painter.layout_no_wrap(
+                "reconnecting\u{2026}".to_string(),
+                FontId::proportional(12.0),
+                TEXT_MUTED,
+            );
+            let rr = corner_rect(galley.size());
+            mask(rr, 1.0);
+            painter.galley(rr.min, galley, TEXT_MUTED);
+        } else if dead && (!asleep || hover_t > 0.02) {
+            // Dead card: a ↻ Restore text-button bottom-right (§6.2) — text
+            // that brightens, no box. ALWAYS visible on a plainly-dead card
+            // (dead-relaunch fix a: a dead card is signal, not idle chrome —
+            // doctrine rule 3 "failure … stays"); an asleep card (status Dead
+            // + flag) is deliberate shelving, so its `↻ Wake` keeps the quiet
+            // hover-reveal. The wire verb is the same RestartTerminal either
+            // way (S3).
             let galley = painter.layout_no_wrap(
                 if asleep { "\u{21BB} Wake" } else { "\u{21BB} Restore" }.to_string(),
                 FontId::proportional(12.0),
                 ACCENT,
             );
-            let rr = Rect::from_min_size(
-                Pos2::new(
-                    rect.max.x - galley.size().x - 16.0,
-                    rect.max.y - galley.size().y - 12.0,
-                ),
-                galley.size(),
-            );
-            over_restore = ui
-                .ctx()
-                .pointer_latest_pos()
-                .is_some_and(|p| rr.expand(6.0).contains(p));
+            let alpha = if asleep { (hover_t * 1.2).min(1.0) } else { 1.0 };
+            let rr = corner_rect(galley.size());
+            mask(rr, alpha);
+            let hit = rr.expand(6.0);
+            let over_restore = resp.hovered()
+                && ui.ctx().pointer_latest_pos().is_some_and(|p| hit.contains(p));
+            // A Restore click is pressed AND released on the label; a press
+            // elsewhere on the card stays a Select.
+            pressed_restore = over_restore
+                && ui.input(|i| i.pointer.press_origin().is_some_and(|p| hit.contains(p)));
             let col = if over_restore { ACCENT_HOVER } else { ACCENT };
-            // Dead: full strength always; asleep keeps the hover fade.
-            let col = if asleep {
-                col.gamma_multiply((hover_t * 1.2).min(1.0))
-            } else {
-                col
-            };
-            painter.galley(rr.min, galley, col);
+            painter.galley(rr.min, galley, col.gamma_multiply(alpha));
         }
-
         if resp.clicked() {
-            if over_restore {
+            if pressed_restore {
                 return Some(CardAction::Restore);
             }
             return Some(CardAction::Select);
@@ -1388,5 +1691,70 @@ mod tests {
         assert!(asleep_wash(PresentedStatus::Sleeping));
         assert!(!asleep_wash(PresentedStatus::Running));
         assert!(!asleep_wash(PresentedStatus::Dead));
+    }
+
+    /// conhost's default title (the program path) is noise on a card; a
+    /// title the shell or a program actually set is kept.
+    #[test]
+    fn informative_title_drops_the_default_program_path() {
+        assert!(!informative_title(
+            r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"
+        ));
+        assert!(!informative_title(r"C:\Program Files\PowerShell\7\pwsh.exe"));
+        assert!(!informative_title("/usr/bin/bash.exe"));
+        assert!(!informative_title("cmd.exe"));
+        assert!(!informative_title("   "));
+        assert!(!informative_title(""));
+        assert!(informative_title("vim README.md"));
+        assert!(informative_title("Windows PowerShell"));
+        assert!(informative_title("user@host: ~/src"));
+        // A sentence that merely ends in a program name is a real title.
+        assert!(informative_title("Installing setup.exe"));
+    }
+
+    /// Preview rows cut to the card width end in `…` and never exceed the
+    /// cell budget; rows that fit are untouched.
+    #[test]
+    fn clip_preview_line_marks_cut_rows() {
+        assert_eq!(clip_preview_line("short", 10), "short");
+        assert_eq!(clip_preview_line("exactly10!", 10), "exactly10!");
+        assert_eq!(clip_preview_line("abcdefghijk", 10), "abcdefghi\u{2026}");
+        assert_eq!(clip_preview_line("abcdefghijk", 10).chars().count(), 10);
+        assert_eq!(clip_preview_line("ab", 1), "\u{2026}");
+        assert_eq!(clip_preview_line("ab", 0), "");
+        // Char-based, not byte-based: multi-byte rows cut cleanly.
+        assert_eq!(clip_preview_line("ééééé", 3), "éé\u{2026}");
+    }
+
+    /// Multi-line commands / titles flatten to one line; blank segments and
+    /// CRLF pairs never leave double spaces.
+    #[test]
+    fn one_line_flattens_multiline_text() {
+        assert_eq!(one_line("cargo build"), "cargo build");
+        assert_eq!(one_line("for x in 1 2\ndo echo $x\ndone"), "for x in 1 2 do echo $x done");
+        assert_eq!(one_line("a\r\n\r\n  b  \r\n"), "a b");
+        assert_eq!(one_line("\n\n"), "");
+    }
+
+    /// The card's failure chip: closed AND non-zero only.
+    #[test]
+    fn failure_code_only_for_closed_nonzero_blocks() {
+        assert_eq!(failure_code(true, Some(1)), Some(1));
+        assert_eq!(failure_code(true, Some(-1073741510)), Some(-1073741510));
+        assert_eq!(failure_code(true, Some(0)), None, "success shows nothing");
+        assert_eq!(failure_code(true, None), None, "unknown exit shows nothing");
+        assert_eq!(failure_code(false, Some(1)), None, "a running block is not a failure");
+    }
+
+    /// Preview row budget: what fits, capped, never zero.
+    #[test]
+    fn preview_rows_fit_caps_and_floors() {
+        // 54..156 at 14px: 7 fit, capped to 6.
+        assert_eq!(preview_rows_fit(54.0, 156.0, 14.0, 6), 6);
+        // 68..156 at 16.5px: 5 fit (5.33).
+        assert_eq!(preview_rows_fit(68.0, 156.0, 16.5, 6), 5);
+        // A degenerate band still shows the newest row.
+        assert_eq!(preview_rows_fit(150.0, 140.0, 14.0, 6), 1);
+        assert_eq!(preview_rows_fit(0.0, 100.0, 0.0, 6), 6);
     }
 }
