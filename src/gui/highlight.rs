@@ -15,7 +15,9 @@
 //! tokens are classified (an unspaced `a|b` stays plain — honest beats
 //! clever), and every hue is an EXISTING palette constant from mod.rs.
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Color32, FontId};
@@ -274,6 +276,53 @@ pub(crate) fn classify(fam: &Family, text: &str) -> Vec<(Range<usize>, Class)> {
     out
 }
 
+/// Drafts at least this long go through the memo (below it, classifying is
+/// cheaper than the key copy).
+const MEMO_MIN: usize = 512;
+/// Distinct drafts remembered (the composer lays out the draft, its popped
+/// view and the history ghost in one frame).
+const MEMO_SLOTS: usize = 4;
+
+type Classes = Rc<Vec<(Range<usize>, Class)>>;
+
+thread_local! {
+    static MEMO: RefCell<Vec<(Family, String, Classes)>> = const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static CLASSIFY_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn classify_counted(fam: &Family, text: &str) -> Vec<(Range<usize>, Class)> {
+    #[cfg(test)]
+    CLASSIFY_RUNS.with(|c| c.set(c.get() + 1));
+    classify(fam, text)
+}
+
+/// `classify`, remembered for the last few long drafts. `classify` restarts
+/// the tokenizer after every `#` comment and re-tokenizes everything after
+/// it, so a pasted script costs O(comments × length) — 46 ms per call
+/// (debug) for a 400-line script with 80 comments — and the layouter runs
+/// it on EVERY frame (twice for a popped composer), while the draft sits
+/// unchanged: the composer stalled at a few frames a second. Unchanged
+/// text now costs one string compare per frame.
+fn classify_memo(fam: &Family, text: &str) -> Classes {
+    if text.len() < MEMO_MIN {
+        return Rc::new(classify_counted(fam, text));
+    }
+    MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        if let Some(i) = m.iter().position(|(f, t, _)| f == fam && t == text) {
+            let hit = m.remove(i);
+            let out = hit.2.clone();
+            m.insert(0, hit);
+            return out;
+        }
+        let out: Classes = Rc::new(classify_counted(fam, text));
+        m.insert(0, (fam.clone(), text.to_owned(), out.clone()));
+        m.truncate(MEMO_SLOTS);
+        out
+    })
+}
+
 /// Build the composer TextEdit's layout job. Mirrors what egui's DEFAULT
 /// layouter produces (`LayoutJob::simple(text, font, color, wrap_width)` +
 /// `halign = LEFT` + `keep_trailing_whitespace = true`) except that token
@@ -300,7 +349,7 @@ pub(crate) fn layout_job(fam: &Family, text: &str, font_id: &FontId, wrap_width:
     let plain = TextFormat::simple(font_id.clone(), PLAIN);
     let mut cursor = 0usize;
     let fmt = |c: Color32| TextFormat::simple(font_id.clone(), c);
-    for (r, class) in classify(fam, text) {
+    for (r, class) in classify_memo(fam, text).iter().cloned() {
         if r.start > cursor {
             job.append(&text[cursor..r.start], 0.0, plain.clone());
         }
@@ -685,5 +734,36 @@ mod tests {
         let empty = layout_job(&pwsh(), "", &font, 320.0);
         assert_eq!(empty.sections.len(), 1);
         assert_eq!(empty.wrap.max_width, 320.0);
+    }
+
+    /// PERF (r2-10): a long pasted draft is classified once, not once per
+    /// frame — `classify` is O(comments × length) and the layouter runs
+    /// every frame. The memoized job is identical to a fresh one.
+    #[test]
+    fn long_drafts_are_classified_once_per_change() {
+        let font = FontId::monospace(14.0);
+        let fam = Family::Remote;
+        let mut script = String::new();
+        for i in 0..60 {
+            if i % 5 == 0 {
+                script.push_str("# don't touch the bot's config\n");
+            } else {
+                script.push_str("sudo systemctl restart bot --no-block \"$UNIT\"\n");
+            }
+        }
+        let runs = || CLASSIFY_RUNS.with(|c| c.get());
+        let before = runs();
+        let a = layout_job(&fam, &script, &font, 320.0);
+        let b = layout_job(&fam, &script, &font, 320.0); // the next frame
+        assert_eq!(runs() - before, 1, "unchanged draft: classified once");
+        assert_eq!(a.sections, b.sections);
+        // An edit re-classifies, and the memo never serves another family.
+        script.push('x');
+        let c = layout_job(&fam, &script, &font, 320.0);
+        assert_eq!(runs() - before, 2);
+        let d = layout_job(&pwsh(), &script, &font, 320.0);
+        assert_eq!(runs() - before, 3);
+        assert_eq!(c.text, script);
+        assert_eq!(d.text, script);
     }
 }

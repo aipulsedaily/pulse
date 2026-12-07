@@ -253,7 +253,7 @@ struct ViewState {
     mouse_grid: GridPoint,
     /// Cache of the ctrl-hover URL match, keyed by (cell, display_offset) so we
     /// don't rerun the regex every frame while the mouse is still.
-    link_key: Option<(GridPoint, usize)>,
+    link_key: Option<(GridPoint, usize, u64)>,
     link_match: Option<Match>,
     /// A primary press began inside the block toolbar (P2): the release is a
     /// toolbar click, and selection/mouse-report never see either event.
@@ -276,13 +276,17 @@ struct ViewState {
     /// mouse-first copy fix): the press is NOT forwarded at press time — a
     /// drag becomes a LOCAL selection, and only a zero-travel click delivers
     /// the press+release pair to the app, together, at release time. Holds
-    /// the press cell for that deferred report.
-    deferred_click: Option<GridPoint>,
+    /// the press cell for that deferred report, plus the press position (click vs
+    /// drag is decided by pointer travel) and the press modifiers.
+    deferred_click: Option<(GridPoint, Pos2, egui::Modifiers)>,
     /// The Secondary press's forwarding verdict, latched at press so the
     /// release always matches it (an app must never see a release for a
     /// press it never got, nor lose the release of one it did get when a
     /// selection appears/dies in between).
     rclick_forward: bool,
+    /// Same latch for the middle button: a press forwarded to a MOUSE_MODE
+    /// app must get its release, wherever the pointer is by then.
+    mclick_forward: bool,
     /// Dwell-tooltip state for the toolbar buttons: (button index, hover t0).
     tip: Option<(u8, f64)>,
     /// The jump-flash instant last animated, so a new jump snaps alpha to 1.
@@ -319,6 +323,14 @@ pub struct TermViewOutput {
     /// hidden) and the composer may draw its own prompt there. None ⇒ no
     /// cover this frame — everything rendered exactly as the raw terminal.
     pub cover: Option<Rect>,
+    /// The grid line the current-prompt cover keeps OUT OF VIEW this frame
+    /// — the row copy must synthesize as blank (`cur_blank_line`). Unlike
+    /// `cover`, this includes the steady state where the bottom pin
+    /// (`content_y_offset`) retires the blanked prompt row just below the
+    /// bottom edge: nothing is painted there (`cover` is None), yet the
+    /// raw `PS …>` / `root@host:~#` row is still never shown — and keying
+    /// copy synthesis on `cover` made Select All + Copy leak it.
+    pub blanked_line: Option<i32>,
     /// QOL §3.4: a right-click was forwarded to a MOUSE_MODE app this frame —
     /// the caller must NOT open the context menu for it ("menu wins unless
     /// the app captures"; Shift overrides the capture).
@@ -330,6 +342,13 @@ pub struct TermViewOutput {
     /// multi-line/huge) — nothing was written; the caller shows the
     /// ConfirmPaste modal with this text.
     pub paste_pending: Option<String>,
+    /// A primary press or release this frame was consumed by the view's
+    /// own chrome — a block-toolbar button (Copy command is handled in
+    /// here, so it leaves no `block`), the jump-to-bottom pill, the
+    /// scrollbar, a Ctrl+click link open. The response still reports a
+    /// click; the caller must not treat it as a click on the terminal
+    /// body (e.g. relaunching a dead terminal).
+    pub chrome_click: bool,
 }
 
 /// Persistent scratch shape buffers for `render`: one set shared across all
@@ -528,6 +547,9 @@ pub fn show(
     if !ui.input(|i| i.pointer.button_down(PointerButton::Secondary)) {
         vs.rclick_forward = false;
     }
+    if !ui.input(|i| i.pointer.button_down(PointerButton::Middle)) {
+        vs.mclick_forward = false;
+    }
 
     // Resolve the ctrl-hover link once per (cell, offset), reusing app regex.
     // Covered rows are SUPPRESSED (QOL §6.5): the hit-test reads GRID text
@@ -536,7 +558,10 @@ pub fn show(
     // the raw view stays reachable — covers drop under selection).
     let ctrl_held = ui.input(|i| i.modifiers.command_only());
     let hovered_link = if ctrl_held && ui.rect_contains_pointer(grid_rect) {
-        let key = (vs.mouse_grid, display_offset);
+        // feed_gen: output landing under a STILL pointer (a streaming log
+        // scrolling the URL away) must re-resolve, or the stale match kept
+        // its underline + hand cursor over whatever text replaced it.
+        let key = (vs.mouse_grid, display_offset, backend.feed_gen);
         if vs.link_key != Some(key) {
             vs.link_key = Some(key);
             vs.link_match = regex_match_at(backend, vs.mouse_grid, url_regex);
@@ -601,6 +626,11 @@ pub fn show(
         cover_line,
         shift_moving || switched,
     );
+    // The cover row is either painted over (`out.cover`) or entirely out of
+    // the viewport (render paints any row that overlaps it at all) — the
+    // bottom pin parks it just under the bottom edge at every settled
+    // prompt. Both ways the raw prompt is never on screen.
+    out.blanked_line = cover_line;
 
     // ── Asleep dim wash (sleep-freeze): one subtle whole-grid darkening
     // while the terminal is presented Asleep/Sleeping, so a glance reads
@@ -911,7 +941,8 @@ fn process_input(
         || vs.pill_press
         || vs.toolbar_press.is_some()
         || vs.link_press
-        || vs.rclick_forward;
+        || vs.rclick_forward
+        || vs.mclick_forward;
     if !has_focus && !hovered && !pointer_latched {
         return;
     }
@@ -943,8 +974,15 @@ fn process_input(
             egui::Event::Key {
                 key,
                 pressed: true,
+                modifiers: key_mods,
                 ..
             } if has_focus => {
+                // The chord is the modifier state AT THIS KEY EVENT, never
+                // the frame-end state: a Ctrl+D pressed and let go inside
+                // one frame (a busy frame streaming output) arrived with
+                // Ctrl already released and was dropped; Enter typed just
+                // before Ctrl went down encoded as Ctrl+Enter.
+                let modifiers = key_mods;
                 // Shift+PageUp/Down page the local viewport (xterm/alacritty
                 // convention); full-screen apps get the sequence instead.
                 if modifiers.shift_only()
@@ -1032,26 +1070,19 @@ fn process_input(
                 // (or shipped arrow keys under ALTERNATE_SCROLL+alt-screen).
                 // The event carries its own modifiers — never re-read ctx
                 // state for it.
-                if wheel_wants_zoom(wheel_mods.command) {
+                if wheel_wants_zoom(wheel_mods) {
                     continue;
                 }
                 let lines = match unit {
                     // Fractional line deltas (smooth-scroll drivers send
                     // ±0.5 and smaller) accumulate like point deltas — a
                     // bare `as i32` dropped them, so such wheels felt dead.
-                    MouseWheelUnit::Line => {
-                        vs.line_accum += delta.y;
-                        let l = vs.line_accum.trunc();
-                        vs.line_accum -= l;
-                        l
-                    }
-                    MouseWheelUnit::Point => {
-                        vs.scroll_accum += delta.y;
-                        let cell_h = backend.size.cell_height.max(1.0);
-                        let l = (vs.scroll_accum / cell_h).trunc();
-                        vs.scroll_accum -= l * cell_h;
-                        l
-                    }
+                    MouseWheelUnit::Line => wheel_lines(&mut vs.line_accum, delta.y, 1.0),
+                    MouseWheelUnit::Point => wheel_lines(
+                        &mut vs.scroll_accum,
+                        delta.y,
+                        backend.size.cell_height.max(1.0),
+                    ),
                     MouseWheelUnit::Page => delta.y * backend.size.rows as f32,
                 };
                 if lines != 0.0 {
@@ -1091,6 +1122,7 @@ fn process_input(
                 if pressed {
                     if chrome.is_some_and(|c| c.toolbar.contains(pos)) {
                         vs.toolbar_press = Some(pos);
+                        out.chrome_click = true;
                         continue;
                     }
                     // Scrollbar lane (UX MEDIUM-7): a press on the thumb
@@ -1099,7 +1131,7 @@ fn process_input(
                     // toolbar presses — never a selection, never a mouse
                     // report. Local-scrollback navigation only (alt-screen
                     // apps own their own scrolling).
-                    if !mode.contains(TermMode::ALT_SCREEN) && in_scrollbar_lane(grid_rect, pos) {
+                    if !mode.contains(TermMode::ALT_SCREEN) && scrollbar_hit(backend, grid_rect, pos) {
                         if let Some(geom) = ScrollbarGeom::compute(backend, grid_rect) {
                             let off = backend.term.grid().display_offset();
                             let thumb = geom.thumb(grid_rect, off, THUMB_W_HOT);
@@ -1113,6 +1145,7 @@ fn process_input(
                                 g
                             };
                             vs.scrollbar_drag = Some(grab);
+                            out.chrome_click = true;
                             continue;
                         }
                     }
@@ -1122,16 +1155,20 @@ fn process_input(
                         && jump_pill_rect(grid_rect).contains(pos)
                     {
                         vs.pill_press = true;
+                        out.chrome_click = true;
                         continue;
                     }
                 } else if vs.scrollbar_drag.take().is_some() {
+                    out.chrome_click = true;
                     continue; // release ends the thumb drag, consumed
                 } else if std::mem::take(&mut vs.pill_press) {
+                    out.chrome_click = true;
                     if jump_pill_rect(grid_rect).contains(pos) {
                         backend.scroll_to_bottom();
                     }
                     continue;
                 } else if let Some(press) = vs.toolbar_press.take() {
+                    out.chrome_click = true;
                     if let Some(c) = chrome {
                         for (bi, (rect, btn)) in c.btns.iter().enumerate() {
                             // Press AND release on the same button: a press
@@ -1190,9 +1227,11 @@ fn process_input(
                         && link_at(backend, vs.mouse_grid, url_regex, cover_line)
                     {
                         vs.link_press = true;
+                        out.chrome_click = true;
                         continue;
                     }
                 } else if std::mem::take(&mut vs.link_press) {
+                    out.chrome_click = true;
                     if click_mods.command_only() {
                         open_link_at(backend, vs.mouse_grid, url_regex, cover_line);
                     }
@@ -1211,7 +1250,8 @@ fn process_input(
                 // path (WT convention, fully silent to the app); wheel and
                 // right/middle forwarding are untouched.
                 if pressed {
-                    vs.deferred_click = defer_click(mode, click_mods.shift, vs.mouse_grid);
+                    vs.deferred_click = defer_click(mode, click_mods.shift, vs.mouse_grid)
+                        .map(|cell| (cell, pos, click_mods));
                     vs.dragging = true;
                     let now = ctx.input(|i| i.time);
                     let count = press_click_count(vs.last_press, now, pos);
@@ -1242,40 +1282,42 @@ fn process_input(
                 } else {
                     vs.dragging = false;
                     let deferred = vs.deferred_click.take();
-                    if backend.term.selection.as_ref().is_some_and(|s| !s.is_empty()) {
-                        // Copy-on-select (§6.2), drag-commit edge: the
-                        // release ends the selection. The deferred click (if
-                        // any) is dropped — the app never learns a local
-                        // selection happened.
-                        if opts.copy_on_select {
-                            copy_selection(ctx, backend);
-                        }
-                    } else if let (Some(cell), true) = (
-                        deferred,
-                        backend.term.selection.as_ref().is_some_and(|s| s.is_empty()),
-                    ) {
-                        // Zero-travel plain click under MOUSE_MODE: the app
-                        // gets its click after all — press at the press
-                        // cell, release at the release cell (identical for a
-                        // true click). Requires the press's EMPTY Simple
-                        // selection to still exist: if output cleared the
-                        // selection mid-hold (non-alt streaming app) we
-                        // can't distinguish click from drag any more, and a
-                        // dropped click is safer than a phantom one.
+                    if let Some((cell, _, press_mods)) =
+                        deferred.filter(|(_, at, _)| is_click_travel(*at, pos))
+                    {
+                        // A plain click under MOUSE_MODE: the app gets its
+                        // click after all, press and release together at the
+                        // press cell with the press modifiers. Decided by
+                        // pointer TRAVEL, not by the selection: a pixel of
+                        // hand jitter across a cell's midpoint turns the
+                        // press's empty selection into a one-cell one, and
+                        // the click used to be swallowed into a stray
+                        // one-char selection (clicks in claude/htop/vim
+                        // that "sometimes don't register"). That accidental
+                        // selection is dropped, never copied.
+                        backend.clear_selection();
                         backend.mouse_report(
                             MouseButton::Left,
-                            click_mods,
+                            press_mods,
                             cell,
                             true,
                             &mut out.write,
                         );
                         backend.mouse_report(
                             MouseButton::Left,
-                            click_mods,
-                            vs.mouse_grid,
+                            press_mods,
+                            cell,
                             false,
                             &mut out.write,
                         );
+                    } else if backend.term.selection.as_ref().is_some_and(|s| !s.is_empty()) {
+                        // Copy-on-select (§6.2), drag-commit edge: the
+                        // release ends the selection. A deferred click (a
+                        // real drag) is dropped — the app never learns a
+                        // local selection happened.
+                        if opts.copy_on_select {
+                            copy_selection(ctx, backend);
+                        }
                     }
                     // A zero-travel click leaves an EMPTY Simple selection —
                     // never copied (no surprise clipboard clobber on plain
@@ -1300,7 +1342,11 @@ fn process_input(
                 pressed,
                 pos,
                 modifiers: click_mods,
-            } if hovered => {
+            } if hovered || (vs.rclick_forward && !pressed) => {
+                // (The release of a FORWARDED press is delivered even when
+                // the pointer has drifted off the grid: the app saw the
+                // press, and a lost release leaves it believing the button
+                // is still held.)
                 if pressed {
                     // With a live LOCAL selection the right-click is local
                     // even under MOUSE_MODE — it opens the context menu
@@ -1339,8 +1385,14 @@ fn process_input(
                 pressed,
                 pos,
                 modifiers: click_mods,
-            } if hovered => {
-                if mode.intersects(TermMode::MOUSE_MODE) && !click_mods.shift {
+            } if hovered || (vs.mclick_forward && !pressed) => {
+                // Forwarding is latched at press (like the right button):
+                // the release follows the press's verdict even if Shift
+                // changed or the pointer left the grid in between.
+                if pressed {
+                    vs.mclick_forward = mode.intersects(TermMode::MOUSE_MODE) && !click_mods.shift;
+                }
+                if vs.mclick_forward {
                     let rel = pos - content_rect.min;
                     backend.mouse_report(
                         MouseButton::Middle,
@@ -1349,6 +1401,9 @@ fn process_input(
                         pressed,
                         &mut out.write,
                     );
+                    if !pressed {
+                        vs.mclick_forward = false;
+                    }
                 } else if !pressed && !on_overlay_chrome(backend, grid_rect, chrome, pos) {
                     // (A middle-click on the toolbar / pill / scrollbar is a
                     // miss on chrome, never a paste into the shell.)
@@ -1383,6 +1438,14 @@ fn process_input(
     }
 }
 
+/// Pointer travel (points) under which a press+release is a click, not a
+/// drag — a hand's jitter, well under one cell.
+const CLICK_SLOP: f32 = 4.0;
+
+fn is_click_travel(press: Pos2, release: Pos2) -> bool {
+    press.distance(release) <= CLICK_SLOP
+}
+
 /// Max gap between presses of one multi-click (seconds; Windows' default
 /// double-click time is 0.5) and max pointer travel between them (points).
 const MULTI_CLICK_S: f64 = 0.45;
@@ -1411,7 +1474,27 @@ fn on_overlay_chrome(
 ) -> bool {
     chrome.is_some_and(|c| c.toolbar.contains(pos))
         || (backend.term.grid().display_offset() > 0 && jump_pill_rect(grid_rect).contains(pos))
-        || (backend.term.grid().history_size() > 0 && in_scrollbar_lane(grid_rect, pos))
+        || scrollbar_hit(backend, grid_rect, pos)
+}
+
+/// A press at `pos` belongs to the scrollbar: anywhere in the padding lane
+/// the thumb lives in, or on the thumb itself in the lane's grid-side
+/// slack. The slack (10pt — over a column of text) used to claim EVERY
+/// press: selecting the last character or two of a full-width line jumped
+/// the view somewhere into history instead. Off the thumb, a press there
+/// is a press on text.
+fn scrollbar_hit(backend: &TermBackend, grid_rect: Rect, pos: Pos2) -> bool {
+    if !in_scrollbar_lane(grid_rect, pos) {
+        return false;
+    }
+    let Some(geom) = ScrollbarGeom::compute(backend, grid_rect) else {
+        return false;
+    };
+    pos.x >= grid_rect.max.x
+        || geom
+            .thumb(grid_rect, backend.term.grid().display_offset(), THUMB_W_HOT)
+            .y_range()
+            .contains(pos.y)
 }
 
 /// Typing jumps the viewport back to the live bottom, like every terminal.
@@ -1480,14 +1563,37 @@ pub(crate) fn paste_needs_confirm(text: &str, bracketed: bool, paste_warn: bool)
     sanitized.contains('\r') || sanitized.len() > 5000
 }
 
+/// Whole lines out of a fractional wheel stream (`unit` = delta per line).
+/// The remainder carries over — but never across a direction reversal: a
+/// leftover +0.7 used to swallow the first −0.5 tick of a touchpad turning
+/// back (the reverse scroll felt stuck for a notch).
+fn wheel_lines(accum: &mut f32, delta: f32, unit: f32) -> f32 {
+    if delta != 0.0 && *accum != 0.0 && delta.signum() != accum.signum() {
+        *accum = 0.0;
+    }
+    *accum += delta;
+    let l = (*accum / unit).trunc();
+    *accum -= l * unit;
+    l
+}
+
 /// QOL §6.3: a command-modified wheel is the zoom gesture — the grid must
 /// not also scroll (or ship arrow keys under ALTERNATE_SCROLL+alt-screen).
-fn wheel_wants_zoom(command: bool) -> bool {
-    command
+/// Exactly Ctrl (`command_only`), the same test the zoom handler in mod.rs
+/// applies: Ctrl+Shift+wheel used to be skipped here as "zoom" while the
+/// zoom handler ignored it too — the wheel event simply vanished.
+fn wheel_wants_zoom(m: egui::Modifiers) -> bool {
+    m.command_only()
+}
+
+/// The selection's text, when there is any to copy. A selection over only
+/// blank (spacer-cover) rows synthesizes "" — that is nothing to copy.
+fn copyable_selection(backend: &TermBackend) -> Option<String> {
+    backend.selection_text().filter(|t| !t.is_empty())
 }
 
 fn copy_selection(ctx: &egui::Context, backend: &TermBackend) {
-    if let Some(text) = backend.selection_text() {
+    if let Some(text) = copyable_selection(backend) {
         ctx.copy_text(text);
     }
 }
@@ -1498,8 +1604,11 @@ fn copy_selection(ctx: &egui::Context, backend: &TermBackend) {
 /// Identical on the alt screen (claude): `selection_text` walks the visible
 /// grid there, and the alt-exempt output policy keeps the selection alive
 /// long enough to be used.
+///
+/// An EMPTY selection text is no selection: Ctrl+C over a drag across blank
+/// cover rows used to wipe the clipboard with "" and never interrupt.
 fn ctrl_c_is_copy(backend: &TermBackend) -> bool {
-    backend.selection_text().is_some()
+    copyable_selection(backend).is_some()
 }
 
 /// R4-F2 predicate: was this Copy/Cut/Paste event synthesized from an AltGr
@@ -1571,7 +1680,14 @@ fn link_url_at(
         regex_match_at(backend, point, regex).filter(|m| !link_covered(backend, m, cover_line))?;
     let mut url = String::new();
     for indexed in backend.term.grid().iter_from(*m.start()) {
-        url.push(indexed.c);
+        // A wide char's spacer cells hold a placeholder ' ': pushing it
+        // opened `…/wiki/日 本 語` for a URL with CJK in it.
+        if !indexed
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            url.push(indexed.c);
+        }
         if indexed.point == *m.end() {
             break;
         }
@@ -1703,13 +1819,18 @@ fn visible_regex_match_iter<'a>(
     let term = &backend.term;
     let viewport_start = Line(-(term.grid().display_offset() as i32));
     let viewport_end = viewport_start + term.bottommost_line();
-    let mut start = term.line_search_left(GridPoint::new(viewport_start, Column(0)));
+    // Up to one screen ABOVE the viewport too: the continuity fill paints
+    // that much scrollback over a bottom-pinned screen, and its rows must
+    // highlight search hits and Ctrl+click links like any other row.
+    let history_top = Line(-(term.grid().history_size() as i32));
+    let scan_top = (viewport_start - term.screen_lines() as i32).max(history_top);
+    let mut start = term.line_search_left(GridPoint::new(scan_top, Column(0)));
     let mut end = term.line_search_right(GridPoint::new(viewport_end, Column(0)));
-    start.line = start.line.max(viewport_start - 100);
+    start.line = start.line.max(scan_top - 100);
     end.line = end.line.min(viewport_end + 100);
 
     RegexIter::new(start, end, Direction::Right, term, regex)
-        .skip_while(move |rm| rm.end().line < viewport_start)
+        .skip_while(move |rm| rm.end().line < scan_top)
         .take_while(move |rm| rm.start().line <= viewport_end)
 }
 
@@ -1878,6 +1999,226 @@ fn jump_pill_rect(grid_rect: Rect) -> Rect {
     )
 }
 
+/// One cell's (glyph colour, fill colour), shared by the live-screen pass
+/// and the continuity-fill pass so a row never changes look when it
+/// scrolls from one into the other.
+///
+/// Faint (SGR 2) is the DIM flag ALONE. alacritty's `Flags::DIM_BOLD` is
+/// the two-bit mask DIM|BOLD, so testing `intersects(DIM | DIM_BOLD)`
+/// matched every BOLD cell too: bold text rendered at 66% instead of
+/// popping — headings in cargo/git/man/claude output read fainter than the
+/// plain text around them.
+fn cell_colors(
+    theme: &super::theme::TerminalTheme,
+    fg: Color,
+    bg: Color,
+    flags: Flags,
+) -> (Color32, Color32) {
+    let fg = if flags.contains(Flags::BOLD) {
+        theme.bold_variant(fg)
+    } else {
+        fg
+    };
+    let mut fg = theme.get_color(fg);
+    let mut bg = theme.get_bg_color(bg);
+    if flags.contains(Flags::DIM) {
+        fg = fg.linear_multiply(0.66);
+    }
+    // Reverse video swaps fg/bg. Selection is a separate translucent layer.
+    if flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    (fg, bg)
+}
+
+/// The underline style a cell asks for (SGR 4, 4:2–4:5, 21). They are
+/// exclusive in practice (each SGR replaces the others); the order here
+/// only decides a malformed mix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum UnderlineStyle {
+    Single,
+    Double,
+    Curl,
+    Dotted,
+    Dashed,
+}
+
+fn underline_style(flags: Flags) -> Option<UnderlineStyle> {
+    if flags.contains(Flags::UNDERCURL) {
+        Some(UnderlineStyle::Curl)
+    } else if flags.contains(Flags::DOUBLE_UNDERLINE) {
+        Some(UnderlineStyle::Double)
+    } else if flags.contains(Flags::DOTTED_UNDERLINE) {
+        Some(UnderlineStyle::Dotted)
+    } else if flags.contains(Flags::DASHED_UNDERLINE) {
+        Some(UnderlineStyle::Dashed)
+    } else if flags.contains(Flags::UNDERLINE) {
+        Some(UnderlineStyle::Single)
+    } else {
+        None
+    }
+}
+
+/// The ink of one cell — underline family, strikeout, glyph — for both
+/// grid passes. Holds the shape buckets for the frame.
+struct InkPass<'a> {
+    painter: &'a egui::Painter,
+    theme: &'a super::theme::TerminalTheme,
+    glyphs: &'a mut GlyphCache,
+    deco: &'a mut Vec<Shape>,
+    text: &'a mut Vec<Shape>,
+    cell_w: f32,
+    cell_h: f32,
+    /// Decoration line thickness, whole physical pixels.
+    line_w: f32,
+    ppp: f32,
+}
+
+impl InkPass<'_> {
+    fn px(&self, v: f32) -> f32 {
+        (v * self.ppp).round() / self.ppp
+    }
+
+    /// `glyph_fg` is the resolved glyph colour (already cursor-inverted);
+    /// `link` = this cell is part of the Ctrl+hovered link.
+    fn cell(
+        &mut self,
+        cell: &alacritty_terminal::term::cell::Cell,
+        x: f32,
+        x_next: f32,
+        y: f32,
+        glyph_fg: Color32,
+        link: bool,
+    ) {
+        let flags = cell.flags;
+        // SGR 8 conceal: background/selection/cursor still render (the
+        // caller), the glyph and its decorations never do. Load-bearing for
+        // the seam sentinel, whose concealed bytes a raw-tail replay can
+        // deliver to the client parser verbatim.
+        if flags.contains(Flags::HIDDEN) {
+            return;
+        }
+        // Underlines as crisp filled rects (T7). The Ctrl+hover link
+        // underline is a plain ACCENT line: on text the app already
+        // underlined (cargo, gh, claude links) a same-colour underline
+        // showed no change at all.
+        let style = if link {
+            Some(UnderlineStyle::Single)
+        } else {
+            underline_style(flags)
+        };
+        if let Some(style) = style {
+            let color = if link {
+                ACCENT
+            } else {
+                // SGR 58 underline colour (neovim/helix diagnostics paint
+                // red/yellow curls under normal-coloured text).
+                match cell.underline_color() {
+                    Some(c) if flags.contains(Flags::DIM) => {
+                        self.theme.get_color(c).linear_multiply(0.66)
+                    }
+                    Some(c) => self.theme.get_color(c),
+                    None => glyph_fg,
+                }
+            };
+            self.underline(style, x, x_next, y, color);
+        }
+        if flags.contains(Flags::STRIKEOUT) {
+            let sy = self.px(y + self.cell_h * 0.55);
+            self.deco.push(Shape::Rect(RectShape::filled(
+                Rect::from_min_max(Pos2::new(x, sy), Pos2::new(x_next, sy + self.line_w)),
+                CornerRadius::ZERO,
+                glyph_fg,
+            )));
+        }
+
+        // Glyph via the per-glyph galley cache (left-aligned at cell origin).
+        // Combining marks ride in `zerowidth` and are laid out WITH the base
+        // char — they used to be dropped, so `e` + U+0301 rendered as `e`.
+        let ch = cell.c;
+        let marks = cell
+            .zerowidth()
+            .filter(|m| m.iter().any(|c| super::glyph_cache::drawable_mark(*c)));
+        if (ch == ' ' || ch == '\t' || ch == '\0') && marks.is_none() {
+            return;
+        }
+        let key = GlyphKey {
+            ch: if ch == '\t' || ch == '\0' { ' ' } else { ch },
+            bold: flags.contains(Flags::BOLD),
+            italic: flags.contains(Flags::ITALIC),
+        };
+        let glyphs = &mut *self.glyphs;
+        let galley = match marks {
+            Some(m) => match glyphs.cached_cluster(key, m) {
+                Some(g) => g,
+                None => self.painter.fonts_mut(|f| glyphs.get_cluster(f, key, m)),
+            },
+            None => match glyphs.cached(key) {
+                Some(g) => g,
+                None => self.painter.fonts_mut(|f| glyphs.get(f, key)),
+            },
+        };
+        self.text.push(Shape::galley(Pos2::new(x, y), galley, glyph_fg));
+    }
+
+    fn underline(&mut self, style: UnderlineStyle, x: f32, x_next: f32, y: f32, color: Color32) {
+        let lw = self.line_w;
+        let uy = self.px(y + self.cell_h - lw - 1.0);
+        let rect = |x0: f32, y0: f32, x1: f32| {
+            Shape::Rect(RectShape::filled(
+                Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y0 + lw)),
+                CornerRadius::ZERO,
+                color,
+            ))
+        };
+        match style {
+            UnderlineStyle::Single => self.deco.push(rect(x, uy, x_next)),
+            UnderlineStyle::Double => {
+                self.deco.push(rect(x, uy, x_next));
+                self.deco.push(rect(x, self.px(uy - 2.0 * lw), x_next));
+            }
+            UnderlineStyle::Dotted => {
+                // Square dots one line-width wide, one gap apart.
+                let mut dx = x;
+                while dx + lw <= x_next + 0.01 {
+                    self.deco.push(rect(dx, uy, self.px(dx + lw)));
+                    dx = self.px(dx + 2.0 * lw);
+                }
+            }
+            UnderlineStyle::Dashed => {
+                // One dash per column, centred, 60% of the cell wide.
+                let mut cx = x;
+                while cx + 0.5 < x_next {
+                    let w = self.cell_w.min(x_next - cx);
+                    self.deco
+                        .push(rect(self.px(cx + w * 0.2), uy, self.px(cx + w * 0.8)));
+                    cx += self.cell_w;
+                }
+            }
+            UnderlineStyle::Curl => {
+                // One wave per column, starting and ending on the mid line so
+                // neighbouring cells join into one continuous curl.
+                let amp = lw.max(1.0) * 1.5;
+                let mid = uy + lw / 2.0 - amp / 2.0;
+                let mut cx = x;
+                while cx + 0.5 < x_next {
+                    let w = self.cell_w.min(x_next - cx);
+                    self.deco.push(Shape::line(
+                        vec![
+                            Pos2::new(cx, mid),
+                            Pos2::new(cx + w * 0.25, mid - amp),
+                            Pos2::new(cx + w * 0.75, mid + amp),
+                            Pos2::new(cx + w, mid),
+                        ],
+                        Stroke::new(lw, color),
+                    ));
+                    cx += self.cell_w;
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render(
     painter: &egui::Painter,
@@ -1906,6 +2247,10 @@ fn render(
     // Whole PHYSICAL pixels: a 1pt line at 125%/150% scaling straddled
     // pixel rows and smeared.
     let line_w = ((font.size / 12.0).round().max(1.0) * ppp).round().max(1.0) / ppp;
+    // Beam / underline cursor thickness: 2pt as whole device pixels. It was
+    // `px(edge + 2.0)` — at 125% that is an exact half pixel (2.5), so the
+    // bar flipped between 2 and 3 px from column to column as you typed.
+    let bar_w = (2.0 * ppp).round().max(1.0) / ppp;
     // Glyphs are placed from the (possibly shifted) content rect; while a
     // drag-resize outruns the committed grid, rows can overflow the padded
     // rect, so scissor everything to it (chrome all lies inside it too).
@@ -1927,6 +2272,9 @@ fn render(
     let painter = painter.with_clip_rect(clip);
     let painter = &painter;
     let ctx = painter.ctx().clone();
+    // Once per frame, before any lookup: drop galleys laid out into a font
+    // atlas egui has since thrown away (see GlyphCache::validate).
+    painter.fonts_mut(|f| glyphs.validate(f));
     // Hover chrome fade-in (tint + toolbar): 0→1 over 120ms when the chrome
     // APPEARS; block-to-block moves keep it fully shown (no per-block
     // flicker). It used to pop in at full strength on the first hover pixel.
@@ -1958,6 +2306,31 @@ fn render(
         // cover on a failed command's row can never eat the chip (UX HIGH-2).
         chips: chip_shapes,
     } = scratch;
+    let mut ink = InkPass {
+        painter,
+        theme: &backend.theme,
+        glyphs,
+        deco: deco_shapes,
+        text: text_shapes,
+        cell_w,
+        cell_h,
+        line_w,
+        ppp,
+    };
+
+    // Per-line bucketing of the visible search matches (UX MEDIUM-4): the
+    // per-cell highlight check must cost O(matches on that line), not
+    // O(all visible matches) — a dense one/two-char query on a large grid
+    // otherwise runs millions of range-compares per frame while a Working
+    // terminal streams. The key set doubles as the cover/armed-cover
+    // suppression line set (selection/search always win over covers).
+    let mut search_by_line: std::collections::HashMap<i32, Vec<&Match>> =
+        std::collections::HashMap::new();
+    for m in search_matches {
+        for l in m.start().line.0..=m.end().line.0 {
+            search_by_line.entry(l).or_default().push(m);
+        }
+    }
 
     // Continuity fill: draw scrollback rows into the space the shifted content
     // vacated above the live screen (see content_y_offset). These rows are
@@ -1993,18 +2366,7 @@ fn render(
                 let w = if cell.flags.contains(Flags::WIDE_CHAR) { 2.0 } else { 1.0 };
                 let x = px(origin.x + cell_w * c as f32);
                 let x_next = px(origin.x + cell_w * (c as f32 + w));
-                let mut fgc = cell.fg;
-                if cell.flags.contains(Flags::BOLD) {
-                    fgc = backend.theme.bold_variant(fgc);
-                }
-                let mut fg = backend.theme.get_color(fgc);
-                let mut bg = backend.theme.get_bg_color(cell.bg);
-                if cell.flags.intersects(Flags::DIM | Flags::DIM_BOLD) {
-                    fg = fg.linear_multiply(0.66);
-                }
-                if cell.flags.contains(Flags::INVERSE) {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
+                let (fg, bg) = cell_colors(&backend.theme, cell.fg, cell.bg, cell.flags);
                 if bg != global_bg {
                     bg_shapes.push(Shape::Rect(RectShape::filled(
                         Rect::from_min_max(Pos2::new(x, y), Pos2::new(x_next, px(y + cell_h))),
@@ -2012,17 +2374,27 @@ fn render(
                         bg,
                     )));
                 }
-                let ch = cell.c;
-                // SGR 8 conceal: no glyph (same rule as the main pass).
-                if ch != ' ' && ch != '\t' && ch != '\0' && !cell.flags.contains(Flags::HIDDEN) {
-                    let key = GlyphKey {
-                        ch,
-                        bold: cell.flags.contains(Flags::BOLD),
-                        italic: cell.flags.contains(Flags::ITALIC),
-                    };
-                    let galley = painter.fonts_mut(|f| glyphs.get(f, key));
-                    text_shapes.push(Shape::galley(Pos2::new(x, y), galley, fg));
+                // Search hits (V4) in the fill rows too — they used to show
+                // only once scrolled into the live screen.
+                if let Some(ms) = search_by_line.get(&line_idx) {
+                    let p = GridPoint::new(GridLine(line_idx), GridColumn(c));
+                    let cur = current_match.as_ref().is_some_and(|m| m.contains(&p));
+                    if cur || ms.iter().any(|m| m.contains(&p)) {
+                        search_shapes.push(Shape::Rect(RectShape::filled(
+                            Rect::from_min_max(Pos2::new(x, y), Pos2::new(x_next, px(y + cell_h))),
+                            CornerRadius::ZERO,
+                            if cur { SEARCH_CURRENT } else { SEARCH_HL },
+                        )));
+                    }
                 }
+                // Same ink as the main pass (underlines, strikeout,
+                // combining marks, conceal) — the fill used to draw bare
+                // glyphs, so an underline vanished as its row scrolled up
+                // into the fill.
+                let on_link = hovered_link.as_ref().is_some_and(|m| {
+                    m.contains(&GridPoint::new(GridLine(line_idx), GridColumn(c)))
+                });
+                ink.cell(cell, x, x_next, y, fg, on_link);
             }
             // Selection tint, FULL-WIDTH like the main pass (F5a): the old
             // per-cell tint was clipped to line_length, so the same selection
@@ -2056,20 +2428,6 @@ fn render(
         }
     }
 
-    // Per-line bucketing of the visible search matches (UX MEDIUM-4): the
-    // per-cell highlight check must cost O(matches on that line), not
-    // O(all visible matches) — a dense one/two-char query on a large grid
-    // otherwise runs millions of range-compares per frame while a Working
-    // terminal streams. The key set doubles as the cover/armed-cover
-    // suppression line set (selection/search always win over covers).
-    let mut search_by_line: std::collections::HashMap<i32, Vec<&Match>> =
-        std::collections::HashMap::new();
-    for m in search_matches {
-        for l in m.start().line.0..=m.end().line.0 {
-            search_by_line.entry(l).or_default().push(m);
-        }
-    }
-
     let content = backend.term.renderable_content();
     let display_offset = content.display_offset;
     let cursor = content.cursor;
@@ -2099,20 +2457,7 @@ fn render(
             continue;
         }
 
-        let mut fg_color = indexed.fg;
-        if flags.contains(Flags::BOLD) {
-            fg_color = backend.theme.bold_variant(fg_color);
-        }
-        let mut fg = backend.theme.get_color(fg_color);
-        let mut bg = backend.theme.get_bg_color(indexed.bg);
-
-        if flags.intersects(Flags::DIM | Flags::DIM_BOLD) {
-            fg = fg.linear_multiply(0.66);
-        }
-        // Reverse video swaps fg/bg. Selection is a separate translucent layer.
-        if flags.contains(Flags::INVERSE) {
-            std::mem::swap(&mut fg, &mut bg);
-        }
+        let (fg, bg) = cell_colors(&backend.theme, indexed.fg, indexed.bg, flags);
 
         // Background fill run (skip the default background — the card shows).
         if bg != global_bg {
@@ -2149,31 +2494,39 @@ fn render(
         let mut glyph_fg = fg;
         if is_cursor {
             let cur_col = backend.theme.get_color(Color::Named(NamedColor::Cursor));
-            // Smoothly lerp the cursor rect toward its target cell (V6). Snap on
-            // a big jump (>8 cells) or when the viewport scrolled.
+            // Glide the cursor rect toward its target cell (V6) — or snap
+            // (see `cursor_glides`). Own state, not egui's animation
+            // manager: `animate_value_with_time(.., 0.0)` — the old "snap" —
+            // returns the PREVIOUS value in the frame the target changes
+            // (it only adopts the new one on the next call), so every snap
+            // drew the cursor one frame late at its old cell (the block
+            // covering the just-echoed char, glyph not inverted: the typed
+            // character blinked invisible) and forced a second frame.
             let ctx = painter.ctx();
             let mem_id = widget_id.with("cur_state");
-            let prev: Option<(f32, f32, usize)> = ctx.memory(|m| m.data.get_temp(mem_id));
-            // Snap on big jumps (scroll/reset) AND on single-cell steps —
-            // animating each keystroke's one-cell hop reads as typing lag.
-            let snap = shift_moving
-                || match prev {
-                    Some((pxx, pyy, po)) => {
-                        po != display_offset
-                            || (x - pxx).abs() > 8.0 * cell_w
-                            || (y - pyy).abs() > 8.0 * cell_h
-                            || ((x - pxx).abs() <= 1.5 * cell_w && (y - pyy).abs() < 0.5 * cell_h)
-                    }
-                    None => true,
-                };
-            let dur = if snap { 0.0 } else { 0.07 };
-            let ax = ctx.animate_value_with_time(widget_id.with("cur_x"), x, dur);
-            let ay = ctx.animate_value_with_time(widget_id.with("cur_y"), y, dur);
-            ctx.memory_mut(|m| m.data.insert_temp(mem_id, (x, y, display_offset)));
-            if (ax - x).abs() > 0.3 || (ay - y).abs() > 0.3 {
+            let prev: Option<CursorAnim> = ctx.memory(|m| m.data.get_temp(mem_id));
+            let now = ctx.input(|i| i.time);
+            let target = Pos2::new(x, y);
+            let row_sig = row_signature(&backend.term.grid()[point.line]);
+            let anim = cursor_anim_step(
+                prev,
+                (target, display_offset, row_sig),
+                now,
+                !shift_moving
+                    && prev.is_some_and(|a| a.row_sig == row_sig)
+                    && cursor_glides(
+                        prev.map(|a| (a.to.x, a.to.y, a.offset)),
+                        (x, y, display_offset),
+                        (cell_w, cell_h),
+                        focused && cover_line != Some(point.line.0),
+                    ),
+            );
+            ctx.memory_mut(|m| m.data.insert_temp(mem_id, anim));
+            let (at, moving) = anim.at(now);
+            if moving {
                 ctx.request_repaint();
             }
-            let off = Vec2::new(px(ax) - x, px(ay) - y);
+            let off = Vec2::new(px(at.x) - x, px(at.y) - y);
             let cell_rect =
                 Rect::from_min_max(Pos2::new(x, y), Pos2::new(x_next, y_next)).translate(off);
             match (focused, cursor.shape) {
@@ -2194,7 +2547,7 @@ fn render(
                     cursor_shapes.push(Shape::Rect(RectShape::filled(
                         Rect::from_min_max(
                             cell_rect.min,
-                            Pos2::new(px(cell_rect.min.x + 2.0), cell_rect.max.y),
+                            Pos2::new(cell_rect.min.x + bar_w, cell_rect.max.y),
                         ),
                         CornerRadius::ZERO,
                         cur_col,
@@ -2203,7 +2556,7 @@ fn render(
                 (true, CursorShape::Underline) => {
                     cursor_shapes.push(Shape::Rect(RectShape::filled(
                         Rect::from_min_max(
-                            Pos2::new(cell_rect.min.x, px(cell_rect.max.y - 2.0)),
+                            Pos2::new(cell_rect.min.x, cell_rect.max.y - bar_w),
                             cell_rect.max,
                         ),
                         CornerRadius::ZERO,
@@ -2211,61 +2564,21 @@ fn render(
                     )));
                 }
                 // HollowBlock, or any shape while unfocused: outline only.
+                // Whole physical pixels (`line_w`): a 1pt stroke at 125% /
+                // 150% scaling straddled pixel rows and drew a blurred box.
                 _ => {
                     cursor_shapes.push(Shape::Rect(RectShape::stroke(
                         cell_rect,
                         CornerRadius::ZERO,
-                        Stroke::new(1.0, cur_col),
+                        Stroke::new(line_w, cur_col),
                         StrokeKind::Inside,
                     )));
                 }
             }
         }
 
-        // SGR 8 conceal (Flags::HIDDEN): background/selection/cursor render,
-        // the glyph and its decorations do not. Load-bearing for the seam
-        // sentinel — the daemon serializer erases it structurally, but a
-        // raw-tail replay (live-alt attach) delivers the concealed bytes to
-        // the client parser verbatim, and an alt-closure fix in the journal
-        // can leave that row on the PRIMARY grid (it used to hide inside
-        // the never-exited alt region).
-        if flags.contains(Flags::HIDDEN) {
-            continue;
-        }
-
-        // Underline / strikethrough as crisp filled rects (T7).
         let on_link = hovered_link.as_ref().is_some_and(|m| m.contains(&point));
-        if flags.contains(Flags::UNDERLINE) || on_link {
-            let uy = px(y + cell_h - line_w - 1.0);
-            deco_shapes.push(Shape::Rect(RectShape::filled(
-                Rect::from_min_max(Pos2::new(x, uy), Pos2::new(x_next, uy + line_w)),
-                CornerRadius::ZERO,
-                // The Ctrl+hover link underline is ACCENT: on text the app
-                // already underlined (cargo, gh, claude links) a same-colour
-                // underline showed no change at all.
-                if on_link { ACCENT } else { glyph_fg },
-            )));
-        }
-        if flags.contains(Flags::STRIKEOUT) {
-            let sy = px(y + cell_h * 0.55);
-            deco_shapes.push(Shape::Rect(RectShape::filled(
-                Rect::from_min_max(Pos2::new(x, sy), Pos2::new(x_next, sy + line_w)),
-                CornerRadius::ZERO,
-                glyph_fg,
-            )));
-        }
-
-        // Glyph via the per-glyph galley cache (left-aligned at cell origin).
-        let ch = indexed.c;
-        if ch != ' ' && ch != '\t' && ch != '\0' {
-            let key = GlyphKey {
-                ch,
-                bold: flags.contains(Flags::BOLD),
-                italic: flags.contains(Flags::ITALIC),
-            };
-            let galley = painter.fonts_mut(|f| glyphs.get(f, key));
-            text_shapes.push(Shape::galley(Pos2::new(x, y), galley, glyph_fg));
-        }
+        ink.cell(&indexed, x, x_next, y, glyph_fg, on_link);
     }
     flush_run(&mut bg_run, bg_shapes);
     flush_run(&mut sel_run, sel_shapes);
@@ -2852,6 +3165,99 @@ fn render(
     cover
 }
 
+/// Cursor glide state (egui temp memory): a straight 70ms move `from` →
+/// `to` starting at `t0`; `from == to` is a cursor at rest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CursorAnim {
+    from: Pos2,
+    to: Pos2,
+    t0: f64,
+    offset: usize,
+    /// The cursor row's text when last seen (`row_signature`). A glide is
+    /// for the cursor moving over UNCHANGED text (word jumps, Home/End);
+    /// when the row's text changed, the move is output — and on a full
+    /// screen of streaming output the cursor sits on the same bottom row
+    /// line after line, hopping a few columns each time.
+    row_sig: u64,
+}
+
+const CURSOR_GLIDE_S: f64 = 0.07;
+
+impl CursorAnim {
+    /// Where the cursor is drawn at `now`, and whether it is still moving.
+    fn at(&self, now: f64) -> (Pos2, bool) {
+        let t = ((now - self.t0) / CURSOR_GLIDE_S).clamp(0.0, 1.0) as f32;
+        if t >= 1.0 || self.from == self.to {
+            (self.to, false)
+        } else {
+            (self.from.lerp(self.to, t), true)
+        }
+    }
+}
+
+/// Advance the cursor state to `target`: unchanged target keeps the running
+/// glide; a new target glides from wherever the cursor is drawn now when
+/// `glide`, else lands there THIS frame.
+fn cursor_anim_step(
+    prev: Option<CursorAnim>,
+    (target, offset, row_sig): (Pos2, usize, u64),
+    now: f64,
+    glide: bool,
+) -> CursorAnim {
+    match prev {
+        Some(a) if a.to == target && a.offset == offset => CursorAnim { row_sig, ..a },
+        Some(a) if glide => CursorAnim {
+            from: a.at(now).0,
+            to: target,
+            t0: now,
+            offset,
+            row_sig,
+        },
+        _ => CursorAnim {
+            from: target,
+            to: target,
+            t0: now,
+            offset,
+            row_sig,
+        },
+    }
+}
+
+/// A cheap fingerprint of one grid row's text (chars only).
+fn row_signature(row: &alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in 0..row.len() {
+        row[GridColumn(c)].c.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// The cursor GLIDES (a 70ms ease) only for an in-row jump of 2..=8 cells
+/// on a focused, visible cursor — word motion, Home/End — the one move a
+/// glide helps the eye follow. Everything else snaps: one-cell typing
+/// steps (a glide reads as lag), big jumps and scrolls, and every row
+/// change. Row changes used to glide whenever the move was ≤ 8 cells, so
+/// each short line of streamed output (a bot log, a progress line) cost a
+/// 70ms burst of full-rate frames instead of one; and the glide ran even
+/// for a hollow unfocused cursor or one hidden under the prompt cover.
+fn cursor_glides(
+    prev: Option<(f32, f32, usize)>,
+    (x, y, display_offset): (f32, f32, usize),
+    (cell_w, cell_h): (f32, f32),
+    visible_focused: bool,
+) -> bool {
+    let Some((px0, py0, po)) = prev else {
+        return false;
+    };
+    let dx = (x - px0).abs();
+    visible_focused
+        && po == display_offset
+        && (y - py0).abs() < 0.5 * cell_h
+        && dx > 1.5 * cell_w
+        && dx <= 8.0 * cell_w
+}
+
 /// A small down-pointing chevron built from two line segments.
 fn painter_chevron_down(shapes: &mut Vec<Shape>, center: Pos2, color: Color32) {
     let s = 4.0;
@@ -3347,8 +3753,12 @@ mod tests {
     /// QOL §6.3: ctrl-wheel is zoom-only — the grid wheel arm must skip it.
     #[test]
     fn ctrl_wheel_never_scrolls() {
-        assert!(wheel_wants_zoom(true), "command-wheel belongs to zoom");
-        assert!(!wheel_wants_zoom(false), "plain wheel scrolls the grid");
+        use egui::Modifiers as M;
+        assert!(wheel_wants_zoom(M::COMMAND), "command-wheel belongs to zoom");
+        assert!(!wheel_wants_zoom(M::NONE), "plain wheel scrolls the grid");
+        // r2-10: Ctrl+Shift is not the zoom chord (mod.rs zooms only on
+        // command_only) — the grid must not swallow it either.
+        assert!(!wheel_wants_zoom(M::COMMAND | M::SHIFT), "Ctrl+Shift+wheel scrolls");
     }
 
     /// Link-fix routing order: a Ctrl+press on a resolved link is claimed by
@@ -3659,5 +4069,754 @@ mod tests {
             !rclick_forwards(plain.mode(), false, false),
             "no MOUSE_MODE: the menu always owns right-click"
         );
+    }
+
+    // ── Render harness (r2-10): one real frame through `show`, returning
+    // every painted shape, so colour/decoration/glyph bugs are pinned
+    // against what actually reaches the GPU.
+
+    /// A long-lived egui context + the App-owned render state `show` needs.
+    /// The widget occupies the backend's grid size at the top-left of a
+    /// screen with 200pt of empty space to its right ("off the grid").
+    struct Rig {
+        ctx: egui::Context,
+        glyphs: GlyphCache,
+        scratch: RenderScratch,
+        bindings: BindingsLayout,
+        re: RegexSearch,
+        ppp: f32,
+        focused: bool,
+        cover_line: Option<i32>,
+        /// The repaint delay the last frame asked for (MAX = none).
+        last_repaint: std::time::Duration,
+        /// An open scrollback search.
+        search: Option<RegexSearch>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                glyphs: GlyphCache::default(),
+                scratch: RenderScratch::default(),
+                bindings: BindingsLayout::default(),
+                re: RegexSearch::new(URL_REGEX).expect("static regex"),
+                ppp: 1.0,
+                focused: true,
+                cover_line: None,
+                last_repaint: std::time::Duration::MAX,
+                search: None,
+            }
+        }
+
+        fn widget_size(b: &TermBackend) -> Vec2 {
+            Vec2::new(
+                b.size.cols as f32 * CELL_W + PAD_L + PAD_R,
+                b.size.rows as f32 * CELL_H + PAD_T + PAD_B,
+            )
+        }
+
+        /// One frame with these input events (and frame-level modifiers).
+        fn frame(
+            &mut self,
+            b: &mut TermBackend,
+            events: Vec<egui::Event>,
+            modifiers: egui::Modifiers,
+        ) -> (TermViewOutput, Vec<Shape>) {
+            let size = Self::widget_size(b);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    size + Vec2::new(200.0, 0.0),
+                )),
+                events,
+                modifiers,
+                ..Default::default()
+            };
+            let font = FontId::monospace(14.0);
+            let mut out = None;
+            let full = self.ctx.run_ui(raw, |ui| {
+                self.glyphs.sync(font.clone(), self.ppp);
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::ZERO, size)),
+                );
+                let (_, o) = show(
+                    &mut child,
+                    b,
+                    &self.bindings,
+                    font.clone(),
+                    self.focused,
+                    &mut self.re,
+                    &mut self.glyphs,
+                    &mut self.scratch,
+                    self.ppp,
+                    self.search.as_mut(),
+                    None,
+                    None,
+                    self.cover_line,
+                    ViewOpts::default(),
+                );
+                out = Some(o);
+            });
+            self.last_repaint = full
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+            let shapes = full.shapes.into_iter().map(|c| c.shape).collect();
+            (out.expect("show ran"), shapes)
+        }
+    }
+
+    fn paint_frame(b: &mut TermBackend, focused: bool, ppp: f32) -> Vec<Shape> {
+        let mut rig = Rig::new();
+        rig.focused = focused;
+        rig.ppp = ppp;
+        rig.frame(b, Vec::new(), egui::Modifiers::NONE).1
+    }
+
+    /// Screen position of the centre of grid cell (col, row) — valid for a
+    /// full, unshifted screen (the alt-screen fixtures).
+    fn cell_pos(col: usize, row: usize) -> Pos2 {
+        Pos2::new(
+            PAD_L + (col as f32 + 0.5) * CELL_W,
+            PAD_T + (row as f32 + 0.5) * CELL_H,
+        )
+    }
+
+    fn press(pos: Pos2, button: PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// The text shapes whose galley spells `text` (glyph colour = the
+    /// shape's fallback colour, which the cached PLACEHOLDER galleys take).
+    fn glyphs_of<'a>(shapes: &'a [Shape], text: &str) -> Vec<&'a egui::epaint::TextShape> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Text(t) if t.galley.job.text == text => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Non-text shapes inside the lower half of the cell whose glyph is
+    /// `t` — where every underline style lives.
+    fn under_glyph<'a>(shapes: &'a [Shape], t: &egui::epaint::TextShape) -> Vec<&'a Shape> {
+        let cell = Rect::from_min_size(
+            Pos2::new(t.pos.x, t.pos.y + CELL_H / 2.0),
+            Vec2::new(CELL_W, CELL_H / 2.0),
+        );
+        shapes
+            .iter()
+            .filter(|s| !matches!(s, Shape::Text(_)))
+            .filter(|s| {
+                let r = s.visual_bounding_rect();
+                r.min.x >= cell.min.x - 0.5
+                    && r.max.x <= cell.max.x + 0.5
+                    && r.min.y >= cell.min.y - 2.0
+                    && r.max.y <= cell.max.y + 0.5
+            })
+            .collect()
+    }
+
+    /// BUG (r2-10): `intersects(DIM | DIM_BOLD)` — DIM_BOLD is the mask
+    /// DIM|BOLD, so every BOLD cell was drawn at the 66% faint alpha. Bold
+    /// must be full-strength (and bright); only SGR 2 dims.
+    #[test]
+    fn bold_text_renders_full_strength_and_only_faint_dims() {
+        let mut b = backend_with_lines(4, 0);
+        b.advance(b"\x1b[1mB\x1b[0m\x1b[2mD\x1b[0m\x1b[1;2mX\x1b[0mP");
+        let shapes = paint_frame(&mut b, false, 1.0);
+        let col = |s: &str| glyphs_of(&shapes, s)[0].fallback_color;
+        let theme = &b.theme;
+        assert_eq!(col("P"), theme.foreground);
+        assert_eq!(col("B").a(), 255, "bold must not be faint: {:?}", col("B"));
+        assert_eq!(
+            col("B"),
+            theme.get_color(theme.bold_variant(Color::Named(NamedColor::Foreground))),
+            "bold default fg is the bright slot"
+        );
+        assert!(col("D").a() < 255, "SGR 2 is faint: {:?}", col("D"));
+        assert!(col("X").a() < 255, "bold+faint is still faint: {:?}", col("X"));
+    }
+
+    /// The pure colour table behind both passes.
+    #[test]
+    fn cell_colors_table() {
+        let t = super::super::theme::TerminalTheme::default();
+        let fg = Color::Named(NamedColor::Red);
+        let bg = Color::Named(NamedColor::Background);
+        let (f, b) = cell_colors(&t, fg, bg, Flags::empty());
+        assert_eq!((f, b), (t.get_color(fg), t.background));
+        let (f, _) = cell_colors(&t, fg, bg, Flags::BOLD);
+        assert_eq!(f, t.get_color(Color::Named(NamedColor::BrightRed)));
+        let (f, _) = cell_colors(&t, fg, bg, Flags::DIM);
+        assert_eq!(f, t.get_color(fg).linear_multiply(0.66));
+        let (f, b) = cell_colors(&t, fg, bg, Flags::INVERSE);
+        assert_eq!((f, b), (t.background, t.get_color(fg)), "reverse video swaps");
+    }
+
+    /// BUG (r2-10): only plain SGR 4 drew anything. Double (4:2),
+    /// curly (4:3 — neovim/helix diagnostics), dotted (4:4) and dashed
+    /// (4:5) underlines rendered as nothing, and the SGR 58 underline
+    /// colour was ignored.
+    #[test]
+    fn every_underline_style_draws_in_its_colour() {
+        let mut b = backend_with_lines(4, 0);
+        b.advance(
+            b"\x1b[4mS\x1b[0m \x1b[4:2mD\x1b[0m \x1b[4:3mC\x1b[0m \x1b[4:4mO\x1b[0m \
+              \x1b[4:5mH\x1b[0m \x1b[4:3;58:2::255:0:0mR\x1b[0m N",
+        );
+        let shapes = paint_frame(&mut b, false, 1.0);
+        let fg = b.theme.foreground;
+        for (ch, min_shapes) in [("S", 1), ("D", 2), ("C", 1), ("O", 2), ("H", 1)] {
+            let t = glyphs_of(&shapes, ch)[0];
+            let deco = under_glyph(&shapes, t);
+            assert!(
+                deco.len() >= min_shapes,
+                "{ch}: expected ≥{min_shapes} underline shapes, got {}",
+                deco.len()
+            );
+        }
+        // Distinct looks: the double underline is two separate rows.
+        let d = under_glyph(&shapes, glyphs_of(&shapes, "D")[0]);
+        let ys: Vec<f32> = d.iter().map(|s| s.visual_bounding_rect().min.y).collect();
+        assert!(ys.windows(2).any(|w| (w[0] - w[1]).abs() >= 1.0), "{ys:?}");
+        // The curl is a stroked path, not a straight bar.
+        let c = under_glyph(&shapes, glyphs_of(&shapes, "C")[0]);
+        assert!(c.iter().any(|s| matches!(s, Shape::Path(_))), "curl is a wave");
+        // SGR 58 colours the underline, not the text.
+        let r = glyphs_of(&shapes, "R")[0];
+        assert_eq!(r.fallback_color, fg, "the glyph keeps its own colour");
+        let red = Color32::from_rgb(255, 0, 0);
+        let colours: Vec<Color32> = under_glyph(&shapes, r)
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Path(p) => match p.stroke.color {
+                    egui::epaint::ColorMode::Solid(c) => Some(c),
+                    _ => None,
+                },
+                Shape::Rect(rs) => Some(rs.fill),
+                _ => None,
+            })
+            .collect();
+        assert!(colours.contains(&red), "underline colour honoured: {colours:?}");
+        // Unstyled text stays undecorated.
+        assert!(under_glyph(&shapes, glyphs_of(&shapes, "N")[0]).is_empty());
+    }
+
+    /// BUG (r2-10): combining marks (`Cell::zerowidth`) were never drawn —
+    /// decomposed text (`e` + U+0301, as macOS file names and many
+    /// non-Latin scripts arrive) rendered without its accents.
+    #[test]
+    fn combining_marks_render_on_their_base() {
+        let mut b = backend_with_lines(4, 0);
+        b.advance("cafe\u{301} \u{2764}\u{FE0F}".as_bytes());
+        let shapes = paint_frame(&mut b, false, 1.0);
+        assert_eq!(glyphs_of(&shapes, "e\u{301}").len(), 1, "é drawn as one cluster");
+        assert_eq!(glyphs_of(&shapes, "e").len(), 0, "never the bare base");
+        // Invisible format controls (VS16) are not drawn as boxes.
+        assert_eq!(glyphs_of(&shapes, "\u{2764}").len(), 1);
+        assert_eq!(glyphs_of(&shapes, "\u{2764}\u{FE0F}").len(), 0);
+    }
+
+    /// BUG (r2-10): the continuity-fill pass (scrollback drawn above a
+    /// bottom-pinned screen) drew bare glyphs — an underlined row lost its
+    /// underline the moment it scrolled up into the fill.
+    #[test]
+    fn fill_rows_keep_their_decorations() {
+        let mut b = backend_with_lines(8, 0);
+        b.advance(b"\x1b[4mU\x1b[0m\x1b[9mK\x1b[0m\r\nend\r\n\x1b[2J\x1b[H$ ");
+        assert!(b.term.grid().history_size() > 0, "setup: rows went to history");
+        let shapes = paint_frame(&mut b, false, 1.0);
+        let u = glyphs_of(&shapes, "U");
+        assert_eq!(u.len(), 1, "setup: the history row is painted by the fill");
+        assert!(!under_glyph(&shapes, u[0]).is_empty(), "underline kept in the fill");
+        let k = glyphs_of(&shapes, "K")[0];
+        let cell = Rect::from_min_size(k.pos, Vec2::new(CELL_W, CELL_H));
+        assert!(
+            shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                if cell.contains_rect(r.rect) && r.rect.height() < 3.0)),
+            "strikeout kept in the fill"
+        );
+    }
+
+    /// BUG (r2-10): the unfocused (hollow) cursor stroked 1pt — 1.5 device
+    /// pixels at 150% scaling, a blurred outline. Whole device pixels now.
+    #[test]
+    fn hollow_cursor_stroke_is_whole_device_pixels() {
+        for ppp in [1.0f32, 1.25, 1.5, 2.0] {
+            let mut b = backend_with_lines(4, 0);
+            b.advance(b"$ ");
+            let shapes = paint_frame(&mut b, false, ppp);
+            let w = shapes
+                .iter()
+                .find_map(|s| match s {
+                    Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.stroke.width),
+                    _ => None,
+                })
+                .expect("unfocused cursor outline");
+            let dev = w * ppp;
+            assert!((dev - dev.round()).abs() < 0.01, "ppp {ppp}: {dev} device px");
+        }
+    }
+
+    /// Frame pacing (r2-10): the cursor glides only for an in-row jump of
+    /// 2..=8 cells on a focused, visible cursor.
+    #[test]
+    fn cursor_glide_table() {
+        let cell = (CELL_W, CELL_H);
+        let at = |col: f32, row: f32| (col * CELL_W, row * CELL_H, 0usize);
+        let prev = Some((0.0, 0.0, 0usize));
+        assert!(cursor_glides(prev, at(4.0, 0.0), cell, true), "word jump glides");
+        assert!(!cursor_glides(prev, at(1.0, 0.0), cell, true), "typing step snaps");
+        assert!(!cursor_glides(prev, at(3.0, 1.0), cell, true), "a newline snaps");
+        assert!(!cursor_glides(prev, at(0.0, 1.0), cell, true), "CR LF snaps");
+        assert!(!cursor_glides(prev, at(20.0, 0.0), cell, true), "big jump snaps");
+        assert!(!cursor_glides(prev, at(4.0, 0.0), cell, false), "unfocused/covered snaps");
+        assert!(!cursor_glides(Some((0.0, 0.0, 3)), at(4.0, 0.0), cell, true), "scrolled");
+        assert!(!cursor_glides(None, at(4.0, 0.0), cell, true), "first sighting");
+    }
+
+    /// BUG (r2-10, frame pacing): every short line of streamed output moved
+    /// the cursor one row down and a few columns over — under the old rule
+    /// a glide, i.e. a 70ms burst of full-rate frames per line of a quiet
+    /// log. A newline must settle in the frame it lands.
+    #[test]
+    fn streamed_newline_requests_no_follow_up_frames() {
+        // Sparse screen (the pin shifts per line) AND full screen (the
+        // cursor stays on the bottom row, hopping a few columns per line).
+        for prefill in [0usize, 30] {
+            let mut b = backend_with_lines(10, prefill);
+            b.advance(b"$ tail -f bot.log\r\ntick 0 abc");
+            let mut rig = Rig::new();
+            for _ in 0..3 {
+                rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE); // settle
+            }
+            b.advance(b"\r\ntick 1");
+            rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+            assert_eq!(
+                rig.last_repaint,
+                std::time::Duration::MAX,
+                "prefill {prefill}: a line of output must not schedule animation frames"
+            );
+        }
+    }
+
+    /// The glide still runs where it helps: a word jump over unchanged text.
+    #[test]
+    fn word_jump_over_unchanged_text_glides() {
+        let mut b = backend_with_lines(10, 0);
+        b.advance(b"$ git commit --amend");
+        let mut rig = Rig::new();
+        for _ in 0..3 {
+            rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+        }
+        b.advance(b"\x1b[7D"); // readline backward-word: cursor only
+        rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+        assert_eq!(rig.last_repaint, std::time::Duration::ZERO, "the glide animates");
+    }
+
+    /// BUG (r2-10, input latency): the cursor "snap" was
+    /// `animate_value_with_time(.., 0.0)`, which returns the PREVIOUS value
+    /// in the frame its target changes. Every echoed keystroke drew the
+    /// block cursor one frame late, on the old cell — over the character
+    /// just typed, which (not inverted) vanished into the block — and
+    /// forced a second frame to fix it. The cursor must land in the frame
+    /// the echo does.
+    #[test]
+    fn cursor_lands_in_the_frame_the_echo_does() {
+        let mut b = backend_with_lines(4, 0);
+        b.advance(b"$ ab");
+        let mut rig = Rig::new();
+        for _ in 0..3 {
+            rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+        }
+        b.advance(b"c"); // the echo of a typed `c`
+        let (_, shapes) = rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+        let fg = b.theme.foreground;
+        let block = shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Rect(r) if r.fill == fg => Some(r.rect),
+                _ => None,
+            })
+            .expect("block cursor");
+        let c = glyphs_of(&shapes, "c")[0];
+        assert!(
+            (block.min.x - (c.pos.x + CELL_W)).abs() < 0.01,
+            "cursor sits just after the echoed `c`: block {block:?}, c at {:?}",
+            c.pos
+        );
+        assert_eq!(rig.last_repaint, std::time::Duration::MAX, "no catch-up frame");
+    }
+
+    /// BUG (r2-10): a click on a MOUSE_MODE app (claude, htop, vim) with a
+    /// pixel of hand jitter across a cell's midpoint turned the press's
+    /// empty selection into a one-cell selection, and the deferred click was
+    /// swallowed. Click vs drag is pointer travel now.
+    #[test]
+    fn jittery_click_still_reaches_a_mouse_mode_app() {
+        let mut b = claude_like_backend();
+        let mut rig = Rig::new();
+        let c = cell_pos(3, 1);
+        let (p0, p1) = (c - Vec2::new(0.6, 0.0), c + Vec2::new(0.6, 0.0));
+        let none = egui::Modifiers::NONE;
+        rig.frame(&mut b, vec![egui::Event::PointerMoved(p0)], none);
+        let (o, _) = rig.frame(&mut b, vec![press(p0, PointerButton::Primary, true)], none);
+        assert!(o.write.is_empty(), "the press is deferred");
+        let (o, _) = rig.frame(
+            &mut b,
+            vec![
+                egui::Event::PointerMoved(p1),
+                press(p1, PointerButton::Primary, false),
+            ],
+            none,
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&o.write),
+            "\x1b[<0;4;2M\x1b[<0;4;2m",
+            "the app gets its click"
+        );
+        assert!(
+            b.term.selection.as_ref().is_none_or(|s| s.is_empty()),
+            "no stray one-cell selection is left behind"
+        );
+        // A real drag is still a local selection the app never sees.
+        let far = cell_pos(12, 1);
+        rig.frame(&mut b, vec![egui::Event::PointerMoved(c)], none);
+        rig.frame(&mut b, vec![press(c, PointerButton::Primary, true)], none);
+        let (o, _) = rig.frame(
+            &mut b,
+            vec![
+                egui::Event::PointerMoved(far),
+                press(far, PointerButton::Primary, false),
+            ],
+            none,
+        );
+        assert!(o.write.is_empty(), "a drag is never forwarded");
+        assert!(b.selection_text().is_some_and(|t| !t.is_empty()), "it selected");
+    }
+
+    /// BUG (r2-10, input latency): `Event::Key` was encoded with the
+    /// FRAME-END modifier state. A Ctrl+D pressed and released within one
+    /// (busy) frame arrived with Ctrl already up and was dropped; Enter
+    /// typed just before Ctrl went down went out as Ctrl+Enter.
+    #[test]
+    fn key_chords_use_the_modifiers_of_their_own_event() {
+        let key = |key: Key, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut b = backend_with_lines(4, 0);
+        let mut rig = Rig::new();
+        rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE); // take focus
+        let (o, _) = rig.frame(
+            &mut b,
+            vec![key(Key::D, egui::Modifiers::CTRL)],
+            egui::Modifiers::NONE, // Ctrl already released at frame end
+        );
+        assert_eq!(o.write, vec![0x04], "Ctrl+D is EOF");
+        let (o, _) = rig.frame(
+            &mut b,
+            vec![key(Key::Enter, egui::Modifiers::NONE)],
+            egui::Modifiers::CTRL, // Ctrl went down after the Enter
+        );
+        assert_eq!(o.write, b"\r", "plain Enter");
+    }
+
+    /// BUG (r2-10): a right/middle press forwarded to a MOUSE_MODE app lost
+    /// its release when the pointer drifted off the grid before letting
+    /// go — the app was left believing the button was still held.
+    #[test]
+    fn forwarded_button_releases_reach_the_app_off_grid() {
+        for (button, code) in [(PointerButton::Secondary, 2), (PointerButton::Middle, 1)] {
+            let mut b = claude_like_backend();
+            let mut rig = Rig::new();
+            let none = egui::Modifiers::NONE;
+            let p = cell_pos(2, 1);
+            rig.frame(&mut b, vec![egui::Event::PointerMoved(p)], none);
+            let (o, _) = rig.frame(&mut b, vec![press(p, button, true)], none);
+            let down = String::from_utf8_lossy(&o.write).into_owned();
+            assert_eq!(down, format!("\x1b[<{code};3;2M"), "{button:?} press forwarded");
+            let off = Pos2::new(Rig::widget_size(&b).x + 100.0, p.y);
+            let (o, _) = rig.frame(
+                &mut b,
+                vec![egui::Event::PointerMoved(off), press(off, button, false)],
+                none,
+            );
+            let up = String::from_utf8_lossy(&o.write).into_owned();
+            assert!(
+                up.starts_with(&format!("\x1b[<{code};")) && up.ends_with('m'),
+                "{button:?} release must reach the app: {up:?}"
+            );
+        }
+    }
+
+    /// BUG (r2-10): at a settled prompt the bottom pin parks the blanked
+    /// prompt row just under the bottom edge, so nothing is painted and
+    /// `cover` is None — and copy synthesis keyed on `cover`, so Select
+    /// All + Copy leaked the raw `PS …>` row. `blanked_line` reports it.
+    #[test]
+    fn settled_prompt_row_is_reported_blanked_though_not_painted() {
+        let mut b = backend_with_lines(6, 0);
+        b.advance(b"out\r\nPS C:\\> ");
+        let cur = b.term.grid().cursor.point.line.0;
+        let mut rig = Rig::new();
+        rig.cover_line = Some(cur);
+        let (o, _) = rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+        assert!(o.cover.is_none(), "setup: the row is retired below the edge");
+        assert_eq!(o.blanked_line, Some(cur));
+        rig.cover_line = None;
+        let (o, _) = rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+        assert_eq!(o.blanked_line, None, "no cover, nothing blanked");
+    }
+
+    /// BUG (r2-10, DPI): the beam/underline cursor bar was `px(edge + 2pt)`
+    /// — at 125% that lands on an exact half device pixel, so its width
+    /// flipped between 2 and 3 px from column to column. One width, always.
+    #[test]
+    fn bar_cursor_width_is_stable_across_columns() {
+        for (shape, horizontal) in [(b"\x1b[6 q", true), (b"\x1b[4 q", false)] {
+            for ppp in [1.25f32, 1.5, 1.75, 2.25] {
+                // An off-grid cell width sweeps the bar over many device-
+                // pixel positions (the half-pixel tie only bites at some).
+                let mut b = TermBackend::new(GridSize {
+                    cols: 80,
+                    rows: 4,
+                    cell_width: 7.3,
+                    cell_height: CELL_H,
+                });
+                b.advance(shape);
+                let mut rig = Rig::new();
+                rig.ppp = ppp;
+                let fg = b.theme.foreground;
+                let mut widths = std::collections::BTreeSet::new();
+                for col in 0..80 {
+                    b.advance(format!("\x1b[1;{}H", col + 1).as_bytes());
+                    let (_, shapes) = rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+                    let bar = shapes
+                        .iter()
+                        .find_map(|s| match s {
+                            Shape::Rect(r) if r.fill == fg => Some(r.rect),
+                            _ => None,
+                        })
+                        .expect("cursor bar");
+                    let w = if horizontal { bar.width() } else { bar.height() };
+                    widths.insert((w * ppp * 100.0).round() as i64);
+                }
+                assert_eq!(widths.len(), 1, "ppp {ppp}: device widths ×100 {widths:?}");
+            }
+        }
+    }
+
+    /// BUG (r2-10): Ctrl+C over a selection whose text is EMPTY (a drag
+    /// across blank rows) wiped the clipboard with "" and never sent the
+    /// interrupt.
+    #[test]
+    fn ctrl_c_over_an_empty_selection_interrupts() {
+        let mut b = backend_with_lines(6, 0);
+        b.advance(b"x");
+        b.start_selection(SelectionType::Simple, 0.0, 3.0 * CELL_H + 1.0);
+        b.update_selection(10.0 * CELL_W, 3.0 * CELL_H + 1.0);
+        assert_eq!(b.selection_text().as_deref(), Some(""), "setup: empty text");
+        assert!(!ctrl_c_is_copy(&b), "nothing to copy: Ctrl+C interrupts");
+    }
+
+    /// BUG (r2-10, wide chars): a URL's wide-char spacer cells were copied
+    /// into the opened URL as spaces.
+    #[test]
+    fn link_text_skips_wide_char_spacers() {
+        let mut b = backend_with_lines(4, 0);
+        b.advance("see https://ja.wikipedia.org/wiki/日本語 ok".as_bytes());
+        let mut re = RegexSearch::new(URL_REGEX).expect("static regex");
+        let p = GridPoint::new(GridLine(0), GridColumn(10));
+        assert_eq!(
+            link_url_at(&b, p, &mut re, None).as_deref(),
+            Some("https://ja.wikipedia.org/wiki/日本語")
+        );
+    }
+
+    /// BUG (r2-10): a leftover wheel remainder swallowed the first ticks of
+    /// a touchpad turning back the other way.
+    #[test]
+    fn wheel_reversal_is_not_eaten_by_the_old_remainder() {
+        let mut acc = 0.0;
+        assert_eq!(wheel_lines(&mut acc, 0.7, 1.0), 0.0);
+        let back = wheel_lines(&mut acc, -0.5, 1.0) + wheel_lines(&mut acc, -0.5, 1.0);
+        assert_eq!(back, -1.0, "two half-notches back are one line back");
+        // Same direction still accumulates, in points too.
+        let mut acc = 0.0;
+        let fwd: f32 = (0..4).map(|_| wheel_lines(&mut acc, 5.0, 16.0)).sum();
+        assert_eq!(fwd, 1.0);
+    }
+
+    /// BUG (r2-10): the scrollbar's 10pt grid-side slack claimed every
+    /// press over the last column or two of text — selecting the end of a
+    /// full-width line jumped the view into history. Only the thumb is
+    /// grabbable there; the padding lane stays a jump target.
+    #[test]
+    fn scrollbar_slack_only_grabs_the_thumb() {
+        let b = backend_with_lines(10, 200);
+        let g = grid();
+        let geom = ScrollbarGeom::compute(&b, g).expect("history");
+        let thumb = geom.thumb(g, 0, THUMB_W_HOT); // at the bottom (offset 0)
+        let slack_x = g.max.x - 5.0; // over the last column of text
+        let off_thumb = Pos2::new(slack_x, g.min.y + 20.0);
+        assert!(!thumb.y_range().contains(off_thumb.y), "setup: off the thumb");
+        assert!(!scrollbar_hit(&b, g, off_thumb), "text in the slack selects");
+        assert!(scrollbar_hit(&b, g, Pos2::new(slack_x, thumb.center().y)), "thumb grabs");
+        assert!(scrollbar_hit(&b, g, Pos2::new(g.max.x + 2.0, g.min.y + 20.0)), "lane jumps");
+        let none = backend_with_lines(10, 0);
+        assert!(!scrollbar_hit(&none, g, Pos2::new(g.max.x + 2.0, g.min.y + 20.0)), "no history");
+    }
+
+    /// BUG (r2-10): the Ctrl+hover link was cached per (cell, offset) only;
+    /// output replacing the URL under a still pointer kept the stale
+    /// underline and hand cursor over the new text.
+    #[test]
+    fn link_hover_re_resolves_when_output_changes_under_the_pointer() {
+        let mut b = backend_with_lines(4, 0);
+        b.advance(b"\x1b[?1049h\x1b[Hsee https://example.com/x now");
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let mut rig = Rig::new();
+        let p = cell_pos(8, 0);
+        let accent_rects = |shapes: &[Shape]| {
+            shapes
+                .iter()
+                .filter(|s| matches!(s, Shape::Rect(r) if r.fill == ACCENT))
+                .count()
+        };
+        // (The first frame registers the widget; hover needs the second.)
+        rig.frame(&mut b, vec![egui::Event::PointerMoved(p)], ctrl);
+        let (_, shapes) = rig.frame(&mut b, vec![egui::Event::PointerMoved(p)], ctrl);
+        assert!(accent_rects(&shapes) > 0, "setup: the URL is underlined");
+        b.advance(b"\x1b[H\x1b[2Kplain text only, no link here");
+        let (_, shapes) = rig.frame(&mut b, Vec::new(), ctrl);
+        assert_eq!(accent_rects(&shapes), 0, "stale link underline");
+    }
+
+    /// BUG (r2-10): search hits in the continuity-fill rows (scrollback
+    /// painted above a bottom-pinned screen) were never highlighted.
+    #[test]
+    fn search_hits_highlight_in_fill_rows() {
+        let mut b = backend_with_lines(8, 0);
+        b.advance(b"find the needle here\r\nend\r\n\x1b[2J\x1b[H$ ");
+        assert!(b.term.grid().history_size() > 0, "setup: rows went to history");
+        let mut rig = Rig::new();
+        rig.search = Some(RegexSearch::new("needle").expect("regex"));
+        let (_, shapes) = rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+        let n = glyphs_of(&shapes, "n")
+            .into_iter()
+            .map(|t| t.pos)
+            .collect::<Vec<_>>();
+        assert!(!n.is_empty(), "setup: the fill paints the history row");
+        let hits = shapes
+            .iter()
+            .filter(|s| matches!(s, Shape::Rect(r) if r.fill == SEARCH_HL || r.fill == SEARCH_CURRENT))
+            .count();
+        assert_eq!(hits, "needle".len(), "each matched cell is highlighted");
+    }
+
+    /// Cross-section (r2-09, dead-terminal relaunch): a click consumed by
+    /// the view's chrome is reported as such on BOTH its press and release
+    /// frames; a plain body click is not.
+    #[test]
+    fn chrome_clicks_are_reported_body_clicks_are_not() {
+        let none = egui::Modifiers::NONE;
+        let click = |rig: &mut Rig, b: &mut TermBackend, p: Pos2| {
+            rig.frame(b, vec![egui::Event::PointerMoved(p)], none);
+            let (down, _) = rig.frame(b, vec![press(p, PointerButton::Primary, true)], none);
+            let (up, _) = rig.frame(b, vec![press(p, PointerButton::Primary, false)], none);
+            (down.chrome_click, up.chrome_click)
+        };
+        let mut b = backend_with_lines(10, 200);
+        let mut rig = Rig::new();
+        let g = grid_inner_rect(Rect::from_min_size(Pos2::ZERO, Rig::widget_size(&b)));
+        // Scrollbar lane (padding side).
+        let lane = Pos2::new(g.max.x + 2.0, g.min.y + 30.0);
+        assert_eq!(click(&mut rig, &mut b, lane), (true, true), "scrollbar");
+        // Jump-to-bottom pill (only while scrolled back).
+        b.scroll(5, &mut Vec::new());
+        assert!(b.term.grid().display_offset() > 0, "setup: scrolled back");
+        let pill = jump_pill_rect(g).center();
+        assert_eq!(click(&mut rig, &mut b, pill), (true, true), "jump pill");
+        // A plain body click.
+        let body = Pos2::new(g.min.x + 40.0, g.min.y + 40.0);
+        assert_eq!(click(&mut rig, &mut b, body), (false, false), "body");
+    }
+
+    /// Frame-cost probe (run on demand: `cargo test --release -- --ignored
+    /// render_cost`): a full 200×60 screen of streaming text, rendered
+    /// through the real `show` on one long-lived context, as a Working
+    /// terminal repaints it. Prints the mean per-frame cost.
+    #[test]
+    #[ignore = "timing probe, not a correctness test"]
+    fn render_cost_full_grid() {
+        let mut b = TermBackend::new(GridSize {
+            cols: 200,
+            rows: 60,
+            cell_width: CELL_W,
+            cell_height: CELL_H,
+        });
+        let ctx = egui::Context::default();
+        let mut glyphs = GlyphCache::default();
+        let mut scratch = RenderScratch::default();
+        let bindings = BindingsLayout::default();
+        let mut re = RegexSearch::new(URL_REGEX).expect("static regex");
+        let font = FontId::monospace(14.0);
+        let size = Vec2::new(200.0 * CELL_W + PAD_L + PAD_R, 60.0 * CELL_H + PAD_T + PAD_B);
+        let line: String = (0..199).map(|i| (b'!' + (i % 90) as u8) as char).collect();
+        let mut frame = |b: &mut TermBackend| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                glyphs.sync(font.clone(), 1.0);
+                show(
+                    ui,
+                    b,
+                    &bindings,
+                    font.clone(),
+                    true,
+                    &mut re,
+                    &mut glyphs,
+                    &mut scratch,
+                    1.0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    ViewOpts::default(),
+                );
+            })
+        };
+        for _ in 0..60 {
+            b.advance(format!("\x1b[1m{line}\x1b[0m\r\n").as_bytes());
+        }
+        for _ in 0..5 {
+            frame(&mut b); // warm the caches
+        }
+        let n = 100;
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            b.advance(format!("{i} {line}\r\n").as_bytes());
+            frame(&mut b);
+        }
+        let per = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        eprintln!("render_cost_full_grid: {per:.3} ms/frame (200x60)");
     }
 }
