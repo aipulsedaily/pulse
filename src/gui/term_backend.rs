@@ -4020,9 +4020,12 @@ mod tests {
             b.advance_live(format!("l{i}\r\n").as_bytes());
         }
         b.selection_held = true; // the view's drag latch
-        b.start_selection(SelectionType::Simple, 0.0, 16.0);
+        // Press on screen row 2: one scrolled line later it is still on a
+        // live row (line ≥ 0), squarely inside the clear policy.
+        b.start_selection(SelectionType::Simple, 0.0, 2.0 * 16.0 + 1.0);
+        b.update_selection(10.0 * 8.0, 2.0 * 16.0 + 1.0); // dragging…
         b.advance_live(b"tick\r\n"); // a log line lands mid-drag
-        b.update_selection(20.0 * 8.0, 16.0 + 1.0);
+        b.update_selection(20.0 * 8.0, 2.0 * 16.0 + 1.0);
         assert!(
             b.selection_text().is_some_and(|t| !t.is_empty()),
             "the drag kept its selection through the output"

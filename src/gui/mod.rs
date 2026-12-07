@@ -9494,6 +9494,17 @@ mod tests {
         app.drain_ipc(&ctx);
         app.drain_ipc(&ctx);
         assert!(app.activity[&y].armed, "premise: a Reset re-arms the latch");
+        // The fresh grid then consumes a few no-op frames (SGR resets) —
+        // with per-grid counters restarting at 0, one of them lands on the
+        // number the old verdict is cached under.
+        let old_scanned = app.activity[&y].scanned_gen;
+        for _ in 0..4 {
+            if app.terms[&y].feed_gen == old_scanned {
+                break;
+            }
+            peer.deliver(D2C::Output { id: y, bytes: b"\x1b[0m".to_vec() });
+            app.drain_ipc(&ctx);
+        }
         app.update_activity(&ctx, true);
         assert!(
             !app.activity[&y].needs_you,
