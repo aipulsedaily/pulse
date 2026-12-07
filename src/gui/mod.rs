@@ -924,6 +924,24 @@ struct ActivityState {
     /// deselection-edge capture skip the O(rows×cols) digest when nothing
     /// was consumed since the baseline was taken.
     unread_base_gen: u64,
+    /// r2-03 wiring: the backend's agent status (OSC 7501, claude's own
+    /// report), sampled each `update_activity` pass so the meta-only
+    /// `activity_for` path sees it too. `agent_live`: an agent is reporting
+    /// (a CLI, attributed or not). `agent_working`: it says a turn is
+    /// running — Working without guessing from output gaps.
+    agent_live: bool,
+    agent_working: bool,
+    /// r2-03 wiring: the cached `screen_shows_agent_working` verdict (rescanned
+    /// with `prompt_sig`, on consumed bytes only).
+    screen_working: bool,
+    /// r2-03 wiring: the backend's hook `pre_seen` count when an agent's
+    /// spinner was last seen on screen — the terminal counts as a CLI while
+    /// the count has not moved (no shell prompt has returned since). The
+    /// unattributable case it exists for: claude in a `sudo su` the hooks
+    /// never reached.
+    agent_seen_at_pre: Option<u64>,
+    /// That verdict for the current frame (read by `activity_for`).
+    agent_seen: bool,
 }
 
 impl ActivityState {
@@ -945,6 +963,11 @@ impl ActivityState {
             unread_adopt: false,
             unread_base: None,
             unread_base_gen: u64::MAX,
+            agent_live: false,
+            agent_working: false,
+            screen_working: false,
+            agent_seen_at_pre: None,
+            agent_seen: false,
         }
     }
 }
@@ -1039,17 +1062,59 @@ fn activity_for(meta: Option<&TerminalMeta>, sig: Option<&ActivityState>) -> Act
         matches!(t.kind, crate::state::TermKind::Claude { .. }) || t.inner_cli.is_some()
     });
     match sig {
+        // r2-03 wiring: `agent_quiet` / `cli_stream && !agent_live` — see
+        // update_activity (the two paths must not drift).
         Some(s) => derive_activity(
             dead,
             asleep,
             s.needs_you,
-            s.last_output.elapsed(),
-            is_cli,
-            s.cli_stream,
+            agent_quiet(s),
+            is_cli || s.agent_live || s.agent_seen,
+            s.cli_stream && !s.agent_live,
         ),
         None if asleep => Activity::Asleep,
         None if dead => Activity::Dead,
         None => Activity::Idle,
+    }
+}
+
+/// r2-03 wiring (pure, unit-tested): is the agent in this terminal mid-turn?
+/// Its own report decides when there is one (OSC 7501 `working`); without a
+/// report, its spinner line on screen (`screen_working`) does — while the
+/// stream still backs it: a spinner frozen past the stale window is a dead
+/// program's last frame.
+fn agent_working(
+    reported: Option<crate::daemon::program_status::AgentState>,
+    screen_working: bool,
+    quiet: Duration,
+) -> bool {
+    match reported {
+        Some(s) => s == crate::daemon::program_status::AgentState::Working,
+        None => screen_working && quiet < term_backend::AGENT_WORKING_STALE,
+    }
+}
+
+/// r2-03 wiring (pure, unit-tested): the "agent seen on screen" latch. A
+/// spinner seen now stamps the current hook `pre` count; the terminal stays
+/// a CLI session while that count holds — the next hooked shell prompt ends
+/// it. (An unhooked nested shell never moves the count: there the latch
+/// lasts until the terminal resets, which costs only an output-gap alert on
+/// later commands the user is not watching.)
+fn agent_seen_step(seen_at_pre: &mut Option<u64>, screen_working: bool, pre_seen: u64) -> bool {
+    if screen_working {
+        *seen_at_pre = Some(pre_seen);
+    }
+    *seen_at_pre == Some(pre_seen)
+}
+
+/// r2-03 wiring: the quiet time `derive_activity` sees. An agent that
+/// REPORTS a running turn (OSC 7501 `working`) is Working however long its
+/// output pauses; everything else keeps the output clock.
+fn agent_quiet(s: &ActivityState) -> Duration {
+    if s.agent_working {
+        Duration::ZERO
+    } else {
+        s.last_output.elapsed()
     }
 }
 
@@ -1086,14 +1151,26 @@ fn step_attention(
         }
     }
     if viewing {
+        // r2-03 (Neon 03 #1): the persistent ack (disarm) is taken only
+        // when there is something to acknowledge — a latch, a painted
+        // prompt signature, a bell — or the terminal is at rest. Typing
+        // needs the terminal focused, so a disarm on EVERY viewing frame
+        // acked each turn the frame after Enter: a user who sent claude a
+        // prompt and switched tabs never got its done/permission amber.
+        // A live response being watched is not an ack; the loop killers
+        // (a still-painted signature, idle repaints after an ack) still
+        // die because both are acked here the moment they are seen.
+        let ack = st.needs_you || bell || prompt_sig || quiet >= CLI_ATTENTION_QUIET;
         st.needs_you = false;
         st.bursts = 0;
-        // Viewing consumes any in-flight CLI episode too — typing
-        // (input) requires selection+focus, so a mid-stream glance
-        // means completion never alerts unless input follows.
+        // Viewing consumes any in-flight CLI episode too — the response
+        // bytes re-arm it while they keep coming, so an episode the user
+        // stops watching mid-stream still alerts when it goes quiet.
         st.cli_stream = false;
-        // Persistent ack: amber stays off until the user sends input.
-        st.armed = false;
+        if ack {
+            // Persistent ack: amber stays off until the user sends input.
+            st.armed = false;
+        }
     }
 }
 
@@ -4195,28 +4272,61 @@ impl App {
                 self.attention_flashed.remove(&id);
                 continue;
             }
+            // r2-03 wiring: the agent's own OSC 7501 status, sampled once.
+            let agent = backend.agent_status().map(|a| a.state);
+            st.agent_live = agent.is_some();
             // task #22 CLI attention: claude-kind terminals and shells whose
-            // tracker reports a known inner CLI.
-            let is_cli = matches!(t.kind, crate::state::TermKind::Claude { .. })
-                || t.inner_cli.is_some();
+            // tracker reports a known inner CLI — and (r2-03) any terminal
+            // whose agent reports its own status, attributed or not.
+            let attributed = matches!(t.kind, crate::state::TermKind::Claude { .. })
+                || t.inner_cli.is_some()
+                || st.agent_live;
+            // Prompt-signature scan only when the backend consumed bytes
+            // since the last scan (UX HIGH-3); the cached verdict keeps the
+            // exact per-frame latch semantics of the unconditional scan.
+            let pre_seen = backend.hook_counters().pre_seen;
+            if st.scanned_gen != backend.feed_gen {
+                st.scanned_gen = backend.feed_gen;
+                st.prompt_sig = backend.looks_like_prompt();
+                // r2-03 wiring: the heuristic Working cue (an agent's
+                // spinner line on screen) — for CLI terminals, and inside a
+                // nested episode (`sudo su` over ssh), where an agent the
+                // hooks never reached cannot be attributed any other way.
+                st.screen_working = (attributed || t.nested_chain.is_some())
+                    && backend.screen_shows_agent_working();
+            }
+            // r2-03 wiring: an agent SEEN working keeps this terminal a CLI
+            // session until a hooked shell prompt returns (pre count moves).
+            st.agent_seen = agent_seen_step(&mut st.agent_seen_at_pre, st.screen_working, pre_seen);
+            let is_cli = attributed || st.agent_seen;
             let was = st.needs_you;
             // Drain the bell unconditionally (it must not pile up while
             // disarmed); step_attention decides whether it latches.
             let bell = std::mem::take(&mut backend.bell);
-            // Prompt-signature scan only when the backend consumed bytes
-            // since the last scan (UX HIGH-3); the cached verdict keeps the
-            // exact per-frame latch semantics of the unconditional scan.
-            if st.scanned_gen != backend.feed_gen {
-                st.scanned_gen = backend.feed_gen;
-                st.prompt_sig = backend.looks_like_prompt();
-            }
+            // r2-03 wiring: no status report ⇒ a spinner on screen is the
+            // Working evidence (agents in ConPTY tabs never report) — while
+            // it still animates: a spinner frozen past the stale window is a
+            // dead program's last frame.
+            st.agent_working = agent_working(agent, st.screen_working, st.last_output.elapsed());
             // Bug A: latch + view-ack live in the pure step (unit-tested);
             // all three sources are gated on `st.armed` so an acked terminal
             // stays quiet until the user sends input (`rearm_attention`).
             let viewing = selected == Some(id) && focused;
             let sig = st.prompt_sig;
             let quiet = st.last_output.elapsed();
-            step_attention(st, bell, sig, is_cli, quiet, viewing);
+            // r2-03 wiring: a reporting agent's done/blocked arrive as `sig`
+            // (looks_like_prompt); the output-quiet guess is only the
+            // fallback for CLIs that do not report — and is held off while
+            // the agent is evidently mid-turn (a quiet pause in a long tool
+            // call is not "done").
+            step_attention(
+                st,
+                bell,
+                sig,
+                is_cli && !st.agent_live && !st.agent_working,
+                quiet,
+                viewing,
+            );
             if st.needs_you && !was && !focused && !self.attention_flashed.contains(&id) {
                 flash = true;
                 self.attention_flashed.insert(id);
@@ -4270,9 +4380,9 @@ impl App {
                 t.status == TermStatus::Dead,
                 false, // asleep handled above
                 st.needs_you,
-                st.last_output.elapsed(),
+                agent_quiet(st), // r2-03 wiring
                 is_cli,
-                st.cli_stream,
+                st.cli_stream && !st.agent_live, // r2-03 wiring
             ) {
                 Activity::Working => any_working = true,
                 Activity::NeedsYou => waiting.push(id),
@@ -9079,6 +9189,25 @@ mod tests {
             activity_for(fleet.iter().find(|x| x.id == ghost), acts.get(&ghost)),
             Activity::Idle,
         );
+
+        // r2-03 wiring: an agent REPORTING a running turn (OSC 7501
+        // `working`) is Working through any output pause — a plain shell
+        // terminal, no inner_cli (attribution missed it). A reporting agent
+        // in a waiting state does not get the output-gap CLI bridge.
+        let mut working = sig(false, 20_000, false);
+        working.agent_live = true;
+        working.agent_working = true;
+        assert_eq!(activity_for(Some(&fleet[1]), Some(&working)), Activity::Working);
+        let mut done = sig(false, 1_500, true);
+        done.agent_live = true;
+        assert_eq!(activity_for(Some(&fleet[1]), Some(&done)), Activity::Idle);
+        let mut plain = sig(false, 1_500, true);
+        plain.agent_live = false;
+        assert_eq!(
+            activity_for(Some(&fleet[4]), Some(&plain)),
+            Activity::Working,
+            "control: a non-reporting CLI keeps the bridge"
+        );
     }
 
     /// Bug A: the attention ack state machine (`step_attention`). Amber fires
@@ -9134,7 +9263,10 @@ mod tests {
         assert!(st.needs_you, "armed bell latches");
 
         // 6. Reset/wake re-arm: the fresh session's boot prompt alerts once.
-        step_attention(&mut st, false, false, false, ms(0), true); // ack
+        // (r2-03: an ack needs something to ack or a terminal at rest —
+        // viewing a live response is not one, see
+        // `viewing_a_live_response_keeps_the_turn_armed`.)
+        step_attention(&mut st, false, false, false, ms(5_000), true); // ack
         assert!(!st.armed);
         st.armed = true; // D2C::Reset / sleep-wake site
         step_attention(&mut st, false, true, false, ms(0), false);
@@ -9146,6 +9278,73 @@ mod tests {
         st.armed = false;
         step_attention(&mut st, false, true, false, ms(0), false);
         assert!(!st.needs_you, "pill ack is durable, not a one-frame clear");
+    }
+
+    /// r2-03 (Neon 03 #1): sending a prompt and then looking at the terminal
+    /// while the answer is still streaming must NOT ack the turn — typing
+    /// needs the terminal focused, so with a disarm on EVERY viewing frame
+    /// the alert for the turn died the frame after Enter, and a user who
+    /// switched tabs never got the done/permission amber. Viewing acks what
+    /// there is to ack (a latch, a painted prompt, a bell) or a terminal at
+    /// rest (quiet past the CLI threshold); a live response is neither.
+    #[test]
+    fn viewing_a_live_response_keeps_the_turn_armed() {
+        use std::time::Duration as D;
+        let ms = D::from_millis;
+        let mut st = ActivityState::new();
+        // Acked earlier (the previous turn), then the user types.
+        st.armed = false;
+        st.armed = true; // rearm_attention
+        st.cli_stream = false;
+        // Claude streams while the user watches for a few frames.
+        for _ in 0..30 {
+            st.cli_stream = true; // live output
+            step_attention(&mut st, false, false, true, ms(16), true);
+        }
+        assert!(st.armed, "a live response the user watched is not an ack");
+        // The user switches away; the turn ends (reported done / quiet).
+        st.cli_stream = true;
+        step_attention(&mut st, false, true, true, ms(100), false);
+        assert!(st.needs_you, "the turn's waiting signal alerts");
+        // Control: viewing a terminal AT REST still acks (loop b stays dead).
+        let mut st = ActivityState::new();
+        step_attention(&mut st, false, false, true, ms(5_000), true);
+        assert!(!st.armed, "a quiet terminal looked at is acked");
+        st.cli_stream = true; // idle repaint
+        step_attention(&mut st, false, false, true, ms(3_500), false);
+        assert!(!st.needs_you);
+    }
+
+    /// r2-03 wiring: the agent's report decides when it reports; otherwise
+    /// a live spinner on screen does, and a frozen one stops counting.
+    #[test]
+    fn agent_working_evidence() {
+        use crate::daemon::program_status::AgentState as S;
+        use std::time::Duration as D;
+        let fresh = D::from_millis(200);
+        let frozen = term_backend::AGENT_WORKING_STALE;
+        assert!(agent_working(Some(S::Working), false, frozen));
+        assert!(!agent_working(Some(S::Done), true, fresh), "the report outranks the screen");
+        assert!(agent_working(None, true, fresh), "no report: the spinner");
+        assert!(!agent_working(None, true, frozen), "a frozen spinner is not work");
+        assert!(!agent_working(None, false, fresh));
+        // A working agent never takes the output-gap "done" latch: the
+        // caller passes `is_cli && !agent_live && !agent_working`.
+        let mut st = ActivityState::new();
+        st.cli_stream = true;
+        let working = agent_working(None, true, D::from_secs(5));
+        step_attention(&mut st, false, false, !working, D::from_secs(5), false);
+        assert!(!st.needs_you, "a 5s pause mid-turn is not done");
+
+        // The seen latch: a spinner makes the terminal a CLI (claude in an
+        // unattributable `sudo su`), the spinner leaving does not end it
+        // (that is the "done" moment the latch exists for), a returning
+        // hooked prompt does.
+        let mut at = None;
+        assert!(!agent_seen_step(&mut at, false, 4));
+        assert!(agent_seen_step(&mut at, true, 4));
+        assert!(agent_seen_step(&mut at, false, 4), "turn over, still claude");
+        assert!(!agent_seen_step(&mut at, false, 5), "the shell's prompt is back");
     }
 
     /// Unread ack machine: the pure verdict table (`unread_should_mark`).

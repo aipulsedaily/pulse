@@ -317,7 +317,13 @@ impl App {
             let cli_session = self.state.terminal(id).is_some_and(|t| {
                 matches!(t.kind, crate::state::TermKind::Claude { .. })
                     || t.inner_cli.is_some()
-            });
+            })
+                // r2-03 wiring: the stream's own evidence of a live agent CLI
+                // (`TermBackend::cli_live`: its OSC 7501 status, or the exec
+                // hook's command naming one) — attribution lags a Snapshot
+                // round-trip and misses aliases / unhooked nested shells. The
+                // gate still needs an open block / exec span to act on it.
+                || self.terms.get(&id).is_some_and(|b| b.cli_live());
             let wake = match (
                 self.composers.get_mut(&id),
                 self.terms.get(&id),

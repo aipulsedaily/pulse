@@ -310,8 +310,10 @@ impl Sim {
         self.now += Duration::from_millis(ms);
         let _ = self.b.pump_sync();
         let _ = self.b.poll_pending_prompt_end(self.now);
-        self.st
-            .tick(&self.b, &self.recs, true, true, self.cli, self.now);
+        // r2-03: production's `cli_session` (central.rs) is the daemon's
+        // attribution OR the stream's own evidence (`cli_live`).
+        let cli = self.cli || self.b.cli_live();
+        self.st.tick(&self.b, &self.recs, true, true, cli, self.now);
     }
 
     /// Let the terminal sit idle for ~1.5s of frames (heuristic quiet
@@ -685,24 +687,26 @@ fn corpus_composer_gating() {
             "exec hook {\"c\":\"IS_SANDBOX=1 claude --dangerously-skip-permissions\"} + Ink boot, cli_session=false",
             Dest::Program,
             s.dest(),
-            Some("B03-attribution-lag"),
+            None,
         );
     }
     {
-        // Not attributable from text: `npx @anthropic-ai/claude-code`, an
-        // alias, `sudo claude`. Ink still hid the cursor and re-enabled
-        // bracketed paste — the program is reading keys itself.
+        // `npx @anthropic-ai/claude-code` (r2-03: now attributed from the
+        // exec text — `tracker::names_agent_cli` / `TermBackend::cli_live`;
+        // an alias stays unattributable, see B01-cursor-hidden-ui). Ink
+        // still hid the cursor and re-enabled bracketed paste — the program
+        // is reading keys itself.
         let mut s = Sim::hooked();
         s.posix_prompt("/root/bot", ROOT_BOT_PS1);
         s.posix_run("npx @anthropic-ai/claude-code");
         s.out(claude_boot);
         s.idle();
         l.eq(
-            "cli/claude via npx (unattributed)",
+            "cli/claude via npx",
             shown(claude_boot),
             Dest::Program,
             s.dest(),
-            Some("B01-cursor-hidden-ui"),
+            None,
         );
     }
 
@@ -1683,43 +1687,43 @@ fn corpus_cli_attribution() {
         (
             "cd /root/bot; claude",
             Some("claude"),
-            Some("B03-semicolon-chain"),
+            None,
         ),
-        ("sudo claude", Some("claude"), Some("B03-sudo-wrapped-cli")),
+        ("sudo claude", Some("claude"), None),
         (
             "sudo -E claude --dangerously-skip-permissions",
             Some("claude"),
-            Some("B03-sudo-wrapped-cli"),
+            None,
         ),
         (
             "npx @anthropic-ai/claude-code",
             Some("claude"),
-            Some("B03-npx-node-carrier"),
+            None,
         ),
         (
             "node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
             Some("claude"),
-            Some("B03-npx-node-carrier"),
+            None,
         ),
-        ("exec claude", Some("claude"), Some("B03-exec-wrapper")),
-        ("gemini", Some("gemini"), Some("B03-gemini-disabled")),
+        ("exec claude", Some("claude"), None),
+        ("gemini", Some("gemini"), None),
         (
             "npx @google/gemini-cli",
             Some("gemini"),
-            Some("B03-gemini-disabled"),
+            None,
         ),
         // ── finite invocations are not interactive sessions ──
         (
             "claude -p 'summarize bot.log'",
             None,
-            Some("B03-finite-cli-invocation"),
+            None,
         ),
-        ("claude update", None, Some("B03-finite-cli-invocation")),
-        ("claude mcp list", None, Some("B03-finite-cli-invocation")),
+        ("claude update", None, None),
+        ("claude mcp list", None, None),
         (
             "codex exec 'fix the tests'",
             None,
-            Some("B03-finite-cli-invocation"),
+            None,
         ),
         ("cat claude.md", None, None),
         ("vim CLAUDE.md", None, None),
@@ -1762,10 +1766,10 @@ fn corpus_cli_attribution() {
         ("docker exec -it bot bash", true, None),
         ("kubectl exec -it bot-0 -- /bin/sh", true, None),
         ("wsl -d Ubuntu", true, None),
-        ("sudo -iu deploy", true, Some("B03-sudo-flag-cluster")),
-        ("sudo -Hiu deploy", true, Some("B03-sudo-flag-cluster")),
-        ("sudo -su deploy", true, Some("B03-sudo-flag-cluster")),
-        ("exec sudo su", true, Some("B03-exec-wrapper")),
+        ("sudo -iu deploy", true, None),
+        ("sudo -Hiu deploy", true, None),
+        ("sudo -su deploy", true, None),
+        ("exec sudo su", true, None),
         (
             "ssh -t ubuntu@vps-trader sudo su",
             true,
@@ -1774,23 +1778,23 @@ fn corpus_cli_attribution() {
         (
             "docker compose exec bot bash",
             true,
-            Some("B03-compose-exec"),
+            None,
         ),
-        ("docker-compose exec bot sh", true, Some("B03-compose-exec")),
+        ("docker-compose exec bot sh", true, None),
         // Neon 05 #11/#19.
         (
             "ssh -i '/home/me/my keys/prod.pem' ubuntu@10.0.0.1",
             true,
-            Some("B03-single-quotes"),
+            None,
         ),
-        ("sudo --user root bash", true, Some("B03-sudo-flag-cluster")),
+        ("sudo --user root bash", true, None),
         (
             "kubectl -n prod exec -it web-0 -- bash",
             true,
-            Some("B03-global-flags-before-exec"),
+            None,
         ),
         ("ssh -tp 2222 ubuntu@vps-trader", true, None),
-        ("su -lc whoami", false, Some("B03-su-flag-cluster")),
+        ("su -lc whoami", false, None),
         // ── finite: never a nested shell ──
         ("sudo systemctl restart bot", false, None),
         ("sudo su -c 'systemctl restart bot'", false, None),
@@ -1842,10 +1846,10 @@ fn corpus_cli_attribution() {
             format!("IS_SANDBOX=1 claude --dangerously-skip-permissions --resume {sid}"),
             None,
         ),
-        (format!("claude -r {sid}"), Some("B03-short-resume-flag")),
+        (format!("claude -r {sid}"), None),
         (
             format!("cd '/srv/trading bot' && IS_SANDBOX=1 claude --resume {sid}"),
-            Some("B03-cd-quoted-space"),
+            None,
         ),
     ] {
         let tok = tracker::analyze_cmdline_with_cd(&cmd, cwd).and_then(|c| c.resume_token);
@@ -1909,25 +1913,25 @@ fn corpus_needs_you_signature() {
             "claude AskUserQuestion",
             "\u{2610} Exchange\r\n\r\nWhich exchange should the bot trade on?\r\n\r\n\u{276f} 1. Binance\r\n     Lowest fees\r\n  2. Kraken\r\n  3. Type something.\r\n\r\nEnter to select \u{b7} Tab/Arrow keys to navigate \u{b7} Esc to cancel\r\n",
             true,
-            Some("B03-askuserquestion-miss"),
+            None,
         ),
         (
             "claude bypass-permissions warning (no IS_SANDBOX)",
             " WARNING: Claude Code running in Bypass Permissions mode\r\n\r\n \u{276f} 1. No, exit\r\n   2. Yes, I accept\r\n",
             true,
-            Some("B03-askuserquestion-miss"),
+            None,
         ),
         (
             "codex approval",
             "Would you like to run the following command?\r\n\r\n  $ systemctl restart bot\r\n\r\n\u{203a} 1. Yes, proceed (y)\r\n  2. Yes, and don't ask again for this command (a)\r\n  3. No, and tell Codex what to do differently (esc)\r\n",
             true,
-            Some("B03-other-agent-prompts"),
+            None,
         ),
         (
             "gemini approval",
             "Allow execution of: 'systemctl'?\r\n\r\n\u{25cf} 1. Yes, allow once\r\n  2. Yes, allow always\r\n  3. No, suggest changes (esc)\r\n",
             true,
-            Some("B03-other-agent-prompts"),
+            None,
         ),
         // ── must not latch ──
         (
@@ -1946,7 +1950,7 @@ fn corpus_needs_you_signature() {
             "shell: README text at a prompt",
             "## Contributing\r\nDo you want to contribute? See CONTRIBUTING.md\r\nroot@vps-trader:/root/bot# ",
             false,
-            Some("B03-signature-in-shell-output"),
+            None,
         ),
         (
             "shell: bot log at a prompt",
@@ -1985,7 +1989,7 @@ fn corpus_needs_you_signature() {
             "rearm → 1 viewing frame → leave → stream → 3.5s quiet",
             true,
             st.needs_you,
-            Some("B03-ack-disarms-on-input-frame"),
+            None,
         );
     }
     l.finish();
