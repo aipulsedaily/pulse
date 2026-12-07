@@ -42,8 +42,9 @@
 //!    (names starting with `.` are ordinary on Windows — PSReadLine parity).
 //!  • Budget: enumeration is synchronous only for local dirs; UNC targets
 //!    (`\\wsl.localhost\…`) run on a spawned thread with a 150ms budget —
-//!    timeout ⇒ this Tab silently no-ops (never block typing). Dirs beyond
-//!    ENUM_CAP entries complete the common prefix only, no cycle (honest).
+//!    timeout ⇒ this Tab silently no-ops (never block typing). A prefix
+//!    with more than ENUM_CAP MATCHES completes the common prefix only, no
+//!    cycle (honest) — a big directory still cycles once the prefix narrows.
 //!
 //! v1 scope notes: command-NAME completion is out; `~` completes only in the
 //! Windows namespace (Pwsh/Other render it back as typed, cmd — which has no
@@ -57,9 +58,12 @@ use std::time::Duration;
 
 use crate::state::ShellFamily;
 
-/// One `read_dir` may report at most this many entries before the completer
-/// stops offering a cycle and degrades to common-prefix-only (honest: a 500+
-/// item cycle is noise, and the cap bounds the per-Tab work).
+/// A prefix may match at most this many entries before the completer stops
+/// offering a cycle and degrades to common-prefix-only (honest: a 500+ item
+/// cycle is noise). It counts MATCHES, not directory entries: `cd proj<Tab>`
+/// in a 3,000-file Downloads folder with two `proj*` hits must cycle those
+/// two, and a single directory hit must complete WITH its separator so the
+/// next Tab descends.
 pub const ENUM_CAP: usize = 500;
 /// Hard bound on RETAINED matches while streaming an over-cap dir — beyond
 /// this the haystack is unbounded and the Tab no-ops entirely (a common
@@ -434,7 +438,16 @@ fn plan_win(fam: &Family, cwd: Option<&str>, home: Option<&str>, value: &str) ->
             parent.to_string()
         };
         (fs, render)
-    } else if win_shaped(parent) || parent.starts_with("\\\\") {
+    } else if win_shaped(parent) {
+        // Drive-ABSOLUTE only. A drive-relative `C:sub\` would hand
+        // read_dir a path Windows resolves against PULSE's own per-drive
+        // cwd, not the shell's, and complete names from the wrong folder —
+        // the documented honest no-op instead.
+        if !parent[2..].starts_with(['\\', '/']) {
+            return None;
+        }
+        (PathBuf::from(parent), parent.to_string())
+    } else if parent.starts_with("\\\\") {
         (PathBuf::from(parent), parent.to_string())
     } else if parent.starts_with(['/', '\\']) {
         // Root-relative: anchor at the tracked cwd's drive.
@@ -512,8 +525,8 @@ struct EnumOut {
     capped: bool,
 }
 
-/// ONE streaming read_dir: retain prefix matches only, count the total.
-/// `capped` = the dir exceeds `cap` entries (⇒ common-prefix-only mode).
+/// ONE streaming read_dir: retain prefix matches only.
+/// `capped` = more than `cap` entries MATCH (⇒ common-prefix-only mode).
 fn enum_dir(
     dir: &Path,
     prefix: &str,
@@ -524,14 +537,12 @@ fn enum_dir(
     let want_hidden = prefix.starts_with('.');
     let pfx_lc = if ci { Some(prefix.to_lowercase()) } else { None };
     let mut matches: Vec<Entry> = Vec::new();
-    let mut total = 0usize;
     let entries = std::fs::read_dir(dir).map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => LocalMiss::Denied,
         _ => LocalMiss::Unreadable,
     })?;
     for ent in entries {
         let Ok(ent) = ent else { continue };
-        total += 1;
         // Non-Unicode names can't be rendered into the draft — skip.
         let Ok(name) = ent.file_name().into_string() else {
             continue;
@@ -563,16 +574,9 @@ fn enum_dir(
             return Err(LocalMiss::Overflow); // unbounded haystack — silent no-op (honest)
         }
     }
-    // Dirs first, then files; alphabetical, case-insensitive within groups.
-    matches.sort_by(|a, b| {
-        b.dir
-            .cmp(&a.dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    Ok(EnumOut {
-        matches,
-        capped: total > cap,
-    })
+    sort_entries(&mut matches);
+    let capped = matches.len() > cap;
+    Ok(EnumOut { matches, capped })
 }
 
 /// UNC targets (`\\wsl.localhost\…`, network shares) can stall for seconds —
@@ -622,10 +626,22 @@ fn local_miss_asks(miss: LocalMiss) -> bool {
     miss == LocalMiss::Denied
 }
 
-/// remote-completion: the same filter/order over a listing the shell already
-/// sent. No IO, no budget, no thread — the round trip happened before the
-/// Tab, which is the whole point of the prefetch lane.
-fn enum_remote(l: &RemoteListing, prefix: &str, posix_hidden: bool) -> EnumOut {
+/// Dirs first, then files; alphabetical, case-insensitive within groups, and
+/// the exact name last so a POSIX `Makefile` / `makefile` pair cycles in the
+/// same order every time (not in whatever order `readdir` returned them).
+fn sort_entries(v: &mut [Entry]) {
+    v.sort_by(|a, b| {
+        b.dir
+            .cmp(&a.dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// remote-completion: the same filter/order/cap over a listing the shell
+/// already sent. No IO, no budget, no thread — the round trip happened before
+/// the Tab, which is the whole point of the prefetch lane.
+fn enum_remote(l: &RemoteListing, prefix: &str, posix_hidden: bool, cap: usize) -> EnumOut {
     if l.trunc {
         // The shell dropped the listing rather than send a subset.
         return EnumOut {
@@ -641,15 +657,9 @@ fn enum_remote(l: &RemoteListing, prefix: &str, posix_hidden: bool) -> EnumOut {
         .filter(|e| e.name.starts_with(prefix))
         .cloned()
         .collect();
-    matches.sort_by(|a, b| {
-        b.dir
-            .cmp(&a.dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    EnumOut {
-        matches,
-        capped: false,
-    }
+    sort_entries(&mut matches);
+    let capped = matches.len() > cap;
+    EnumOut { matches, capped }
 }
 
 /// What enumerating a plan produced.
@@ -673,7 +683,7 @@ fn enumerate(
 ) -> Enumerated {
     let ask = |dir: &str| match remote {
         Some(r) => match r.listing(dir) {
-            Some(l) => Enumerated::Found(enum_remote(&l, &plan.prefix, plan.posix_hidden)),
+            Some(l) => Enumerated::Found(enum_remote(&l, &plan.prefix, plan.posix_hidden, cap)),
             None if r.declined(dir) => Enumerated::Nothing,
             None => Enumerated::Ask(dir.to_string()),
         },
@@ -1256,6 +1266,63 @@ mod tests {
             Start::Cycle(_)
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_big_dir_still_cycles_and_descends_once_the_prefix_narrows() {
+        // The cap counts MATCHES. Six entries against a cap of 3: the bare
+        // stem is over-cap, but `proj` narrows to two (cycle) and `projects`
+        // to one directory (completed WITH its separator, so the next Tab
+        // descends) — the old dir-size cap made both an honest-looking
+        // no-op in any big folder.
+        let dir = scratch("bigdir");
+        std::fs::create_dir(dir.join("projects")).unwrap();
+        touch(&dir, "proj-notes.txt");
+        for i in 0..4 {
+            touch(&dir, &format!("zz{i}.txt"));
+        }
+        let cwd = dir.to_str().unwrap();
+        let Start::Cycle(mut c) = start(&pwsh(), Some(cwd), None, "cd proj", 7, 3, None) else {
+            panic!("two matches in a big dir must cycle");
+        };
+        assert_eq!(c.step(1).0, r"cd projects\");
+        assert_eq!(c.step(1).0, "cd proj-notes.txt");
+        match start(&pwsh(), Some(cwd), None, "cd projects", 11, 3, None) {
+            Start::Edit { draft, .. } => assert_eq!(draft, r"cd projects\"),
+            _ => panic!("a single directory match completes with its separator"),
+        }
+        // Over the cap is still common-prefix-only (here: no progress).
+        assert!(matches!(
+            start(&pwsh(), Some(cwd), None, "cd zz", 5, 3, None),
+            Start::None
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drive_relative_parent_no_ops_and_case_twins_sort_stably() {
+        // `C:sub\x` resolves against a per-process drive cwd — never ours to
+        // guess, so no plan (the documented v1 no-op).
+        assert_eq!(plan(&pwsh(), Some(r"C:\proj"), None, r"C:sub\x"), None);
+        assert_eq!(plan(&pwsh(), Some(r"C:\proj"), None, "C:sub/x"), None);
+        // Drive-absolute still plans.
+        assert!(plan(&pwsh(), None, None, r"C:\sub\x").is_some());
+        assert!(plan(&pwsh(), None, None, "c:/sub/x").is_some());
+        // POSIX case twins cycle in one fixed order, whatever the listing
+        // order was.
+        let l = RemoteListing {
+            entries: ["makefile", "Makefile", "MAKEFILE"]
+                .iter()
+                .map(|n| Entry { name: n.to_string(), dir: false })
+                .collect(),
+            trunc: false,
+        };
+        let out = enum_remote(&l, "", true, ENUM_CAP);
+        let names: Vec<&str> = out.matches.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["MAKEFILE", "Makefile", "makefile"]);
+        assert!(!out.capped);
+        // And a remote listing honours the same match cap as a local one.
+        assert!(enum_remote(&l, "", true, 2).capped);
     }
 
     // ── cycle machine + rendering round-trips ────────────────────────────
