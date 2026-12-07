@@ -510,7 +510,7 @@ fn corpus_composer_gating() {
             "pager/git log (LESS=FRX)",
             "git log",
             "\x1b[?1h\x1b=\x1b[33mcommit 3bac92b\x1b[m\r\nAuthor: bot <bot@vps>\r\n\r\n    fix order sizing\r\n:".to_string(),
-            Some("B01-pager-no-altscreen"),
+            None,
         ),
         (
             "pager/journalctl -u bot (LESS=FRSXMK)",
@@ -523,13 +523,13 @@ fn corpus_composer_gating() {
                 s.push_str("\x1b[7mlines 1-41/1200 3%\x1b[27m\x1b[K");
                 s
             },
-            Some("B01-pager-no-altscreen"),
+            None,
         ),
         (
             "pager/systemctl status bot",
             "systemctl status bot",
             "\x1b[?1h\x1b=\x1b[0;1;32m●\x1b[0m bot.service - trading bot\r\n     Active: \x1b[0;1;32mactive (running)\x1b[0m\r\n\x1b[7mlines 1-23/23 (END)\x1b[27m\x1b[K".to_string(),
-            Some("B01-pager-no-altscreen"),
+            None,
         ),
     ] {
         let mut s = Sim::hooked();
@@ -551,7 +551,7 @@ fn corpus_composer_gating() {
             shown(bytes),
             Dest::Program,
             s.dest(),
-            Some("B01-pager-no-altscreen"),
+            None,
         );
     }
 
@@ -594,7 +594,7 @@ fn corpus_composer_gating() {
             shown(bytes.as_bytes()),
             Dest::Program,
             s.dest(),
-            Some("B01-repl-owns-keys"),
+            None,
         );
     }
     {
@@ -610,7 +610,7 @@ fn corpus_composer_gating() {
             shown(bytes),
             Dest::Program,
             s.dest(),
-            Some("B01-repl-owns-keys"),
+            None,
         );
     }
 
@@ -629,7 +629,7 @@ fn corpus_composer_gating() {
             shown(bytes),
             Dest::Program,
             s.dest(),
-            Some("B01-busy-mouse-ignored"),
+            None,
         );
     }
     {
@@ -644,7 +644,7 @@ fn corpus_composer_gating() {
             shown(bytes),
             Dest::Program,
             s.dest(),
-            Some("B01-cursor-hidden-ui"),
+            None,
         );
     }
 
@@ -702,7 +702,7 @@ fn corpus_composer_gating() {
             shown(claude_boot),
             Dest::Program,
             s.dest(),
-            Some("B01-cursor-hidden-ui"),
+            None,
         );
     }
 
@@ -775,7 +775,7 @@ fn corpus_composer_gating() {
             "ask/cmd pause",
             "pause",
             "Press any key to continue . . . ",
-            Some("B02-press-any-key"),
+            None, // r2-01: the pager/pause shape yields (B02's detector may add the label)
         ),
         (
             "ask/pwsh confirm",
@@ -799,7 +799,7 @@ fn corpus_composer_gating() {
             "ask/ssh passphrase, Windows key path",
             "ssh -i C:\\Users\\alice\\.ssh\\id_ed25519 ubuntu@vps-trader",
             "Enter passphrase for key 'C:\\Users\\alice/.ssh/id_ed25519': ",
-            Some("B02-password-colon-in-target"),
+            None, // r2-01: the nested-ssh stall yields after NESTED_STALL (B02 still owns the instant classifier)
         ),
         (
             "ask/ssh host key",
@@ -854,7 +854,7 @@ fn corpus_composer_gating() {
             shown(bytes),
             false,
             super::composer::kbd_toggle_available(&s.st, &s.b, true),
-            Some("B01-kbd-toggle-over-password"),
+            None,
         );
     }
 
@@ -1048,7 +1048,7 @@ fn corpus_user_workflow() {
         "ledger submit + Ink boot, no exec hook, cli_session=false",
         Dest::Program,
         s.dest(),
-        Some("B01-cursor-hidden-ui"),
+        None,
     );
     // python3 inside the unhooked root shell.
     let mut s = Sim::hooked();
@@ -1064,7 +1064,7 @@ fn corpus_user_workflow() {
         ">>> ",
         Dest::Program,
         s.dest(),
-        Some("B01-repl-owns-keys"),
+        None,
     );
 
     l.finish();
@@ -1566,27 +1566,27 @@ fn corpus_heuristic_prompt_shapes() {
         ("python continuation", "... ", false, None),
         ("node REPL", "> ", false, None),
         ("bash PS2", "> ", false, None),
-        ("psql", "postgres=# ", false, Some("B01-repl-prompt-shaped")),
-        ("mysql", "mysql> ", false, Some("B01-repl-prompt-shaped")),
+        ("psql", "postgres=# ", false, None),
+        ("mysql", "mysql> ", false, None),
         (
             "redis-cli",
             "127.0.0.1:6379> ",
             false,
-            Some("B01-repl-prompt-shaped"),
+            None,
         ),
-        ("sqlite3", "sqlite> ", false, Some("B01-repl-prompt-shaped")),
+        ("sqlite3", "sqlite> ", false, None),
         (
             "irb",
             "irb(main):001> ",
             false,
-            Some("B01-repl-prompt-shaped"),
+            None,
         ),
-        ("ftp", "ftp> ", false, Some("B01-repl-prompt-shaped")),
+        ("ftp", "ftp> ", false, None),
         (
             "progress with spaced %",
             "Uploading model.bin  100 %",
             false,
-            Some("B01-spaced-percent"),
+            None,
         ),
         ("progress 45%", "Downloading... 45%", false, None),
         ("sudo password", "[sudo] password for ubuntu: ", false, None),
@@ -1603,19 +1603,19 @@ fn corpus_heuristic_prompt_shapes() {
             "claude permission menu row",
             "\u{276f} 1. Yes",
             false,
-            Some("B01-leading-glyph-dirty"),
+            None,
         ),
         (
             "claude input row with text",
             "\u{276f} fix the trading bot",
             false,
-            Some("B01-leading-glyph-dirty"),
+            None,
         ),
         (
             "dirty robbyrussell prompt",
             "\u{279c}  ~ rm -rf /tmp/foo",
             false,
-            Some("B01-leading-glyph-dirty"),
+            None,
         ),
     ];
     for (id, bytes, want, known) in cases {
@@ -2272,7 +2272,7 @@ fn corpus_show_level_cmd_evidence() {
         format!("{} [mode {:?}]", shown(run), s.st.mode),
         ComposerMode::Compose,
         s.st.mode,
-        Some("B01-cmd-latch-never-clears"),
+        None,
     );
     l.eq(
         "cmd: `dir` typed while ping runs is never typed INTO ping",
@@ -2283,7 +2283,7 @@ fn corpus_show_level_cmd_evidence() {
         ),
         false,
         String::from_utf8_lossy(&leaked).contains("dir") || !subs.is_empty(),
-        Some("B01-cmd-latch-never-clears"),
+        None,
     );
 
     // `pause` in cmd: the keys belong to it.
@@ -2304,7 +2304,7 @@ fn corpus_show_level_cmd_evidence() {
         Dest::Program,
         s.dest(),
         None,
-    ); // passes only because the editor demoted (B01-cmd-latch-never-clears); fixing that needs B02-press-any-key too
+    ); // r2-01: cmd's busy span now holds the editor; `pause` yields via its prompt shape
     l.finish();
 }
 
@@ -2343,6 +2343,11 @@ fn corpus_show_level_repl_evidence() {
     wrote.extend(frame(&mut s, vec![enter()]));
     s.idle();
     wrote.extend(frame(&mut s, vec![]));
+    // r2-01: once the editor yields, the keystrokes are the GRID's (central
+    // routes them to term_view when the composer is not Compose), which
+    // `show()` alone never sees as bytes. "Reaches python" is therefore:
+    // the keyboard belongs to the program, and the composer neither drafted
+    // nor queued the line.
     l.eq(
         "python3 REPL: `print(1)` + Enter reaches python",
         format!(
@@ -2352,8 +2357,11 @@ fn corpus_show_level_repl_evidence() {
             s.st.mode
         ),
         true,
-        String::from_utf8_lossy(&wrote).contains("print(1)"),
-        Some("B01-repl-owns-keys"),
+        s.dest() == Dest::Program
+            && !s.st.draft.contains("print(1)")
+            && !s.st.buffering()
+            && !String::from_utf8_lossy(&wrote).contains("\x1b[200~print(1)"),
+        None,
     );
     // Python exits (Ctrl+D typed on the grid) and bash prompts again. The
     // line the user meant for python must never fire into BASH now.
@@ -2371,7 +2379,7 @@ fn corpus_show_level_repl_evidence() {
         ),
         false,
         String::from_utf8_lossy(&late).contains("print(1)"),
-        Some("B01-repl-owns-keys"),
+        None,
     );
     l.finish();
 }

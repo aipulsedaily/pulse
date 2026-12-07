@@ -625,12 +625,18 @@ fn repl_prompt_shape_table() {
 #[test]
 fn pager_prompt_shape_table() {
     for p in [":", "(END)", "lines 1-40/120 30%", "lines 1-40", "--More--(45%)", "file.txt (END)"] {
-        assert!(pager_prompt_shape(p, 0), "{p:?} is a pager prompt");
+        assert!(pager_prompt_shape(p, 0, true), "{p:?} is a pager prompt");
+    }
+    for p in ["(END)", "--More--(45%)", "-- More (3%) --", "Press any key to continue . . ."] {
+        assert!(pager_prompt_shape(p, 0, false), "{p:?} is a pager prompt on any row");
+    }
+    for p in [":", "lines 1-40/120 30%"] {
+        assert!(!pager_prompt_shape(p, 0, false), "{p:?} is a pager's only on the last row");
     }
     for p in ["", "::", "lines of code: 40", "Compiling", "(END) extra", "ok:"] {
-        assert!(!pager_prompt_shape(p, 0), "{p:?} is not a pager prompt");
+        assert!(!pager_prompt_shape(p, 0, true), "{p:?} is not a pager prompt");
     }
-    assert!(!pager_prompt_shape(":", 5), "the cursor sits right after the prompt");
+    assert!(!pager_prompt_shape(":", 5, true), "the cursor sits right after the prompt");
 }
 
 /// The D2 shell-prompt classifier (also the daemon's hook-injection gate)
@@ -644,6 +650,184 @@ fn shell_prompt_classifier_refuses_repl_prompts() {
     for p in ["</html>", "<br>", "<div class=\"x\">"] {
         assert!(!looks_like_shell_prompt(p, 0), "{p:?} is markup, not a shell");
     }
+}
+
+// ── Neon / corpus findings adopted (r2-01) ──────────────────────────────
+
+/// Leading-glyph prompts: only the theme's own words after `➜`/`❯`.
+#[test]
+fn leading_glyph_prompts_refuse_typed_text_and_menus() {
+    for p in [
+        "\u{279c}  ~",
+        "\u{279c}  pulse git:(main)",
+        "\u{279c}  pulse git:(main) \u{2717}",
+        "(venv) \u{279c}  ~",
+        "\u{276f}",
+        "\u{276f}\u{fe0f}",
+    ] {
+        assert!(looks_like_shell_prompt(p, 1), "{p:?} is a prompt");
+    }
+    for p in [
+        "\u{279c}  ~ rm -rf /tmp/foo",
+        "\u{279c}  ~ ls",
+        "\u{279c}  pulse git:(main) \u{2717} ls",
+        "\u{279c}  Local:   http://localhost:5173/",
+        "\u{276f} 1. Yes",
+        "\u{276f} fix the trading bot",
+        "######",
+        "Uploading model.bin  100 %",
+    ] {
+        assert!(!looks_like_shell_prompt(p, 0), "{p:?} is not a clean prompt");
+    }
+}
+
+/// Esc (or a grid key) out of an Editor override must stay out: the
+/// override used to survive `blur_to_grid`, and the next tick's Raw arm
+/// snapped straight back to Compose.
+#[test]
+fn leaving_an_editor_override_stays_left() {
+    let (mut b, mut st) = armed();
+    let t = run(&mut st, &mut b, "python3");
+    let recs = [open("python3")];
+    st.tick(&b, &recs, true, false, false, t);
+    st.toggle_keyboard_owner();
+    assert_eq!(st.mode, ComposerMode::Compose);
+    st.blur_to_grid(); // Esc
+    st.tick(&b, &recs, true, true, false, t + Duration::from_millis(16));
+    assert!(matches!(st.mode, ComposerMode::Raw(_)), "Esc left the editor: {:?}", st.mode);
+    // Same through a raw key from the grid.
+    st.toggle_keyboard_owner();
+    st.on_raw_input(t);
+    st.tick(&b, &recs, true, true, false, t + Duration::from_millis(32));
+    assert!(matches!(st.mode, ComposerMode::Raw(_)), "a grid key left it: {:?}", st.mode);
+}
+
+/// A live D2 latch is a prompt for the CLI gate too: the nested opener's
+/// exec span must not hold the root prompt in Raw(CliSession) when a stale
+/// `inner_cli` survived a crashed claude.
+#[test]
+fn a_heuristic_prompt_is_not_an_execution() {
+    let (mut b, mut st) = armed();
+    let t = run(&mut st, &mut b, "sudo su");
+    let recs = [open("sudo su")];
+    let t2 = out(&mut st, &mut b, b"root@box:/home/u# ");
+    st.tick(&b, &recs, true, true, true, t);
+    st.tick(&b, &recs, true, true, true, settled(t2));
+    assert!(st.heur_live(&b));
+    let i = st.gate_inputs(&b, &recs, true, settled(t2));
+    assert!(!i.exec_busy, "the latch ends the execution span");
+    assert_ne!(st.mode, ComposerMode::Raw(RawReason::CliSession));
+}
+
+/// ⌨ never offers a plaintext editor over a password prompt, even inside a
+/// live (hooked) shell where pre-shell no longer applies.
+#[test]
+fn the_keyboard_toggle_refuses_over_a_password() {
+    let (mut b, mut st) = armed();
+    let t = run(&mut st, &mut b, "sudo systemctl restart bot");
+    let recs = [open("sudo systemctl restart bot")];
+    out(&mut st, &mut b, b"[sudo] password for u: ");
+    st.mode = ComposerMode::Raw(RawReason::Busy);
+    st.tick(&b, &recs, true, true, false, t);
+    assert!(!kbd_toggle_available(&st, &b, true));
+    // An ordinary busy row keeps the escape hatch.
+    out(&mut st, &mut b, b"\r\nrestarted\r\n");
+    assert!(kbd_toggle_available(&st, &b, true));
+}
+
+/// cmd.exe, raw-typed command (no composer dispatch, no exec hook): the new
+/// open record under the old latch reads as busy, so the strip never offers
+/// `❯ Compose` (+ an ESC chord) over the running program and an attributed
+/// CLI owns the keys.
+#[test]
+fn a_raw_typed_cmd_command_reads_busy() {
+    let b = cmd_prompt_backend();
+    let mut st = ComposerState {
+        is_cmd: true,
+        ..Default::default()
+    };
+    let t = Instant::now();
+    st.on_stream_events(b.hook_counters(), t);
+    let mut stale = open("dir");
+    stale.start_off = 10;
+    // The previous command's record is still mirrored open at the latch.
+    st.tick(&b, std::slice::from_ref(&stale), true, true, false, t);
+    let i = st.gate_inputs(&b, std::slice::from_ref(&stale), true, t);
+    assert!(!i.open_block, "the stale record is masked by the fresh prompt");
+    st.on_raw_input(t);
+    let mut new = open("claude");
+    new.start_off = 500;
+    let recs = [new];
+    let i = st.gate_inputs(&b, &recs, true, t);
+    assert!(i.open_block, "a record opened under the latch is a running command");
+    assert_eq!(gate(&i), GateVerdict::Blocked(RawReason::Busy));
+    st.tick(&b, &recs, true, true, true, t + Duration::from_millis(16));
+    assert_eq!(st.mode, ComposerMode::Raw(RawReason::CliSession));
+}
+
+/// The DEMOTE flush fires queued lines only into a prompt that came back
+/// after them. Here none did (an unterminated quote left bash at PS2, no
+/// pre, no exec): the queue folds into the visible draft instead of being
+/// typed into the open quote.
+#[test]
+fn demotion_without_a_fresh_prompt_folds_the_queue() {
+    let (mut b, mut st) = armed();
+    st.draft = "echo \"oops".into();
+    let row = b.cursor_line();
+    let _ = st.submit(&b, Some(row), Some("~"));
+    st.draft = "ls".into();
+    st.queue_draft();
+    let t = out(&mut st, &mut b, b"echo \"oops\r\n> ");
+    st.tick(&b, &[], true, false, false, t + POST_SUBMIT_FLUSH + Duration::from_millis(10));
+    st.tick(&b, &[], true, false, false, t + POST_SUBMIT_FLUSH + DEMOTE + Duration::from_millis(20));
+    assert_eq!(st.mode, ComposerMode::Raw(RawReason::NoPrompt));
+    assert!(st.take_pending_clear().is_none(), "nothing typed into the open quote");
+    assert_eq!(st.draft, "ls", "the queued line is back in the draft");
+}
+
+/// A nested shell whose prompt D2 cannot classify (powerline) used to hold
+/// the outer editor forever: Enter queued for a prompt that never came.
+#[test]
+fn an_unreadable_nested_prompt_yields_after_the_stall() {
+    let (mut b, mut st) = armed();
+    let t = run(&mut st, &mut b, "sudo su");
+    let recs = [open("sudo su")];
+    let t2 = out(&mut st, &mut b, "root \u{e0b0} /home/u \u{e0b0} ".as_bytes());
+    st.tick(&b, &recs, true, false, false, t);
+    let wake = st.tick(&b, &recs, true, false, false, settled(t2));
+    assert_eq!(st.mode, ComposerMode::Compose, "D2 gets its chance first");
+    assert!(!st.heur_live(&b), "powerline is not classifiable");
+    assert!(wake.is_some_and(|w| w <= t2 + NESTED_STALL));
+    st.tick(&b, &recs, true, false, false, t2 + NESTED_STALL + Duration::from_millis(5));
+    assert!(yielded(&st), "the nested shell owns the keys: {:?}", st.mode);
+}
+
+/// An inline UI that hides the cursor and waits (prompts/inquirer, Ink)
+/// gets the keys; a hidden-cursor spinner that keeps repainting does not.
+#[test]
+fn a_silent_hidden_cursor_ui_gets_the_keyboard() {
+    let (mut b, mut st) = armed();
+    let t = run(&mut st, &mut b, "npm create vite@latest");
+    let recs = [open("npm create vite@latest")];
+    st.tick(&b, &recs, true, false, false, t);
+    let t2 = out(&mut st, &mut b, "\x1b[?25l? Project name: \u{203a} vite-project".as_bytes());
+    let wake = st.tick(&b, &recs, true, false, false, t2 + HEUR_QUIET + Duration::from_millis(10));
+    assert_eq!(st.mode, ComposerMode::Compose, "not silent long enough yet");
+    assert!(wake.is_some_and(|w| w <= t2 + HIDDEN_QUIET));
+    st.tick(&b, &recs, true, false, false, t2 + HIDDEN_QUIET + Duration::from_millis(5));
+    assert!(yielded(&st), "the prompt UI owns the keys: {:?}", st.mode);
+
+    let (mut b, mut st) = armed();
+    let t = run(&mut st, &mut b, "npm install");
+    let recs = [open("npm install")];
+    st.tick(&b, &recs, true, false, false, t);
+    out(&mut st, &mut b, b"\x1b[?25l");
+    for i in 0..30usize {
+        let frame = format!("\r\x1b[K{} idealTree", ["-", "\\", "|", "/"][i % 4]);
+        let t2 = out(&mut st, &mut b, frame.as_bytes());
+        st.tick(&b, &recs, true, false, false, t2 + Duration::from_millis(80));
+    }
+    assert_eq!(st.mode, ComposerMode::Compose, "a repainting spinner is busy work");
     for p in ["root@box:/#", "C:\\Users\\alice>", "tcp@host />", "PS /home/tcp>", "host%", "host#"] {
         assert!(looks_like_shell_prompt(p, 1), "{p:?} is still a shell prompt");
     }

@@ -152,6 +152,12 @@ const MODE_EDGE_HOLD: Duration = Duration::from_millis(120);
 /// injection gets its turn first).
 const NESTED_STALL: Duration = Duration::from_millis(1000);
 
+/// r2-01: how long a busy program must keep the terminal cursor HIDDEN and
+/// its output silent before it reads as an inline UI waiting for keys (Ink,
+/// prompts/inquirer/clack, bubbletea). Spinners and progress bars hide the
+/// cursor too, but repaint every 50–100ms; this is several of their frames.
+const HIDDEN_QUIET: Duration = Duration::from_millis(500);
+
 /// Per-terminal composer mode. Raw is the default and the fallback.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ComposerMode {
@@ -459,12 +465,11 @@ pub(crate) fn looks_like_shell_prompt(prefix: &str, col_gap: usize) -> bool {
     }
     match last {
         '$' | '#' | '\u{276f}' | '\u{3009}' => true,
-        // zsh `%` — but never a percentage tail (`100%`, `45%`).
-        '%' => !t
-            .chars()
-            .rev()
-            .nth(1)
-            .is_some_and(|c| c.is_ascii_digit()),
+        // zsh `%` — but never a percentage tail (`100%`, `45%`, and r2-01:
+        // the spaced `100 %` some uploaders print).
+        '%' => !t[..t.len() - 1]
+            .trim_end()
+            .ends_with(|c: char| c.is_ascii_digit()),
         // fish/pwsh/nushell/cmd `>` — but never bash/zsh PS2 (a bare `>`
         // continuation row) and never an echoed `>>` redirect tail.
         // r2-01: nor a markup tail (`</html>`, `<br>`): no shell prompt
@@ -842,23 +847,32 @@ pub(crate) fn repl_prompt_shape(prefix: &str, col_gap: usize) -> bool {
     }
 }
 
-/// r2-01: a pager's prompt, read on the LAST screen row by the caller:
-/// `less`'s `:` and `(END)`, its `-M` long prompt `lines 1-40/120 30%`
-/// (journalctl/systemctl's `LESS=FRSXMK`), and `more`'s `--More--`. With
-/// `-X` (git's default `LESS=FRX`) the pager never enters the alternate
-/// screen, so nothing else announces it.
-pub(crate) fn pager_prompt_shape(prefix: &str, col_gap: usize) -> bool {
+/// r2-01: a pager's prompt at the cursor: `less`'s `(END)`, and on the LAST
+/// screen row its bare `:` and its `-M` long prompt `lines 1-40/120 30%`
+/// (journalctl/systemctl's `LESS=FRSXMK`); `more`'s `--More--` and Windows
+/// `more`'s `-- More (3%) --` anywhere. With `-X` (git's default
+/// `LESS=FRX`) the pager never enters the alternate screen, so nothing else
+/// announces it. Also cmd's `pause`, which waits for one key the same way.
+pub(crate) fn pager_prompt_shape(prefix: &str, col_gap: usize, on_last_row: bool) -> bool {
     if col_gap > 1 {
         return false;
     }
     let t = prefix.trim();
-    t == ":"
-        || t.ends_with("(END)")
+    // Unmistakable anywhere: `(END)`, `more`'s `--More--(45%)` and Windows
+    // `more`'s `-- More (3%) --`.
+    if t.ends_with("(END)")
         || t.starts_with("--More--")
-        || t.starts_with("-- More --")
-        || t.strip_prefix("lines ")
-            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
-        || (t.starts_with("Manual page ") && t.contains("press h for help"))
+        || t.starts_with("-- More")
+        || t.ends_with("Press any key to continue . . .")
+    {
+        return true;
+    }
+    // Only a pager's when the program parked it on the bottom row.
+    on_last_row
+        && (t == ":"
+            || t.strip_prefix("lines ")
+                .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+            || (t.starts_with("Manual page ") && t.contains("press h for help")))
 }
 
 /// r2-01: why the busy-span editor handed the keyboard to the program (the
@@ -878,6 +892,9 @@ pub(crate) enum ProgramReads {
     /// Bracketed paste / DECCKM went OFF→ON inside the span: a line editor
     /// started reading the keyboard.
     LineEditor,
+    /// The program hid the terminal cursor and has been silent for
+    /// HIDDEN_QUIET: an inline UI drawing its own cursor.
+    HiddenCursorUi,
     /// Nested-shell scope, output quiet for NESTED_STALL with the cursor
     /// parked after text, and D2 never minted: a nested prompt its
     /// classifier cannot read.
@@ -1833,8 +1850,21 @@ impl ComposerState {
         let (prefix, gap) = backend.cursor_prefix_gap();
         let why = if repl_prompt_shape(&prefix, gap) {
             Some(ProgramReads::ReplPrompt)
-        } else if line == rows - 1 && pager_prompt_shape(&prefix, gap) {
+        } else if pager_prompt_shape(&prefix, gap, line == rows - 1) {
             Some(ProgramReads::Pager)
+        } else if !backend.mode().contains(TermMode::SHOW_CURSOR) {
+            // Ink (an unattributed claude/gemini), prompts/inquirer/clack
+            // menus and bubbletea inline UIs hide the terminal cursor and
+            // draw their own, then sit silent waiting for keys. Progress
+            // bars hide it too, but they keep repainting, so they are never
+            // quiet for HIDDEN_QUIET.
+            let hidden_at = last + HIDDEN_QUIET;
+            if now >= hidden_at {
+                Some(ProgramReads::HiddenCursorUi)
+            } else {
+                wake = Some(wake.map_or(hidden_at, |w: Instant| w.min(hidden_at)));
+                None
+            }
         } else if !nested && looks_like_shell_prompt(&prefix, gap) {
             Some(ProgramReads::ShellPrompt)
         } else if nested && !prefix.is_empty() && gap <= 1 {
