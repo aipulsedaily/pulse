@@ -82,7 +82,9 @@ impl Core {
             // the caller mid-reply — Kill's exact self-harm class. Wake and
             // the folder verbs need no guard: an asleep terminal cannot
             // host the calling process.
-            | CtlRequest::Sleep { id, force_self, .. } => {
+            | CtlRequest::Sleep { id, force_self, .. }
+            // r2-06: Retry carries `force_self` too; it was never consulted.
+            | CtlRequest::Retry { id, force_self } => {
                 client.self_session == Some(*id) && !force_self
             }
             _ => false,
@@ -139,13 +141,18 @@ impl Core {
                 chord,
                 force_self: _,
             } => {
-                let win32 = self
+                let modes = self
                     .sessions
                     .lock()
                     .get(&id)
-                    .map(|s| s.win32_input.load(Ordering::Relaxed))
-                    .unwrap_or(false);
-                let bytes = chord_bytes(chord, win32);
+                    .map(|s| (s.win32_input.load(Ordering::Relaxed), s.term.clone()));
+                // The mirror's DECCKM, read with `sessions` released (the
+                // term is a leaf under it).
+                let (win32, app_cursor) = match modes {
+                    Some((w, term)) => (w, term.lock().mode().contains(TermMode::APP_CURSOR)),
+                    None => (false, false),
+                };
+                let bytes = chord_bytes(chord, win32, app_cursor);
                 match self.write_pty(id, &bytes) {
                     Ok(()) => self.ctl_reply(client, req_id, CtlBody::Done),
                     Err((code, msg)) => self.ctl_err(client, req_id, code, msg),
@@ -203,10 +210,8 @@ impl Core {
                 self.persist_end_remote(id, false);
                 // Killer cloned under the sessions lock, TerminateProcess
                 // outside it (the C2D::Input if-let-temporary class).
-                let killer = self.sessions.lock().get(&id).map(|s| s.killer.clone_killer());
-                match killer {
+                match self.kill_handle(id) {
                     Some(mut k) => {
-                        self.mark_expected_exit(id);
                         let _ = k.kill();
                         self.ctl_reply(client, req_id, CtlBody::Done);
                     }
@@ -300,6 +305,8 @@ impl Core {
                     }
                     ctl_tokens::save(&file);
                 }
+                // A rotation by name replaced a token: its live connections end.
+                self.drop_revoked_clients();
                 log::info!("controller token '{name}' created (scope {scope})");
                 self.ctl_reply(client, req_id, CtlBody::Token { name, token, scope });
             }
@@ -309,6 +316,7 @@ impl Core {
                     file.tokens.retain(|t| t.name != name);
                     ctl_tokens::save(&file);
                 }
+                self.drop_revoked_clients();
                 log::info!("controller token '{name}' revoked");
                 self.ctl_reply(client, req_id, CtlBody::Done);
             }
@@ -413,7 +421,18 @@ impl Core {
                     self.ctl_err(client, req_id, "not_found", format!("no folder {folder}"));
                     return;
                 }
-                let members = self.folder_sleep_members(folder);
+                let mut members = self.folder_sleep_members(folder);
+                // r2-06: the recursion guard, folder-wide: the controller's
+                // OWN host terminal is never slept by a folder sleep (it
+                // killed the caller mid-reply: single `Sleep`'s exact
+                // self-harm class, which that verb refuses). Skipped and
+                // logged, like a busy member.
+                if let Some(me) = client.self_session {
+                    if members.contains(&me) {
+                        log::info!("sleep folder: skipping {me}: the calling controller runs inside it");
+                        members.retain(|m| *m != me);
+                    }
+                }
                 // Without --force, busy members are SKIPPED (logged), never
                 // silently killed — the CLI's honest bulk form; the GUI's
                 // confirm modal is the force spelling (§8.1). Empty sets are
@@ -491,6 +510,32 @@ impl Core {
                     );
                 }
                 self.ctl_reply(client, req_id, CtlBody::Done);
+            }
+        }
+    }
+
+    /// r2-06: whether `client` still holds rights: the master token and the
+    /// GUI always do; a scoped controller only while its token is in the
+    /// token file.
+    pub(super) fn ctl_token_current(&self, client: &ClientConn) -> bool {
+        match &client.token {
+            None => true,
+            Some(t) => self.ctl_tokens.lock().tokens.iter().any(|k| &k.token == t),
+        }
+    }
+
+    /// r2-06: end every live controller connection whose scoped token was
+    /// revoked or rotated away. Scope is resolved once, at the handshake,
+    /// so without this a revoked token kept all its rights on every
+    /// connection opened before the revoke (an `events` subscriber, a
+    /// long `wait`, an agent's persistent connection).
+    fn drop_revoked_clients(&self) {
+        let scoped: Vec<Arc<ClientConn>> =
+            self.clients.lock().iter().filter(|c| c.token.is_some()).cloned().collect();
+        for c in scoped {
+            if !self.ctl_token_current(&c) {
+                log::info!("controller connection dropped: its token was revoked");
+                c.drop_conn();
             }
         }
     }
@@ -696,6 +741,18 @@ impl Core {
         // one exit code for N commands would be a silent lie. The CLI's
         // --multi converts \n to \r deliberately (documented: wait resolves
         // on the FIRST close), so \r here is the sanctioned multi form.
+        // r2-06: a blank command runs nothing a wait could ever see (a bare
+        // Enter opens no block in any shell): `run "" --wait` parked for its
+        // whole timeout and then said "timeout". Refused at once instead.
+        if wait.is_some() && cmd.trim().is_empty() {
+            self.ctl_err(
+                client,
+                req_id,
+                "usage",
+                "empty command: nothing to wait for (to press Enter, use `send --key enter`)".into(),
+            );
+            return;
+        }
         if cmd.contains('\n') {
             self.ctl_err(
                 client,
@@ -961,6 +1018,16 @@ impl Core {
                     Matcher::Substring(pattern)
                 };
                 let mut ow = OutputWaiter::new(matcher);
+                if from_off.is_none() {
+                    // r2-06: live-only means output from NOW on. The waiter
+                    // starts fed up to the journal's head: at `fed_to: 0`
+                    // the post-push recheck fed it the terminal's whole
+                    // history, so `wait --for output READY` answered at once
+                    // with a READY printed hours earlier.
+                    if let Ok(j) = self.journal(id) {
+                        ow.fed_to = j.lock().absolute_len();
+                    }
+                }
                 if let Some(off) = from_off {
                     // History scan first: bytes already journaled since `off`
                     // (stripper + buffer keep their state, so a pattern split
@@ -1081,10 +1148,18 @@ impl Core {
             let mut s = String::with_capacity(cols);
             for c in 0..cols {
                 let cell = &row[Column(c)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                // r2-06: the line-end spacer of a wide char that wrapped is
+                // no text either.
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                     continue;
                 }
                 s.push(cell.c);
+                // r2-06: a cell's zero-width extras (combining accents,
+                // variation selectors, ZWJ sequences) are part of its text;
+                // dropped, `é` read as `e` and `⚠️` lost its emoji form.
+                if let Some(extra) = cell.zerowidth() {
+                    s.extend(extra.iter().copied());
+                }
             }
             lines.push(s.trim_end().to_string());
         }
@@ -1166,7 +1241,11 @@ pub fn submission_bytes(bracketed: bool, cmd: &str) -> Vec<u8> {
 /// §5.4 chord encoding, decided where the mode state lives: win32-input-mode
 /// active ⇒ full KEY_EVENT records (the keys probe proved win32 Ctrl+C is
 /// what reliably interrupts under mode 9001); otherwise the lean VT table.
-pub fn chord_bytes(chord: CtlChord, win32: bool) -> Vec<u8> {
+/// r2-06: in application cursor mode (DECCKM, `ESC[?1h`: vim, less, htop,
+/// a TUI over ssh or WSL) the cursor keys and Home/End are SS3 (`ESC O A`),
+/// as the terminal's own keyboard sends them; CSI there was ignored or
+/// misread.
+pub fn chord_bytes(chord: CtlChord, win32: bool, app_cursor: bool) -> Vec<u8> {
     use egui::{Key, Modifiers};
     if win32 {
         let (key, mods) = match chord {
@@ -1189,6 +1268,20 @@ pub fn chord_bytes(chord: CtlChord, win32: bool) -> Vec<u8> {
         };
         if let Some(bytes) = crate::win32_input::encode_key(key, mods) {
             return bytes;
+        }
+    }
+    if app_cursor {
+        let ss3 = match chord {
+            CtlChord::Up => Some(b'A'),
+            CtlChord::Down => Some(b'B'),
+            CtlChord::Right => Some(b'C'),
+            CtlChord::Left => Some(b'D'),
+            CtlChord::Home => Some(b'H'),
+            CtlChord::End => Some(b'F'),
+            _ => None,
+        };
+        if let Some(c) = ss3 {
+            return vec![0x1b, b'O', c];
         }
     }
     match chord {
@@ -1284,22 +1377,22 @@ mod tests {
     fn chord_bytes_both_modes() {
         use egui::{Key, Modifiers};
         assert_eq!(
-            chord_bytes(CtlChord::CtrlC, true),
+            chord_bytes(CtlChord::CtrlC, true, false),
             crate::win32_input::encode_key(Key::C, Modifiers::CTRL).unwrap()
         );
         assert_eq!(
-            chord_bytes(CtlChord::Enter, true),
+            chord_bytes(CtlChord::Enter, true, false),
             crate::win32_input::encode_key(Key::Enter, Modifiers::NONE).unwrap()
         );
         assert_eq!(
-            chord_bytes(CtlChord::Up, true),
+            chord_bytes(CtlChord::Up, true, false),
             crate::win32_input::encode_key(Key::ArrowUp, Modifiers::NONE).unwrap()
         );
-        assert_eq!(chord_bytes(CtlChord::CtrlC, false), vec![0x03]);
-        assert_eq!(chord_bytes(CtlChord::Enter, false), b"\r".to_vec());
-        assert_eq!(chord_bytes(CtlChord::Up, false), b"\x1b[A".to_vec());
-        assert_eq!(chord_bytes(CtlChord::PageDown, false), b"\x1b[6~".to_vec());
-        assert_eq!(chord_bytes(CtlChord::Backspace, false), b"\x7f".to_vec());
+        assert_eq!(chord_bytes(CtlChord::CtrlC, false, false), vec![0x03]);
+        assert_eq!(chord_bytes(CtlChord::Enter, false, false), b"\r".to_vec());
+        assert_eq!(chord_bytes(CtlChord::Up, false, false), b"\x1b[A".to_vec());
+        assert_eq!(chord_bytes(CtlChord::PageDown, false, false), b"\x1b[6~".to_vec());
+        assert_eq!(chord_bytes(CtlChord::Backspace, false, false), b"\x7f".to_vec());
         // Every chord encodes to SOMETHING in both modes (no silent no-op).
         for chord in [
             CtlChord::Enter,
@@ -1319,9 +1412,30 @@ mod tests {
             CtlChord::CtrlZ,
             CtlChord::CtrlL,
         ] {
-            assert!(!chord_bytes(chord, true).is_empty(), "{chord:?} win32");
-            assert!(!chord_bytes(chord, false).is_empty(), "{chord:?} vt");
+            assert!(!chord_bytes(chord, true, false).is_empty(), "{chord:?} win32");
+            assert!(!chord_bytes(chord, false, false).is_empty(), "{chord:?} vt");
         }
+    }
+
+    /// r2-06: under DECCKM (application cursor mode) the cursor chords and
+    /// Home/End are SS3, as a terminal keyboard sends them there; the rest
+    /// of the table, and win32-input-mode, are unchanged.
+    #[test]
+    fn chords_follow_application_cursor_mode() {
+        for (chord, ss3) in [
+            (CtlChord::Up, b"\x1bOA"),
+            (CtlChord::Down, b"\x1bOB"),
+            (CtlChord::Right, b"\x1bOC"),
+            (CtlChord::Left, b"\x1bOD"),
+            (CtlChord::Home, b"\x1bOH"),
+            (CtlChord::End, b"\x1bOF"),
+        ] {
+            assert_eq!(chord_bytes(chord, false, true), ss3.to_vec(), "{chord:?} under DECCKM");
+            assert_ne!(chord_bytes(chord, false, false), ss3.to_vec(), "{chord:?} normal mode is CSI");
+            assert_eq!(chord_bytes(chord, true, true), chord_bytes(chord, true, false), "{chord:?} win32");
+        }
+        assert_eq!(chord_bytes(CtlChord::PageUp, false, true), b"\x1b[5~".to_vec());
+        assert_eq!(chord_bytes(CtlChord::Enter, false, true), b"\r".to_vec());
     }
 
     #[test]

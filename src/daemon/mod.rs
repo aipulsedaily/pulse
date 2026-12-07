@@ -49,6 +49,8 @@ mod r15_a_tests;
 mod r16_a_tests;
 #[cfg(test)]
 mod r10_c_tests;
+#[cfg(test)]
+mod r2_06_tests;
 
 /// TEST ONLY: named contested points on production paths. A test ARMS a
 /// point and gets told the moment the production path reaches it (right
@@ -128,6 +130,27 @@ pub(crate) mod testpoint {
         rx
     }
 
+    /// Points armed to PANIC (`arm_panic`): a production path's unwind,
+    /// on demand.
+    static PANICS: Mutex<Vec<Key>> = Mutex::new(Vec::new());
+
+    /// Make terminal `id`'s path panic (once) when it reaches `name`.
+    pub fn arm_panic(name: &'static str, id: Uuid) {
+        PANICS.lock().push((name, id));
+    }
+
+    /// Panics if `arm_panic` armed this point.
+    pub fn panic_if_armed(name: &'static str, id: Uuid) {
+        let armed = {
+            let mut p = PANICS.lock();
+            let at = p.iter().position(|k| *k == (name, id));
+            at.map(|i| p.remove(i)).is_some()
+        };
+        if armed {
+            panic!("testpoint {name}: the injected panic");
+        }
+    }
+
     /// Terminal `id`'s path is at `name`.
     pub fn hit_for(name: &'static str, id: Uuid) {
         let k = (name, id);
@@ -184,6 +207,9 @@ use session::Session;
 /// wedged client can never block a PTY reader or another client.
 const CLIENT_QUEUE_DEPTH: usize = 1024;
 
+/// r2-06: how long a new connection may take to say its Hello.
+const HELLO_WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(10) };
+
 /// D14 output-quiet threshold for Cmd-family at-prompt evidence (P6b §5.3):
 /// conhost's async text frames arrive on a 16–33ms cadence and the pwsh
 /// bootstrap's drain sleeps are 15ms, so 300ms of true silence proves nothing
@@ -206,6 +232,19 @@ const RESTORE_STAGGER: Duration = Duration::from_millis(300);
 /// is awake and the user is watching — so it paces tighter than login
 /// boot-restore (burst wake ×10 measured fine with no pacing at all).
 const WAKE_STAGGER: Duration = Duration::from_millis(100);
+
+/// r2-06: the PowerShell that hosts an inner-CLI resume (`-NoExit -Command
+/// <bootstrap>; <resume>`): a PowerShell tab's OWN program, so a pwsh 7
+/// tab running claude comes back as pwsh 7 (it came back as Windows
+/// PowerShell 5.1: other modules, other profile, other defaults, until the
+/// next plain restart). Any other family keeps the Windows PowerShell host
+/// it always had (the bootstrap is a PowerShell script).
+pub(crate) fn resume_host_program(family: &crate::state::ShellFamily, program: &str) -> String {
+    match family {
+        crate::state::ShellFamily::Pwsh => program.to_string(),
+        _ => "powershell.exe".into(),
+    }
+}
 
 /// The boot auto-restore filter (S4), pure so the sleep skip is pinned by
 /// unit test: `asleep` is the stronger "not until I say so" intent and wins
@@ -276,20 +315,50 @@ pub struct ClientConn {
     /// must not race them with its own blind-size Replay push (the
     /// width-mismatch garble fix — see protocol::C2D::Hello2).
     proto: u32,
+    /// r2-06: a handle on the connection's socket, so a client the daemon
+    /// gives up on (`drop_conn`) is CLOSED, not merely muted. A muted
+    /// connection stayed open: the peer kept sending into a daemon that
+    /// still served it, and waited, frozen, on frames that never came (a
+    /// GUI until its 30s silence check, a `pulse-ctl wait` for ever).
+    /// None for socketless test clients.
+    sock: Option<TcpStream>,
+    /// r2-06: the SCOPED token this controller authenticated with (None:
+    /// the master token, or a GUI). Its rights are resolved once, at the
+    /// handshake, so a revoke (or a rotation by name) must end the live
+    /// connections that still carry it: a revoked token kept working on
+    /// every connection opened before the revoke.
+    token: Option<String>,
 }
 
 impl ClientConn {
-    /// Non-blocking. A full or disconnected queue marks the client dead; it is
-    /// pruned on the next broadcast and rebuilds from replay on reconnect.
+    /// Non-blocking. A full or disconnected queue drops the client
+    /// (`drop_conn`); it reconnects and rebuilds from replay.
     fn enqueue(&self, frame: &Arc<[u8]>) {
         if !self.alive.load(Ordering::Relaxed) {
             return;
         }
         match self.tx.try_send(frame.clone()) {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.alive.store(false, Ordering::Relaxed);
+            Err(TrySendError::Full(_)) => {
+                log::warn!(
+                    "a client fell {CLIENT_QUEUE_DEPTH} frames behind: closing its connection \
+                     (it reconnects and rebuilds from replay)"
+                );
+                self.drop_conn();
             }
+            Err(TrySendError::Disconnected(_)) => self.drop_conn(),
+        }
+    }
+
+    /// r2-06: give up on this client. Nothing is queued for it again, its
+    /// further requests are not served (the read loop checks `alive`), and
+    /// its socket is shut down so the PEER learns it now: a GUI reconnects
+    /// and rebuilds from replay at once, instead of sitting on an open,
+    /// mute connection.
+    fn drop_conn(&self) {
+        self.alive.store(false, Ordering::Relaxed);
+        if let Some(s) = &self.sock {
+            let _ = s.shutdown(Shutdown::Both);
         }
     }
 }
@@ -2294,6 +2363,26 @@ impl Core {
         }
     }
 
+    /// r2-06: `reset_attached` for the modern clients (proto ≥ 12, which
+    /// re-attach on Reset) subscribed to `id` that `suspended` does not
+    /// hold: they subscribed during the launch, after it was taken. The
+    /// suspension's own clients get their resync from the launch. Legacy
+    /// clients (never re-attach on Reset) are left as they were.
+    fn reset_late_attachers(&self, id: Uuid, suspended: &Suspension) {
+        let clients = self.clients.lock();
+        let held = SUSPENDED.lock();
+        for c in clients.iter().filter(|c| c.alive.load(Ordering::Relaxed) && c.proto >= 12) {
+            if suspended.iter().any(|s| Arc::ptr_eq(s, c)) {
+                continue;
+            }
+            if c.attached.lock().remove(&id) {
+                if let Some(f) = frame_bytes(&D2C::Reset { id, sub: desired_sub(&held, id, c) }) {
+                    c.enqueue(&f);
+                }
+            }
+        }
+    }
+
     /// R14 (CD-3, Neon 1 R13-7): `id` was deleted — no client is subscribed
     /// to it again: every client's subscription and every suspension's
     /// hold of it end, and later subscriptions are refused, in one hold
@@ -2637,6 +2726,20 @@ impl Core {
     /// an UN-stamped ssh death is the auto-reconnect trigger.
     fn mark_expected_exit(&self, id: Uuid) {
         self.expected_exits.lock().insert(id);
+    }
+
+    /// r2-06: a deliberate kill's handle on terminal `id`'s CURRENT spawn,
+    /// its deliberate-end stamp set in the same `sessions` hold (as sleep
+    /// does): that spawn's exit, which removes it from the map later,
+    /// consumes the stamp. Stamped after the hold, a spawn that exited in
+    /// between had already been finalized, and the stamp waited for the
+    /// NEXT spawn: its unexpected death (an ssh link drop) was taken as
+    /// deliberate and never auto-reconnected. None: nothing running.
+    fn kill_handle(&self, id: Uuid) -> Option<Box<dyn portable_pty::ChildKiller + Send + Sync>> {
+        let sessions = self.sessions.lock();
+        let s = sessions.get(&id)?;
+        self.mark_expected_exit(id);
+        Some(s.killer.clone_killer())
     }
 
 
@@ -3073,7 +3176,7 @@ impl Core {
                                 base_cwd.clone()
                             };
                             spawn_meta.kind = TermKind::Custom; // wrapper baked into the script
-                            spawn_meta.program = "powershell.exe".into();
+                            spawn_meta.program = resume_host_program(&family, &meta.program);
                             spawn_meta.args = session::powershell_restore_command(
                                 Some(&bootstrap::script_path(id)),
                                 Some(&cli_cwd),
@@ -3292,6 +3395,8 @@ impl Core {
         // R11's revoked-reservation return left every attached GUI deaf to
         // the terminal until it reconnected.
         let mut suspended = Suspension::begin(self, id);
+        #[cfg(test)]
+        testpoint::hit_for("launch-suspended", id);
         let mut preface = serialize::Preface::default();
         // R12 (CD-1): the journal seam — `(the journal length it was built
         // against, alt-closure fix + seam bytes)` — appended when the
@@ -3690,6 +3795,15 @@ impl Core {
                 gate_guard.gates.clear();
                 #[cfg(test)]
                 testpoint::hit_for("exit-resync", id);
+                // r2-06: a client that attached DURING the launch (after the
+                // suspension was taken, so it is not in it) was served the
+                // PRE-spawn world, and the seam, preface and new spawn
+                // that followed reached it as bare Output on that grid,
+                // its stream offsets short by the seam: block anchors
+                // and covers drifted for good. The GUI's boot attach
+                // racing the daemon's boot restore is exactly this.
+                // Re-synced like the suspension's own modern clients.
+                self.reset_late_attachers(id, &suspended);
                 // Re-sync the suspended clients onto the rewritten world:
                 // discard-and-replace via Reset + a serialized Replay, ordered
                 // against live output by the journal lock (same guarantee as
@@ -5167,6 +5281,14 @@ impl Core {
         self.cli_blocks.lock().remove(&id);
         self.spawn_times.lock().remove(&id);
         self.nested_open.lock().remove(&id);
+        // r2-06: the completion state too. Every hooked terminal has one
+        // (its first prompt makes it), it is a terminal-io candidate, and
+        // on_exit (which forgets it) returns early for a deleted terminal:
+        // a deleted terminal kept its io lane, a thread waking 4×/s, for
+        // the daemon's life. And the nested-episode maps, likewise for ever.
+        self.comp_forget(id);
+        self.nested_retry.lock().remove(&id);
+        self.nested_life.lock().remove(&id);
         // R10: its lifecycle (unless an exit is still retiring — that
         // retirement ends its own record) and its ladder-publication order.
         life_forget(id);
@@ -5217,6 +5339,10 @@ impl Core {
     }
 
     fn handle_message(self: &Arc<Self>, client: &Arc<ClientConn>, msg: C2D) {
+        #[cfg(test)]
+        if let C2D::RenameTerminal { id, .. } = &msg {
+            testpoint::panic_if_armed("handle-message", *id);
+        }
         // Scoped controllers speak Ctl (and Ping) ONLY — the legacy verbs are
         // the GUI protocol and stay master-token territory. One guard, so no
         // legacy arm can ever forget it.
@@ -5369,9 +5495,9 @@ impl Core {
                 self.persist_end_remote(id, false);
                 // Killer cloned under the sessions lock, TerminateProcess
                 // outside it (the C2D::Input if-let-temporary class).
-                let killer = self.sessions.lock().get(&id).map(|s| s.killer.clone_killer());
-                if let Some(mut k) = killer {
-                    self.mark_expected_exit(id);
+                if let Some(mut k) = self.kill_handle(id) {
+                    #[cfg(test)]
+                    testpoint::hit_for("kill-cloned", id);
                     let _ = k.kill();
                 }
             }
@@ -5475,12 +5601,18 @@ impl Core {
                     // path) when a compaction between the holds cut the head
                     // past off0 — a truncated/gapped delta with a StreamPos
                     // at absolute_len must be impossible.
-                    let live_alt_pre: Option<(u64, Vec<u8>)> = match &arcs {
+                    // r2-06: with the journal REVISION of hold 1: a splice
+                    // between the holds (a held session's reattach) rewrites
+                    // bytes before `off0` without moving the head past it,
+                    // so `delta_from` cannot see it; a moved revision takes
+                    // the full re-serialize instead of gluing post-splice
+                    // bytes onto a pre-splice reconstruction.
+                    let live_alt_pre: Option<(u64, u64, Vec<u8>)> = match &arcs {
                         Some((term, ..)) if serialize::is_alt_screen(&term.lock()) => {
-                            let (tail, off0) = {
+                            let (tail, off0, rev0) = {
                                 let j = journal.lock(); // hold 1
                                 let tail = j.tail();
-                                (tail, j.absolute_len())
+                                (tail, j.absolute_len(), j.revision())
                             };
                             let parse_t0 = perf::on().then(Instant::now);
                             let ser =
@@ -5493,7 +5625,9 @@ impl Core {
                                     t0.elapsed().as_micros()
                                 );
                             }
-                            Some((off0, ser))
+                            #[cfg(test)]
+                            testpoint::hit_for("attach-live-alt-parsed", id);
+                            Some((off0, rev0, ser))
                         }
                         _ => None,
                     };
@@ -5537,7 +5671,7 @@ impl Core {
                     let mut frame_overlay = false;
                     let mut bytes = match &arcs {
                         Some((term, preface, _, _, _)) => {
-                            if let Some((off0, mut ser)) = live_alt_pre {
+                            if let Some((off0, rev0, mut ser)) = live_alt_pre {
                                 // Live alt-screen: a raw journal tail is
                                 // width-honest only at its recorded geometry —
                                 // parsed into a client grid of a different
@@ -5557,7 +5691,8 @@ impl Core {
                                 // screen inside the split window (the delta
                                 // carries the `?1049l`).
                                 frame_overlay = true;
-                                match j.delta_from(off0) {
+                                let delta = if j.revision() == rev0 { j.delta_from(off0) } else { None };
+                                match delta {
                                     Some(delta) => {
                                         ser.extend_from_slice(&delta);
                                         ser
@@ -5565,9 +5700,10 @@ impl Core {
                                     // Compaction cut the head past off0
                                     // between the holds (needs >REPLAY_MAX
                                     // appended in ~20ms — contract-level),
-                                    // or a read error: never emit a gapped
-                                    // stream — redo the whole serialize
-                                    // under the lock, today's exact path.
+                                    // a splice rewrote it (r2-06), or a read
+                                    // error: never emit a gapped stream —
+                                    // redo the whole serialize under the
+                                    // lock, today's exact path.
                                     None => serialize::serialize_live_alt(
                                         &j.tail(),
                                         eff_cols,
@@ -6527,6 +6663,13 @@ impl Core {
 
     /// Record a fast (< 3s) exit for a terminal; returns the running count.
     pub fn note_fast_exit(&self, id: Uuid, fast: bool) {
+        // r2-06: a deliberate end (kill, sleep, delete: stamped before the
+        // signal) says nothing about the command. Counted, killing or
+        // sleeping a terminal twice within 3s of its start made its next
+        // launch announce "exited immediately 2× — check the command".
+        if self.expected_exits.lock().contains(&id) {
+            return;
+        }
         let mut map = self.fast_exits.lock();
         if fast {
             *map.entry(id).or_insert(0) += 1;
@@ -6539,14 +6682,29 @@ impl Core {
     /// (e.g. a full disk) cannot spam the wire.
     pub fn report_error(&self, msg: &str) {
         log::error!("{msg}");
-        let now = now_ms();
-        let last = self.last_error_ms.swap(now, Ordering::Relaxed);
-        if now.saturating_sub(last) < 30_000 && last != 0 {
-            return;
+        if self.error_toast_due(now_ms()) {
+            self.broadcast(&D2C::Error {
+                message: msg.to_string(),
+            });
         }
-        self.broadcast(&D2C::Error {
-            message: msg.to_string(),
-        });
+    }
+
+    /// r2-06: at most one error toast per 30s window, the window starting at
+    /// the last toast SHOWN. The stamp used to move at every error, shown or
+    /// throttled: an error recurring every few seconds (disk full at each
+    /// flush tick) pushed the window forward for ever, so after the first
+    /// toast no error, that one or any other, was ever shown again.
+    fn error_toast_due(&self, now: u64) -> bool {
+        let mut last = self.last_error_ms.load(Ordering::Relaxed);
+        loop {
+            if last != 0 && now.saturating_sub(last) < 30_000 {
+                return false;
+            }
+            match self.last_error_ms.compare_exchange_weak(last, now, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(seen) => last = seen,
+            }
+        }
     }
 
     /// R10 (R9-2): a restore/restart that could not be admitted — the
@@ -6652,19 +6810,27 @@ impl Core {
         // would be flagged asleep but never killed: presented "sleeping"
         // forever with a live, un-killed shell (input refused, wake refused).
         // Skip + log, matching the busy-skip pattern.
+        // r2-06: each target's spawn generation, read in the same hold. The
+        // freeze and the kill below act on THAT spawn only: across the up
+        // to 2s drain the shell can exit on its own and a wake start its
+        // successor under the same id, which a lookup by id alone froze,
+        // muted and killed.
+        let mut gens: HashMap<Uuid, u64> = HashMap::new();
         let targets: Vec<Uuid> = {
             let sessions = self.sessions.lock();
             targets
                 .into_iter()
                 .filter(|id| {
-                    let live = sessions.contains_key(id);
-                    if !live {
+                    let live = sessions.get(id).map(|s| s.gen);
+                    if live.is_none() {
                         log::info!("sleep: skipping {id} — session not up yet (spawn in flight)");
                     }
-                    live
+                    gens.extend(live.map(|g| (*id, g)));
+                    live.is_some()
                 })
                 .collect()
         };
+        let same_spawn = |id: &Uuid, s: &Session| gens.get(id) == Some(&s.gen);
         if targets.is_empty() {
             return;
         }
@@ -6690,6 +6856,10 @@ impl Core {
         //    DO-NOT 1). Idle terminals return in ~one 25ms tick.
         let set: HashSet<Uuid> = targets.iter().copied().collect();
         self.drain_targets(Some(&set), Duration::from_millis(2000));
+        #[cfg(test)]
+        for id in &targets {
+            testpoint::hit_for("sleep-drained", *id);
+        }
         // 4.5 FREEZE-FRAME capture + fanout mute (sleep-freeze). The kill is
         //     not a freeze: claude's graceful exit handler runs on the ConPTY
         //     console-close and WIPES the alt screen into the journal before
@@ -6715,6 +6885,7 @@ impl Core {
                     .filter_map(|id| {
                         sessions
                             .get(id)
+                            .filter(|s| same_spawn(id, s))
                             .map(|s| (*id, s.term.clone(), s.mute_fanout.clone()))
                     })
                     .collect()
@@ -6760,25 +6931,37 @@ impl Core {
         // target's `kill()` (TerminateProcess, cross-process) inside the
         // global `sessions` hold, stalling every terminal's lookup behind a
         // folder's worth of syscalls.
+        // A successor spawn (the target exited on its own during the drain
+        // and was woken again) is the user's NEW session: never killed here.
+        let mut superseded: HashSet<Uuid> = HashSet::new();
         let killers: Vec<(Uuid, Box<dyn portable_pty::ChildKiller + Send + Sync>)> = {
             let sessions = self.sessions.lock();
             targets
                 .iter()
-                .filter_map(|id| {
-                    sessions.get(id).map(|s| {
+                .filter_map(|id| match sessions.get(id) {
+                    Some(s) if same_spawn(id, s) => {
                         self.mark_expected_exit(*id);
-                        (*id, s.killer.clone_killer())
-                    })
+                        Some((*id, s.killer.clone_killer()))
+                    }
+                    Some(_) => {
+                        superseded.insert(*id);
+                        None
+                    }
+                    None => None,
                 })
                 .collect()
         };
+        for id in &superseded {
+            log::info!("sleep: {id} was woken again during the drain — its new session is left running");
+        }
         for (_id, mut k) in killers {
             #[cfg(test)]
             testpoint::hit_for("sleep-kill", _id);
             let _ = k.kill();
         }
-        // Sleep is the stronger intent: stop any reconnect supervision.
-        for id in &targets {
+        // Sleep is the stronger intent: stop any reconnect supervision (of
+        // the slept spawn, not of a successor's).
+        for id in targets.iter().filter(|id| !superseded.contains(id)) {
             self.cancel_reconnect(*id);
         }
     }
@@ -6947,15 +7130,32 @@ fn handle_client(core: Arc<Core>, stream: TcpStream, token: &str) {
     };
     // First frame must be a valid Hello/Hello2 (GUI, FULL rights) or
     // HelloCtl (controller: master token ⇒ FULL, scoped token ⇒ its bits).
-    let (scope, self_session, proto) = match read_frame::<_, C2D>(&mut reader) {
-        Ok(C2D::Hello { token: t }) if t == token => (SCOPE_FULL, None, 0),
-        Ok(C2D::Hello2 { token: t, proto }) if t == token => (SCOPE_FULL, None, proto),
+    // r2-06: within HELLO_WAIT. Every real client sends it at once; a
+    // connection that never does (a port scanner, a wedged half-started
+    // client) held a thread and a socket for the daemon's life.
+    // r2-06: every refusal SHUTS the socket down rather than only dropping
+    // our handles: a duplicate of an accepted socket can be inherited by a
+    // child the daemon spawns at that moment (ConPTY shells start all the
+    // time), and while any handle lives the peer sees no close at all.
+    let refuse = |s: &TcpStream| {
+        let _ = s.shutdown(Shutdown::Both);
+    };
+    if reader.set_read_timeout(Some(HELLO_WAIT)).is_err() {
+        return refuse(&stream);
+    }
+    let hello = read_frame::<_, C2D>(&mut reader);
+    if reader.set_read_timeout(None).is_err() {
+        return refuse(&stream);
+    }
+    let (scope, self_session, proto, scoped_token) = match hello {
+        Ok(C2D::Hello { token: t }) if t == token => (SCOPE_FULL, None, 0, None),
+        Ok(C2D::Hello2 { token: t, proto }) if t == token => (SCOPE_FULL, None, proto, None),
         Ok(C2D::HelloCtl {
             token: t,
             self_session,
         }) => {
             if t == token {
-                (SCOPE_FULL, self_session, 0)
+                (SCOPE_FULL, self_session, 0, None)
             } else {
                 let found = core
                     .ctl_tokens
@@ -6965,17 +7165,17 @@ fn handle_client(core: Arc<Core>, stream: TcpStream, token: &str) {
                     .find(|k| k.token == t)
                     .map(|k| k.scope);
                 match found {
-                    Some(s) => (s, self_session, 0),
+                    Some(s) => (s, self_session, 0, Some(t)),
                     None => {
                         log::warn!("controller rejected: bad token");
-                        return;
+                        return refuse(&stream);
                     }
                 }
             }
         }
         _ => {
             log::warn!("client rejected: bad hello");
-            return;
+            return refuse(&stream);
         }
     };
     // G10: a GUI of an OLDER protocol cannot decode this daemon's Snapshot
@@ -6987,10 +7187,12 @@ fn handle_client(core: Arc<Core>, stream: TcpStream, token: &str) {
     if scope == SCOPE_FULL && self_session.is_none() && proto != 0 {
         if let Err(msg) = crate::protocol::gui_proto_verdict(proto) {
             log::warn!("client rejected: {msg}");
+            let mut w = stream;
             if let Some(f) = frame_bytes(&D2C::Error { message: msg }) {
-                let mut w = stream;
                 let _ = w.write_all(&f);
             }
+            // The close follows the Error frame (see `refuse`).
+            let _ = w.shutdown(Shutdown::Write);
             return;
         }
     }
@@ -7003,6 +7205,8 @@ fn handle_client(core: Arc<Core>, stream: TcpStream, token: &str) {
         scope,
         self_session,
         proto,
+        sock: stream.try_clone().ok(),
+        token: scoped_token,
     });
 
     // One dedicated writer owns the socket write half. Producers only enqueue,
@@ -7047,7 +7251,26 @@ fn handle_client(core: Arc<Core>, stream: TcpStream, token: &str) {
             let _ = wstream.shutdown(Shutdown::Both);
         });
 
+    #[cfg(test)]
+    if let Some(k) = client.token.as_deref().and_then(|t| Uuid::parse_str(t).ok()) {
+        testpoint::hit_for("ctl-handshake-judged", k);
+    }
     core.clients.lock().push(client.clone());
+    // r2-06: however this connection ends (the peer closes, the daemon drops
+    // it, or a request handler PANICS), it is retired and its socket closed.
+    // The cleanup used to sit after the read loop, so a panicking handler
+    // (caught by the accept loop's catch_unwind) skipped it: the client
+    // stayed listed and alive, its writer kept the socket open and kept
+    // streaming Output and Snapshots to it, but nothing read its requests
+    // again. The GUI looked connected and every keystroke went nowhere,
+    // for good (fresh frames kept its silence check happy).
+    let _end = ClientEnd { core: &core, client: &client };
+    // A token revoked between the handshake's lookup and the listing just
+    // above was missed by the revoke's sweep of `clients`: judge it again.
+    if !core.ctl_token_current(&client) {
+        log::info!("controller dropped: its token was revoked while it connected");
+        return;
+    }
     {
         // The connect-time snapshot rides the same ordering lock as
         // broadcast_snapshot (r2-F10): without it, a concurrent broadcast
@@ -7064,16 +7287,35 @@ fn handle_client(core: Arc<Core>, stream: TcpStream, token: &str) {
     log::info!("client connected");
 
     while let Ok(msg) = read_frame::<_, C2D>(&mut reader) {
+        // r2-06: a client the daemon dropped (fell behind, token revoked)
+        // is not served again, whatever it still sends.
+        if !client.alive.load(Ordering::Relaxed) {
+            break;
+        }
         core.handle_message(&client, msg);
     }
-    client.alive.store(false, Ordering::Relaxed);
-    // P5: a gone controller must pin no waiters/subscriptions.
-    core.purge_client(&client);
-    forget_client_subs(&client);
-    // Prune so the last Arc<ClientConn> drops with this stack frame; that drops
-    // the SyncSender and unblocks the writer thread's recv().
-    core.clients.lock().retain(|c| c.alive.load(Ordering::Relaxed));
-    log::info!("client disconnected");
+}
+
+/// r2-06: the end of one client connection (`handle_client`), run on EVERY
+/// exit path, a panicking request handler's unwind included.
+struct ClientEnd<'a> {
+    core: &'a Core,
+    client: &'a Arc<ClientConn>,
+}
+
+impl Drop for ClientEnd<'_> {
+    fn drop(&mut self) {
+        // Closes the socket too: the peer learns now (after a handler panic,
+        // nothing else would ever close it: the writer holds it open).
+        self.client.drop_conn();
+        // P5: a gone controller must pin no waiters/subscriptions.
+        self.core.purge_client(self.client);
+        forget_client_subs(self.client);
+        // Prune so the last Arc<ClientConn> drops with handle_client's frame;
+        // that drops the SyncSender and unblocks the writer thread's recv().
+        self.core.clients.lock().retain(|c| c.alive.load(Ordering::Relaxed));
+        log::info!("client disconnected");
+    }
 }
 
 /// Best effort: start the daemon at login so terminals restore after reboot
@@ -7107,8 +7349,8 @@ fn install_autostart() {
 }
 
 /// The release daemon is a `windows` subsystem process with no console, so
-/// SetConsoleCtrlHandler never fires. A hidden message-only window is the only
-/// way to get a clean-shutdown notification (WM_ENDSESSION) to top up state.
+/// SetConsoleCtrlHandler never fires. A hidden window is the only way to get
+/// a clean-shutdown notification (WM_ENDSESSION) to top up state.
 static SHUTDOWN_CORE: std::sync::OnceLock<Arc<Core>> = std::sync::OnceLock::new();
 
 fn spawn_shutdown_window(core: Arc<Core>) {
@@ -7118,18 +7360,23 @@ fn spawn_shutdown_window(core: Arc<Core>) {
     });
 }
 
-unsafe fn run_shutdown_window() {
+/// r2-06: the window that hears the session end. It must be a TOP-LEVEL
+/// window: WM_QUERYENDSESSION / WM_ENDSESSION go to top-level windows only,
+/// and a message-only window (`HWND_MESSAGE` parent, what this was) "is not
+/// enumerated and does not receive broadcast messages", so the logoff /
+/// reboot top-up never ran. Never shown: no WS_VISIBLE, and a tool window
+/// (no taskbar button, no Alt+Tab entry) even if something showed it.
+unsafe fn create_shutdown_window() -> Option<windows::Win32::Foundation::HWND> {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, TranslateMessage,
-        HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+        CreateWindowExW, RegisterClassW, WINDOW_STYLE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     let hinstance: HINSTANCE = match GetModuleHandleW(None) {
         Ok(m) => HINSTANCE(m.0),
-        Err(_) => return,
+        Err(_) => return None,
     };
     let class_name: PCWSTR = w!("TerminalControlShutdown");
     let wc = WNDCLASSW {
@@ -7140,21 +7387,28 @@ unsafe fn run_shutdown_window() {
     };
     RegisterClassW(&wc);
 
-    let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
+    CreateWindowExW(
+        WS_EX_TOOLWINDOW,
         class_name,
         w!("tc-shutdown"),
-        WINDOW_STYLE(0),
+        WINDOW_STYLE(WS_POPUP.0),
         0,
         0,
         0,
         0,
-        Some(HWND_MESSAGE),
+        None,
         None,
         Some(hinstance),
         None,
-    );
-    if hwnd.is_err() {
+    )
+    .ok()
+}
+
+unsafe fn run_shutdown_window() {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, TranslateMessage, MSG};
+
+    if create_shutdown_window().is_none() {
+        log::warn!("shutdown window: not created (no logoff/reboot top-up)");
         return;
     }
 
@@ -7180,20 +7434,29 @@ unsafe extern "system" fn shutdown_wndproc(
     match msg {
         WM_QUERYENDSESSION => {
             let _ = ShutdownBlockReasonCreate(hwnd, w!("Flushing terminal journals"));
-            if let Some(core) = SHUTDOWN_CORE.get() {
-                core.shutdown_flush();
-            }
             LRESULT(1) // TRUE: allow shutdown
         }
         WM_ENDSESSION => {
-            if let Some(core) = SHUTDOWN_CORE.get() {
-                core.shutdown_flush();
+            if flushes_at_session_end(msg, wparam.0) {
+                if let Some(core) = SHUTDOWN_CORE.get() {
+                    core.shutdown_flush();
+                }
             }
             let _ = ShutdownBlockReasonDestroy(hwnd);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// r2-06: the ONE session-end flush: at WM_ENDSESSION, and only when the
+/// session really ends (wParam TRUE). It ran at WM_QUERYENDSESSION AND
+/// again at WM_ENDSESSION (two drains and two tracker passes inside
+/// Windows' ~5s budget), and also when another app vetoed the shutdown
+/// (WM_ENDSESSION with wParam FALSE). A forced shutdown skips the query, so
+/// the end is the one message that always comes.
+fn flushes_at_session_end(msg: u32, wparam: usize) -> bool {
+    msg == windows::Win32::UI::WindowsAndMessaging::WM_ENDSESSION && wparam != 0
 }
 
 /// Boot orphan-reap predicate (R3-2, extracted for unit pinning — R4-T2): a

@@ -37,7 +37,7 @@ fn end_running(core: &Arc<Core>, id: Uuid) {
 /// A GUI client of protocol `proto`, attached to `id`, with its queue.
 fn attached_client(core: &Core, id: Uuid, proto: u32) -> (Arc<ClientConn>, Receiver<Arc<[u8]>>) {
     let (tx, rx) = sync_channel::<Arc<[u8]>>(4096);
-    let c = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::from([id])), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto });
+    let c = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::from([id])), alive: AtomicBool::new(true), sock: None, token: None, scope: SCOPE_FULL, self_session: None, proto });
     core.clients.lock().push(c.clone());
     (c, rx)
 }

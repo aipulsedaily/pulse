@@ -125,7 +125,7 @@ fn fake_holder(h: Arc<FakeHost>) -> impl FnMut(&str) -> (i32, String) + Send + '
 /// A GUI client (full scope) and its queue.
 fn gui(core: &Core) -> (Arc<ClientConn>, Receiver<Arc<[u8]>>) {
     let (tx, rx) = sync_channel::<Arc<[u8]>>(256);
-    let c = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: crate::protocol::SCOPE_FULL, self_session: None, proto: crate::protocol::PROTO });
+    let c = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), sock: None, token: None, scope: crate::protocol::SCOPE_FULL, self_session: None, proto: crate::protocol::PROTO });
     core.clients.lock().push(c.clone());
     (c, rx)
 }

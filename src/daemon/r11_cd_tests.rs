@@ -353,7 +353,7 @@ fn an_asleep_attach_reads_its_frame_before_the_journal_lock() {
     std::fs::create_dir_all(crate::state::journals_dir()).expect("journals dir");
     frame::write(id, 80, 24, true, b"FROZEN-FRAME-R11").expect("frame");
     let (tx, rx) = sync_channel::<Arc<[u8]>>(256);
-    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto: crate::protocol::PROTO });
+    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), sock: None, token: None, scope: SCOPE_FULL, self_session: None, proto: crate::protocol::PROTO });
     let (held, go) = testpoint::pause_for("attach-journal-held", id);
     let c2 = core.clone();
     let attach = std::thread::spawn(move || c2.handle_message(&client, C2D::Attach { id, cols: 0, rows: 0 }));
@@ -385,7 +385,7 @@ fn a_legacy_resync_reads_the_tail_with_the_mirror_released() {
     core.clients.lock().push(Arc::new(ClientConn {
         tx,
         attached: Mutex::new(std::iter::once(id).collect()),
-        alive: AtomicBool::new(true),
+        alive: AtomicBool::new(true), sock: None, token: None,
         scope: SCOPE_FULL,
         self_session: None,
         proto: 11,
