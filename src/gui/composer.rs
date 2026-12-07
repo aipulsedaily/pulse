@@ -2810,13 +2810,31 @@ impl ComposerState {
 
     /// r2-04: the command list a recall walk steps — frozen at the walk's
     /// start (`fresh`), reused for every later step of the same walk.
+    ///
+    /// Each command appears ONCE, at its newest position (compared trimmed;
+    /// blanks dropped) — PSReadLine's `HistoryNoDuplicates`, fish, zsh's
+    /// `hist_ignore_all_dups`, and what Ctrl-R already did. Alternating
+    /// `cargo test` / `git status` used to cost two presses per older
+    /// command, and with the shell's own history beneath a session's
+    /// records the same command would otherwise come round again and again.
     fn recall_corpus(&mut self, recs: &[BlockRec], fresh: bool) -> std::sync::Arc<[String]> {
         if !fresh {
             if let Some(l) = &self.recall_list {
                 return l.clone();
             }
         }
-        let l: std::sync::Arc<[String]> = recs.iter().map(|r| r.cmd.clone()).collect();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut newest_first: Vec<String> = recs
+            .iter()
+            .rev()
+            .filter(|r| {
+                let k = r.cmd.trim();
+                !k.is_empty() && seen.insert(k)
+            })
+            .map(|r| r.cmd.clone())
+            .collect();
+        newest_first.reverse();
+        let l: std::sync::Arc<[String]> = newest_first.into();
         self.recall_list = Some(l.clone());
         l
     }
@@ -3326,7 +3344,7 @@ pub(crate) fn scoped_history(
 /// must be the SAME tracked-cwd string the Tab completer receives
 /// (`prompt_cwd` in show()), so the two features can never disagree about
 /// where we are.
-fn history_ghost(
+pub(crate) fn history_ghost(
     recs: &[BlockRec],
     draft: &str,
     fam: &complete::Family,
