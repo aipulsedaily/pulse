@@ -139,6 +139,25 @@ const HEUR_QUIET: Duration = Duration::from_millis(300);
 /// visibly; the old raw flush is gone on this lane too).
 const HEUR_FLUSH: Duration = Duration::from_millis(1000);
 
+/// r2-01: how long a bracketed-paste/DECCKM OFF→ON edge must hold inside a
+/// busy span before it counts as a line editor reading the keyboard. Long
+/// enough to outlast a shell that re-enables the modes a chunk ahead of its
+/// own `pre` hook at the end of a command; far below a human's first key.
+const MODE_EDGE_HOLD: Duration = Duration::from_millis(120);
+
+/// r2-01: inside nested-shell scope, how long output must stay quiet with the
+/// cursor parked after text before the editor gives up waiting for a D2 mint
+/// and yields the keys to the nested shell. Past HEUR_QUIET (a classifiable
+/// prompt has minted by then) and past nesthook's 700ms open quiet (its
+/// injection gets its turn first).
+const NESTED_STALL: Duration = Duration::from_millis(1000);
+
+/// r2-01: how long a busy program must keep the terminal cursor HIDDEN and
+/// its output silent before it reads as an inline UI waiting for keys (Ink,
+/// prompts/inquirer/clack, bubbletea). Spinners and progress bars hide the
+/// cursor too, but repaint every 50–100ms; this is several of their frames.
+const HIDDEN_QUIET: Duration = Duration::from_millis(500);
+
 /// Per-terminal composer mode. Raw is the default and the fallback.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ComposerMode {
@@ -392,7 +411,9 @@ pub(crate) fn nested_shell_line(cursor_row: &str) -> NestedShellLine {
 /// goes into the continuation, functionally where raw typing would go
 /// (record mislabel only).
 pub(crate) fn looks_like_shell_prompt(prefix: &str, col_gap: usize) -> bool {
-    let t = prefix.trim_end();
+    // r2-01: an emoji-presentation selector after the sigil (`❯` + U+FE0F)
+    // is part of the glyph, not of the text.
+    let t = prefix.trim_end().trim_end_matches('\u{fe0f}').trim_end();
     if t.is_empty() {
         return false;
     }
@@ -400,27 +421,83 @@ pub(crate) fn looks_like_shell_prompt(prefix: &str, col_gap: usize) -> bool {
     if col_gap > 2 {
         return false;
     }
+    // r2-01: a REPL's prompt is not a shell's. `mysql>`, `postgres=#`,
+    // `sqlite>`, `irb(main):001:0>` all END like shell prompts, so D2 used to
+    // arm the composer over them (SQL submitted through the shell-command
+    // ledger) and nesthook's injection gate would read them as shells too.
+    if repl_prompt_shape(t, col_gap) {
+        return false;
+    }
+    // r2-01: a credential question is never a shell prompt, whatever its
+    // last character (`Password > `, `Enter PIN for 'token' >`): arming the
+    // editor there would show the secret as plaintext.
+    let lower = t.to_ascii_lowercase();
+    if ["password", "passphrase", "passcode", " pin"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        return false;
+    }
     // Leading-glyph prompts (oh-my-zsh robbyrussell `➜  ~`, pure/starship
     // multiline tails start the row with the glyph and may END with a dir).
-    if t.starts_with('\u{279c}') || t.starts_with('\u{276f}') {
+    if leading_glyph_prompt(t) {
         return true;
     }
     let Some(last) = t.chars().last() else {
         return false;
     };
+    // r2-01: a run of one sigil is a progress bar (`######`), not a prompt.
+    if t.chars().count() >= 2 && t.chars().all(|c| c == last) {
+        return false;
+    }
     match last {
         '$' | '#' | '\u{276f}' | '\u{3009}' => true,
-        // zsh `%` — but never a percentage tail (`100%`, `45%`).
-        '%' => !t
-            .chars()
-            .rev()
-            .nth(1)
-            .is_some_and(|c| c.is_ascii_digit()),
+        // zsh `%` — but never a percentage tail (`100%`, `45%`, and r2-01:
+        // the spaced `100 %` some uploaders print).
+        '%' => !t[..t.len() - 1]
+            .trim_end()
+            .ends_with(|c: char| c.is_ascii_digit()),
         // fish/pwsh/nushell/cmd `>` — but never bash/zsh PS2 (a bare `>`
         // continuation row) and never an echoed `>>` redirect tail.
-        '>' => t != ">" && !t.ends_with(">>"),
+        // r2-01: nor a markup tail (`</html>`, `<br>`): no shell prompt
+        // starts with `<`, and r2-01's busy-span yield reads this classifier
+        // over arbitrary program output.
+        '>' => t != ">" && !t.ends_with(">>") && !t.starts_with('<'),
         // Everything else — colons (every password/passphrase prompt), `?`,
         // `]`, plain words — refuses.
+        _ => false,
+    }
+}
+
+/// The leading-glyph prompt shapes: `➜  dir`, robbyrussell's `➜  dir
+/// git:(branch) ✗`, a bare `❯`, each optionally after one `(venv)` group.
+///
+/// r2-01: this used to be `starts_with('➜' | '❯')` and nothing more, so
+/// ANY row starting with the glyph passed. That included typed text
+/// (`➜  ~ rm -rf ` read as a clean prompt; D2 then minted, the cover hid
+/// `rm -rf`, and the next composer submission was APPENDED to it), Vite's
+/// `➜  Local: http://…` and Claude's `❯ 1. Yes`. Now the words after the
+/// glyph must be exactly the theme's own: one directory word, then at most a
+/// `git:(…)` word and a dirty `✗`.
+fn leading_glyph_prompt(t: &str) -> bool {
+    let t = match t.strip_prefix('(').and_then(|r| r.split_once(')')) {
+        Some((_, rest)) => rest.trim_start(),
+        None => t,
+    };
+    let Some(rest) = t.strip_prefix(['\u{279c}', '\u{276f}']) else {
+        return false;
+    };
+    let dir = |w: &str| !w.ends_with([':', '.', ',']) && !w.contains("://");
+    let vcs = |w: &str| {
+        (w.starts_with("git:(") || w.starts_with("hg:(") || w.starts_with("svn:("))
+            && w.ends_with(')')
+    };
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    match words.as_slice() {
+        [] => true,
+        [d] => dir(d),
+        [d, v] => dir(d) && vcs(v),
+        [d, v, x] => dir(d) && vcs(v) && *x == "\u{2717}",
         _ => false,
     }
 }
@@ -448,6 +525,369 @@ pub(crate) fn heur_prompt_cwd(prefix: &str) -> Option<String> {
     }
     let dir = t[colon + 1..].trim();
     (!dir.is_empty()).then(|| dir.to_string())
+}
+
+// ── r2-01: does the program under a busy span READ THE KEYBOARD? ───────
+//
+// The permanent editor holds Compose through an ordinary busy span (typing
+// buffers in the draft, Enter queues for the next prompt). That is right for
+// `cargo build` and exactly wrong for a program that is waiting for keys: a
+// REPL, a pager on the primary screen, an inline mouse app, a nested shell
+// nobody classified. These classifiers name those programs. A false positive
+// costs what any terminal does (the keys go raw for the rest of that one
+// command); a false negative costs the user's keystrokes (queued for a shell
+// prompt that never comes), so each one is tuned against real output shapes
+// that must NOT match (the tables in `composer_engage_tests.rs`).
+
+/// The last command of a typed line (`cd x && python3` runs `python3` in the
+/// foreground) with its stdin still the terminal (`… | python3` and
+/// `python3 < job.py` read a pipe or a file, not the keyboard).
+fn foreground_words(cmd: &str) -> Option<Vec<String>> {
+    let last = cmd
+        .rsplit("&&")
+        .next()?
+        .rsplit("||")
+        .next()?
+        .rsplit(';')
+        .next()?;
+    if last.contains(['|', '<']) {
+        return None;
+    }
+    let words: Vec<String> = last
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c| c == '\'' || c == '"').to_string())
+        .collect();
+    (!words.is_empty()).then_some(words)
+}
+
+/// A command word's stem: path and `.exe` stripped, lowercased
+/// (`C:\Python312\python.exe` ⇒ `python`, `bin/rails` ⇒ `rails`).
+fn word_stem(w: &str) -> String {
+    let base = w.rsplit(['/', '\\']).next().unwrap_or(w).to_ascii_lowercase();
+    match base.strip_suffix(".exe") {
+        Some(s) => s.to_string(),
+        None => base,
+    }
+}
+
+/// Skip launch wrappers down to the command that owns the terminal:
+/// `NAME=VALUE` prefixes, `env`, `sudo` (its own value flags consumed; `-i`/
+/// `-s` ask for a SHELL, which is not a REPL), `time`/`command`/`exec`/
+/// `winpty`, `uv|poetry|pipenv|pdm|rye|hatch run`, `docker|podman exec`
+/// (flags + the container), and `kubectl|oc exec … --`. Unknown wrapper
+/// flags fail closed (None): reading a flag VALUE as the command is exactly
+/// the false verdict this must never give.
+fn unwrap_launchers(mut w: &[String]) -> Option<&[String]> {
+    loop {
+        while w.first().is_some_and(|t| {
+            t.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        }) {
+            w = &w[1..];
+        }
+        let stem = word_stem(w.first()?);
+        match stem.as_str() {
+            "env" | "time" | "command" | "exec" | "winpty" | "nohup" => {
+                w = &w[1..];
+                while w.first().is_some_and(|t| t.starts_with('-')) {
+                    if matches!(w[0].as_str(), "-u" | "--unset") {
+                        w = w.get(2..)?;
+                    } else {
+                        w = &w[1..];
+                    }
+                }
+            }
+            "sudo" | "doas" => {
+                w = &w[1..];
+                loop {
+                    match w.first()?.as_str() {
+                        "-i" | "--login" | "-s" | "--shell" => return None,
+                        "-u" | "-g" | "-U" | "-h" | "-p" | "-C" | "-D" | "-R" | "-T" | "-r"
+                        | "-t" | "-B" => w = w.get(2..)?,
+                        "--" => {
+                            w = &w[1..];
+                            break;
+                        }
+                        a if a.starts_with('-') => w = &w[1..],
+                        _ => break,
+                    }
+                }
+            }
+            "uv" | "poetry" | "pipenv" | "pdm" | "rye" | "hatch"
+                if w.get(1).is_some_and(|s| s == "run") =>
+            {
+                w = &w[2..];
+                while w.first().is_some_and(|t| t.starts_with('-')) {
+                    w = &w[1..];
+                }
+            }
+            "docker" | "podman" if w.get(1).is_some_and(|s| s == "exec") => {
+                w = &w[2..];
+                loop {
+                    match w.first()?.as_str() {
+                        "-e" | "-u" | "-w" | "--env" | "--user" | "--workdir" | "--env-file"
+                        | "--detach-keys" => w = w.get(2..)?,
+                        "-d" | "--detach" => return None,
+                        a if a.starts_with('-') => w = &w[1..],
+                        _ => break,
+                    }
+                }
+                w = &w[1..]; // the container
+            }
+            "kubectl" | "oc" if w.get(1).is_some_and(|s| s == "exec") => {
+                let sep = w.iter().position(|t| t == "--")?;
+                w = &w[sep + 1..];
+            }
+            _ => return (!w.is_empty()).then_some(w),
+        }
+    }
+}
+
+/// r2-01: does this command line start an INTERACTIVE REPL / line-reader
+/// that owns the keyboard until it exits? Argv-pure: `python` (no script, or
+/// `-i`), `node`, `psql`/`mysql`/`sqlite3 db`/`redis-cli`, `irb`, `ghci`,
+/// `gdb`, `sftp`, `php -a`, `rails c`, `python manage.py shell`, … — through
+/// env/sudo/docker-exec/kubectl-exec/uv-run wrappers. A script, `-c`/`-e`/
+/// `-m`, a query flag or a redirected stdin makes it a finite command
+/// (false).
+pub(crate) fn repl_cmd(cmd: &str) -> bool {
+    let Some(words) = foreground_words(cmd) else {
+        return false;
+    };
+    let Some(argv) = unwrap_launchers(&words) else {
+        return false;
+    };
+    let stem = word_stem(&argv[0]);
+    let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+    let no_operand = |value_flags: &[&str]| {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i];
+            if value_flags.contains(&a) {
+                i += 2;
+                continue;
+            }
+            if !a.starts_with('-') {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    };
+    let has = |flags: &[&str]| {
+        args.iter()
+            .any(|a| flags.iter().any(|f| a == f || (f.len() == 2 && a.starts_with(f) && !a.starts_with("--"))))
+    };
+    let is_python = stem
+        .strip_prefix("python")
+        .or_else(|| stem.strip_prefix("pypy"))
+        .is_some_and(|r| r.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        || stem == "py";
+    if is_python {
+        let mut inter = false;
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i];
+            if a == "-" {
+                return inter;
+            }
+            if let Some(long) = a.strip_prefix("--") {
+                if matches!(long, "version" | "help") {
+                    return false;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(cluster) = a.strip_prefix('-') {
+                if cluster.contains('i') {
+                    inter = true;
+                }
+                if cluster.contains(['V', 'h']) {
+                    return false;
+                }
+                if cluster.contains(['c', 'm']) {
+                    return inter;
+                }
+                i += if cluster.ends_with(['W', 'X']) { 2 } else { 1 };
+                continue;
+            }
+            // A script operand. Django's `manage.py shell` is a REPL.
+            return inter
+                || (a.ends_with("manage.py")
+                    && args
+                        .get(i + 1)
+                        .is_some_and(|s| matches!(*s, "shell" | "dbshell" | "shell_plus")));
+        }
+        return true;
+    }
+    match stem.as_str() {
+        "ipython" | "bpython" | "ptpython" | "ptipython" | "julia" | "lua" | "luajit"
+        | "scala" | "racket" | "guile" | "sbcl" | "utop" | "ocaml" => {
+            has(&["-i"]) || no_operand(&[])
+        }
+        "node" | "nodejs" => {
+            let mut inter = false;
+            let mut i = 0;
+            while i < args.len() {
+                match args[i] {
+                    "-i" | "--interactive" => inter = true,
+                    "-e" | "--eval" | "-p" | "--print" | "-c" | "--check" | "-v"
+                    | "--version" | "-h" | "--help" => return inter,
+                    "-r" | "--require" | "--import" | "--loader" => i += 1,
+                    a if a.starts_with('-') => {}
+                    _ => return inter,
+                }
+                i += 1;
+            }
+            true
+        }
+        "deno" => args.is_empty() || args[0] == "repl",
+        "bun" => args.first() == Some(&"repl"),
+        "irb" | "pry" | "ghci" | "jshell" | "iex" | "mongo" | "spark-shell" | "pyspark"
+        | "ftp" | "tftp" | "telnet" | "bc" | "dc" | "gdb" | "lldb" | "cgdb" | "jdb" => {
+            !has(&["--batch", "-batch", "--eval", "-v", "--version", "--help"])
+        }
+        "erl" => !has(&["-noshell", "-detached"]),
+        "clj" | "clojure" | "sbt" | "kotlinc" | "diskpart" | "netsh" | "wmic" => args.is_empty(),
+        "r" => !has(&["-f", "--file", "-e"]) && !args.contains(&"CMD"),
+        "psql" => !has(&["-c", "--command", "-f", "--file", "-l", "--list", "-V", "--version", "--help"]),
+        "mysql" | "mariadb" | "mysqlsh" => !has(&["-e", "--execute", "-V", "--version", "--help", "-f", "--file"]),
+        "sqlite3" | "duckdb" => {
+            let mut operands = 0;
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i];
+                if matches!(a, "-cmd" | "-init" | "-separator" | "-nullvalue" | "-newline") {
+                    i += 2;
+                    continue;
+                }
+                if !a.starts_with('-') {
+                    operands += 1;
+                }
+                i += 1;
+            }
+            operands <= 1
+        }
+        "redis-cli" | "valkey-cli" | "keydb-cli" => no_operand(&[
+            "-h", "-p", "-a", "-n", "-u", "-s", "--user", "--pass", "--sni", "--cacert",
+            "--cert", "--key", "-r", "-i",
+        ]),
+        "mongosh" => !has(&["--eval", "-f", "--file"]) && !args.iter().any(|a| a.ends_with(".js")),
+        "cqlsh" => !has(&["-e", "--execute", "-f", "--file"]),
+        "clickhouse-client" => !has(&["-q", "--query"]),
+        "sqlcmd" => !has(&["-Q", "-q", "-i"]),
+        "sftp" | "lftp" => !has(&["-b", "-c", "-f"]),
+        "nslookup" => no_operand(&[]),
+        "php" => {
+            has(&["-a", "--interactive"])
+                || (args.first() == Some(&"artisan") && args.get(1) == Some(&"tinker"))
+        }
+        "rails" => matches!(args.first(), Some(&("c" | "console" | "db" | "dbconsole"))),
+        "flask" => args.first() == Some(&"shell"),
+        _ => false,
+    }
+}
+
+/// r2-01: the cursor row reads as a REPL / line-reader prompt (`>>> `,
+/// `... `, `mysql> `, `postgres=# `, `sqlite> `, `irb(main):001:0> `,
+/// `In [1]: `, `(Pdb) `, node's `> `). `prefix`/`col_gap` follow the
+/// `looks_like_shell_prompt` contract (cells left of the cursor, trim-end'd,
+/// and the cursor's distance past them).
+///
+/// The bare-word rule (one token ending `>`, with no path characters) is what
+/// separates `mysql>` from a SHELL's `>` prompt: cmd, pwsh, fish and nushell
+/// all print a path there (`C:\x>`, `PS /home>`, `u@h ~>`). Likewise a `#`
+/// after `=`/`-`/`(` is psql, never a root shell (`root@h:/#`, `bash-5.2#`).
+pub(crate) fn repl_prompt_shape(prefix: &str, col_gap: usize) -> bool {
+    if col_gap > 1 {
+        return false;
+    }
+    let t = prefix.trim();
+    if t.is_empty() || t.chars().count() > 40 {
+        return false;
+    }
+    match t {
+        // Ambiguous alone (a `...` progress row, a bare `>`): only with the
+        // prompt's own trailing space, which output rarely ends on.
+        ">>>" | "..." | ">" | ">>" => return col_gap == 1,
+        "...:" | "(Pdb)" | "(gdb)" | "(lldb)" | "(Cmd)" | "php >" => return true,
+        _ => {}
+    }
+    if t.starts_with("In [") && t.ends_with("]:") {
+        return true; // ipython
+    }
+    if (t.starts_with("MariaDB [") || t.starts_with("mysql [")) && t.ends_with("]>") {
+        return true;
+    }
+    if t.contains(char::is_whitespace)
+        || t.starts_with('<')
+        || t.contains(['/', '\\', '~', '@'])
+    {
+        return false;
+    }
+    let mut rev = t.chars().rev();
+    match rev.next() {
+        Some('>') => t.chars().count() >= 2,
+        Some('#') => matches!(rev.next(), Some('=' | '-' | '(' | '\'' | '"' | '*')),
+        _ => false,
+    }
+}
+
+/// r2-01: a pager's prompt at the cursor: `less`'s `(END)`, and on the LAST
+/// screen row its bare `:` and its `-M` long prompt `lines 1-40/120 30%`
+/// (journalctl/systemctl's `LESS=FRSXMK`); `more`'s `--More--` and Windows
+/// `more`'s `-- More (3%) --` anywhere. With `-X` (git's default
+/// `LESS=FRX`) the pager never enters the alternate screen, so nothing else
+/// announces it. Also cmd's `pause`, which waits for one key the same way.
+pub(crate) fn pager_prompt_shape(prefix: &str, col_gap: usize, on_last_row: bool) -> bool {
+    if col_gap > 1 {
+        return false;
+    }
+    let t = prefix.trim();
+    // Unmistakable anywhere: `(END)`, `more`'s `--More--(45%)` and Windows
+    // `more`'s `-- More (3%) --`.
+    if t.ends_with("(END)")
+        || t.starts_with("--More--")
+        || t.starts_with("-- More")
+        || t.ends_with("Press any key to continue . . .")
+    {
+        return true;
+    }
+    // Only a pager's when the program parked it on the bottom row.
+    on_last_row
+        && (t == ":"
+            || t.strip_prefix("lines ")
+                .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+            || (t.starts_with("Manual page ") && t.contains("press h for help")))
+}
+
+/// r2-01: why the busy-span editor handed the keyboard to the program (the
+/// trace names it; every variant yields the same way).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum ProgramReads {
+    /// The command line itself is a REPL (`repl_cmd`).
+    Repl,
+    /// A REPL prompt sits at the cursor after output went quiet.
+    ReplPrompt,
+    /// A pager's prompt sits on the last row after output went quiet.
+    Pager,
+    /// A SHELL prompt sits at the cursor under a busy span the nested-shell
+    /// classifier does not know (`poetry shell`, `docker run -it`, `exec
+    /// bash`): no hooks, no D2 episode — the keys are that shell's.
+    ShellPrompt,
+    /// Bracketed paste / DECCKM went OFF→ON inside the span: a line editor
+    /// started reading the keyboard.
+    LineEditor,
+    /// The program hid the terminal cursor and has been silent for
+    /// HIDDEN_QUIET: an inline UI drawing its own cursor.
+    HiddenCursorUi,
+    /// Nested-shell scope, output quiet for NESTED_STALL with the cursor
+    /// parked after text, and D2 never minted: a nested prompt its
+    /// classifier cannot read.
+    NestedPrompt,
+    /// The program asked for mouse reports.
+    Mouse,
 }
 
 /// Submission encoding (§4.1): byte-identical to paste-then-Enter. Bracketed
@@ -1028,6 +1468,34 @@ pub struct ComposerState {
     /// the instant to look again. An idle terminal makes no frames, so
     /// `tick_wakeup` schedules it.
     prompt_wake: Option<Instant>,
+    /// r2-01: the command line the composer itself dispatched in this busy
+    /// span (cleared by the returning prompt — tokened pre or D2 mint). The
+    /// REPL classifier reads it the very first busy frame, before the Blocks
+    /// round-trip delivers an open record, and it is the ONLY argv source
+    /// inside a D2 episode (whose synthetic inner record stays open past
+    /// the command's own end).
+    busy_cmd: Option<String>,
+    /// r2-01: a busy frame has seen bracketed paste AND DECCKM both OFF (the
+    /// shell turns them off to run a command). Only an OFF→ON edge after
+    /// this counts as a line editor reading the keyboard — a shell that
+    /// leaves them on never produces one.
+    modes_off_seen: bool,
+    /// r2-01: when that OFF→ON edge was first seen (it must hold for
+    /// MODE_EDGE_HOLD — a prompt-time re-enable racing its own `pre` hook
+    /// never yields).
+    modes_on_since: Option<Instant>,
+    /// r2-01 (cmd.exe only): the open record, by start offset, that was
+    /// already open when the current prompt latch was first ticked (None
+    /// inside = none was open). The latch masks `open_block` because a fresh
+    /// `pre` is the close signal for the previous command's still-mirrored
+    /// rec. cmd has no exec hook, so a raw-typed command never ends the
+    /// latch: a DIFFERENT open rec showing up under it is that command, and
+    /// it must read as busy (no `❯ Compose` + ESC chord into a running
+    /// program, CLI ownership for a raw-typed `claude`).
+    latch_open: Option<Option<u64>>,
+    /// r2-01: `last_pre` at the latest dispatch. A DEMOTE may only flush the
+    /// queue into a prompt that came back AFTER it (`last_pre` moved on).
+    dispatch_pre: u64,
 }
 
 impl ComposerState {
@@ -1095,6 +1563,11 @@ impl Default for ComposerState {
             heur_cover_revoked: false,
             heur_cover_row: None,
             prompt_wake: None,
+            busy_cmd: None,
+            modes_off_seen: false,
+            modes_on_since: None,
+            latch_open: None,
+            dispatch_pre: 0,
         }
     }
 }
@@ -1250,7 +1723,15 @@ impl ComposerState {
             .map(|f| (f.pre_seen, f.exec_seen))
             .unwrap_or((0, 0));
         if pre_shell(running, false, pre_seen, exec_seen, false) {
-            return false;
+            // r2-01: a hooked spawn whose shell NEVER spoke this lifetime
+            // (the remote bootstrap fell back to a hookless `sh -i`: no bash
+            // or no base64 on BusyBox/Alpine/routers). Its prompt never
+            // produces a hook, so it would sit pre-shell (raw, "ssh is
+            // asking") forever. The heuristic latch is exactly the tool for
+            // a markerless shell, and the auth phase cannot false-mint: the
+            // classifier refuses every `password:` / `(yes/no)?` / `code:`
+            // shape. The first real hook edge ends the episode as usual.
+            return true;
         }
         let open = recs.iter().any(|r| r.end_off.is_none());
         open && (self.heur_episode
@@ -1302,7 +1783,126 @@ impl ComposerState {
         });
         self.heur_episode = true;
         self.episode_used = false;
+        // r2-01: the nested prompt came back — whatever the composer last
+        // dispatched has finished.
+        self.busy_cmd = None;
         None
+    }
+
+    /// r2-01: does the program under a busy span READ THE KEYBOARD right
+    /// now? Returns the reason, and a repaint deadline while a grid-shape
+    /// verdict is still waiting out its quiet window (an idle REPL prompt
+    /// never repaints on its own).
+    ///
+    /// Busy = not at a prompt (tokened or heuristic) and inside an open
+    /// block or the feed-time exec→pre span, on the primary screen. The
+    /// signals, cheapest first:
+    ///   1. MOUSE_MODE: the program asked for mouse reports (the submit
+    ///      window's flip rule only covered its first 300ms);
+    ///   2. argv: the composer's own dispatched line, or (outside a D2
+    ///      episode, whose synthetic inner rec outlives its command) the open
+    ///      record, names a REPL (`repl_cmd`);
+    ///   3. a bracketed-paste/DECCKM OFF→ON edge held MODE_EDGE_HOLD:
+    ///      readline, libedit, prompt_toolkit, Ink and less all turn these on
+    ///      to read keys, after the shell turned them off to run the command;
+    ///   4. after HEUR_QUIET of output silence, the cursor row: a REPL prompt
+    ///      (`repl_prompt_shape`), a pager prompt on the last row
+    ///      (`pager_prompt_shape`), or a SHELL prompt (`looks_like_shell_prompt`).
+    ///
+    /// Signals 3 and the shell-prompt half of 4 stand down inside nested-
+    /// shell scope (a `nested_shell_cmd` rec or a live D2 episode): there the
+    /// nested shell's own prompt is D2's to arm on, and its readline toggles
+    /// those modes on every prompt.
+    fn program_reads_keys(
+        &mut self,
+        backend: &TermBackend,
+        recs: &[BlockRec],
+        inputs: &GateInputs,
+        now: Instant,
+    ) -> (Option<ProgramReads>, Option<Instant>) {
+        let busy = inputs.running
+            && !inputs.alt
+            && !inputs.at_prompt
+            && (inputs.open_block || self.busy_since.is_some());
+        if !busy {
+            self.modes_on_since = None;
+            return (None, None);
+        }
+        if inputs.mouse {
+            return (Some(ProgramReads::Mouse), None);
+        }
+        let open = || recs.iter().filter(|r| r.end_off.is_none());
+        if self.busy_cmd.as_deref().is_some_and(repl_cmd)
+            || (!self.heur_episode && open().any(|r| repl_cmd(&r.cmd)))
+        {
+            return (Some(ProgramReads::Repl), None);
+        }
+        let nested = self.heur_episode || open().any(|r| nested_shell_cmd(&r.cmd));
+        let mut wake = None;
+        if !nested {
+            let editing = backend
+                .mode()
+                .intersects(TermMode::BRACKETED_PASTE | TermMode::APP_CURSOR);
+            if !editing {
+                self.modes_off_seen = true;
+                self.modes_on_since = None;
+            } else if self.modes_off_seen {
+                let due = *self.modes_on_since.get_or_insert(now) + MODE_EDGE_HOLD;
+                if now >= due {
+                    return (Some(ProgramReads::LineEditor), None);
+                }
+                wake = Some(due);
+            }
+        }
+        let Some(last) = backend.last_output_at() else {
+            return (None, wake);
+        };
+        let quiet_at = last + HEUR_QUIET;
+        if now < quiet_at {
+            return (None, Some(wake.map_or(quiet_at, |w: Instant| w.min(quiet_at))));
+        }
+        let line = backend.cursor_line();
+        let rows = backend.size.rows as i32;
+        if line < 0 || line >= rows {
+            return (None, wake);
+        }
+        let (prefix, gap) = backend.cursor_prefix_gap();
+        let why = if repl_prompt_shape(&prefix, gap) {
+            Some(ProgramReads::ReplPrompt)
+        } else if pager_prompt_shape(&prefix, gap, line == rows - 1) {
+            Some(ProgramReads::Pager)
+        } else if !backend.mode().contains(TermMode::SHOW_CURSOR) {
+            // Ink (an unattributed claude/gemini), prompts/inquirer/clack
+            // menus and bubbletea inline UIs hide the terminal cursor and
+            // draw their own, then sit silent waiting for keys. Progress
+            // bars hide it too, but they keep repainting, so they are never
+            // quiet for HIDDEN_QUIET.
+            let hidden_at = last + HIDDEN_QUIET;
+            if now >= hidden_at {
+                Some(ProgramReads::HiddenCursorUi)
+            } else {
+                wake = Some(wake.map_or(hidden_at, |w: Instant| w.min(hidden_at)));
+                None
+            }
+        } else if !nested && looks_like_shell_prompt(&prefix, gap) {
+            Some(ProgramReads::ShellPrompt)
+        } else if nested && !prefix.is_empty() && gap <= 1 {
+            // Inside nested-shell scope D2 mints on a classifiable prompt at
+            // HEUR_QUIET. A row still parked after text at NESTED_STALL is a
+            // prompt D2 cannot read (powerline `\u{e0b0}`, `λ`, a custom
+            // PS1): the nested shell is waiting for keys the editor would
+            // otherwise queue for the OUTER shell forever.
+            let stall_at = last + NESTED_STALL;
+            if now >= stall_at {
+                Some(ProgramReads::NestedPrompt)
+            } else {
+                wake = Some(wake.map_or(stall_at, |w: Instant| w.min(stall_at)));
+                None
+            }
+        } else {
+            None
+        };
+        (why, wake)
     }
 
     /// Counter-diff pump, called from drain_ipc for EVERY terminal on live
@@ -1347,16 +1947,11 @@ impl ComposerState {
     /// observed in `tick` (echo_landed) with the 250ms cap as backstop.
     fn apply_exec_edge(&mut self, exec_seen: u64, now: Instant) {
         self.last_exec = exec_seen;
-        // Instant disarm signal, feed-time — beats the Blocks round-trip.
-        self.at_prompt_since = None;
         // D2: a tokened marker means integration is alive — the
         // heuristic episode (if any) is over.
         self.heur = None;
         self.heur_episode = false;
-        // Stable-chrome edges: the busy hysteresis clock starts here
-        // (GUI-side, never rec.started_ms) and the quiet window opens.
-        self.busy_since = Some(now);
-        self.last_activity = Some(now);
+        self.begin_busy_span(now);
         match self.mode {
             // PERMANENT EDITOR: an exec edge never demotes an existing
             // Compose — the editor is stationary furniture through the
@@ -1370,12 +1965,40 @@ impl ComposerState {
         }
     }
 
+    /// A command started: the feed-time busy span opens. The exec hook's
+    /// edge, and (r2-01) a cmd.exe submission, which has no exec hook. Instant
+    /// disarm signal, ahead of the Blocks round-trip; the stable-chrome busy
+    /// clock starts here (GUI-side, never rec.started_ms) and the quiet
+    /// window opens. The line-editor mode tracking restarts per span.
+    fn begin_busy_span(&mut self, now: Instant) {
+        self.at_prompt_since = None;
+        self.busy_since = Some(now);
+        self.last_activity = Some(now);
+        self.modes_off_seen = false;
+        self.modes_on_since = None;
+        self.latch_open = None;
+    }
+
+    /// r2-01 (cmd.exe): a command was started under the live prompt latch,
+    /// i.e. an open record that was NOT already open when the latch was
+    /// first ticked (see `latch_open`). Always false for hooked families,
+    /// whose exec edge ends the latch itself.
+    fn cmd_ran_since_latch(&self, recs: &[BlockRec]) -> bool {
+        self.is_cmd
+            && self.latch_open.is_some_and(|prev| {
+                recs.iter()
+                    .any(|r| r.end_off.is_none() && Some(r.start_off) != prev)
+            })
+    }
+
     /// One `pre` edge (a fresh shell prompt) — a GENUINE prompt transition,
     /// which is also where the manual input-ownership override expires.
     fn apply_pre_edge(&mut self, pre_seen: u64, now: Instant) {
         self.last_pre = pre_seen;
         self.at_prompt_since = Some(now);
         self.episode_used = false;
+        self.busy_cmd = None;
+        self.latch_open = None;
         // The manual escape hatch is scoped to the execution it was taken
         // during: a real prompt hand-back returns routing to the automatic
         // gate (never a permanent, stale ownership claim).
@@ -1411,6 +2034,8 @@ impl ComposerState {
         // exception keys off `busy_since`, so a stale one from the previous
         // lifetime must never survive a cold attach.
         self.busy_since = None;
+        self.busy_cmd = None;
+        self.latch_open = None;
         self.input_override = None;
         self.mode = ComposerMode::Raw(RawReason::NoPrompt);
     }
@@ -1445,6 +2070,8 @@ impl ComposerState {
         self.pending_history_cover = None;
         self.heur = None;
         self.heur_episode = false;
+        self.busy_cmd = None;
+        self.latch_open = None;
     }
 
     /// Session exited. Draft kept; queued submissions fold into it (a dead
@@ -1474,6 +2101,8 @@ impl ComposerState {
         self.submit_hold = None;
         self.heur = None;
         self.heur_episode = false;
+        self.busy_cmd = None;
+        self.latch_open = None;
     }
 
     /// The post-submit typeahead buffer is engaged: a submit window is open
@@ -1745,6 +2374,12 @@ impl ComposerState {
             self.fold_pending_into_draft();
             self.mode = ComposerMode::Raw(RawReason::UserRaw);
             self.want_focus = false;
+            // r2-01: leaving the editor ends an Editor override too. Kept,
+            // the Raw arm re-promoted Compose on the very next tick, so the
+            // grid lost focus and the following keys went nowhere.
+            if self.editor_override() {
+                self.input_override = None;
+            }
         }
     }
 
@@ -1846,11 +2481,14 @@ impl ComposerState {
     /// Two things it deliberately does NOT do:
     ///   - it never calls `activate()`, so no clear chord is ever sent into a
     ///     running program (`activate` ships `^C` at a dirty prompt);
-    ///   - it never folds or flushes the queue. Queued submissions keep their
-    ///     destination (the shell, at the next provably-clean prompt —
-    ///     `pump_pending` refuses to dispatch outside Compose, so nothing can
-    ///     blind-fire into the running program while the keyboard is away),
-    ///     and the visible draft survives both directions untouched.
+    ///   - it never flushes the queue, and the visible draft survives both
+    ///     directions untouched. r2-01: handing the keyboard TO the terminal
+    ///     folds queued submissions back into that draft. They used to keep
+    ///     their shell destination, so a line queued for a program the editor
+    ///     failed to recognise (an answer, a REPL statement) auto-ran as a
+    ///     COMMAND at the next prompt after the user had already typed it
+    ///     into the program by hand. Now it waits, visible, for a deliberate
+    ///     Enter.
     ///
     /// Callers must gate on `kbd_toggle_available` — the hard raw states and
     /// the pre-shell ssh-auth conversation keep the slot inert.
@@ -1859,6 +2497,7 @@ impl ComposerState {
             ComposerMode::Compose => {
                 self.input_override = Some(InputOverride::Terminal);
                 self.search_close_quiet();
+                self.fold_pending_into_draft();
                 self.mode = ComposerMode::Raw(RawReason::UserRaw);
                 // Same episode bookkeeping as `blur_to_grid`: without it the
                 // gate would auto-re-arm next frame and fight for focus.
@@ -1927,6 +2566,13 @@ impl ComposerState {
             // ManualOnly path's ❯ Compose re-arms without any chord.
             if self.at_prompt_since.is_some() || self.heur.is_some() {
                 self.episode_used = true;
+            }
+            // r2-01: Esc / a grid click out of an Editor override (the ⌨
+            // take-back over a running program) must STAY out. With the
+            // override kept, the next tick's Raw arm snapped straight back
+            // to Compose, an Esc that could never leave.
+            if self.editor_override() {
+                self.input_override = None;
             }
         }
         self.want_focus = false;
@@ -2255,6 +2901,20 @@ impl ComposerState {
             }
         }
         self.episode_used = true;
+        self.dispatch_pre = self.last_pre;
+        if !spacer {
+            // r2-01: what this busy span is running, for the REPL yield.
+            self.busy_cmd = Some(text.trim().to_string());
+            // r2-01: cmd.exe has no exec hook, so nothing used to end its
+            // prompt latch until the NEXT prompt. That kept `open_block`
+            // masked for the whole run, so Enter during `ping -t` passed
+            // can_submit and was written INTO the running program, and the
+            // editor DEMOTEd anyway after 750ms. This submission IS cmd's
+            // exec: open the busy span now, exactly as pwsh's hook would.
+            if self.is_cmd {
+                self.begin_busy_span(now);
+            }
+        }
         self.mode = ComposerMode::Compose;
         self.last_activity = Some(now);
         self.post_submit = Some(SubmitWindow {
@@ -2295,7 +2955,7 @@ impl ComposerState {
             // (re-arm lag + a strip label flip). The heuristic latch gets
             // the same override: the open nested rec IS the episode.
             open_block: recs.iter().any(|r| r.end_off.is_none())
-                && self.at_prompt_since.is_none()
+                && (self.at_prompt_since.is_none() || self.cmd_ran_since_latch(recs))
                 && !heur_live,
             at_prompt: self.at_prompt_since.is_some() || heur_live,
             settled: self
@@ -2309,7 +2969,12 @@ impl ComposerState {
             // Feed-time execution truth — ahead of the Blocks round-trip,
             // and (since the ordered-edge fix) never latched by a chunk
             // whose events arrived pre-then-exec.
-            exec_busy: self.busy_since.is_some(),
+            // r2-01: a live D2 latch IS a prompt, exactly as it masks
+            // `open_block` above. The nested opener's exec (`sudo su`) keeps
+            // `busy_since` set for the whole episode, so without this a stale
+            // `inner_cli` held the nested root prompt in Raw(CliSession), and
+            // an Editor override there read as "send to the program".
+            exec_busy: self.busy_since.is_some() && !heur_live,
         }
     }
 
@@ -2362,7 +3027,11 @@ impl ComposerState {
         if self.heur.is_some() && !self.heur_live(backend) {
             self.heur = None;
         }
-        if self.heur_episode && !recs.iter().any(|r| r.end_off.is_none()) {
+        // r2-01: a hookless lifetime's episode has no opener rec to close
+        // (see `heur_gate`): it lasts until the first hook edge instead.
+        let c = backend.hook_counters();
+        let hookless = pre_shell(running, false, c.pre_seen, c.exec_seen, self.at_prompt_since.is_some());
+        if self.heur_episode && !hookless && !recs.iter().any(|r| r.end_off.is_none()) {
             self.heur_episode = false;
             self.heur = None;
         }
@@ -2373,7 +3042,30 @@ impl ComposerState {
         // cover is shown the same frame; a revoke is driven by the output
         // batch that bumped feed_gen, which repaints on its own).
         self.maintain_heur_cover(backend, running);
+        // r2-01 (cmd.exe): remember which record was already open when this
+        // prompt latch was first seen — the stale one its `pre` closes.
+        if self.at_prompt_since.is_some() && self.latch_open.is_none() {
+            self.latch_open = Some(
+                recs.iter()
+                    .find(|r| r.end_off.is_none())
+                    .map(|r| r.start_off),
+            );
+        }
         let inputs = self.gate_inputs(backend, recs, running, now);
+        // r2-01: does the program under this busy span read the keyboard?
+        // Only a held Compose can owe it the keys (Raw already routes them
+        // to the grid; the Editor override outranks every automatic yield).
+        let (reads, reads_wake) =
+            if self.mode == ComposerMode::Compose && !self.editor_override() {
+                self.program_reads_keys(backend, recs, &inputs, now)
+            } else {
+                self.modes_on_since = None;
+                (None, None)
+            };
+        let heur_wake = match (heur_wake, reads_wake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         // The manual override is scoped to ordinary life: a full-screen app
         // owning the screen, a dead session and a sleeping one all outrank
         // it (alt-screen passthrough is untouchable, and there is no editor
@@ -2556,6 +3248,25 @@ impl ComposerState {
                         );
                     }
                     self.yield_to_program(now);
+                } else if let Some(why) = reads {
+                    // r2-01: the program under the busy span READS THE
+                    // KEYBOARD (a REPL, a primary-screen pager, a mouse app,
+                    // an unclassified nested shell, a line editor). The keys
+                    // are its, so the editor yields like the inline-prompt
+                    // exception above. One difference: type-ahead still in
+                    // the post-submit window (`python⏎1+1⏎`, typed before
+                    // the REPL drew its prompt) was aimed at the program and
+                    // is flushed to it in order (the alt/mouse flip rule).
+                    // Past the window, the draft was being typed for the
+                    // NEXT shell prompt, so it folds and waits there.
+                    if trace_enabled() {
+                        log::info!("[composer] program reads the keyboard ({why:?}) -> editor yields raw");
+                    }
+                    if self.post_submit.is_some() {
+                        self.flush_to_pty(RawReason::Busy, now);
+                    } else {
+                        self.yield_to_program(now);
+                    }
                 } else {
                     // Certainty-loss demotion (restored-render fix): Compose
                     // whose current-prompt cover can no longer be justified
@@ -2606,6 +3317,21 @@ impl ComposerState {
                             // bare `\r` at an uncertain prompt is a blind
                             // fire, the held-Enter contract forbids it);
                             // the visible draft is kept, exactly as before.
+                            //
+                            // r2-01: ONLY when a fresh prompt has come back
+                            // since the last dispatch. Without one the shell
+                            // never reached a prompt at all (bash's PS2
+                            // continuation after an unterminated quote, an
+                            // exec hook dropped by HISTCONTROL), and the
+                            // queued line would become part of whatever is
+                            // still reading: the open quote, the running
+                            // command. Those fold back into the visible draft
+                            // like every other uncertain yield.
+                            let fresh_prompt = self.at_prompt_since.is_some()
+                                && self.last_pre > self.dispatch_pre;
+                            if !fresh_prompt {
+                                self.fold_pending_into_draft();
+                            }
                             if !self.pending.is_empty() {
                                 let mut bytes = Vec::new();
                                 for item in
@@ -4466,6 +5192,13 @@ pub fn kbd_toggle_available(st: &ComposerState, backend: &TermBackend, running: 
     }
     let alt = backend.mode().contains(TermMode::ALT_SCREEN);
     if alt {
+        return false;
+    }
+    // r2-01: nor over a password prompt INSIDE a live shell (`sudo`, `su`,
+    // git credentials, ssh in a script). Pre-shell catches only ssh's own
+    // auth; there the hooks have already spoken, and taking the keyboard
+    // back would put the password in a visible plaintext editor.
+    if detect_auth_prompt(&backend.cursor_row_text()) == AuthPrompt::Password {
         return false;
     }
     let c = backend.hook_counters();
@@ -6350,10 +7083,15 @@ pub fn show(
                         super::TEXT_SECONDARY,
                     );
                 }
+                // r2-01: a REPL (`python3`, `psql`, `node`) gets the same honest
+                // lane. It is waiting for the user, not working: a pulsing dot
+                // and a counting timer told the wrong story there too.
                 LaneContent::Busy
                     if open_rec.is_some()
                         && (heur_episode
-                            || open_rec.is_some_and(|r| nested_shell_cmd(&r.cmd))) =>
+                            || open_rec.is_some_and(|r| {
+                                nested_shell_cmd(&r.cmd) || repl_cmd(&r.cmd)
+                            })) =>
                 {
                     // Bug D: the open block is a NESTED SHELL episode
                     // (`sudo su`, `su`, plain `bash`, …) — no hooks exist in
@@ -6402,8 +7140,12 @@ pub fn show(
                             lp.text(
                                 Pos2::new(label_x + 6.0 + cw, strip_rect.center().y),
                                 Align2::LEFT_CENTER,
-                                "\u{2014} no Pulse integration in this shell; \
-                                 typing goes to the terminal",
+                                if repl_cmd(&rec.cmd) {
+                                    "\u{2014} typing goes to the program"
+                                } else {
+                                    "\u{2014} no Pulse integration in this shell; \
+                                     typing goes to the terminal"
+                                },
                                 FontId::proportional(12.0),
                                 super::TEXT_FAINT,
                             );
@@ -6508,6 +7250,21 @@ pub fn show(
                             "host key check \u{2014} answer yes or no",
                             super::TEXT_SECONDARY,
                         ),
+                        // r2-01: a remote shell that never ran Pulse's hooks
+                        // (BusyBox/Alpine, a router, a host without bash)
+                        // stays pre-shell for its whole life. Once its
+                        // PROMPT is at the cursor, ssh is no longer asking
+                        // anything: say what is true instead.
+                        AuthPrompt::None if {
+                            let (prefix, gap) = backend.cursor_prefix_gap();
+                            looks_like_shell_prompt(&prefix, gap)
+                        } =>
+                        {
+                            (
+                                "no Pulse integration on this host \u{2014} typing goes to the terminal",
+                                super::TEXT_FAINT,
+                            )
+                        }
                         AuthPrompt::None => (
                             "ssh is asking \u{2014} type your answer in the terminal",
                             super::TEXT_FAINT,
@@ -7155,6 +7912,10 @@ mod behaviour_tests;
 #[cfg(test)]
 #[path = "remote_history_tests.rs"]
 mod remote_history_tests;
+
+#[cfg(test)]
+#[path = "composer_engage_tests.rs"]
+mod engage_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8744,11 +9505,11 @@ mod tests {
         for (p, gap) in negatives {
             assert!(!looks_like_shell_prompt(p, *gap), "{p:?} must refuse");
         }
-        // The 17th research negative — DOCUMENTED residual: zsh's PS2
-        // renders `name> ` and classifies as a prompt. Typing there goes
-        // into the continuation, functionally where raw typing would go
-        // (record mislabel only, no wrong bytes).
-        assert!(looks_like_shell_prompt("quote>", 1));
+        // The 17th research negative — formerly a DOCUMENTED residual:
+        // zsh's PS2 renders `name> ` and classified as a prompt. Since r2-01
+        // a bare word ending `>` reads as a REPL prompt (`mysql>`,
+        // `sqlite>`), which refuses it too: the continuation stays raw.
+        assert!(!looks_like_shell_prompt("quote>", 1));
 
         // Best-effort cwd parse (the display-only `# cwd` chip).
         assert_eq!(
@@ -11736,7 +12497,8 @@ mod tests {
 
     /// The hatch is reversible in BOTH directions and survives the states
     /// that used to have no way back: an open block and a live CLI session.
-    /// The draft and the queue keep their destinations across each switch,
+    /// The draft survives each switch (r2-01: the queue folds into it on the
+    /// way to the terminal),
     /// and nothing is ever written to the PTY by the toggle itself.
     #[test]
     fn keyboard_override_is_reversible_and_lossless() {
@@ -11763,8 +12525,12 @@ mod tests {
         st.toggle_keyboard_owner();
         assert_eq!(st.mode, ComposerMode::Raw(RawReason::UserRaw));
         assert_eq!(st.input_override(), Some(InputOverride::Terminal));
-        assert_eq!(st.draft, "half typed", "the draft survives the switch");
-        assert_eq!(st.pending.len(), 1, "the queue keeps its destination");
+        // r2-01 (deliberate change): the queued line folds into the visible
+        // draft instead of keeping its shell destination. It was queued while
+        // a program owned the keys; auto-running it as a command at the
+        // next prompt is exactly the misfire the corpus pins.
+        assert_eq!(st.draft, "y\nhalf typed", "nothing is lost: it is all visible");
+        assert!(st.pending.is_empty(), "nothing waits to auto-fire at the shell");
         st.tick(&b, &recs, true, true, false, now);
         assert!(
             matches!(st.mode, ComposerMode::Raw(_)),
@@ -11776,8 +12542,7 @@ mod tests {
         st.toggle_keyboard_owner();
         assert_eq!(st.mode, ComposerMode::Compose);
         assert_eq!(st.input_override(), Some(InputOverride::Editor));
-        assert_eq!(st.draft, "half typed");
-        assert_eq!(st.pending.len(), 1);
+        assert_eq!(st.draft, "y\nhalf typed");
         // …and it SURVIVES the tick, where a naive retake re-hits the
         // open-block rejection at the gate and is stepped straight back down.
         st.tick(&b, &recs, true, true, false, now);
