@@ -49,6 +49,22 @@ pub(super) fn failure_code(closed: bool, exit: Option<i64>) -> Option<i64> {
     exit.filter(|&e| closed && e != 0)
 }
 
+/// Does a plain click on a dead terminal's grid relaunch it (dead-relaunch
+/// fix a)? Only a click that is about nothing else (r2-09): one on a block
+/// toolbar button (`chrome_action` — Copy output / Run again) is that
+/// button's, and one whose press dismissed an overlay or a menu, or cleared a
+/// selection (`press_clean` false), was that gesture. Each of those used to
+/// restart the dead session as a side effect — right as the user was copying
+/// its crash output or closing a popup over it.
+pub(super) fn relaunch_on_click(
+    dead_plain: bool,
+    plain_mods: bool,
+    press_clean: bool,
+    chrome_action: bool,
+) -> bool {
+    dead_plain && plain_mods && press_clean && !chrome_action
+}
+
 /// How many preview rows fit between `top` and `bottom` at `row_h` each,
 /// capped at `max` and never below one.
 pub(super) fn preview_rows_fit(top: f32, bottom: f32, row_h: f32, max: usize) -> usize {
@@ -642,6 +658,17 @@ impl App {
         // in EITHER direction, and this frame's grid pump must see the
         // result, not last frame's).
         let focused = no_surface && !comp_active;
+        // Dead-relaunch gate, decided at the PRESS (the release frame is too
+        // late: an overlay closed by this very press is already gone, and the
+        // grid has already dropped the selection the click was clearing).
+        // A press that dismisses an overlay / a menu or clears a selection is
+        // that gesture, not a request to relaunch.
+        let press_key = Id::new(("dead-click-clean", id));
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            let had_sel = self.terms.get(&id).is_some_and(|b| b.selection_text().is_some());
+            let clean = !overlay_open && !had_sel && !egui::Popup::is_any_open(ui.ctx());
+            ui.ctx().data_mut(|d| d.insert_temp(press_key, clean));
+        }
         {
             let bctx = self.blocks.get(&id).and_then(|b| {
                 (!b.recs.is_empty()).then_some(term_view::BlockViewCtx {
@@ -766,7 +793,8 @@ impl App {
                 t.status == TermStatus::Dead && !t.asleep && !t.reconnecting
             });
             let plain_mods = ui.ctx().input(|i| i.modifiers.is_none());
-            if dead_plain && plain_mods {
+            let press_clean = ui.ctx().data(|d| d.get_temp::<bool>(press_key)).unwrap_or(false);
+            if relaunch_on_click(dead_plain, plain_mods, press_clean, block_action.is_some()) {
                 self.send(C2D::RestartTerminal { id });
             }
             // A click on the covered prompt row is a click on OUR prompt —
@@ -1824,6 +1852,23 @@ mod tests {
         assert_eq!(failure_code(true, Some(0)), None, "success shows nothing");
         assert_eq!(failure_code(true, None), None, "unknown exit shows nothing");
         assert_eq!(failure_code(false, Some(1)), None, "a running block is not a failure");
+    }
+
+    /// r2-09 (Neon #4): a click on a dead terminal relaunches it only when
+    /// it is about nothing else.
+    #[test]
+    fn dead_click_relaunches_only_a_plain_body_click() {
+        assert!(relaunch_on_click(true, true, true, false), "the plain body click");
+        assert!(!relaunch_on_click(false, true, true, false), "running / asleep / reconnecting");
+        assert!(!relaunch_on_click(true, false, true, false), "a modifier click (Ctrl = link)");
+        assert!(
+            !relaunch_on_click(true, true, false, false),
+            "the press closed an overlay or a menu, or cleared a selection"
+        );
+        assert!(
+            !relaunch_on_click(true, true, true, true),
+            "a block toolbar button (Copy output / Run again)"
+        );
     }
 
     /// Preview row budget: what fits, capped, never zero.

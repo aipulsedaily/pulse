@@ -73,7 +73,9 @@ pub enum CandKind {
     /// Spawn the last-used shell in this directory. (§4.5 typed paths are a
     /// view-level row — `RowRef::Typed` — activated through `dir_spec`, so
     /// they never enter the candidate index.)
-    RecentDir { cwd: PathBuf },
+    /// `wsl`: a Linux directory of that distro — it opens there in that
+    /// distro, whatever last_spawn's shell (`recent_dir_row`).
+    RecentDir { cwd: PathBuf, wsl: Option<String> },
     ClaudeSession {
         session_id: Uuid,
         cwd: PathBuf,
@@ -203,7 +205,7 @@ fn dir_label(cwd: &Path) -> String {
 
 /// Auto-name grammar (D5, mirrors the old `default_name`): "Shell · dir",
 /// "Claude · dir", "cmd · dir", bare dir for custom commands. An EMPTY dir
-/// (a directory-less spec — shouldn't reach here since `nonempty_cwd` heals
+/// (a directory-less spec — shouldn't reach here since `win_dir` heals
 /// spawn cwds, but poisoned persisted specs exist) drops the " · " suffix
 /// instead of rendering a dangling "Ubuntu-24.04 · " header.
 pub fn auto_name(tag: &str, cwd: &Path) -> String {
@@ -236,27 +238,50 @@ pub fn auto_name(tag: &str, cwd: &Path) -> String {
     }
 }
 
-/// Heal a directory-less cwd before it becomes a Windows/WSL spawn: an ssh
-/// terminal's SpawnSpec carries an EMPTY cwd by design (P6c — no Windows-side
-/// directory), and anything inheriting it verbatim (`last_spawn` after an ssh
-/// create, a recent recorded in that state) spawned `wsl --cd ""` ⇒
-/// Wsl/E_INVALIDARG instant session death (2026-07-04 regression). Empty ⇒
-/// the user's home, mirroring `default_spawn`; non-empty passes through
-/// verbatim (POSIX restore cwds included).
-fn nonempty_cwd(cwd: &Path) -> PathBuf {
-    if cwd.as_os_str().is_empty() {
-        dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"))
-    } else {
-        cwd.to_path_buf()
+/// Is `s` an absolute WINDOWS directory: `C:\…` / `C:/…`, or UNC `\\…`?
+/// (A bare `C:` is drive-relative, never absolute.)
+fn win_abs(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+        || s.starts_with("\\\\")
+}
+
+/// Heal an inherited cwd before it becomes a WINDOWS-namespace spawn
+/// (PowerShell, pwsh, cmd, Claude, custom commands). Only an absolute Windows
+/// directory passes through verbatim:
+///  • EMPTY — an ssh terminal's SpawnSpec carries no directory by design
+///    (P6c), and inheriting it verbatim spawned `wsl --cd ""` ⇒
+///    Wsl/E_INVALIDARG instant session death (2026-07-04 regression);
+///  • a WSL directory — `~` (v0.1.1's WSL default) or a POSIX path from a
+///    WSL row / WSL recent. A Windows process cannot start in either: the
+///    daemon skipped the cwd and the session silently opened in the home dir
+///    while its metadata still said `~`. For a Claude terminal that broke
+///    resume outright — the session transcript is looked up under the
+///    recorded cwd (`claude_session_file`), never under the home dir Claude
+///    really ran in, so every relaunch re-sent `--session-id` for a session
+///    that already existed.
+///
+/// `/mnt/<drive>/…` is that drive's Windows directory, so it maps across
+/// (a WSL row in `/mnt/c/dev` followed by a PowerShell row opens `C:\dev`);
+/// anything else falls back to the user's home, mirroring `default_spawn`.
+fn win_dir(cwd: &Path) -> PathBuf {
+    let s = cwd.to_string_lossy();
+    if win_abs(&s) {
+        return cwd.to_path_buf();
     }
+    if let Some(local) = super::complete::posix_to_local(&s, None) {
+        return local;
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"))
 }
 
 /// Namespace-aware cwd heal (v0.1.1, the "WSL starts in /mnt/c/Users/<u>"
 /// fix): ssh keeps its by-design empty cwd; a WSL tag heals empty to `~`
 /// (the LINUX home — wsl.exe resolves `--cd ~` in-distro, any version, any
 /// default user), never to the WINDOWS home like every other family.
-/// Explicit directories still pass through verbatim for every tag ("open
-/// this Windows project in WSL" via /mnt is a feature).
+/// Explicit Windows directories pass through verbatim for every tag ("open
+/// this Windows project in WSL" via /mnt is a feature); a Windows-namespace
+/// tag never keeps a WSL directory (`win_dir`).
 fn heal_cwd(kind_tag: &str, cwd: &Path) -> PathBuf {
     if ssh_tag_host(kind_tag).is_some() {
         return cwd.to_path_buf();
@@ -268,7 +293,7 @@ fn heal_cwd(kind_tag: &str, cwd: &Path) -> PathBuf {
             cwd.to_path_buf()
         };
     }
-    nonempty_cwd(cwd)
+    win_dir(cwd)
 }
 
 /// First free " 2"/" 3"/… suffix among `taken` (case-exact, D5/§12.1-1).
@@ -498,8 +523,8 @@ pub fn custom_spec(
 ) -> Option<(NewTerminal, SpawnSpec)> {
     let mut tokens = split_args(prog_line);
     tokens.extend(split_args(args_line));
-    if tokens.is_empty() {
-        return None;
+    if tokens.first().is_none_or(|p| p.is_empty()) {
+        return None; // no program (an empty `""` is no program either)
     }
     let program = tokens.remove(0);
     let s = SpawnSpec {
@@ -507,7 +532,7 @@ pub fn custom_spec(
         program,
         args: tokens,
         // The caller passes last_spawn's cwd — heal an ssh-era empty one.
-        cwd: nonempty_cwd(cwd),
+        cwd: win_dir(cwd),
     };
     let nt = spec_from_spawn(&s, folder, taken)?;
     Some((nt, s))
@@ -578,7 +603,7 @@ pub fn spec_for(
                 } else if wsl_tag_distro(&ch.kind_tag).is_some() {
                     PathBuf::from("~")
                 } else {
-                    nonempty_cwd(&last.cwd)
+                    win_dir(&last.cwd)
                 },
             };
             let nt = spec_from_spawn(&s, folder, taken)?;
@@ -595,13 +620,22 @@ pub fn spec_for(
             s.cwd = heal_cwd(&s.kind_tag, &s.cwd);
             Some((nt, s))
         }
-        CandKind::RecentDir { cwd } => dir_spec(cwd, &dir_base(last), folder, taken),
+        CandKind::RecentDir { cwd, wsl: Some(distro) } => {
+            let wsl = SpawnSpec {
+                kind_tag: format!("wsl:{distro}"),
+                program: "wsl.exe".into(),
+                args: Vec::new(),
+                cwd: PathBuf::new(),
+            };
+            dir_spec(cwd, &wsl, folder, taken)
+        }
+        CandKind::RecentDir { cwd, wsl: None } => dir_spec(cwd, &dir_base(last), folder, taken),
         CandKind::ClaudeNew => {
             let s = SpawnSpec {
                 kind_tag: "claude".into(),
                 program: "claude".into(),
                 args: Vec::new(),
-                cwd: nonempty_cwd(&last.cwd),
+                cwd: win_dir(&last.cwd),
             };
             let nt = spec_from_spawn(&s, folder, taken)?;
             Some((nt, s))
@@ -657,19 +691,16 @@ pub fn build(
 ) -> Vec<Candidate> {
     let mut out = Vec::new();
 
-    // Suggested: last 3 distinct (kind_tag, cwd) combos, MRU-first (§4.3).
-    let mut seen: Vec<(&str, &Path)> = Vec::new();
+    // Suggested: last 3 distinct spawns (`same_spawn`), MRU-first (§4.3).
+    let mut seen: Vec<&SpawnSpec> = Vec::new();
     for s in recents {
         if !known_tag(&s.kind_tag) {
             continue; // refuse-over-guess: no row for tags we can't spawn
         }
-        if seen
-            .iter()
-            .any(|(t, c)| *t == s.kind_tag.as_str() && *c == s.cwd.as_path())
-        {
+        if seen.iter().any(|t| same_spawn(t, s)) {
             continue;
         }
-        seen.push((s.kind_tag.as_str(), s.cwd.as_path()));
+        seen.push(s);
         out.push(Candidate::new(
             CandKind::Suggestion { spec: s.clone() },
             display_kind(&s.kind_tag, &s.program),
@@ -702,56 +733,64 @@ pub fn build(
     out.push(Candidate::new(
         CandKind::ClaudeNew,
         "New Claude session".into(),
-        nonempty_cwd(last_cwd).to_string_lossy().into_owned(),
+        win_dir(last_cwd).to_string_lossy().into_owned(),
     ));
 
     // Recent directories: union of terminal cwd/live_cwd + block-rec cwds,
-    // case-insensitive dedupe, MRU by block started_ms, cap 12 (§4.3).
-    // An ssh terminal's directories are REMOTE paths (and its spawn cwd is
-    // empty by design): offered here they were a blank row plus remote dirs
-    // posing as local ones that no local shell can open. Skipped, as is any
-    // empty path.
-    let remote: HashSet<Uuid> = state
+    // deduped, MRU by block started_ms, cap 12 (§4.3). Every row must be a
+    // directory the launcher can really open (`recent_dir_row`): an ssh
+    // terminal's directories are REMOTE paths (and its spawn cwd is empty by
+    // design), a POSIX cwd inside a Windows shell is the world of a typed
+    // `ssh`/`sudo su` on another machine, and a WSL terminal's Linux
+    // directories exist only inside ITS distro. Offered as plain rows those
+    // spawned last_spawn's shell "in" a path Windows does not have — the
+    // session silently opened in the home dir instead.
+    let families: HashMap<Uuid, crate::state::ShellFamily> = state
         .terminals
         .iter()
-        .filter(|t| {
-            matches!(
-                crate::state::shell_family(&t.kind, &t.program, &t.args),
-                crate::state::ShellFamily::Ssh { .. }
-            )
-        })
-        .map(|t| t.id)
+        .map(|t| (t.id, crate::state::shell_family(&t.kind, &t.program, &t.args)))
         .collect();
-    let mut dirs: HashMap<String, (PathBuf, u64)> = HashMap::new();
+    let win_family = crate::state::ShellFamily::Other;
+    let mut dirs: HashMap<String, (PathBuf, Option<String>, u64)> = HashMap::new();
     let mut counts: HashMap<String, u32> = HashMap::new();
-    for t in state.terminals.iter().filter(|t| !remote.contains(&t.id)) {
+    for t in state.terminals.iter() {
+        let fam = families.get(&t.id).unwrap_or(&win_family);
         let eff = t.live_cwd.as_ref().unwrap_or(&t.cwd);
-        if !eff.as_os_str().is_empty() {
-            *counts.entry(dir_key(eff)).or_default() += 1;
+        if let Some((k, ..)) = recent_dir_row(eff, fam) {
+            *counts.entry(k).or_default() += 1;
         }
         for p in [Some(&t.cwd), t.live_cwd.as_ref()].into_iter().flatten() {
-            if !p.as_os_str().is_empty() {
-                dirs.entry(dir_key(p)).or_insert_with(|| (p.clone(), 0));
+            if let Some((k, p, wsl)) = recent_dir_row(p, fam) {
+                dirs.entry(k).or_insert((p, wsl, 0));
             }
         }
     }
-    for (_, recs) in blocks.iter().filter(|(id, _)| !remote.contains(id)) {
+    for (id, recs) in blocks.iter() {
+        let fam = families.get(id).unwrap_or(&win_family);
         for r in recs.iter() {
-            if let Some(c) = r.cwd.as_ref().filter(|c| !c.as_os_str().is_empty()) {
-                let e = dirs.entry(dir_key(c)).or_insert_with(|| (c.clone(), 0));
-                e.1 = e.1.max(r.started_ms);
+            let Some(c) = r.cwd.as_ref() else { continue };
+            if let Some((k, p, wsl)) = recent_dir_row(c, fam) {
+                let e = dirs.entry(k).or_insert((p, wsl, 0));
+                e.2 = e.2.max(r.started_ms);
             }
         }
     }
-    let mut dir_rows: Vec<(String, PathBuf, u64)> =
-        dirs.into_iter().map(|(k, (p, m))| (k, p, m)).collect();
-    dir_rows.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    let mut dir_rows: Vec<(String, PathBuf, Option<String>, u64)> =
+        dirs.into_iter().map(|(k, (p, w, m))| (k, p, w, m)).collect();
+    dir_rows.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)));
     dir_rows.truncate(12);
-    for (k, p, _) in dir_rows {
+    for (k, p, wsl, _) in dir_rows {
         let n = counts.get(&k).copied().unwrap_or(0);
-        let secondary = if n > 1 { format!("{n} terminals") } else { String::new() };
+        let count = (n > 1).then(|| format!("{n} terminals"));
+        // A Linux directory names the distro it opens in.
+        let secondary = match (&wsl, count) {
+            (Some(d), Some(c)) => format!("{c} \u{B7} {d} (WSL)"),
+            (Some(d), None) => format!("{d} (WSL)"),
+            (None, Some(c)) => c,
+            (None, None) => String::new(),
+        };
         out.push(Candidate::new(
-            CandKind::RecentDir { cwd: p.clone() },
+            CandKind::RecentDir { cwd: p.clone(), wsl },
             p.to_string_lossy().into_owned(),
             secondary,
         ));
@@ -795,6 +834,66 @@ pub fn build(
     out
 }
 
+/// Are two recorded spawns ONE suggestion? Same kind in the same directory —
+/// a Windows directory compared the way Windows does (`C:\dev` = `c:\dev\`),
+/// any other spelling exactly — and, for a custom command, the same program
+/// and arguments: `python bot.py` and `node dash.js` run from one folder are
+/// two different things to suggest, not one replacing the other.
+pub fn same_spawn(a: &SpawnSpec, b: &SpawnSpec) -> bool {
+    let key = |p: &Path| {
+        if win_abs(&p.to_string_lossy()) {
+            dir_key(p)
+        } else {
+            p.to_string_lossy().into_owned()
+        }
+    };
+    a.kind_tag == b.kind_tag
+        && key(&a.cwd) == key(&b.cwd)
+        && (a.kind_tag != "custom" || (a.program == b.program && a.args == b.args))
+}
+
+/// Classify one recorded directory of a terminal in `fam` as a launcher row:
+/// (dedupe key, the directory, the WSL distro it must open in). None = no
+/// row — the directory is not one this machine can open from the launcher.
+///  • An absolute Windows directory is a plain row, whatever recorded it
+///    (a WSL terminal started in `C:\proj` included).
+///  • A POSIX directory of a WSL terminal with a NAMED distro is a row bound
+///    to that distro: it opens `wsl -d <distro>` there, never last_spawn's
+///    PowerShell. Keyed case-sensitively, per distro (Linux paths are).
+///  • A default-distro WSL terminal has no name to bind to: only its
+///    `/mnt/<drive>/…` directories survive, as the Windows directory they are.
+///  • Everything else — a POSIX cwd under an ssh terminal or under a Windows
+///    shell (a typed `ssh host`, `sudo su` on the far side), `~`, relative or
+///    empty paths — is skipped.
+fn recent_dir_row(
+    p: &Path,
+    fam: &crate::state::ShellFamily,
+) -> Option<(String, PathBuf, Option<String>)> {
+    use crate::state::ShellFamily;
+    let s = p.to_string_lossy();
+    if matches!(fam, ShellFamily::Ssh { .. }) {
+        return None;
+    }
+    if win_abs(&s) {
+        return Some((dir_key(p), p.to_path_buf(), None));
+    }
+    if !s.starts_with('/') {
+        return None;
+    }
+    match fam {
+        ShellFamily::WslShell { distro: Some(d) } => {
+            let t = s.trim_end_matches('/');
+            let t = if t.is_empty() { "/" } else { t };
+            Some((format!("wsl:{}:{t}", d.to_lowercase()), p.to_path_buf(), Some(d.clone())))
+        }
+        ShellFamily::WslShell { distro: None } => {
+            let local = super::complete::posix_to_local(&s, None)?;
+            Some((dir_key(&local), local, None))
+        }
+        _ => None,
+    }
+}
+
 /// Recent-directory dedupe key: case-insensitive, and blind to a trailing
 /// separator (`C:\dev` and `C:\dev\` were two rows, splitting the
 /// "N terminals" count). A root (`C:\`, `/`) keeps its separator.
@@ -836,22 +935,40 @@ fn short_age(t: SystemTime) -> String {
 
 /// Quote-aware command line splitter (moved from gui/mod.rs with the form
 /// modal's deletion — the custom expansion is now its only user).
+///
+/// r2-09: any whitespace separates (a pasted tab glued `-o\tKey=v` into one
+/// broken argument); `"…"` and `'…'` both group, so the ssh line's
+/// `-o 'ProxyCommand=ssh -W %h:%p jump' host` stays three arguments instead of
+/// five with literal quotes in them; and an explicitly empty `""` / `''` is a
+/// real (empty) argument, not nothing. A `'` opens a quote only at the START
+/// of an argument: mid-word it is an apostrophe — `C:\Users\O'Brien\tool.exe`
+/// is one path.
 pub fn split_args(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut in_quotes = false;
-    for c in s.trim().chars() {
-        match c {
-            '"' => in_quotes = !in_quotes,
-            ' ' if !in_quotes => {
-                if !cur.is_empty() {
+    let mut in_tok = false;
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || (c == '\'' && !in_tok) => {
+                quote = Some(c);
+                in_tok = true;
+            }
+            None if c.is_whitespace() => {
+                if in_tok {
                     out.push(std::mem::take(&mut cur));
+                    in_tok = false;
                 }
             }
-            _ => cur.push(c),
+            None => {
+                cur.push(c);
+                in_tok = true;
+            }
         }
     }
-    if !cur.is_empty() {
+    if in_tok {
         out.push(cur);
     }
     out
@@ -971,6 +1088,104 @@ pub struct TypedDir {
     pub at: Instant,
     pub checked: bool,
     pub dir: Option<PathBuf>,
+    /// A UNC probe running on its own thread: a share on an unreachable host
+    /// can take seconds to answer, and `is_dir` on the paint thread froze the
+    /// whole window for that long, once per settled keystroke.
+    pending: Option<std::sync::mpsc::Receiver<bool>>,
+}
+
+/// How long a typed path must sit still before it is probed.
+const TYPED_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Repaint cadence while a UNC probe is in flight.
+const TYPED_POLL: Duration = Duration::from_millis(50);
+
+/// One `is_dir` answer: now, or later from a probe thread.
+pub(crate) enum ProbeJob {
+    Done(bool),
+    Async(std::sync::mpsc::Receiver<bool>),
+}
+
+/// The production probe: a local path inline (one cheap stat), a UNC path on
+/// a throwaway thread whose answer is polled (`typed_probe`).
+fn probe_job(p: PathBuf) -> ProbeJob {
+    if !p.to_string_lossy().starts_with("\\\\") {
+        return ProbeJob::Done(p.is_dir());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(p.is_dir());
+    });
+    ProbeJob::Async(rx)
+}
+
+/// What the typed-path probe still owes after one advance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeWait {
+    /// Repaint after this long (the debounce, or the UNC poll).
+    pub repaint: Option<Duration>,
+    /// The query is path-shaped and its answer is not in yet.
+    pub unresolved: bool,
+}
+
+/// Advance the §4.5 typed-path probe. `settle`: answer NOW instead of after
+/// the debounce — an Enter is asking for the typed row. Without it, Enter
+/// within 250ms of typing a path activated whatever row the half-typed query
+/// happened to leave on top (a recent directory under it, a Claude session
+/// whose cwd matched, or, with nothing matching, the Custom expansion): the
+/// typed row it was meant for did not exist yet. Pure but for `check`, which
+/// tests inject.
+pub(crate) fn typed_probe(
+    st: &mut LauncherState,
+    now: Instant,
+    settle: bool,
+    check: &dyn Fn(PathBuf) -> ProbeJob,
+) -> ProbeWait {
+    let idle = ProbeWait { repaint: None, unresolved: false };
+    if !query_is_pathish(&st.query) {
+        st.typed = None;
+        return idle;
+    }
+    if st.typed.as_ref().is_none_or(|t| t.q != st.query) {
+        st.typed = Some(TypedDir {
+            q: st.query.clone(),
+            at: now,
+            checked: false,
+            dir: None,
+            pending: None,
+        });
+    }
+    let Some(td) = st.typed.as_mut() else { return idle };
+    if let Some(rx) = &td.pending {
+        let answer = match rx.try_recv() {
+            Ok(yes) => yes,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                return ProbeWait { repaint: Some(TYPED_POLL), unresolved: true };
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        };
+        td.pending = None;
+        td.checked = true;
+        td.dir = answer.then(|| PathBuf::from(clean_typed_path(&td.q)));
+    }
+    if td.checked {
+        return idle;
+    }
+    let elapsed = now.saturating_duration_since(td.at);
+    if elapsed < TYPED_DEBOUNCE && !settle {
+        return ProbeWait { repaint: Some(TYPED_DEBOUNCE - elapsed), unresolved: true };
+    }
+    let p = PathBuf::from(clean_typed_path(&td.q));
+    match check(p.clone()) {
+        ProbeJob::Done(yes) => {
+            td.checked = true;
+            td.dir = yes.then_some(p);
+            idle
+        }
+        ProbeJob::Async(rx) => {
+            td.pending = Some(rx);
+            ProbeWait { repaint: Some(TYPED_POLL), unresolved: true }
+        }
+    }
 }
 
 pub struct LauncherState {
@@ -1187,6 +1402,9 @@ fn glyph_for(kind: &CandKind) -> Icon {
     }
 }
 
+/// ~/.ssh/config host rows shown with an empty query (see `build_plan`).
+const SSH_HOSTS_IDLE: usize = 5;
+
 /// Display plan: typed row first, then filtered rows grouped by section in
 /// order, section labels only for non-empty sections; empty-query caps
 /// (Recent 5 / Claude 3, §4.3); the Custom row always present.
@@ -1210,11 +1428,27 @@ fn build_plan(st: &LauncherState) -> Vec<Item> {
         } else {
             usize::MAX
         };
+        // ~/.ssh/config hosts ride the SHELLS section; with an empty query
+        // only the first few show (r2-09, Neon #29: a 40-host config pushed
+        // the recent directories, the Claude sessions and Custom pages
+        // down). Typing still searches every host.
+        let mut config_hosts = 0usize;
         let rows: Vec<u32> = st
             .hits
             .iter()
             .copied()
             .filter(|&i| section_of(&st.cands[i as usize].kind) == sec)
+            .filter(|&i| {
+                let host_row = matches!(
+                    &st.cands[i as usize].kind,
+                    CandKind::Shell(ch) if ssh_tag_host(&ch.kind_tag).is_some()
+                );
+                if !(empty_q && host_row) {
+                    return true;
+                }
+                config_hosts += 1;
+                config_hosts <= SSH_HOSTS_IDLE
+            })
             .take(cap)
             .collect();
         if rows.is_empty() {
@@ -1252,34 +1486,6 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
     ui.set_width(vc.width);
     ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-    // ── typed-path probe (§4.5): debounce 250ms, then ONE is_dir ──
-    if query_is_pathish(&st.query) {
-        let stale = st.typed.as_ref().is_none_or(|t| t.q != st.query);
-        if stale {
-            st.typed = Some(TypedDir {
-                q: st.query.clone(),
-                at: Instant::now(),
-                checked: false,
-                dir: None,
-            });
-        }
-        if let Some(td) = &mut st.typed {
-            if !td.checked {
-                let elapsed = td.at.elapsed();
-                if elapsed >= Duration::from_millis(250) {
-                    td.checked = true;
-                    let p = PathBuf::from(clean_typed_path(&td.q));
-                    td.dir = p.is_dir().then_some(p);
-                } else {
-                    ui.ctx()
-                        .request_repaint_after(Duration::from_millis(250) - elapsed);
-                }
-            }
-        }
-    } else {
-        st.typed = None;
-    }
-
     // ── consume nav keys BEFORE any TextEdit shows (§8, P3/P4 pattern) ──
     let (up, down, enter) = if vc.keys_enabled {
         ui.ctx().input_mut(|i| {
@@ -1292,6 +1498,19 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
     } else {
         (false, false, false)
     };
+
+    // ── typed-path probe (§4.5): debounce 250ms, then ONE is_dir — at once
+    // when this Enter is asking for a row (`typed_probe`). ──
+    let activating = enter
+        && !st.folder_menu
+        && enter_act(st.custom_open, st.ssh_open) == EnterAct::ActivateSel;
+    let wait = typed_probe(st, Instant::now(), activating, &probe_job);
+    if let Some(d) = wait.repaint {
+        ui.ctx().request_repaint_after(d);
+    }
+    // A share still answering: this Enter waits for its row rather than
+    // activating whatever the half-resolved list shows.
+    let enter = enter && !(activating && wait.unresolved);
     let esc = vc.keys_enabled
         && (st.folder_menu
             || st.custom_open
@@ -1435,7 +1654,7 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
             }
         }
     }
-    let custom_ready = !split_args(&st.custom_prog).is_empty();
+    let custom_ready = split_args(&st.custom_prog).first().is_some_and(|p| !p.is_empty());
     // Same validation the daemon's classifier applies: a destination exists
     // and is the last token (anything after it would be a remote command).
     let ssh_ready = crate::state::ssh_destination(&split_args(&st.ssh_host)).is_some();
@@ -2598,7 +2817,7 @@ mod tests {
         let cands = vec![
             Candidate::new(CandKind::ClaudeNew, "New Claude session".into(), String::new()),
             Candidate::new(
-                CandKind::RecentDir { cwd: PathBuf::from("C:\\Proj") },
+                CandKind::RecentDir { cwd: PathBuf::from("C:\\Proj"), wsl: None },
                 "C:\\Proj".into(),
                 "3 terminals".into(),
             ),
@@ -2637,7 +2856,7 @@ mod tests {
 
         // Dir row uses the row's dir + last_spawn's shell.
         let dir = Candidate::new(
-            CandKind::RecentDir { cwd: PathBuf::from("C:\\Elsewhere") },
+            CandKind::RecentDir { cwd: PathBuf::from("C:\\Elsewhere"), wsl: None },
             "C:\\Elsewhere".into(),
             String::new(),
         );
@@ -2833,6 +3052,27 @@ mod tests {
         assert_eq!(nt.args, vec!["run"]);
     }
 
+    /// r2-09 (Neon #22): tabs separate, single quotes group, empty quoted
+    /// arguments survive — and a mid-word apostrophe is just an apostrophe.
+    #[test]
+    fn split_args_quotes_tabs_and_empties() {
+        assert_eq!(split_args("-o\tStrictHostKeyChecking=no  host"), vec!["-o", "StrictHostKeyChecking=no", "host"]);
+        assert_eq!(
+            split_args("-o 'ProxyCommand=ssh -W %h:%p jump' prod"),
+            vec!["-o", "ProxyCommand=ssh -W %h:%p jump", "prod"]
+        );
+        assert_eq!(split_args("bash -c 'echo \"hi\"'"), vec!["bash", "-c", "echo \"hi\""]);
+        assert_eq!(split_args("tool --prefix \"\" x ''"), vec!["tool", "--prefix", "", "x", ""]);
+        assert_eq!(split_args(r"C:\Users\O'Brien\tool.exe run"), vec![r"C:\Users\O'Brien\tool.exe", "run"]);
+        assert_eq!(split_args("  "), Vec::<String>::new());
+        // The ssh expansion: a quoted option no longer leaks a fake
+        // destination, and the host is still the last word.
+        let (nt, _) = ssh_spec("-o 'ProxyJump=a b' prod", true, None, &[]).unwrap();
+        assert_eq!(nt.args, vec!["-o", "ProxyJump=a b", "prod"]);
+        // An empty program is no program.
+        assert!(custom_spec("\"\"", "x", Path::new("C:\\"), None, &[]).is_none());
+    }
+
     // §12.1-6
     #[test]
     fn pending_resolution() {
@@ -2998,6 +3238,7 @@ mod tests {
             at: Instant::now(),
             checked: true,
             dir: Some(PathBuf::from("C:\\SomeDir")),
+            pending: None,
         });
         let plan = build_plan(&st);
         assert!(
@@ -3074,6 +3315,7 @@ mod tests {
             at: Instant::now(),
             checked: true,
             dir: Some(PathBuf::from("C:\\Some")),
+            pending: None,
         });
         clear_query(&mut st);
         assert!(st.query.is_empty());
@@ -3126,7 +3368,7 @@ mod tests {
             cwd: PathBuf::new(),
         };
         let cand = Candidate::new(
-            CandKind::RecentDir { cwd: PathBuf::from("C:\\proj") },
+            CandKind::RecentDir { cwd: PathBuf::from("C:\\proj"), wsl: None },
             "C:\\proj".into(),
             String::new(),
         );
@@ -3213,5 +3455,310 @@ mod tests {
             .unwrap();
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
         assert_eq!(row.secondary, home.to_string_lossy());
+    }
+
+    fn shell_row(tag: &str) -> Candidate {
+        Candidate::new(
+            CandKind::Shell(ShellChoice {
+                kind_tag: tag.into(),
+                label: tag.into(),
+                detail: String::new(),
+            }),
+            tag.into(),
+            String::new(),
+        )
+    }
+
+    /// r2-09: after a WSL row (last_spawn cwd `~`, or a Linux path from a
+    /// WSL recent) a WINDOWS-namespace spawn — PowerShell, cmd, New Claude,
+    /// Custom, a replayed recent — inherited that directory verbatim. The
+    /// daemon skipped a cwd Windows cannot enter, so the session opened in
+    /// the home dir while its metadata said `~`; a Claude terminal then
+    /// looked its transcript up under `~` and never resumed.
+    #[test]
+    fn windows_spawns_never_inherit_a_wsl_directory() {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
+        for wsl_cwd in ["~", "/home/dev/proj", "relative"] {
+            let last = spawn("wsl:Ubuntu", wsl_cwd);
+            for tag in ["powershell", "pwsh", "cmd"] {
+                let (nt, sp) = spec_for(&shell_row(tag), &last, None, &[]).unwrap();
+                assert_eq!(nt.cwd, home, "{tag} after a WSL spawn in {wsl_cwd}");
+                assert_eq!(sp.cwd, home, "the recorded spec is healed too");
+            }
+            let claude = Candidate::new(CandKind::ClaudeNew, "New Claude session".into(), String::new());
+            let (nt, sp) = spec_for(&claude, &last, None, &[]).unwrap();
+            assert_eq!(nt.cwd, home, "Claude after a WSL spawn in {wsl_cwd}");
+            assert_eq!(sp.cwd, home);
+            assert_ne!(nt.name, "Claude \u{B7} ~");
+            let (nt, _) = custom_spec("python", "", &last.cwd, None, &[]).unwrap();
+            assert_eq!(nt.cwd, home, "custom after a WSL spawn in {wsl_cwd}");
+            // The New-Claude row says where it will really open.
+            let cands =
+                build(&SharedState::default(), &[], &degraded_shells(), &[], &[], &last.cwd);
+            let row = cands.iter().find(|c| matches!(c.kind, CandKind::ClaudeNew)).unwrap();
+            assert_eq!(row.secondary, home.to_string_lossy());
+            // A recent recorded in that state replays healed.
+            let poisoned = spawn("claude", wsl_cwd);
+            assert_eq!(spec_from_spawn(&poisoned, None, &[]).unwrap().cwd, home);
+        }
+        // An automount directory IS a Windows directory: it maps across.
+        let last = spawn("wsl:Ubuntu", "/mnt/c/dev/app");
+        let (nt, _) = spec_for(&shell_row("powershell"), &last, None, &[]).unwrap();
+        assert_eq!(nt.cwd, PathBuf::from("C:\\dev\\app"));
+        // Windows directories (drive and UNC) pass through untouched, and the
+        // WSL row itself still keeps its Linux home.
+        let last = spawn("powershell", "\\\\nas\\share\\x");
+        let (nt, _) = spec_for(&shell_row("cmd"), &last, None, &[]).unwrap();
+        assert_eq!(nt.cwd, PathBuf::from("\\\\nas\\share\\x"));
+        let (nt, _) = spec_for(&shell_row("wsl:Ubuntu"), &spawn("powershell", "C:\\w"), None, &[]).unwrap();
+        assert_eq!(nt.cwd, PathBuf::from("~"));
+        assert_eq!(
+            spec_from_spawn(&spawn("wsl:Ubuntu", "/home/dev"), None, &[]).unwrap().cwd,
+            PathBuf::from("/home/dev"),
+            "a WSL spawn keeps its Linux directory"
+        );
+    }
+
+    fn wsl_term(name: &str, distro: Option<&str>, live: &str) -> TerminalMeta {
+        let mut t = term(name, "~", TermKind::Shell);
+        t.program = "wsl.exe".into();
+        t.args = distro.map(|d| vec!["-d".into(), d.into()]).unwrap_or_default();
+        t.live_cwd = Some(PathBuf::from(live));
+        t
+    }
+
+    fn dir_rows(cands: &[Candidate]) -> Vec<(String, Option<String>, String)> {
+        cands
+            .iter()
+            .filter_map(|c| match &c.kind {
+                CandKind::RecentDir { cwd, wsl } => Some((
+                    cwd.to_string_lossy().into_owned(),
+                    wsl.clone(),
+                    c.secondary.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// r2-09: RECENT DIRECTORIES offers only directories it can open. A
+    /// POSIX cwd under a Windows shell (a typed `ssh box` / `sudo su` — the
+    /// remote world reports its own `$PWD`) was offered as a local folder,
+    /// and a WSL terminal's Linux directories opened last_spawn's PowerShell
+    /// "in" `/home/...` (which Windows does not have: the home dir instead).
+    #[test]
+    fn recent_dirs_are_directories_the_launcher_can_open() {
+        let mut state = SharedState::default();
+        let mut pwsh = term("ps", "C:\\work", TermKind::Shell);
+        pwsh.live_cwd = Some(PathBuf::from("/root/bots")); // typed ssh + sudo su
+        let pwsh_id = pwsh.id;
+        let ubuntu = wsl_term("u", Some("Ubuntu"), "/home/dev/proj");
+        let ubuntu_id = ubuntu.id;
+        let dflt = wsl_term("d", None, "/mnt/c/work");
+        let poisoned = term("old", "~", TermKind::Shell); // an old `~` launch
+        let here = term("ps2", "C:\\Work\\", TermKind::Shell);
+        state.terminals = vec![pwsh, ubuntu, dflt, poisoned, here];
+        let pwsh_recs = vec![rec("/srv/trading", 900), rec("C:\\work", 100)];
+        let ubuntu_recs = vec![rec("/home/dev/proj/", 800), rec("/home/dev/Proj", 700)];
+        let blocks: Vec<(Uuid, &[BlockRec])> =
+            vec![(pwsh_id, pwsh_recs.as_slice()), (ubuntu_id, ubuntu_recs.as_slice())];
+        let cands = build(&state, &blocks, &degraded_shells(), &[], &[], Path::new("C:\\"));
+        let rows = dir_rows(&cands);
+        assert_eq!(
+            rows,
+            vec![
+                ("/home/dev/proj".into(), Some("Ubuntu".into()), "Ubuntu (WSL)".into()),
+                ("/home/dev/Proj".into(), Some("Ubuntu".into()), "Ubuntu (WSL)".into()),
+                // The default-distro automount dir is C:\work: one row, and
+                // both terminals LIVING there are counted (the typed-ssh
+                // pwsh tab lives on the remote box, so it is not).
+                ("C:\\work".into(), None, "2 terminals".into()),
+            ],
+            "no remote /root or /srv row, no `~` row, Linux paths case-sensitive"
+        );
+
+        // The Linux row opens its own distro there, whatever last_spawn says.
+        let row = cands
+            .iter()
+            .find(|c| matches!(&c.kind, CandKind::RecentDir { wsl: Some(_), .. }))
+            .unwrap();
+        let (nt, sp) = spec_for(row, &spawn("powershell", "C:\\x"), None, &[]).unwrap();
+        assert_eq!(nt.program, "wsl.exe");
+        assert_eq!(nt.args, vec!["-d".to_string(), "Ubuntu".into()]);
+        assert_eq!(nt.cwd, PathBuf::from("/home/dev/proj"));
+        assert_eq!(sp.kind_tag, "wsl:Ubuntu");
+        // A Windows row still follows last_spawn's shell.
+        let win = cands
+            .iter()
+            .find(|c| matches!(&c.kind, CandKind::RecentDir { wsl: None, .. }))
+            .unwrap();
+        let (nt, _) = spec_for(win, &spawn("cmd", "C:\\x"), None, &[]).unwrap();
+        assert_eq!((nt.program.as_str(), nt.cwd.clone()), ("cmd.exe", PathBuf::from("C:\\work")));
+    }
+
+    /// r2-09 (Neon #21): two custom commands from one folder are two
+    /// suggestions; Windows directories dedupe the way Windows compares them.
+    #[test]
+    fn suggestions_keep_distinct_custom_commands() {
+        let custom = |prog: &str, args: &[&str]| SpawnSpec {
+            kind_tag: "custom".into(),
+            program: prog.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            cwd: PathBuf::from("C:\\work"),
+        };
+        let recents = vec![
+            custom("python", &["bot.py"]),
+            custom("node", &["dash.js"]),
+            custom("python", &["bot.py"]), // a true repeat
+            spawn("powershell", "C:\\Dev"),
+            spawn("powershell", "c:\\dev\\"), // the same directory
+        ];
+        let cands = build(&SharedState::default(), &[], &degraded_shells(), &[], &recents, Path::new("C:\\"));
+        let labels: Vec<&str> = cands
+            .iter()
+            .filter(|c| matches!(c.kind, CandKind::Suggestion { .. }))
+            .map(|c| c.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["python", "node", "PowerShell"]);
+        assert!(same_spawn(&spawn("wsl:U", "/home/a"), &spawn("wsl:U", "/home/a")));
+        assert!(!same_spawn(&spawn("wsl:U", "/home/A"), &spawn("wsl:U", "/home/a")), "Linux paths are case-sensitive");
+    }
+
+    /// r2-09 (Neon #29): with an empty query only the first few
+    /// ~/.ssh/config hosts show; a query searches them all.
+    #[test]
+    fn idle_launcher_caps_config_host_rows() {
+        let mut shells = degraded_shells();
+        for i in 0..12 {
+            shells.push(ShellChoice {
+                kind_tag: format!("ssh:host{i:02}"),
+                label: format!("host{i:02} (ssh)"),
+                detail: "~/.ssh/config".into(),
+            });
+        }
+        let mut st = LauncherState::new(None, false, shells.clone(), Vec::new());
+        st.cands = build(&SharedState::default(), &[], &shells, &[], &[], Path::new("C:\\"));
+        st.hits = filter(&st.cands, "");
+        let shown = |st: &LauncherState| -> Vec<String> {
+            build_plan(st)
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Row(RowRef::Cand(c)) => Some(st.cands[*c as usize].label.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let idle = shown(&st);
+        assert_eq!(idle.iter().filter(|l| l.ends_with("(ssh)")).count(), SSH_HOSTS_IDLE);
+        for keep in ["PowerShell", "cmd", "ssh to\u{2026}", "New Claude session", "Custom command\u{2026}"] {
+            assert!(idle.iter().any(|l| l == keep), "{keep} always shows");
+        }
+        st.query = "host1".into();
+        st.hits = filter(&st.cands, &st.query);
+        assert_eq!(shown(&st).iter().filter(|l| l.ends_with("(ssh)")).count(), 2, "host10, host11");
+        st.query = "host".into();
+        st.hits = filter(&st.cands, &st.query);
+        assert_eq!(shown(&st).iter().filter(|l| l.ends_with("(ssh)")).count(), 12);
+    }
+
+    /// r2-09: the whole view path — a path typed and Enter pressed in the
+    /// SAME breath activates the typed row, never the list under it.
+    #[test]
+    fn view_enter_right_after_a_path_opens_it() {
+        let dir = std::env::temp_dir();
+        let ctx = egui::Context::default();
+        let mut st = LauncherState::new(None, false, degraded_shells(), Vec::new());
+        st.cands = build(&SharedState::default(), &[], &degraded_shells(), &[], &[], Path::new("C:\\"));
+        st.query = dir.to_string_lossy().into_owned();
+        st.hits = filter(&st.cands, &st.query);
+        let folders = Vec::new();
+        let vc = ViewCtx { folders: &folders, keys_enabled: true, embedded: false, width: 600.0, max_h: 400.0 };
+        let mut out = LauncherOut::default();
+        let raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(raw, |ui| {
+            out = view(ui, &mut st, &vc);
+        });
+        match out.activate {
+            Some(Activation::Typed(p)) => assert_eq!(p, PathBuf::from(clean_typed_path(&dir.to_string_lossy()))),
+            Some(_) => panic!("Enter activated another row"),
+            None => panic!("Enter did nothing"),
+        }
+    }
+
+    /// Inline `is_dir` answers for the typed-path probe tests.
+    fn answer(yes: bool) -> impl Fn(PathBuf) -> ProbeJob {
+        move |_| ProbeJob::Done(yes)
+    }
+
+    /// r2-09: Enter within the 250ms debounce of typing a path activated the
+    /// row the half-filtered list left on top (or opened the Custom form):
+    /// the typed row did not exist yet. An activating Enter settles the
+    /// probe at once.
+    #[test]
+    fn enter_settles_the_typed_path_probe() {
+        let t0 = Instant::now();
+        let mut st = LauncherState::new(None, false, Vec::new(), Vec::new());
+        st.query = "C:\\dev".into();
+        let w = typed_probe(&mut st, t0, false, &answer(true));
+        assert!(w.unresolved && w.repaint.is_some(), "debouncing: {w:?}");
+        assert!(st.typed.as_ref().is_some_and(|t| t.dir.is_none()));
+        assert!(!build_plan(&st).iter().any(|i| matches!(i, Item::Row(RowRef::Typed))));
+        // The Enter on the next frame (still inside the debounce) settles it.
+        let w = typed_probe(&mut st, t0 + Duration::from_millis(40), true, &answer(true));
+        assert_eq!(w, ProbeWait { repaint: None, unresolved: false });
+        assert!(matches!(build_plan(&st)[0], Item::Row(RowRef::Typed)), "the typed row leads");
+        // A path that is not a directory settles to no row, and Enter then
+        // falls through to the list as before.
+        st.query = "C:\\nope".into();
+        let w = typed_probe(&mut st, t0, true, &answer(false));
+        assert!(!w.unresolved);
+        assert!(st.typed.as_ref().is_some_and(|t| t.checked && t.dir.is_none()));
+        // Without an Enter the debounce still runs its course.
+        st.query = "C:\\later".into();
+        assert!(typed_probe(&mut st, t0, false, &answer(true)).unresolved);
+        let w = typed_probe(&mut st, t0 + TYPED_DEBOUNCE, false, &answer(true));
+        assert!(!w.unresolved);
+        assert!(st.typed.as_ref().is_some_and(|t| t.dir.is_some()));
+        // Not a path: no probe at all.
+        st.query = "pwsh".into();
+        assert_eq!(typed_probe(&mut st, t0, true, &answer(true)), ProbeWait { repaint: None, unresolved: false });
+        assert!(st.typed.is_none());
+    }
+
+    /// r2-09: a UNC path is probed off the paint thread (an unreachable host
+    /// froze the window for seconds per settled keystroke); while it is out,
+    /// the probe stays unresolved — Enter waits — and the answer lands later.
+    #[test]
+    fn unc_probe_runs_off_the_paint_thread() {
+        let t0 = Instant::now();
+        let mut st = LauncherState::new(None, false, Vec::new(), Vec::new());
+        st.query = "\\\\nas\\share".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rx = std::cell::RefCell::new(Some(rx));
+        let job = |_: PathBuf| ProbeJob::Async(rx.borrow_mut().take().expect("one probe"));
+        let w = typed_probe(&mut st, t0, true, &job);
+        assert_eq!(w, ProbeWait { repaint: Some(TYPED_POLL), unresolved: true });
+        // Polled while out: still unresolved, no second probe started.
+        let w = typed_probe(&mut st, t0 + Duration::from_millis(60), true, &job);
+        assert!(w.unresolved);
+        tx.send(true).unwrap();
+        let w = typed_probe(&mut st, t0 + Duration::from_millis(120), false, &job);
+        assert!(!w.unresolved);
+        assert_eq!(
+            st.typed.as_ref().and_then(|t| t.dir.clone()),
+            Some(PathBuf::from("\\\\nas\\share"))
+        );
+        // The production job really is asynchronous for UNC paths.
+        assert!(matches!(probe_job(PathBuf::from("\\\\nohost.invalid\\x")), ProbeJob::Async(_)));
+        assert!(matches!(probe_job(std::env::temp_dir()), ProbeJob::Done(true)));
     }
 }
