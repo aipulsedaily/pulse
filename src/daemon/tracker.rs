@@ -247,12 +247,57 @@ fn exe_stem(exe: &str) -> String {
 /// "@scope/gemini-cli/dist/index.js" and ".bin/gemini" both match "gemini",
 /// while "examples/…" does not match "amp").
 fn argv_names_tool(argv: &[String], needle: &str) -> bool {
-    argv.iter().skip(1).any(|arg| {
-        arg.to_ascii_lowercase().split(['/', '\\']).any(|comp| {
-            let stem = comp.split('.').next().unwrap_or(comp);
-            stem == needle || stem.starts_with(&format!("{needle}-")) || comp == needle
-        })
+    argv.iter().skip(1).any(|arg| arg_names_tool(arg, needle))
+}
+
+/// One argv element of `argv_names_tool`.
+fn arg_names_tool(arg: &str, needle: &str) -> bool {
+    arg.to_ascii_lowercase().split(['/', '\\']).any(|comp| {
+        let stem = comp.split('.').next().unwrap_or(comp);
+        stem == needle || stem.starts_with(&format!("{needle}-")) || comp == needle
     })
+}
+
+/// r2-03 (corpus B03-finite-cli-invocation): is this launch of an agent CLI
+/// a FINITE command rather than an interactive session — `claude -p …`,
+/// `claude update`, `claude mcp list`, `codex exec …`, `gemini -p …`,
+/// `--version` / `--help`? Those print and return; attributing them made the
+/// composer stand down (and the CLI attention latch arm) for something the
+/// user never talks to. Only the words AFTER the tool's own word count
+/// (`npx -p @anthropic-ai/claude-code` is npx's `-p`); the subcommand is the
+/// first of them, and only a known subcommand word — `claude "fix the
+/// tests"` is an interactive session with a first prompt.
+fn finite_invocation(adapter: &str, argv: &[String]) -> bool {
+    let (stems, needle): (&[&str], &str) = match adapter {
+        "claude" => (&["claude"], "claude-code"),
+        "codex" => (&["codex"], "codex"),
+        "gemini" => (&["gemini"], "gemini"),
+        _ => return false,
+    };
+    let at = argv
+        .iter()
+        .position(|a| stems.contains(&cmd_stem(a).as_str()) || arg_names_tool(a, needle));
+    let Some(rest) = at.map(|i| &argv[i + 1..]) else {
+        return false;
+    };
+    let flags: &[&str] = match adapter {
+        "claude" => &["-p", "--print", "-v", "--version", "-h", "--help"],
+        "codex" => &["-V", "--version", "-h", "--help"],
+        _ => &["-p", "--prompt", "-v", "--version", "-h", "--help"],
+    };
+    let subs: &[&str] = match adapter {
+        "claude" => &[
+            "update", "upgrade", "mcp", "config", "doctor", "install", "migrate-installer",
+            "setup-token", "plugin",
+        ],
+        "codex" => &[
+            "exec", "e", "login", "logout", "mcp", "mcp-server", "app-server", "completion",
+            "apply", "a", "debug", "help",
+        ],
+        _ => &["mcp", "extensions"],
+    };
+    rest.iter().any(|a| flags.contains(&a.as_str()) || a.starts_with("--print=") || a.starts_with("--prompt="))
+        || rest.first().is_some_and(|s| subs.contains(&s.as_str()))
 }
 
 /// Value after `flag` (space form) or `flag=value` form, for any of `flags`.
@@ -328,7 +373,9 @@ pub fn analyze(
             if !adapter.enabled {
                 continue;
             }
-            if adapter.matcher.matches(&stem, &argv) {
+            // r2-03: a print-and-exit launch (`claude -p`, `codex exec`) is
+            // not a session, here exactly as on the typed path.
+            if adapter.matcher.matches(&stem, &argv) && !finite_invocation(adapter.key, &argv) {
                 let cwd = procinfo::read_process_cwd(e.pid)
                     .or_else(|| live_cwd.clone())
                     .unwrap_or_default();
@@ -508,32 +555,73 @@ pub fn analyze_cmdline(cmd: &str, cwd: &Path) -> Option<InnerCli> {
     // command word — the adapters' argv readers are written for an argv
     // whose head IS the tool (`argv_names_tool` skips argv[0];
     // `argv_flag_value` scans every element).
-    let argv = strip_env_prefix(&words)?;
-    let stem = cmd_stem(argv.first()?);
-    for adapter in ADAPTERS {
-        if !adapter.enabled {
-            continue;
-        }
-        if adapter.matcher.matches(&stem, argv) {
-            let (token, confidence) = (adapter.extract)(argv, cwd, None);
-            // D11 sanitize: Explicit-or-nothing out of a remote analysis.
-            let (token, confidence) = match confidence {
-                CliConfidence::Explicit => (token, confidence),
-                _ => (None, CliConfidence::Ambiguous),
-            };
-            return Some(InnerCli {
-                adapter: adapter.key.to_string(),
-                resume_token: token,
-                confidence,
-                cwd: cwd.to_path_buf(),
-                nested: false,
-                // env-prefix-cli: this path reads ARGV. Whatever the D11
-                // sanitize leaves standing, the tool never spoke here.
-                token_self_reported: false,
-            });
+    //
+    // r2-03: `exec` and `sudo` wrappers are skipped too (`launch_argv`). A
+    // CLI started through sudo runs as ANOTHER account, whose session store
+    // this identity could never resume from — so it is attributed (it is a
+    // live CLI session) but carries no token: detection only.
+    let (argv, privileged) = launch_argv(&words)?;
+    let adapter = match_adapter(argv)?;
+    let (token, confidence) = (adapter.extract)(argv, cwd, None);
+    // D11 sanitize: Explicit-or-nothing out of a remote analysis.
+    let (token, confidence) = match confidence {
+        CliConfidence::Explicit if !privileged => (token, confidence),
+        _ => (None, CliConfidence::Ambiguous),
+    };
+    Some(InnerCli {
+        adapter: adapter.key.to_string(),
+        resume_token: token,
+        confidence,
+        cwd: cwd.to_path_buf(),
+        nested: false,
+        // env-prefix-cli: this path reads ARGV. Whatever the D11
+        // sanitize leaves standing, the tool never spoke here.
+        token_self_reported: false,
+    })
+}
+
+/// r2-03: the command word of a typed launch line, past an environment
+/// prefix and any `exec` / `sudo` wrappers (corpus B03-exec-wrapper,
+/// B03-sudo-wrapped-cli), plus whether a sudo was crossed. None: no command
+/// (`exec`, `sudo` alone, a refused `env` flag).
+fn launch_argv<S: AsRef<str>>(words: &[S]) -> Option<(&[S], bool)> {
+    let mut rest = words;
+    let mut privileged = false;
+    loop {
+        rest = strip_env_prefix(rest)?;
+        match cmd_stem(rest.first()?.as_ref()).as_str() {
+            "exec" => rest = exec_split(&rest[1..])?,
+            "sudo" => {
+                rest = sudo_split(&rest[1..]).1;
+                privileged = true;
+            }
+            _ => return Some((rest, privileged)),
         }
     }
-    None
+}
+
+/// r2-03: the enabled adapter this argv launches as an INTERACTIVE session
+/// (`finite_invocation` refuses the print-and-exit forms).
+fn match_adapter<S: AsRef<str>>(argv: &[S]) -> Option<&'static Adapter> {
+    let owned: Vec<String> = argv.iter().map(|s| s.as_ref().to_string()).collect();
+    let stem = cmd_stem(owned.first()?);
+    ADAPTERS.iter().find(|a| {
+        a.enabled && a.matcher.matches(&stem, &owned) && !finite_invocation(a.key, &owned)
+    })
+}
+
+/// r2-03 (corpus B03-attribution-lag): the adapter a hook-reported command
+/// line launches, judged from its TEXT alone — no store reads, no token —
+/// so the GUI can classify the exec it sees in its own stream the frame it
+/// arrives, a Snapshot round-trip before the daemon's `inner_cli` does. The
+/// same wrappers and `cd <dir> &&` head the daemon's classifier accepts.
+pub fn names_agent_cli(cmd: &str) -> Option<&'static str> {
+    let judge = |c: &str| {
+        let words = split_cmdline(c);
+        let (argv, _) = launch_argv(&words)?;
+        match_adapter(argv).map(|a| a.key)
+    };
+    judge(cmd).or_else(|| cd_head_tail(cmd).and_then(|(_, tail)| judge(tail)))
 }
 
 /// nested-shell-hooks: `analyze_cmdline` for the ONE compound shape Pulse
@@ -547,8 +635,8 @@ pub fn analyze_cmdline(cmd: &str, cwd: &Path) -> Option<InnerCli> {
 /// Concrete-witness only, never a guess: the tail is analyzed by the SAME
 /// adapter classifier, and the `cd` target replaces the reported cwd only
 /// when it is an ABSOLUTE literal in the line (a relative or expanded one
-/// keeps the shell's own hook-reported cwd). A `;`-chain is deliberately NOT
-/// split — `&&` is the shape whose tail is guaranteed to have run.
+/// keeps the shell's own hook-reported cwd). r2-03: a `cd <dir>;` head counts too
+/// (`cd_head_tail`) — the tail of a `;`-chain runs whatever the cd did.
 pub fn analyze_cmdline_with_cd(cmd: &str, cwd: &Path) -> Option<InnerCli> {
     if let Some(cli) = analyze_cmdline(cmd, cwd) {
         return Some(cli);
@@ -569,8 +657,7 @@ pub fn analyze_cmdline_with_cd(cmd: &str, cwd: &Path) -> Option<InnerCli> {
 /// head the classifier does, or a replayed step would re-record its own `cd`
 /// and grow one more `cd '<dir>' &&` per reconnect. Returns the
 /// unquoted cd target and the trimmed tail. `cd a b` is not a cd we
-/// understand; a `;`-chain is deliberately NOT split — `&&` is the shape
-/// whose tail is guaranteed to have run.
+/// understand. (r2-03: a `cd <dir>;` head splits too — see below.)
 ///
 /// r2-03 (Neon 03 #7): the head is split QUOTE-AWARE (`split_cmdline`), so
 /// the returned target is already unquoted. The whitespace split it replaces
@@ -581,7 +668,31 @@ pub fn analyze_cmdline_with_cd(cmd: &str, cwd: &Path) -> Option<InnerCli> {
 /// `split_cmdline` then reads it as more than one word only by accident —
 /// the two-word check below refuses everything else.)
 fn cd_head_tail(cmd: &str) -> Option<(String, &str)> {
-    let (head, tail) = cmd.split_once("&&")?;
+    // r2-03 (corpus B03-semicolon-chain): `cd /root/bot; claude` is the
+    // same launch typed the other common way — the tail runs either way,
+    // and the head is still only ever a plain two-word `cd <dir>`.
+    // The separator is found OUTSIDE quotes: Pulse types `cd '<dir>' && …`
+    // with the dir single-quoted, and a `;` or `&&` inside that dir must
+    // not split the head (the replay normaliser would keep a torn tail).
+    let cut = {
+        let b = cmd.as_bytes();
+        let (mut sq, mut dq, mut i) = (false, false, 0);
+        loop {
+            let c = *b.get(i)?;
+            match c {
+                // `'\''` (sh_single_quote's escaped quote): the backslash
+                // escapes the next byte outside single quotes.
+                b'\\' if !sq => i += 1,
+                b'\'' if !dq => sq = !sq,
+                b'"' if !sq => dq = !dq,
+                b';' if !sq && !dq => break (i, 1),
+                b'&' if !sq && !dq && b.get(i + 1) == Some(&b'&') => break (i, 2),
+                _ => {}
+            }
+            i += 1;
+        }
+    };
+    let (head, tail) = (&cmd[..cut.0], &cmd[cut.0 + cut.1..]);
     let words = split_cmdline(head);
     let [cd, target] = words.as_slice() else {
         // `cd` alone, `cd a b`: not a cd we understand.
@@ -645,12 +756,25 @@ pub fn nested_shell_cmd(cmd: &str) -> bool {
 /// `nested_shell_argv` is gone too: `FOO="a b" sudo su` now strips its env
 /// prefix correctly instead of failing closed.
 fn split_ws_quoted(cmd: &str) -> Vec<String> {
+    // r2-03 (corpus B03-single-quotes): SINGLE quotes group too — POSIX
+    // shells and PowerShell both read `'/home/me/my keys/prod.pem'` as one
+    // literal word; a `"` inside single quotes (and a `'` inside double
+    // quotes) is just a character. Backslashes are still never touched.
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quote = false;
+    let mut in_single = false;
     let mut started = false;
     for ch in cmd.chars() {
         match ch {
+            '\'' if !in_quote => {
+                in_single = !in_single;
+                started = true;
+            }
+            c if in_single => {
+                cur.push(c);
+                started = true;
+            }
             '"' => {
                 in_quote = !in_quote;
                 started = true; // `""` is a real (empty) argument
@@ -723,51 +847,20 @@ fn nested_shell_argv(argv: &[&str]) -> bool {
         // root bash`: the value letter eats the rest or the next word) and
         // the long value flags consume their operand (`--user root`).
         "sudo" => {
-            const SHORT_VAL: &str = "ugUhpCDRTrtB";
-            const LONG_VAL: &[&str] = &[
-                "--user", "--group", "--other-user", "--host", "--prompt", "--close-from",
-                "--chdir", "--role", "--type", "--command-timeout",
-            ];
-            let mut shell = false;
-            let mut i = 1;
-            let rest = loop {
-                let Some(a) = argv.get(i) else { break &argv[argv.len()..] };
-                if *a == "--" {
-                    break &argv[i + 1..];
-                }
-                if let Some(long) = a.strip_prefix("--") {
-                    let name = long.split('=').next().unwrap_or(long);
-                    if name == "login" || name == "shell" {
-                        shell = true;
-                    }
-                    let takes = LONG_VAL.contains(&&a[..2 + name.len()]) && !long.contains('=');
-                    i += if takes { 2 } else { 1 };
-                    continue;
-                }
-                let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) else {
-                    break &argv[i..]; // the command
-                };
-                let mut skip = 1;
-                for (k, ch) in cluster.char_indices() {
-                    if ch == 'i' || ch == 's' {
-                        shell = true;
-                    }
-                    if SHORT_VAL.contains(ch) {
-                        // `-uroot` carries its value; `-u root` takes the next word.
-                        if k + ch.len_utf8() == cluster.len() {
-                            skip = 2;
-                        }
-                        break;
-                    }
-                }
-                i += skip;
-            };
+            let (shell, rest) = sudo_split(&argv[1..]);
             if rest.is_empty() {
                 shell
             } else {
                 nested_shell_argv(rest)
             }
         }
+        // r2-03 (corpus B03-exec-wrapper): `exec sudo su` replaces the
+        // shell with the same nested shell `sudo su` opens.
+        "exec" => exec_split(&argv[1..]).is_some_and(nested_shell_argv),
+        // r2-03 (corpus B03-compose-exec): compose's exec allocates a tty by
+        // default, so `docker compose exec bot bash` is interactive as typed.
+        "docker" | "podman" if argv.get(1) == Some(&"compose") => compose_exec_shell(&argv[2..]),
+        "docker-compose" | "podman-compose" => compose_exec_shell(&argv[1..]),
         // typed-ssh-nested. The grammar lives in `state` next to
         // `ssh_destination`/`wsl_family` — the classifiers that decide the
         // same question for a PROGRAM-LEVEL terminal — so a typed opener and
@@ -779,6 +872,115 @@ fn nested_shell_argv(argv: &[&str]) -> bool {
         "distrobox" | "toolbox" => box_enter(&argv[1..]),
         _ => false,
     }
+}
+
+/// r2-03: sudo's own options split from the command it runs —
+/// `(shell, command)`, `shell` meaning `-i` / `-s` / `--login` / `--shell`
+/// was given. Short clusters are read letter by letter (`-iu deploy`,
+/// `-Eu root`: a value letter takes the rest of the cluster, or the next
+/// word when it ends the cluster) and the long value options consume their
+/// operand (`--user root`). `-i`/`-s` WITH a command (`sudo -i whoami`) run
+/// that command through the target shell and return — the caller judges
+/// the command, not the flag (Neon 03 #16: the flag alone used to read as
+/// an interactive shell and arm the hook injection for a finite command).
+fn sudo_split<S: AsRef<str>>(args: &[S]) -> (bool, &[S]) {
+    const SHORT_VAL: &str = "ugUhpCDRTrtB";
+    const LONG_VAL: &[&str] = &[
+        "user", "group", "other-user", "host", "prompt", "close-from", "chdir", "role", "type",
+        "command-timeout",
+    ];
+    let mut shell = false;
+    let mut i = 0;
+    loop {
+        let Some(a) = args.get(i).map(AsRef::as_ref) else { return (shell, &args[args.len()..]) };
+        if a == "--" {
+            return (shell, &args[i + 1..]);
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, _)) => (n, true),
+                None => (long, false),
+            };
+            if name == "login" || name == "shell" {
+                shell = true;
+            }
+            i += if LONG_VAL.contains(&name) && !inline { 2 } else { 1 };
+            continue;
+        }
+        let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) else {
+            return (shell, &args[i..]); // the command
+        };
+        let mut skip = 1;
+        for (k, ch) in cluster.char_indices() {
+            if ch == 'i' || ch == 's' {
+                shell = true;
+            }
+            if SHORT_VAL.contains(ch) {
+                // `-uroot` carries its value; `-u root` takes the next word.
+                if k + ch.len_utf8() == cluster.len() {
+                    skip = 2;
+                }
+                break;
+            }
+        }
+        i += skip;
+    }
+}
+
+/// r2-03: the command after a POSIX `exec [-cl] [-a name]` — None when
+/// there is none (`exec` alone, or a redirection-only `exec 3>file`, whose
+/// first word is not a command at all).
+fn exec_split<S: AsRef<str>>(args: &[S]) -> Option<&[S]> {
+    let mut i = 0;
+    while let Some(a) = args.get(i).map(AsRef::as_ref) {
+        match a {
+            "--" => {
+                i += 1;
+                break;
+            }
+            "-a" => i += 2,
+            a if a.starts_with('-') && a[1..].chars().all(|c| c == 'c' || c == 'l') => i += 1,
+            _ => break,
+        }
+    }
+    let rest = args.get(i..)?;
+    let first = rest.first()?.as_ref();
+    (!first.contains(['<', '>'])).then_some(rest)
+}
+
+/// r2-03 (corpus B03-compose-exec): `docker compose exec [opts] <service>
+/// <cmd…>` (and `docker-compose` / `podman-compose`). Compose allocates a
+/// tty by DEFAULT, so no `-it` is needed — `-T` / `--no-TTY` and `-d` /
+/// `--detach` are what make it finite. Same discipline as
+/// `container_exec_shell`: value options consume their operand, an
+/// unrecognised option ⇒ false, and the command after the service must
+/// itself classify as a nested shell.
+fn compose_exec_shell(args: &[&str]) -> bool {
+    let Some((sub, mut rest)) = args.split_first() else {
+        return false;
+    };
+    if *sub != "exec" {
+        return false;
+    }
+    while let Some((a, tail)) = rest.split_first() {
+        if !a.starts_with('-') {
+            return !tail.is_empty() && nested_shell_argv(tail);
+        }
+        rest = tail;
+        match *a {
+            "-T" | "--no-TTY" | "--no-tty" | "-d" | "--detach" => return false,
+            "--privileged" | "-i" | "--interactive" | "-t" | "--tty" => {}
+            "-e" | "--env" | "-u" | "--user" | "-w" | "--workdir" | "--index" => {
+                let Some((_, tail)) = rest.split_first() else { return false };
+                rest = tail;
+            }
+            a if a.split_once('=').is_some_and(|(k, _)| {
+                matches!(k, "--env" | "--user" | "--workdir" | "--index")
+            }) => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// typed-ssh-nested: `docker exec -it <container> <shell>` (and the
@@ -864,6 +1066,24 @@ fn container_exec_shell(args: &[&str]) -> bool {
 /// flag surface. The deprecated `kubectl exec -it pod bash` (no `--`) is
 /// FALSE by design.
 fn kubectl_exec_shell(args: &[&str]) -> bool {
+    // r2-03 (corpus B03-global-flags-before-exec): kubectl's GLOBAL options
+    // may precede the subcommand (`kubectl -n prod exec -it web-0 -- bash`).
+    // Only the known value-taking ones are skipped; any other leading
+    // option ⇒ false, as before.
+    const GLOBAL_VAL: &[&str] = &[
+        "-n", "--namespace", "--context", "--cluster", "--kubeconfig", "--user", "-s", "--server",
+        "--as", "--as-group", "--token", "--request-timeout",
+    ];
+    let mut args = args;
+    while let Some(a) = args.first().filter(|a| a.starts_with('-')) {
+        if a.split_once('=').is_some_and(|(k, _)| GLOBAL_VAL.contains(&k)) {
+            args = &args[1..];
+        } else if GLOBAL_VAL.contains(a) && args.len() >= 2 {
+            args = &args[2..];
+        } else {
+            return false;
+        }
+    }
     let Some((sub, rest)) = args.split_first() else {
         return false;
     };
@@ -942,14 +1162,28 @@ pub fn crosses_to_posix(cmd: &str) -> bool {
     // crosses_to_posix(cmd)`), so a prefix only one of them saw would read
     // `FOO=1 ssh host` as an interactive nested shell that does not cross
     // into a POSIX world, and the hook injection would never arm.
-    let argv = strip_env_prefix(&words).unwrap_or_default();
+    let mut argv = strip_env_prefix(&words).unwrap_or_default();
+    // r2-03: the same `exec` unwrap `nested_shell_argv` makes, so the two
+    // verdicts agree on `exec ssh host`.
+    if argv.first().is_some_and(|f| cmd_stem(f) == "exec") {
+        argv = exec_split(&argv[1..]).unwrap_or_default();
+    }
     let Some(first) = argv.first() else {
         return false;
     };
     let stem = cmd_stem(first);
     matches!(
         stem.as_str(),
-        "ssh" | "wsl" | "docker" | "podman" | "kubectl" | "oc" | "distrobox" | "toolbox"
+        "ssh"
+            | "wsl"
+            | "docker"
+            | "podman"
+            | "docker-compose"
+            | "podman-compose"
+            | "kubectl"
+            | "oc"
+            | "distrobox"
+            | "toolbox"
     )
 }
 
@@ -2120,9 +2354,14 @@ mod tests {
                 .cwd,
             here
         );
-        // Not our shape: `;`-chains (the tail may not have run), multi-word
-        // cd, a non-cd head, and a tail that names no adapter.
-        assert!(analyze_cmdline_with_cd("cd /etc; claude --resume abc", here).is_none());
+        // r2-03 (corpus B03-semicolon-chain): a `;`-chain's tail runs
+        // whatever the `cd` did, so `cd /etc; claude` IS a claude launch.
+        assert_eq!(
+            analyze_cmdline_with_cd("cd /etc; claude --resume abc", here).map(|c| c.cwd),
+            Some(PathBuf::from("/etc"))
+        );
+        // Not our shape: multi-word cd, a non-cd head, and a tail that
+        // names no adapter.
         assert!(analyze_cmdline_with_cd("cd /etc x && claude", here).is_none());
         assert!(analyze_cmdline_with_cd("ls /etc && claude", here).is_none());
         assert!(analyze_cmdline_with_cd("cd /etc && ls", here).is_none());
@@ -3977,5 +4216,87 @@ mod tests {
         assert!(ad.enabled && ad.matcher.matches("node", &argv));
         let (tok, conf) = (ad.extract)(&argv, Path::new("C:\\p"), None);
         assert_eq!((tok, conf), (None, CliConfidence::Ambiguous));
+    }
+
+    /// r2-03 (corpus B03): launch wrappers, finite invocations, and the
+    /// text-only classifier the GUI uses at feed time.
+    #[test]
+    fn launch_wrappers_and_finite_invocations() {
+        let cwd = Path::new("/root/bot");
+        let sid = "5f0c4a1e-1b2c-4d3e-8f9a-0b1c2d3e4f5a";
+        let ad = |c: &str| analyze_cmdline(c, cwd).map(|i| i.adapter);
+        // exec / sudo wrappers are attributed…
+        assert_eq!(ad("exec claude").as_deref(), Some("claude"));
+        assert_eq!(ad("sudo claude").as_deref(), Some("claude"));
+        assert_eq!(ad("sudo -E IS_SANDBOX=1 claude --dangerously-skip-permissions").as_deref(), Some("claude"));
+        // …but a sudo launch never carries a token: it runs as ANOTHER
+        // account, whose store this identity could not resume from.
+        let c = analyze_cmdline(&format!("sudo claude --resume {sid}"), cwd).unwrap();
+        assert_eq!((c.resume_token, c.confidence), (None, CliConfidence::Ambiguous));
+        let c = analyze_cmdline(&format!("exec claude --resume {sid}"), cwd).unwrap();
+        assert_eq!(c.resume_token.as_deref(), Some(sid), "exec keeps the account");
+        assert_eq!(ad("sudo"), None);
+        assert_eq!(ad("exec"), None);
+        // Finite invocations are not sessions.
+        for finite in [
+            "claude -p 'summarize bot.log'",
+            "claude --print hi",
+            "claude update",
+            "claude mcp list",
+            "claude --version",
+            "codex exec 'fix the tests'",
+            "codex login",
+            "gemini -p hi",
+            "npx @anthropic-ai/claude-code --version",
+        ] {
+            assert_eq!(ad(finite), None, "{finite}");
+            assert_eq!(names_agent_cli(finite), None, "{finite}");
+        }
+        // …while a first prompt, a resume, or npx's own `-p` are sessions.
+        for session in [
+            "claude 'fix the update script'",
+            "claude --resume x",
+            "codex resume x",
+            "npx -p @anthropic-ai/claude-code claude",
+        ] {
+            assert!(ad(session).is_some(), "{session}");
+        }
+        // The GUI's text-only classifier agrees, including the cd head.
+        assert_eq!(names_agent_cli("IS_SANDBOX=1 claude --dangerously-skip-permissions"), Some("claude"));
+        assert_eq!(names_agent_cli("cd '/srv/my bot' && claude"), Some("claude"));
+        assert_eq!(names_agent_cli("cd /root/bot; codex"), Some("codex"));
+        assert_eq!(names_agent_cli("ls -la"), None);
+        // A separator INSIDE the quoted dir never splits the head.
+        let line = "cd '/srv/a;b&&c' && claude";
+        assert_eq!(analyze_cmdline_with_cd(line, cwd).map(|c| c.cwd), Some(PathBuf::from("/srv/a;b&&c")));
+        assert_eq!(witnessed_launch_line(line).as_deref(), Some("claude"));
+    }
+
+    /// r2-03 (corpus B03): nested-shell openers the classifier missed.
+    #[test]
+    fn more_nested_openers() {
+        for yes in [
+            "exec sudo su",
+            "docker compose exec bot bash",
+            "docker-compose exec bot sh",
+            "docker compose exec -u root bot bash",
+            "ssh -i '/home/me/my keys/prod.pem' ubuntu@10.0.0.1",
+            "kubectl -n prod exec -it web-0 -- bash",
+            "kubectl --context=prod exec -it web-0 -- bash",
+        ] {
+            assert!(nested_shell_cmd(yes), "{yes}");
+        }
+        for no in [
+            "docker compose exec -T bot bash",
+            "docker compose exec bot ls",
+            "docker compose up",
+            "kubectl -v 9 exec -it web-0 -- bash",
+            "exec 3>/tmp/x",
+            "exec ls",
+        ] {
+            assert!(!nested_shell_cmd(no), "{no}");
+        }
+        assert!(crosses_to_posix("docker-compose exec bot sh"));
+        assert!(crosses_to_posix("exec ssh box"));
     }
 }

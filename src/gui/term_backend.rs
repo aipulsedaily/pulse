@@ -437,6 +437,9 @@ pub struct TermBackend {
     /// (`pre` / 133;A) the block scan saw — a prompt means the foreground
     /// program is gone, so a status reported before it is over.
     prompt_hook_at: Option<usize>,
+    /// r2-03: the latest exec hook on this stream launched an agent CLI
+    /// (`tracker::names_agent_cli`) and no prompt has come back since.
+    exec_cli: bool,
 }
 
 /// r2-03: a reported `Working` with no output at all for this long is a
@@ -505,6 +508,7 @@ impl TermBackend {
             agent: None,
             status_scan: program_status::Scanner::new(),
             prompt_hook_at: None,
+            exec_cli: false,
         }
     }
 
@@ -739,6 +743,7 @@ impl TermBackend {
                 match &ev.verb {
                     HookVerb::Pre { cwd, .. } => {
                         self.prompt_hook_at = Some(end);
+                        self.exec_cli = false;
                         bf.pre_seen += 1;
                         bf.hook_ord += 1;
                         bf.pre_ord = bf.hook_ord;
@@ -748,8 +753,15 @@ impl TermBackend {
                             bf.live_cwd = Some(cwd.clone());
                         }
                     }
-                    HookVerb::PromptStart => self.prompt_hook_at = Some(end),
-                    HookVerb::Exec { .. } => {
+                    HookVerb::PromptStart => {
+                        self.prompt_hook_at = Some(end);
+                        self.exec_cli = false;
+                    }
+                    HookVerb::Exec { cmd } => {
+                        // r2-03 (corpus B03-attribution-lag): judged from
+                        // the command TEXT the frame it arrives — the
+                        // daemon's inner_cli is a Snapshot round-trip away.
+                        self.exec_cli = crate::daemon::tracker::names_agent_cli(cmd).is_some();
                         bf.exec_seen += 1;
                         bf.hook_ord += 1;
                         bf.exec_ord = bf.hook_ord;
@@ -1715,6 +1727,17 @@ impl TermBackend {
         Some(st)
     }
 
+    /// r2-03: is an agent CLI live on this stream RIGHT NOW, as far as the
+    /// stream itself can tell — it reports its own status (OSC 7501), or the
+    /// latest exec hook launched one and no prompt has returned since. The
+    /// GUI ORs this into the daemon's attribution (`inner_cli`), which lags
+    /// the stream by a Snapshot round-trip and misses unattributable
+    /// launches. A signal for the CLI-session lane only: it never writes or
+    /// routes input by itself.
+    pub fn cli_live(&self) -> bool {
+        self.exec_cli || self.agent_status().is_some()
+    }
+
     /// Conservative, high-precision check for an interactive prompt that is
     /// waiting on the user (V-A NeedsYou). The signature table is deliberately
     /// tiny — a false positive ("needs you" when it doesn't) is worse than a
@@ -1733,35 +1756,36 @@ impl TermBackend {
         if let Some(st) = self.agent_status() {
             return st.needs_user();
         }
-        const SIGS: &[&str] = &["Do you want", "\u{276f} 1. Yes"];
-        let title = self.title.as_deref().unwrap_or("");
-        if SIGS.iter().any(|s| title.contains(s)) {
+        if self.title.as_deref().is_some_and(row_needs_you) {
             return true;
         }
         let grid = self.term.grid();
         let cols = self.size.cols as usize;
         let rows = self.size.rows as i32;
         let mut seen = 0usize;
+        // One buffer reused across rows (amortised allocation-free); wide
+        // glyphs' spacer cells are skipped so a row reads as it renders.
+        let mut text = String::with_capacity(cols);
         for line in (0..rows).rev() {
             if seen >= 8 {
                 break;
             }
             let row = &grid[Line(line)];
-            // Trailing-trimmed length: the row is "blank" (skipped, not
-            // counted toward the 8) when every cell is whitespace/NUL.
-            let len = (0..cols)
-                .rev()
-                .find(|&c| {
-                    let ch = row[Column(c)].c;
-                    !(ch == '\0' || ch.is_whitespace())
-                })
-                .map(|c| c + 1)
-                .unwrap_or(0);
-            if len == 0 {
+            text.clear();
+            for c in 0..cols {
+                let cell = &row[Column(c)];
+                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    text.push(cell.c);
+                }
+            }
+            // The row is "blank" (skipped, not counted toward the 8) when
+            // every cell is whitespace/NUL.
+            let t = text.trim_end_matches(|ch: char| ch == '\0' || ch.is_whitespace());
+            if t.is_empty() {
                 continue;
             }
             seen += 1;
-            if SIGS.iter().any(|sig| row_contains(row, len, sig)) {
+            if row_needs_you(t) {
                 return true;
             }
         }
@@ -2474,28 +2498,52 @@ impl TermBackend {
     }
 }
 
-/// True when the row's first `len` cells contain `sig` as a contiguous char
-/// sequence — the cell-walk equivalent of building the row's String and
-/// calling `contains` (allocation-free; UX HIGH-3).
-fn row_contains(
-    row: &alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell>,
-    len: usize,
-    sig: &str,
-) -> bool {
-    let m = sig.chars().count();
-    if m == 0 || m > len {
-        return false;
+/// r2-03: does one screen row (trailing-trimmed) show an agent / installer
+/// prompt that is waiting on the user — the phrase-scan FALLBACK of
+/// `looks_like_prompt` for programs that do not report their own status?
+///
+/// Structural shapes only, never bare prose (corpus B03-signature-in-shell-
+/// output: "Do you want to contribute?" in a README is not a prompt):
+///   - the agents' own decision phrases (claude permission / edit / trust /
+///     plan, codex and gemini approvals, claude's AskUserQuestion footer);
+///   - a menu cursor parked on a numbered option — `❯ 2. `, `› 1. `,
+///     `● 1. ` (claude, codex, gemini; any option, so moving the cursor
+///     off option 1 does not drop the signal — corpus B03-askuserquestion-
+///     miss / B03-other-agent-prompts);
+///   - a "Do you want …" question that ENDS in a y/n answer slot (apt,
+///     installers) — the one prose form that is a prompt by construction.
+fn row_needs_you(t: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "Do you want to proceed?",
+        "Do you want to make this edit",
+        "Do you want to create",
+        "Do you trust the files",
+        "Would you like to proceed?",
+        "Would you like to run the following command?",
+        "Allow execution of",
+        "Enter to select",
+    ];
+    if PHRASES.iter().any(|p| t.contains(p)) {
+        return true;
     }
-    for start in 0..=(len - m) {
-        if sig
-            .chars()
-            .enumerate()
-            .all(|(k, want)| row[Column(start + k)].c == want)
-        {
-            return true;
-        }
+    if menu_cursor_on_option(t) {
+        return true;
     }
-    false
+    let tail = t.trim_end();
+    t.contains("Do you want")
+        && ["[Y/n]", "[y/N]", "[y/n]", "[Y/N]", "(y/n)", "(Y/n)", "(y/N)"]
+            .iter()
+            .any(|s| tail.ends_with(s))
+}
+
+/// `❯` / `›` / `●`, optional spaces, digits, `. ` — a TUI menu cursor on a
+/// numbered option.
+fn menu_cursor_on_option(t: &str) -> bool {
+    t.match_indices(['\u{276f}', '\u{203a}', '\u{25cf}']).any(|(i, m)| {
+        let rest = t[i + m.len()..].trim_start_matches(' ');
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && rest[digits..].starts_with(". ")
+    })
 }
 
 /// Insert a presentational cover, deduped by grid line (a later cover for the
@@ -2706,7 +2754,7 @@ mod tests {
         assert!(!b.looks_like_prompt(), "empty grid is quiet");
         b.advance(b"PS C:\\> ");
         assert!(!b.looks_like_prompt(), "a plain prompt is not NeedsYou");
-        b.advance(b"\r\nDo you want to allow this?\r\n");
+        b.advance(b"\r\nDo you want to proceed?\r\n");
         assert!(b.looks_like_prompt(), "signature row matches");
         // Blank rows between content don't consume the 8-row budget.
         b.advance(b"\r\n\r\n\r\nmore\r\n");
@@ -2721,6 +2769,39 @@ mod tests {
         );
         // Title signature still matches.
         b.title = Some("Do you want to proceed?".into());
+        assert!(b.looks_like_prompt());
+    }
+
+    /// r2-03: the phrase-scan fallback reads prompt SHAPES — agent decision
+    /// phrases, a menu cursor on any numbered option, a "Do you want …"
+    /// ending in a y/n slot — never bare prose; wide glyphs do not break it.
+    #[test]
+    fn needs_you_fallback_shapes() {
+        for yes in [
+            " Do you want to proceed?",
+            "\u{276f} 2. Yes, and don't ask again",
+            "\u{203a} 1. Yes, proceed (y)",
+            "\u{25cf} 1. Yes, allow once",
+            "Enter to select \u{b7} Tab/Arrow keys to navigate \u{b7} Esc to cancel",
+            "Do you want to continue? [Y/n]",
+            "Would you like to run the following command?",
+            "Allow execution of: 'systemctl'?",
+        ] {
+            assert!(row_needs_you(yes), "{yes}");
+        }
+        for no in [
+            "Do you want to contribute? See CONTRIBUTING.md",
+            "Do you want me to also update the docs?",
+            "\u{276f} cargo build",
+            "\u{25cf} Bash(systemctl restart bot)",
+            "1. Yes",
+        ] {
+            assert!(!row_needs_you(no), "{no}");
+        }
+        // A wide glyph before the phrase: its spacer cell is skipped, so the
+        // row still reads as rendered.
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance("\u{1f916} Do you want to proceed?\r\n".as_bytes());
         assert!(b.looks_like_prompt());
     }
 
@@ -2761,10 +2842,10 @@ mod tests {
     #[test]
     fn agent_status_is_the_needs_you_verdict() {
         let mut b = TermBackend::new(GridSize::default());
-        b.advance_live(b"Do you want me to also update the docs?\r\n");
+        b.advance_live(b" Do you want to proceed?\r\n \xe2\x9d\xaf 1. Yes\r\n");
         assert!(b.looks_like_prompt(), "fallback: the phrase scan");
         b.advance_live(&status("state=working:app=claude-code"));
-        assert!(!b.looks_like_prompt(), "working: the phrase on screen is prose");
+        assert!(!b.looks_like_prompt(), "working: a stale dialog on screen is not the verdict");
         for (s, want) in [
             ("blocked:kind=permission", true),
             ("blocked:kind=question", true),
