@@ -1104,14 +1104,26 @@ fn step_attention(
         }
     }
     if viewing {
+        // r2-03 (Neon 03 #1): the persistent ack (disarm) is taken only
+        // when there is something to acknowledge — a latch, a painted
+        // prompt signature, a bell — or the terminal is at rest. Typing
+        // needs the terminal focused, so a disarm on EVERY viewing frame
+        // acked each turn the frame after Enter: a user who sent claude a
+        // prompt and switched tabs never got its done/permission amber.
+        // A live response being watched is not an ack; the loop killers
+        // (a still-painted signature, idle repaints after an ack) still
+        // die because both are acked here the moment they are seen.
+        let ack = st.needs_you || bell || prompt_sig || quiet >= CLI_ATTENTION_QUIET;
         st.needs_you = false;
         st.bursts = 0;
-        // Viewing consumes any in-flight CLI episode too — typing
-        // (input) requires selection+focus, so a mid-stream glance
-        // means completion never alerts unless input follows.
+        // Viewing consumes any in-flight CLI episode too — the response
+        // bytes re-arm it while they keep coming, so an episode the user
+        // stops watching mid-stream still alerts when it goes quiet.
         st.cli_stream = false;
-        // Persistent ack: amber stays off until the user sends input.
-        st.armed = false;
+        if ack {
+            // Persistent ack: amber stays off until the user sends input.
+            st.armed = false;
+        }
     }
 }
 
@@ -9074,7 +9086,10 @@ mod tests {
         assert!(st.needs_you, "armed bell latches");
 
         // 6. Reset/wake re-arm: the fresh session's boot prompt alerts once.
-        step_attention(&mut st, false, false, false, ms(0), true); // ack
+        // (r2-03: an ack needs something to ack or a terminal at rest —
+        // viewing a live response is not one, see
+        // `viewing_a_live_response_keeps_the_turn_armed`.)
+        step_attention(&mut st, false, false, false, ms(5_000), true); // ack
         assert!(!st.armed);
         st.armed = true; // D2C::Reset / sleep-wake site
         step_attention(&mut st, false, true, false, ms(0), false);
@@ -9086,6 +9101,41 @@ mod tests {
         st.armed = false;
         step_attention(&mut st, false, true, false, ms(0), false);
         assert!(!st.needs_you, "pill ack is durable, not a one-frame clear");
+    }
+
+    /// r2-03 (Neon 03 #1): sending a prompt and then looking at the terminal
+    /// while the answer is still streaming must NOT ack the turn — typing
+    /// needs the terminal focused, so with a disarm on EVERY viewing frame
+    /// the alert for the turn died the frame after Enter, and a user who
+    /// switched tabs never got the done/permission amber. Viewing acks what
+    /// there is to ack (a latch, a painted prompt, a bell) or a terminal at
+    /// rest (quiet past the CLI threshold); a live response is neither.
+    #[test]
+    fn viewing_a_live_response_keeps_the_turn_armed() {
+        use std::time::Duration as D;
+        let ms = D::from_millis;
+        let mut st = ActivityState::new();
+        // Acked earlier (the previous turn), then the user types.
+        st.armed = false;
+        st.armed = true; // rearm_attention
+        st.cli_stream = false;
+        // Claude streams while the user watches for a few frames.
+        for _ in 0..30 {
+            st.cli_stream = true; // live output
+            step_attention(&mut st, false, false, true, ms(16), true);
+        }
+        assert!(st.armed, "a live response the user watched is not an ack");
+        // The user switches away; the turn ends (reported done / quiet).
+        st.cli_stream = true;
+        step_attention(&mut st, false, true, true, ms(100), false);
+        assert!(st.needs_you, "the turn's waiting signal alerts");
+        // Control: viewing a terminal AT REST still acks (loop b stays dead).
+        let mut st = ActivityState::new();
+        step_attention(&mut st, false, false, true, ms(5_000), true);
+        assert!(!st.armed, "a quiet terminal looked at is acked");
+        st.cli_stream = true; // idle repaint
+        step_attention(&mut st, false, false, true, ms(3_500), false);
+        assert!(!st.needs_you);
     }
 
     /// Unread ack machine: the pure verdict table (`unread_should_mark`).
