@@ -1109,6 +1109,9 @@ struct SearchState {
     /// arbitrary rows while output streams. Drift ⇒ debounced recompute;
     /// until it runs the current-match highlight is withheld.
     matches_history: usize,
+    /// The query `matches` were built for (r2-07): a rebuild for the same
+    /// query keeps `current` on the same match.
+    matches_query: String,
     last_build: Instant,
     /// Last user-driven search interaction (query edit / match step): keys
     /// the adaptive drift debounce — engaged users get the snappy rebuild,
@@ -1125,10 +1128,33 @@ impl SearchState {
             matches: Vec::new(),
             current: 0,
             matches_history: 0,
+            matches_query: String::new(),
             last_build: Instant::now(),
             last_user: Instant::now(),
         }
     }
+}
+
+/// r2-07: the index of the match in `matches` that is the old current match
+/// `old` (a match start, built when history held `old_hist` rows) after the
+/// grid moved to `hist` rows: growth shifted every line up by the delta; a
+/// shrink (a trim or a clear) renumbers nothing. Nearest by line, then
+/// column — exact when nothing else moved, the closest survivor otherwise.
+fn nearest_match(
+    matches: &[Match],
+    old: alacritty_terminal::index::Point,
+    old_hist: usize,
+    hist: usize,
+) -> Option<usize> {
+    let target = old.line.0 - hist.saturating_sub(old_hist) as i32;
+    matches
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, m)| {
+            let p = m.start();
+            ((p.line.0 - target).unsigned_abs(), p.column.0.abs_diff(old.column.0))
+        })
+        .map(|(i, _)| i)
 }
 
 /// One terminal's mirrored block records (P2).
@@ -3103,6 +3129,21 @@ impl App {
                 self.unread.clear();
                 self.activity.clear();
                 self.attention_flashed.clear();
+                // r2-07: everything else keyed to the old connection's grids
+                // and sessions goes with them. A Delete still in flight when
+                // the connection died may never have reached the daemon —
+                // left in `deleting`, a terminal the new snapshot still has
+                // was attached and shown yet refused every later Reset
+                // (`wants_attached`) for the rest of the GUI's life. Search
+                // matches index grids that no longer exist; the remote
+                // listings describe shells a restarted daemon re-spawned;
+                // the blocks panel lists records just cleared; the preview
+                // cache keys would collide with the fresh grids' counters.
+                self.deleting.clear();
+                self.search = None;
+                self.blocks_panel = None;
+                self.comp_cache.clear();
+                self.previews.clear();
                 // Composers are NOT cleared — drafts survive a reconnect
                 // (D8) — but every latch resets so arming waits for live
                 // hooks from the new connection.
@@ -3281,7 +3322,7 @@ impl App {
                             fp.last_activity = Instant::now();
                         }
                     }
-                    let selected = self.selected;
+                    let selected = self.shown_terminal();
                     let counters = if let Some(backend) = self.terms.get_mut(&id) {
                         // Live path: parse + block-scan + offset-count (P2).
                         // Replay stays advance() — a reconstruction contains
@@ -3881,6 +3922,8 @@ impl App {
         // for the GUI's lifetime.
         self.activity.retain(|id, _| ids.contains(id));
         self.attention_flashed.retain(|id| ids.contains(id));
+        // r2-07: the same leak class for the remote-completion listings.
+        self.comp_cache.retain(|id, _| ids.contains(id));
         // r4 perf-gui L3: a snapshot can change a terminal's program/args/
         // inner_cli (its consent lane) — drop the settled skip cache and let
         // the next scan re-derive it (one linear pass, snapshots are rare).
@@ -4093,7 +4136,12 @@ impl App {
     /// disarms further latching until user input (Bug A ack, `step_attention`);
     /// a newly-latched terminal flashes the taskbar once while unfocused (V-D).
     fn update_activity(&mut self, ctx: &egui::Context, focused: bool) {
-        let selected = self.selected;
+        // r2-07: the terminal the user can actually SEE. On the dashboard
+        // the selected terminal is only a card like every other — treating
+        // it as viewed acked its amber and swallowed its unread dot every
+        // frame, so the one terminal the user had just left never alerted
+        // on the very screen built to watch them all.
+        let selected = self.shown_terminal();
         let mut flash = false;
         // ONE fleet pass, in cached sidebar order: latch updates first, then
         // the per-terminal verdict feeds the frame's aggregates (any_working,
@@ -4259,6 +4307,14 @@ impl App {
         }
     }
 
+    /// The selected terminal while its grid is on screen (the Terminal
+    /// view), else None — the dashboard shows it only as one card among the
+    /// rest. The attention/unread machine's "is the user looking at it".
+    fn shown_terminal(&self) -> Option<Uuid> {
+        self.selected
+            .filter(|_| self.central_view == CentralView::Terminal)
+    }
+
     /// Select a terminal: clear its unread/burst signals, leave any dashboard,
     /// and drop the scrollback search (matches don't carry across terminals).
     fn select_terminal(&mut self, id: Uuid) {
@@ -4281,7 +4337,13 @@ impl App {
         // edge — the delete paths (apply_snapshot prune, delete-modal
         // neighbor hop) lose the backend anyway, and the auto-select
         // fallback has no previous terminal.
-        if let Some(prev) = self.selected.filter(|&p| p != id) {
+        //
+        // r2-07: only a terminal that was ON SCREEN is acked here. From the
+        // dashboard the previous selection was already re-based when the
+        // dashboard opened (`enter_dashboard`); re-basing again now would
+        // bake the output it produced unseen behind the dashboard into
+        // "what the user saw" and swallow its pending unread verdict.
+        if let Some(prev) = self.shown_terminal().filter(|&p| p != id) {
             if let (Some(backend), Some(st)) =
                 (self.terms.get(&prev), self.activity.get_mut(&prev))
             {
@@ -5763,15 +5825,42 @@ impl App {
 
     /// Open the card dashboard scoped to `folder` (None = all terminals, V-C).
     fn enter_dashboard(&mut self, folder: Option<Uuid>) {
+        // r2-07: opening the dashboard takes the shown terminal off screen —
+        // the same deselection edge as `select_terminal` (synchronous, for
+        // the same reason): capture what the user last saw, so output it
+        // produces behind the dashboard is judged against that.
+        if let Some(prev) = self.shown_terminal() {
+            if let (Some(backend), Some(st)) =
+                (self.terms.get(&prev), self.activity.get_mut(&prev))
+            {
+                unread_rebase_on_deselect(st, backend);
+            }
+        }
         self.central_view = CentralView::Dashboard(folder);
         self.search = None;
+        // r2-07 (r2-09 request): the history popup and the blocks panel
+        // anchor to the terminal card the dashboard just replaced — they
+        // cannot render there, yet they kept the dashboard's Esc blocked
+        // and reappeared on ← Back.
+        self.history = None;
+        self.blocks_panel = None;
     }
 
     /// Rebuild the search regex + full-scrollback match list for `id` after the
     /// query changes (V4). Plain-text search: metacharacters are escaped.
     fn recompute_search(&mut self, id: Uuid) {
-        let query = match &self.search {
-            Some(s) => s.query.clone(),
+        // r2-07 (r2-09 request): a rebuild for the SAME query (the output-
+        // drift rebuild) keeps the user on the match they were on; only a
+        // new query starts again from the first match. It used to reset to
+        // match 1 on every drift rebuild — while a log streamed, the
+        // counter and the highlight kept jumping back to the top.
+        let (query, keep) = match &self.search {
+            Some(s) => (
+                s.query.clone(),
+                (s.matches_query == s.query)
+                    .then(|| s.matches.get(s.current).map(|m| (*m.start(), s.matches_history)))
+                    .flatten(),
+            ),
             None => return,
         };
         let (regex, matches) = if query.is_empty() {
@@ -5790,11 +5879,15 @@ impl App {
             }
         };
         let hist = self.terms.get(&id).map(|b| b.history_size()).unwrap_or(0);
+        let current = keep
+            .and_then(|(old, old_hist)| nearest_match(&matches, old, old_hist, hist))
+            .unwrap_or(0);
         if let Some(s) = self.search.as_mut() {
             s.regex = regex;
             s.matches = matches;
-            s.current = 0;
+            s.current = current;
             s.matches_history = hist;
+            s.matches_query = query;
             s.last_build = Instant::now();
         }
     }
@@ -9241,5 +9334,289 @@ mod tests {
         assert_eq!(search_count_text(false, 0, 0), "0/0");
         assert_eq!(search_count_text(false, 1, 24), "1/24");
         assert_eq!(search_count_text(false, 24, 24), "24/24");
+    }
+
+    // ─────────── r2-07: the real reducer (drain_ipc + update_activity) ───────────
+
+    fn reducer_app() -> (App, crate::gui::ipc::TestPeer, egui::Context) {
+        let ctx = egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let updates = Box::new(crate::gui::VelopackUpdateProvider::for_restore_test(
+            crate::gui::daemon_gate::tests::temp_dir("r2-07-app-updates"),
+            tx,
+        ));
+        let mut app = App::assemble(&ctx, Prefs::default(), None, None, updates);
+        let (client, peer) = crate::gui::ipc::IpcClient::for_test(4242, crate::protocol::PROTO);
+        app.ipc = Some(client);
+        (app, peer, ctx)
+    }
+
+    fn shell_meta(id: Uuid, order: i64) -> TerminalMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": "t", "folder": null, "kind": "Shell",
+            "program": "pwsh.exe", "args": [], "cwd": "C:\\",
+            "last_cols": 80, "last_rows": 24, "order": order
+        }))
+        .unwrap()
+    }
+
+    /// Two attached shells, each answered with a Replay + StreamPos, and
+    /// the post-attach suppression window already over (so live output
+    /// queues real unread verdicts and may arm CLI episodes).
+    fn two_attached() -> (App, crate::gui::ipc::TestPeer, egui::Context, Uuid, Uuid) {
+        let (mut app, peer, ctx) = reducer_app();
+        let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![shell_meta(x, 0), shell_meta(y, 1)], ..Default::default() },
+        });
+        for id in [x, y] {
+            peer.deliver(D2C::Replay { id, bytes: b"PS C:\\> \r\n".to_vec() });
+            peer.deliver(D2C::StreamPos { id, off: 0 });
+        }
+        for _ in 0..6 {
+            app.drain_ipc(&ctx);
+        }
+        assert!(app.terms.contains_key(&x) && app.terms.contains_key(&y), "premise: both attached");
+        for id in [x, y] {
+            app.activity.get_mut(&id).unwrap().cli_suppress_until = Instant::now();
+        }
+        (app, peer, ctx, x, y)
+    }
+
+    /// Ages a terminal's last output past the unread settle window.
+    fn settle(app: &mut App, id: Uuid) {
+        let st = app.activity.get_mut(&id).unwrap();
+        st.last_output = Instant::now() - UNREAD_SETTLE - Duration::from_millis(10);
+    }
+
+    /// r2-07 (attention on the dashboard): the selected terminal behind the
+    /// dashboard is one card among the rest, NOT "viewed". It used to count
+    /// as viewed every frame — its bell/prompt amber was acked (and the
+    /// latch disarmed) the frame it fired, and its output never queued an
+    /// unread verdict — so the terminal the user had just left was the one
+    /// that could never alert on the screen built to watch them all.
+    #[test]
+    fn the_dashboard_never_acks_the_selected_terminal() {
+        let (mut app, peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        // Control: on screen, a bell is acked at once (viewed).
+        peer.deliver(D2C::Output { id: x, bytes: b"\x07".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&x].needs_you, "control: a shown terminal is viewed");
+        app.rearm_attention(x); // the user typed something
+
+        app.enter_dashboard(None);
+        assert_eq!(app.selected, Some(x), "premise: still selected behind the dashboard");
+        peer.deliver(D2C::Output { id: x, bytes: b"\x07build done\r\n2 warnings\r\n3 errors\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert!(
+            app.activity[&x].needs_you,
+            "a bell behind the dashboard latches amber on the card"
+        );
+        settle(&mut app, x);
+        app.update_activity(&ctx, true);
+        assert!(app.unread.contains(&x), "output behind the dashboard marks unread");
+        assert!(app.activity[&x].needs_you, "still waiting while unseen");
+
+        // Back to the terminal (the dashboard's Back): now it IS viewed.
+        app.central_view = CentralView::Terminal;
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&x].needs_you, "viewing acks the amber");
+        assert!(!app.unread.contains(&x), "viewing clears the dot");
+    }
+
+    /// r2-07: leaving the dashboard for ANOTHER terminal must not re-base
+    /// the previously selected one — its output landed unseen behind the
+    /// dashboard, and a re-base at that click baked it into "what the user
+    /// saw" and swallowed the pending unread verdict.
+    #[test]
+    fn picking_a_card_keeps_the_unseen_verdict_of_the_old_selection() {
+        let (mut app, peer, ctx, x, y) = two_attached();
+        app.select_terminal(x);
+        app.update_activity(&ctx, true);
+        app.enter_dashboard(None);
+        peer.deliver(D2C::Output { id: x, bytes: b"step 1 ok\r\nstep 2 ok\r\nstep 3 FAILED\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true); // not settled yet
+        assert!(!app.unread.contains(&x), "premise: not settled yet");
+        app.select_terminal(y); // a card click
+        settle(&mut app, x);
+        app.update_activity(&ctx, true);
+        assert!(
+            app.unread.contains(&x),
+            "output the user never saw still marks after picking another card"
+        );
+    }
+
+    /// r2-07: opening the dashboard is a deselection edge — what the user
+    /// watched stream in on the terminal is acked there, so later chrome
+    /// drift behind the dashboard (one status row) is judged against it and
+    /// never marks; without the capture it was judged against the attach
+    /// baseline and everything the user had already read lit the dot.
+    #[test]
+    fn opening_the_dashboard_acks_what_was_on_screen() {
+        let (mut app, peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        // Watched on screen: many rows of output.
+        peer.deliver(D2C::Output { id: x, bytes: b"line a\r\nline b\r\nline c\r\nline d\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        app.enter_dashboard(None);
+        // Behind the dashboard: a single status-row repaint (chrome).
+        peer.deliver(D2C::Output { id: x, bytes: b"\x1b[1;1H\x1b[2Kstatus 12s".to_vec() });
+        app.drain_ipc(&ctx);
+        settle(&mut app, x);
+        app.update_activity(&ctx, true);
+        assert!(
+            !app.unread.contains(&x),
+            "output already read on screen never marks once the dashboard opens"
+        );
+    }
+
+    /// r2-07: a reconnect forgets everything keyed to the old connection.
+    /// The field-shaped consequence: a Delete in flight as the daemon went
+    /// away never reached it, the new snapshot still has the terminal, the
+    /// GUI attaches and shows it — and with its id left in `deleting` it
+    /// refused every later Reset (wake, restore, reconnect) for good.
+    #[test]
+    fn a_reconnect_forgets_the_old_connections_state() {
+        let (mut app, _peer, ctx, x, y) = two_attached();
+        app.deleting.insert(y); // the Delete that never arrived
+        app.search = Some(SearchState::new());
+        app.blocks_panel = Some(BlocksPanel::new());
+        app.comp_cache.entry(x).or_default();
+        app.previews.entry(x).or_default();
+
+        let (client, peer) = crate::gui::ipc::IpcClient::for_test(4243, crate::protocol::PROTO);
+        app.apply_connect(&ctx, Ok(client));
+        assert!(app.deleting.is_empty(), "no Delete survives the connection it was sent on");
+        assert!(app.search.is_none(), "matches into the dropped grids are gone");
+        assert!(app.blocks_panel.is_none());
+        assert!(app.comp_cache.is_empty(), "listings from the old shells are gone");
+        assert!(app.previews.is_empty(), "no preview of a dropped grid");
+
+        // End to end: y is still there, gets attached, and is WANTED — a
+        // Reset of it is acted on (re-attach sent), not ignored.
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![shell_meta(x, 0), shell_meta(y, 1)], ..Default::default() },
+        });
+        app.drain_ipc(&ctx);
+        assert!(app.wants_attached(y), "the surviving terminal is wanted again");
+    }
+
+    /// r2-07: a Reset swaps in a fresh grid; its prompt verdict must come
+    /// from THAT grid. The fresh backend's generation counter used to
+    /// restart at 0 and land, after its Replay, on exactly the number the
+    /// old grid's verdict was cached under — so the old screen's permission
+    /// prompt was "still there", and the re-armed latch went amber over a
+    /// clean restored prompt.
+    #[test]
+    fn a_reset_judges_the_new_grid_not_the_old_verdict() {
+        let (mut app, peer, ctx) = reducer_app();
+        let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![shell_meta(x, 0), shell_meta(y, 1)], ..Default::default() },
+        });
+        peer.deliver(D2C::Replay { id: x, bytes: b"PS C:\\> ".to_vec() });
+        peer.deliver(D2C::StreamPos { id: x, off: 0 });
+        peer.deliver(D2C::Replay { id: y, bytes: b"Do you want to proceed?\r\n".to_vec() });
+        peer.deliver(D2C::StreamPos { id: y, off: 0 });
+        for _ in 0..6 {
+            app.drain_ipc(&ctx);
+        }
+        assert_eq!(app.selected, Some(x), "premise: x shown, y in the background");
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].needs_you, "premise: the waiting prompt latched");
+        // The user looks at it (ack) and goes back to x.
+        app.select_terminal(y);
+        app.update_activity(&ctx, true);
+        app.select_terminal(x);
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&y].needs_you, "premise: acked");
+
+        // y's world is rewritten (a restore): the new screen is a clean prompt.
+        peer.deliver(D2C::Reset { id: y, sub: 1 });
+        app.drain_ipc(&ctx);
+        peer.deliver(D2C::Replay { id: y, bytes: b"PS C:\\> ".to_vec() });
+        peer.deliver(D2C::StreamPos { id: y, off: 0 });
+        app.drain_ipc(&ctx);
+        app.drain_ipc(&ctx);
+        assert!(app.activity[&y].armed, "premise: a Reset re-arms the latch");
+        // The fresh grid then consumes a few no-op frames (SGR resets) —
+        // with per-grid counters restarting at 0, one of them lands on the
+        // number the old verdict is cached under.
+        let old_scanned = app.activity[&y].scanned_gen;
+        for _ in 0..4 {
+            if app.terms[&y].feed_gen == old_scanned {
+                break;
+            }
+            peer.deliver(D2C::Output { id: y, bytes: b"\x1b[0m".to_vec() });
+            app.drain_ipc(&ctx);
+        }
+        app.update_activity(&ctx, true);
+        assert!(
+            !app.activity[&y].needs_you,
+            "the fresh grid shows no prompt — no amber from the old screen"
+        );
+    }
+
+    /// r2-07 (r2-09 request): opening the dashboard closes the popups that
+    /// anchor to the terminal card it replaces (they kept its Esc blocked).
+    #[test]
+    fn the_dashboard_closes_card_anchored_popups() {
+        let (mut app, _peer, _ctx, _x, _y) = two_attached();
+        app.history = Some(HistoryPopup::new());
+        app.blocks_panel = Some(BlocksPanel::new());
+        app.enter_dashboard(None);
+        assert!(app.history.is_none() && app.blocks_panel.is_none());
+    }
+
+    /// r2-07 (r2-09 request): the output-drift rebuild keeps the user on
+    /// the match they stepped to (it reset to match 1 on every rebuild);
+    /// a new query still starts from the first match.
+    #[test]
+    fn a_drift_rebuild_keeps_the_current_match() {
+        let (mut app, peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        peer.deliver(D2C::Output { id: x, bytes: b"foo a\r\nbar\r\nfoo b\r\nfoo c\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.search = Some(SearchState::new());
+        app.search.as_mut().unwrap().query = "foo".into();
+        app.recompute_search(x);
+        app.search_step(x, true); // → "foo b"
+        let text_of = |app: &App| {
+            let s = app.search.as_ref().unwrap();
+            let p = *s.matches[s.current].start();
+            let b = &app.terms[&x];
+            let row = &b.term.grid()[p.line];
+            (0..5).map(|c| row[alacritty_terminal::index::Column(c)].c).collect::<String>()
+        };
+        assert_eq!(text_of(&app), "foo b", "premise");
+        // Output scrolls the grid (history grows); the drift rebuild runs.
+        let more: Vec<u8> = (0..40).flat_map(|i| format!("zz{i}\r\n").into_bytes()).collect();
+        peer.deliver(D2C::Output { id: x, bytes: more });
+        app.drain_ipc(&ctx);
+        assert!(app.terms[&x].history_size() > 0, "premise: the grid scrolled");
+        app.recompute_search(x);
+        assert_eq!(text_of(&app), "foo b", "still on the same match after the rebuild");
+        // A new query starts over.
+        app.search.as_mut().unwrap().query = "zz1".into();
+        app.recompute_search(x);
+        assert_eq!(app.search.as_ref().unwrap().current, 0);
+    }
+
+    /// r2-07: a deleted terminal's remote listings die with it (the r2-M4
+    /// leak class, missed for `comp_cache`).
+    #[test]
+    fn a_deleted_terminals_listings_are_dropped() {
+        let (mut app, peer, ctx, x, y) = two_attached();
+        app.comp_cache.entry(y).or_default();
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![shell_meta(x, 0)], ..Default::default() },
+        });
+        app.drain_ipc(&ctx);
+        assert!(!app.comp_cache.contains_key(&y));
     }
 }
