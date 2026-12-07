@@ -107,15 +107,19 @@ pub fn preflight_partition(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<String>) {
         let name = match p.file_name().and_then(|s| s.to_str()) {
             Some(n) if !n.is_empty() => n.to_string(),
             _ => {
-                refused.push(format!(
-                    "{} — name isn't valid Unicode",
-                    p.to_string_lossy()
-                ));
+                // The file's own name (lossy), not its whole local path —
+                // the toast row has room for the name and the reason.
+                let shown = p
+                    .file_name()
+                    .unwrap_or(p.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                refused.push(format!("{shown} — name isn't valid Unicode"));
                 continue;
             }
         };
         if p.is_dir() {
-            refused.push(format!("{name} — folders can't be uploaded (v1)"));
+            refused.push(format!("{name} — folders can't be uploaded"));
         } else {
             ok.push(p);
         }
@@ -179,7 +183,7 @@ pub fn conn_err_toast(err: &ConnErr, host: &str, files: &[String]) -> (String, V
             vec!["is sshd running? — nothing uploaded".into()],
         ),
         ConnErr::SftpMissing { looked } => (
-            "can't upload — sftp.exe not found".into(),
+            "Can't upload — sftp.exe not found".into(),
             vec![format!(
                 "install the Windows \"OpenSSH Client\" feature (looked beside {looked})"
             )],
@@ -192,7 +196,7 @@ pub fn conn_err_toast(err: &ConnErr, host: &str, files: &[String]) -> (String, V
             ],
         ),
         ConnErr::Dns => (
-            format!("can't find {host}"),
+            format!("Can't find {host}"),
             vec!["hostname didn't resolve — nothing uploaded".into()],
         ),
         ConnErr::HostKeyUntrusted => (
@@ -200,7 +204,7 @@ pub fn conn_err_toast(err: &ConnErr, host: &str, files: &[String]) -> (String, V
             vec!["open the terminal and accept the host key once, then retry".into()],
         ),
         ConnErr::MkdirDenied => (
-            format!("couldn't create ~/.tc-drops on {host}"),
+            format!("Couldn't create ~/.tc-drops on {host}"),
             vec!["permission denied in the home directory".into()],
         ),
         ConnErr::Dropped => {
@@ -208,16 +212,25 @@ pub fn conn_err_toast(err: &ConnErr, host: &str, files: &[String]) -> (String, V
             if n > 4 {
                 detail.push(format!("+{} more", n - 4));
             }
-            detail.push("did not finish — nothing pasted for them".into());
-            (format!("connection to {host} was lost"), detail)
+            detail.push(if n == 1 {
+                "did not finish — nothing pasted".into()
+            } else {
+                "did not finish — nothing pasted for them".into()
+            });
+            (format!("Connection to {host} was lost"), detail)
         }
         ConnErr::NoSftpSubsystem => (
             format!("{host} doesn't support file transfer"),
             vec!["the server disables SFTP — uploads can't work here".into()],
         ),
         ConnErr::Other(line) => (
-            format!("can't upload to {host}"),
-            vec![line.clone(), "nothing uploaded".into()],
+            format!("Can't upload to {host}"),
+            // No blank row when sftp said nothing classifiable.
+            [line.trim(), "nothing uploaded"]
+                .into_iter()
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect(),
         ),
     }
 }
@@ -226,17 +239,31 @@ pub fn conn_err_toast(err: &ConnErr, host: &str, files: &[String]) -> (String, V
 pub fn file_err_toast(name: &str, err: &FileErr, host: &str) -> (String, Vec<String>) {
     match err {
         FileErr::LocalUnreadable => (
-            format!("can't read {name}"),
+            format!("Can't read {name}"),
             vec!["the local file is missing or locked".into()],
         ),
         FileErr::RemoteWriteFailed => (
-            format!("upload failed: {name}"),
+            format!("Upload failed: {name}"),
             vec![format!("{host} couldn't write it — disk full or quota?")],
         ),
         FileErr::DestDenied => (
-            format!("upload failed: {name}"),
+            format!("Upload failed: {name}"),
             vec![format!("{host} refused the write in ~/.tc-drops")],
         ),
+    }
+}
+
+/// A batch connection that could not even run: only a missing executable is
+/// "sftp.exe not found" (whose toast says to install OpenSSH Client); any
+/// other launch failure (the temp batch file could not be written, access
+/// denied…) names itself instead of sending the user to reinstall OpenSSH.
+fn launch_err(sftp: &Path, e: &std::io::Error) -> ConnErr {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        ConnErr::SftpMissing {
+            looked: sftp.to_string_lossy().into_owned(),
+        }
+    } else {
+        ConnErr::Other(format!("couldn't start sftp: {e}"))
     }
 }
 
@@ -520,13 +547,11 @@ impl Worker {
         // 3. Conn 1 — probe (pwd + mkdir + ls -1).
         let out1 = match self.run_batch(&sftp, &conn1_batch(), "1") {
             Ok(o) => o,
-            Err(_) => {
+            Err(e) => {
                 return self.send(Event::ConnFailed {
                     terminal,
                     job_id,
-                    err: ConnErr::SftpMissing {
-                        looked: sftp.to_string_lossy().into_owned(),
-                    },
+                    err: launch_err(&sftp, &e),
                 })
             }
         };
@@ -569,13 +594,11 @@ impl Worker {
         let all_names: Vec<String> = pairs.iter().map(|(_, n)| n.clone()).collect();
         let out2 = match self.run_batch(&sftp, &conn2_batch(&pairs), "2") {
             Ok(o) => o,
-            Err(_) => {
+            Err(e) => {
                 return self.send(Event::ConnFailed {
                     terminal,
                     job_id,
-                    err: ConnErr::SftpMissing {
-                        looked: sftp.to_string_lossy().into_owned(),
-                    },
+                    err: launch_err(&sftp, &e),
                 })
             }
         };
@@ -748,21 +771,80 @@ mod tests {
             "h",
             &[],
         );
-        assert_eq!(t, "can't upload — sftp.exe not found");
+        assert_eq!(t, "Can't upload — sftp.exe not found");
         assert!(d[0].contains(r"looked beside C:\W\ssh"));
         let (t, d) = conn_err_toast(&ConnErr::Dropped, "h", &["a.png".into(), "b.png".into()]);
-        assert_eq!(t, "connection to h was lost");
+        assert_eq!(t, "Connection to h was lost");
         assert!(d.contains(&"a.png".to_string()) && d.contains(&"b.png".to_string()));
         assert_eq!(d.last().unwrap(), "did not finish — nothing pasted for them");
+    }
+
+    /// House toast style (every other toast in the app): a title opens with
+    /// a capital, or with the host/file name it is about, verbatim; detail
+    /// lines stay lower-case.
+    #[test]
+    fn toast_titles_are_sentence_case() {
+        let host = "devbox";
+        let files = ["a.png".to_string()];
+        let conns = [
+            ConnErr::Timeout,
+            ConnErr::Refused,
+            ConnErr::SftpMissing { looked: "x".into() },
+            ConnErr::Auth,
+            ConnErr::Dns,
+            ConnErr::HostKeyUntrusted,
+            ConnErr::MkdirDenied,
+            ConnErr::Dropped,
+            ConnErr::NoSftpSubsystem,
+            ConnErr::Other("boom".into()),
+        ];
+        let mut titles: Vec<String> = conns.iter().map(|e| conn_err_toast(e, host, &files).0).collect();
+        for e in [FileErr::LocalUnreadable, FileErr::RemoteWriteFailed, FileErr::DestDenied] {
+            titles.push(file_err_toast("a.png", &e, host).0);
+        }
+        for t in titles {
+            let ok = t.starts_with(host)
+                || t.starts_with("a.png")
+                || t.chars().next().is_some_and(char::is_uppercase);
+            assert!(ok, "title not sentence-case: {t:?}");
+        }
+    }
+
+    /// Edge rows read cleanly: one lost file is not "them", an empty sftp
+    /// line leaves no blank row, a folder refusal carries no "(v1)" tag,
+    /// and only a missing executable claims sftp.exe is missing.
+    #[test]
+    fn edge_copy_reads_cleanly() {
+        let (_, d) = conn_err_toast(&ConnErr::Dropped, "h", &["a.png".into()]);
+        assert_eq!(d, vec!["a.png".to_string(), "did not finish — nothing pasted".to_string()]);
+        let (_, d) = conn_err_toast(&ConnErr::Other("  ".into()), "h", &[]);
+        assert_eq!(d, vec!["nothing uploaded".to_string()]);
+        let (_, d) = conn_err_toast(&ConnErr::Other("x".into()), "h", &[]);
+        assert_eq!(d, vec!["x".to_string(), "nothing uploaded".to_string()]);
+
+        let dir = std::env::temp_dir();
+        let (ok, refused) = preflight_partition(vec![dir.clone()]);
+        assert!(ok.is_empty());
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(refused, vec![format!("{name} — folders can't be uploaded")]);
+
+        let sftp = Path::new(r"C:\W\sftp.exe");
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(matches!(launch_err(sftp, &missing), ConnErr::SftpMissing { .. }));
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        match launch_err(sftp, &denied) {
+            ConnErr::Other(l) => assert!(l.starts_with("couldn't start sftp: "), "{l}"),
+            other => panic!("expected Other, got {other:?}"),
+        }
     }
 
     #[test]
     fn file_err_rows_copy() {
         let (t, d) = file_err_toast("big.bin", &FileErr::RemoteWriteFailed, "h");
-        assert_eq!(t, "upload failed: big.bin");
+        assert_eq!(t, "Upload failed: big.bin");
         assert_eq!(d, vec!["h couldn't write it — disk full or quota?".to_string()]);
         let (t, _) = file_err_toast("a.png", &FileErr::LocalUnreadable, "h");
-        assert_eq!(t, "can't read a.png");
+        assert_eq!(t, "Can't read a.png");
         assert_eq!(
             file_err_line("f.txt", &FileErr::DestDenied, "h"),
             "f.txt — write refused in ~/.tc-drops"

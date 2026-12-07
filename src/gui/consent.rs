@@ -65,6 +65,17 @@ pub(super) fn codex_key_label(key: &str) -> String {
     }
 }
 
+/// An install error as toast rows: its first two non-empty lines, trimmed
+/// (a remote stderr can run to many lines, blank ones included).
+pub(super) fn error_rows(e: &str) -> Vec<String> {
+    e.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(2)
+        .map(String::from)
+        .collect()
+}
+
 /// Resolve a WSL distro's `$HOME` (POSIX), for the `\\wsl$` write paths and the
 /// codex-visible trust key. Blocking (a single `wsl.exe` call) — worker-thread
 /// only. None ⇒ the distro is unreachable / returned nothing.
@@ -136,7 +147,9 @@ impl App {
     /// re-verify the install once per GUI run (idempotent; heals a deleted
     /// remote script); no-hosts are suppressed forever.
     pub(super) fn scan_claude_hook_consent(&mut self, ctx: &egui::Context) {
-        if self.modal.is_some() || self.pending_claude_hook.is_some() {
+        // Also wait out an inline rename: a dialog opening over it takes its
+        // focus, and a rename commits on blur — a half-typed name.
+        if self.modal.is_some() || self.pending_claude_hook.is_some() || self.renaming.is_some() {
             return;
         }
         let mut install: Option<(Uuid, String)> = None;
@@ -250,7 +263,7 @@ impl App {
                     self.toasts.push(toast::Toast {
                         kind: toast::ToastKind::Error,
                         title: format!("Claude session tracker install on {host} failed"),
-                        detail: vec![e],
+                        detail: error_rows(&e),
                         ttl: Some(Duration::from_secs(8)),
                         action: None,
                     });
@@ -269,7 +282,8 @@ impl App {
     /// per-distro verdicts with the all-WSL checkbox (`codex_hook_wsl`) as
     /// fallback; ssh lanes are per-host.
     pub(super) fn scan_codex_hook_consent(&mut self, ctx: &egui::Context) {
-        if self.modal.is_some() || self.pending_codex_hook.is_some() {
+        // (Waits out an inline rename too — see the claude scan.)
+        if self.modal.is_some() || self.pending_codex_hook.is_some() || self.renaming.is_some() {
             return;
         }
         let mut install: Option<(Uuid, CodexLane)> = None;
@@ -356,12 +370,19 @@ impl App {
     /// lands via `codex_hook_rx` → toast.
     pub(super) fn start_codex_hook_install(&mut self, ctx: &egui::Context, terminal: Uuid, lane: CodexLane) {
         let key = lane.key();
-        self.codex_hook_done.insert(key.clone());
         // ssh needs the terminal's transport identity (program+args).
         let ssh_ident = self
             .state
             .terminal(terminal)
             .map(|t| (t.program.clone(), t.args.clone()));
+        if matches!(lane, CodexLane::Ssh { .. }) && ssh_ident.is_none() {
+            // The terminal closed while the consent sat open: there is no
+            // transport to install over, and "no ssh transport identity"
+            // is no toast for a person. The verdict is saved; the next
+            // codex use on that host installs.
+            return;
+        }
+        self.codex_hook_done.insert(key.clone());
         let tx = self.codex_hook_tx.clone();
         let ctx = ctx.clone();
         std::thread::Builder::new()
@@ -383,8 +404,8 @@ impl App {
                     log::info!("codex hook installed for {key}");
                     self.toasts.push(toast::Toast {
                         kind: toast::ToastKind::Info,
-                        title: format!("Codex session tracker added ({label})"),
-                        detail: vec!["exact session restore is on for codex here".into()],
+                        title: format!("Codex session tracker added to {label}"),
+                        detail: vec!["exact session restore is on for Codex here".into()],
                         ttl: Some(Duration::from_secs(6)),
                         action: None,
                     });
@@ -402,13 +423,37 @@ impl App {
                     self.codex_consent_settled.clear();
                     self.toasts.push(toast::Toast {
                         kind: toast::ToastKind::Error,
-                        title: format!("Codex session tracker install failed ({label})"),
-                        detail: vec![e],
+                        title: format!("Codex session tracker install on {label} failed"),
+                        detail: error_rows(&e),
                         ttl: Some(Duration::from_secs(8)),
                         action: None,
                     });
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A long multi-line install error becomes at most two trimmed rows,
+    /// blank lines skipped; an empty error gives no rows at all.
+    #[test]
+    fn install_error_rows() {
+        assert_eq!(
+            error_rows("\n  sftp: connect failed  \n\nPermission denied (publickey).\nline 3\n"),
+            vec!["sftp: connect failed".to_string(), "Permission denied (publickey).".to_string()]
+        );
+        assert!(error_rows(" \n").is_empty());
+    }
+
+    /// The labels the toasts name a lane by read as places ("added to …").
+    #[test]
+    fn codex_lane_labels() {
+        assert_eq!(codex_key_label(&CodexLane::LocalWindows.key()), "this PC");
+        assert_eq!(codex_key_label(&CodexLane::LocalWsl { distro: "Ubuntu".into() }.key()), "WSL Ubuntu");
+        assert_eq!(codex_key_label(&CodexLane::Ssh { host: "devbox".into() }.key()), "devbox");
     }
 }
