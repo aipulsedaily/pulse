@@ -34,6 +34,10 @@ const OP: Color32 = super::TEXT_MUTED;
 const VAR: Color32 = super::TAG_COLORS[4].0;
 /// Paths and plain arguments: exactly today's draft color.
 const PLAIN: Color32 = super::TEXT;
+/// `# comment` to the end of the line (pwsh/bash-shaped families): the same
+/// recessive tone as operators — the shell will not run it, so it should
+/// not read like something it will.
+const COMMENT: Color32 = super::TEXT_MUTED;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Class {
@@ -43,6 +47,9 @@ pub(crate) enum Class {
     Op,
     Var,
     Plain,
+    /// `#` at the start of a token through the end of its line. One range
+    /// covers the whole comment (its words are not classified separately).
+    Comment,
 }
 
 pub(crate) fn color(c: Class) -> Color32 {
@@ -53,11 +60,13 @@ pub(crate) fn color(c: Class) -> Color32 {
         Class::Op => OP,
         Class::Var => VAR,
         Class::Plain => PLAIN,
+        Class::Comment => COMMENT,
     }
 }
 
 /// Whole-token operators (whitespace-separated only). Covers the shared
-/// pipeline/redirect set plus pwsh/bash stream forms (`2>`, `2>&1`, `*>`).
+/// pipeline/redirect set plus pwsh/bash stream forms (`2>`, `2>&1`, `*>`,
+/// `&>`, `<<<`).
 fn is_op(raw: &str) -> bool {
     matches!(
         raw,
@@ -69,6 +78,9 @@ fn is_op(raw: &str) -> bool {
             | ">>"
             | "<"
             | "<<"
+            | "<<<"
+            | "&>"
+            | "&>>"
             | "1>"
             | "1>>"
             | "2>"
@@ -85,15 +97,50 @@ fn separates_commands(raw: &str) -> bool {
     matches!(raw, "|" | "||" | "&&" | ";" | "&")
 }
 
-/// The token begins with one of the family's quote characters (the same set
-/// `complete::tokens` honors) — render the whole token as a string literal.
-fn is_quoted(fam: &Family, raw: &str) -> bool {
-    let quotes: &[char] = match fam {
+/// The family's quote characters — the same set `complete::tokens` honors.
+fn quotes(fam: &Family) -> &'static [char] {
+    match fam {
         Family::Pwsh => &['\'', '"'],
         Family::Cmd | Family::Other => &['"'],
         Family::Wsl { .. } | Family::Remote => &['\'', '"'],
-    };
-    raw.starts_with(quotes)
+    }
+}
+
+/// The token begins with one of the family's quote characters — render the
+/// whole token as a string literal.
+fn is_quoted(fam: &Family, raw: &str) -> bool {
+    raw.starts_with(quotes(fam))
+}
+
+/// Byte offset of the first quote that OPENS a string inside a token that
+/// does not start with one (`--msg="fix bug"`, `~/'my dir/'`), honoring the
+/// tokenizer's bash escape rule (`a\"b` has no string). The span from there
+/// to the token's end is painted as a string — presentation only; the token
+/// keeps its class everywhere else.
+fn inner_quote(fam: &Family, raw: &str) -> Option<usize> {
+    let bs = matches!(fam, Family::Wsl { .. } | Family::Remote);
+    let mut it = raw.char_indices().skip(1);
+    while let Some((i, c)) = it.next() {
+        if bs && c == '\\' {
+            it.next();
+        } else if quotes(fam).contains(&c) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// A POSIX environment prefix (`RUST_LOG=debug cargo test`): `NAME=value` in
+/// the command-head slot is an assignment for the command that FOLLOWS, so
+/// it paints as a variable and the head slot stays open for `cargo`.
+fn is_assignment(fam: &Family, raw: &str) -> bool {
+    if !matches!(fam, Family::Wsl { .. } | Family::Remote) {
+        return false;
+    }
+    let Some(eq) = raw.find('=') else { return false };
+    let name = &raw[..eq];
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Environment/variable reference: `$FOO` / `${FOO}` / `$env:FOO` for
@@ -101,7 +148,11 @@ fn is_quoted(fam: &Family, raw: &str) -> bool {
 /// expands both spellings).
 fn is_var(fam: &Family, raw: &str) -> bool {
     let dollar = raw.len() >= 2 && raw.starts_with('$');
-    let percent = raw.len() >= 3 && raw.starts_with('%') && raw[1..].contains('%');
+    // `%NAME%` needs a name between the signs: `%%a` (a batch loop var)
+    // and `%%` are not references.
+    let percent = raw.len() >= 3
+        && raw.starts_with('%')
+        && raw[1..].find('%').is_some_and(|i| i > 0);
     match fam {
         Family::Cmd => percent,
         Family::Other => dollar || percent,
@@ -110,43 +161,115 @@ fn is_var(fam: &Family, raw: &str) -> bool {
 }
 
 /// `-x` / `--long` / `-Verbose` — but NOT bare negative numbers (`head -1`
-/// keeps its argument plain).
-fn is_flag(raw: &str) -> bool {
-    raw.len() >= 2 && raw.starts_with('-') && !raw.as_bytes()[1].is_ascii_digit()
+/// keeps its argument plain). cmd's own switch spelling (`dir /s /b`,
+/// `robocopy /MIR`, `cmd /v:on`, `/?`) counts there too; pwsh and the posix
+/// families keep `/…` plain, because there it is just as likely a path.
+fn is_flag(fam: &Family, raw: &str) -> bool {
+    if raw.len() >= 2 && raw.starts_with('-') && !raw.as_bytes()[1].is_ascii_digit() {
+        return true;
+    }
+    matches!(fam, Family::Cmd)
+        && raw.len() >= 2
+        && raw.starts_with('/')
+        && raw[1..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '?' | ':' | '/' | '-' | '+'))
+}
+
+/// `#` opens a comment at the START of a token in pwsh and bash; cmd (and
+/// WT-style Other) have no such syntax, so `#` there is an ordinary char.
+fn opens_comment(fam: &Family, raw: &str) -> bool {
+    raw.starts_with('#') && !matches!(fam, Family::Cmd | Family::Other)
+}
+
+/// The family's line continuation: a token ending in it, IMMEDIATELY
+/// followed by a newline, carries the command onto the next line (pwsh's
+/// backtick, cmd's caret). Bash's `\`+LF never reaches here — the
+/// tokenizer's escape rule folds the newline into the token — but with a
+/// CRLF draft the escape takes the `\r` and the `\n` still ends the token.
+fn continues_line(fam: &Family, raw: &str, after: &str) -> bool {
+    let at_eol = after.starts_with('\n') || after.starts_with("\r\n");
+    match fam {
+        Family::Pwsh => raw.ends_with('`') && at_eol,
+        Family::Cmd => raw.ends_with('^') && at_eol,
+        Family::Wsl { .. } | Family::Remote => raw.ends_with("\\\r") && after.starts_with('\n'),
+        Family::Other => false,
+    }
+}
+
+/// A token that is NOTHING but a continuation mark (`` ` `` / `^` / bash's
+/// `\`+newline): punctuation, painted like an operator.
+fn is_continuation_mark(fam: &Family, raw: &str, continued: bool) -> bool {
+    match fam {
+        Family::Pwsh => continued && raw == "`",
+        Family::Cmd => continued && raw == "^",
+        Family::Wsl { .. } | Family::Remote => matches!(raw, "\\\n" | "\\\r"),
+        Family::Other => false,
+    }
 }
 
 /// Classify every token of the draft. Ranges are byte ranges into `text`,
 /// ordered and non-overlapping (the gaps between them are whitespace, which
 /// the job builder fills with the plain color). Multiline drafts restart the
-/// command-head rule per line (`\n` between tokens = new command).
+/// command-head rule per line (`\n` between tokens = new command), except
+/// across a line continuation (`` ` `` / `^` / `\`), where the command goes
+/// on. A POSIX `NAME=value` prefix leaves the head slot open.
+/// A `#` comment runs to its line's end as ONE range, and tokenizing resumes
+/// after it (a stray quote inside a comment never swallows the next line).
 pub(crate) fn classify(fam: &Family, text: &str) -> Vec<(Range<usize>, Class)> {
-    let toks = complete::tokens(fam, text);
-    let mut out = Vec::with_capacity(toks.len());
+    let mut out = Vec::new();
     let mut head_next = true;
     let mut prev_end = 0usize;
-    for t in toks {
-        let raw = &text[t.start..t.end];
-        if text[prev_end..t.start].contains('\n') {
-            head_next = true;
+    let mut continued = false;
+    let mut base = 0usize;
+    'segments: loop {
+        for t in complete::tokens(fam, &text[base..]) {
+            let (start, end) = (base + t.start, base + t.end);
+            let raw = &text[start..end];
+            if text[prev_end..start].contains('\n') && !continued {
+                head_next = true;
+            }
+            if opens_comment(fam, raw) {
+                let eol = text[start..].find('\n').map_or(text.len(), |i| start + i);
+                out.push((start..eol, Class::Comment));
+                // Resume on the next line with a fresh tokenizer pass.
+                prev_end = eol;
+                continued = false;
+                base = eol;
+                continue 'segments;
+            }
+            continued = continues_line(fam, raw, &text[end..]);
+            prev_end = end;
+            if is_continuation_mark(fam, raw, continued) {
+                // A bare continuation mark is punctuation, and it leaves the
+                // head slot exactly as it found it.
+                out.push((start..end, Class::Op));
+                continue;
+            }
+            if head_next && is_assignment(fam, raw) {
+                // `FOO=1 cmd`: the assignment, and the head slot stays open.
+                out.push((start..end, Class::Var));
+                continue;
+            }
+            let class = if is_op(raw) {
+                Class::Op
+            } else if is_quoted(fam, raw) {
+                Class::Str
+            } else if is_var(fam, raw) {
+                Class::Var
+            } else if is_flag(fam, raw) {
+                Class::Flag
+            } else if head_next {
+                Class::Head
+            } else {
+                Class::Plain
+            };
+            // Only a command separator re-opens the head slot; any other token
+            // (including `>` redirect targets) closes it for this segment.
+            head_next = class == Class::Op && separates_commands(raw);
+            out.push((start..end, class));
         }
-        let class = if is_op(raw) {
-            Class::Op
-        } else if is_quoted(fam, raw) {
-            Class::Str
-        } else if is_var(fam, raw) {
-            Class::Var
-        } else if is_flag(raw) {
-            Class::Flag
-        } else if head_next {
-            Class::Head
-        } else {
-            Class::Plain
-        };
-        // Only a command separator re-opens the head slot; any other token
-        // (including `>` redirect targets) closes it for this segment.
-        head_next = class == Class::Op && separates_commands(raw);
-        prev_end = t.end;
-        out.push((t.start..t.end, class));
+        break;
     }
     out
 }
@@ -176,15 +299,25 @@ pub(crate) fn layout_job(fam: &Family, text: &str, font_id: &FontId, wrap_width:
     job.wrap.max_width = wrap_width;
     let plain = TextFormat::simple(font_id.clone(), PLAIN);
     let mut cursor = 0usize;
+    let fmt = |c: Color32| TextFormat::simple(font_id.clone(), c);
     for (r, class) in classify(fam, text) {
         if r.start > cursor {
             job.append(&text[cursor..r.start], 0.0, plain.clone());
         }
-        job.append(
-            &text[r.clone()],
-            0.0,
-            TextFormat::simple(font_id.clone(), color(class)),
-        );
+        let split = match class {
+            Class::Head | Class::Flag | Class::Plain | Class::Var => {
+                inner_quote(fam, &text[r.clone()])
+            }
+            _ => None,
+        };
+        match split {
+            // `--msg=` keeps its class; `"fix bug"` reads as the string it is.
+            Some(q) => {
+                job.append(&text[r.start..r.start + q], 0.0, fmt(color(class)));
+                job.append(&text[r.start + q..r.end], 0.0, fmt(STR));
+            }
+            None => job.append(&text[r.clone()], 0.0, fmt(color(class))),
+        }
         cursor = r.end;
     }
     if cursor < text.len() {
@@ -318,6 +451,216 @@ mod tests {
                 ("--release", Class::Flag),
             ]
         );
+    }
+
+    #[test]
+    fn line_continuation_keeps_the_command_going() {
+        // pwsh backtick: the continued line's first word is an ARGUMENT of
+        // `git log`, not a new command head; the bare mark is punctuation.
+        assert_eq!(
+            classes(&pwsh(), "git log `\n  --oneline `\r\n  origin"),
+            vec![
+                ("git", Class::Head),
+                ("log", Class::Plain),
+                ("`", Class::Op),
+                ("--oneline", Class::Flag),
+                ("`", Class::Op),
+                ("origin", Class::Plain),
+            ]
+        );
+        // Glued to the word works too (pwsh only needs the backtick to be
+        // the line's last char).
+        assert_eq!(
+            classes(&pwsh(), "Get-Item a`\nb")[2],
+            ("b", Class::Plain)
+        );
+        // A backtick followed by a space is NOT a continuation: the next
+        // line is a fresh command.
+        assert_eq!(
+            classes(&pwsh(), "ls ` \ncargo")[2],
+            ("cargo", Class::Head)
+        );
+        // cmd's caret; and the head slot survives a continuation that
+        // arrives while it is still open (`cmd ^` + newline + nothing yet).
+        assert_eq!(
+            classes(&Family::Cmd, "dir ^\n  /s"),
+            vec![("dir", Class::Head), ("^", Class::Op), ("/s", Class::Flag)]
+        );
+        assert_eq!(
+            classes(&pwsh(), "ls | `\n  sort"),
+            vec![
+                ("ls", Class::Head),
+                ("|", Class::Op),
+                ("`", Class::Op),
+                ("sort", Class::Head),
+            ]
+        );
+        // Other families have no such char: a newline is a new command.
+        assert_eq!(
+            classes(&Family::Wsl { distro: None }, "ls `\ncat")[2],
+            ("cat", Class::Head)
+        );
+    }
+
+    #[test]
+    fn bash_backslash_continuation_lf_and_crlf() {
+        let wsl = Family::Wsl { distro: None };
+        // LF: the escape folds the newline into a bare `\`+LF token, which is
+        // punctuation; the URL on the next line is an argument.
+        assert_eq!(
+            classes(&wsl, "curl -X POST \\\n  https://x.test"),
+            vec![
+                ("curl", Class::Head),
+                ("-X", Class::Flag),
+                ("POST", Class::Plain),
+                ("\\\n", Class::Op),
+                ("https://x.test", Class::Plain),
+            ]
+        );
+        // CRLF: the escape takes the `\r`, the `\n` ends the token — still a
+        // continuation, glued or bare.
+        assert_eq!(classes(&wsl, "ls \\\r\n  -la")[1], ("\\\r", Class::Op));
+        assert_eq!(classes(&wsl, "ls \\\r\n  -la")[2], ("-la", Class::Flag));
+        assert_eq!(classes(&Family::Remote, "make all\\\r\nclean")[2], ("clean", Class::Plain));
+    }
+
+    #[test]
+    fn posix_env_prefix_keeps_the_head_slot_open() {
+        let wsl = Family::Wsl { distro: None };
+        assert_eq!(
+            classes(&wsl, "RUST_LOG=debug A_1=x cargo test x=y"),
+            vec![
+                ("RUST_LOG=debug", Class::Var),
+                ("A_1=x", Class::Var),
+                ("cargo", Class::Head),
+                ("test", Class::Plain),
+                ("x=y", Class::Plain), // an ARGUMENT, not an assignment
+            ]
+        );
+        // Not identifier-shaped, or not posix: ordinary head.
+        assert_eq!(classes(&wsl, "1X=2 ls")[0], ("1X=2", Class::Head));
+        assert_eq!(classes(&wsl, "=x ls")[0], ("=x", Class::Head));
+        assert_eq!(classes(&pwsh(), "FOO=1 ls")[0], ("FOO=1", Class::Head));
+    }
+
+    #[test]
+    fn more_operators_and_percent_edge_cases() {
+        let wsl = Family::Wsl { distro: None };
+        assert_eq!(
+            classes(&wsl, "make &> log ; cat <<< hi &>> log"),
+            vec![
+                ("make", Class::Head),
+                ("&>", Class::Op),
+                ("log", Class::Plain),
+                (";", Class::Op),
+                ("cat", Class::Head),
+                ("<<<", Class::Op),
+                ("hi", Class::Plain),
+                ("&>>", Class::Op),
+                ("log", Class::Plain),
+            ]
+        );
+        // `%%a` (batch loop var) and `%%` are not variable references.
+        assert_eq!(
+            classes(&Family::Cmd, "echo %%a %% %OS%"),
+            vec![
+                ("echo", Class::Head),
+                ("%%a", Class::Plain),
+                ("%%", Class::Plain),
+                ("%OS%", Class::Var),
+            ]
+        );
+    }
+
+    #[test]
+    fn inner_quotes_paint_as_strings_without_reclassifying() {
+        let font = FontId::monospace(14.0);
+        // `--msg="fix bug"`: the flag part keeps FLAG, the quoted part STR.
+        let s = r#"git commit --msg="fix bug""#;
+        assert_eq!(classes(&pwsh(), s)[2], (r#"--msg="fix bug""#, Class::Flag));
+        let job = layout_job(&pwsh(), s, &font, 320.0);
+        assert_eq!(job.format_at_byte(ByteIndex(11)).color, FLAG); // -
+        assert_eq!(job.format_at_byte(ByteIndex(16)).color, FLAG); // =
+        assert_eq!(job.format_at_byte(ByteIndex(17)).color, STR); // "
+        assert_eq!(job.format_at_byte(ByteIndex(s.len() - 1)).color, STR);
+        // The completer's own `~/'my dir/'` output reads as a string tail.
+        let wsl = Family::Wsl { distro: None };
+        let s = "cd ~/'my dir/'";
+        let job = layout_job(&wsl, s, &font, 320.0);
+        assert_eq!(job.format_at_byte(ByteIndex(3)).color, PLAIN); // ~
+        assert_eq!(job.format_at_byte(ByteIndex(5)).color, STR); // '
+        // An escaped quote opens nothing (bash), and cmd's `'` is no quote.
+        let s = r#"echo a\"b"#;
+        let job = layout_job(&wsl, s, &font, 320.0);
+        assert_eq!(job.format_at_byte(ByteIndex(7)).color, PLAIN);
+        let s = "echo it's";
+        let job = layout_job(&Family::Cmd, s, &font, 320.0);
+        assert_eq!(job.format_at_byte(ByteIndex(7)).color, PLAIN);
+        // Geometry is untouched: the job's text is still the draft, byte
+        // for byte.
+        assert_eq!(job.text, s);
+    }
+
+    #[test]
+    fn cmd_switches_are_flags_only_in_cmd() {
+        assert_eq!(
+            classes(&Family::Cmd, "dir /s /b /a:-d robocopy /? x/y"),
+            vec![
+                ("dir", Class::Head),
+                ("/s", Class::Flag),
+                ("/b", Class::Flag),
+                ("/a:-d", Class::Flag),
+                ("robocopy", Class::Plain),
+                ("/?", Class::Flag),
+                ("x/y", Class::Plain),
+            ]
+        );
+        // A lone slash and anything path-shaped stay plain.
+        assert_eq!(classes(&Family::Cmd, "cd /")[1], ("/", Class::Plain));
+        assert_eq!(
+            classes(&Family::Cmd, r"type /a\b.txt")[1],
+            (r"/a\b.txt", Class::Plain)
+        );
+        // pwsh: `/x` is as likely a root-relative path — never a flag.
+        assert_eq!(classes(&pwsh(), "ls /Windows")[1], ("/Windows", Class::Plain));
+    }
+
+    #[test]
+    fn comments_run_to_the_end_of_their_line() {
+        assert_eq!(
+            classes(&pwsh(), "git push # don't force\nls -la"),
+            vec![
+                ("git", Class::Head),
+                ("push", Class::Plain),
+                ("# don't force", Class::Comment),
+                // The stray quote inside the comment did not swallow the
+                // next line, and the next line is a fresh command.
+                ("ls", Class::Head),
+                ("-la", Class::Flag),
+            ]
+        );
+        // A whole-line comment, then a command; the comment may be the
+        // draft's last line too.
+        assert_eq!(
+            classes(&Family::Wsl { distro: None }, "# setup\nmake # all"),
+            vec![
+                ("# setup", Class::Comment),
+                ("make", Class::Head),
+                ("# all", Class::Comment),
+            ]
+        );
+        // `#` mid-token is ordinary; cmd has no `#` comments at all.
+        assert_eq!(classes(&pwsh(), "echo a#b")[1], ("a#b", Class::Plain));
+        assert_eq!(
+            classes(&Family::Cmd, "echo #x"),
+            vec![("echo", Class::Head), ("#x", Class::Plain)]
+        );
+        // The layout job paints the comment, and only the comment, muted.
+        let s = "ls # hi";
+        let job = layout_job(&pwsh(), s, &FontId::monospace(14.0), 320.0);
+        assert_eq!(job.format_at_byte(ByteIndex(0)).color, color(Class::Head));
+        assert_eq!(job.format_at_byte(ByteIndex(3)).color, COMMENT);
+        assert_eq!(job.format_at_byte(ByteIndex(6)).color, COMMENT);
     }
 
     #[test]
