@@ -485,15 +485,30 @@ pub fn submission_bytes(backend: &TermBackend, draft: &str) -> Vec<u8> {
     let text = crate::strip::sanitize_paste(text);
     let sanitized = text.replace("\r\n", "\r").replace('\n', "\r");
     let mut out = Vec::with_capacity(sanitized.len() + 16);
-    if !sanitized.is_empty() && backend.mode().contains(TermMode::BRACKETED_PASTE) {
+    let bracketed = backend.mode().contains(TermMode::BRACKETED_PASTE);
+    if !sanitized.is_empty() && bracketed {
         out.extend_from_slice(b"\x1b[200~");
         out.extend_from_slice(sanitized.as_bytes());
         out.extend_from_slice(b"\x1b[201~");
     } else {
-        out.extend_from_slice(sanitized.as_bytes());
+        out.extend_from_slice(unbracketed_text(&sanitized, bracketed).as_bytes());
     }
     out.push(b'\r'); // accept-line, OUTSIDE the brackets
     out
+}
+
+/// polish-02: a draft headed for a line editor WITHOUT bracketed paste
+/// (PSReadLine on Windows, cmd.exe, readline with paste brackets off) is
+/// read byte by byte as KEYSTROKES, so a pasted TAB fires the shell's
+/// completion mid-command and splices a filename into what runs. Each TAB
+/// becomes one space there. Bracketed shells take the text literally and
+/// keep their tabs (a heredoc'd Makefile must survive).
+fn unbracketed_text(text: &str, bracketed: bool) -> std::borrow::Cow<'_, str> {
+    if bracketed || !text.contains('\t') {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.replace('\t', " "))
+    }
 }
 
 /// What a plain Enter in the editor does (the FUSION GUARD + the typeahead
@@ -563,6 +578,14 @@ pub(crate) fn normalize_paste_text(s: &str) -> String {
         .replace('\r', "\n")
         .trim_end_matches('\n')
         .to_string()
+}
+
+/// The draft holds two or more real lines. Trailing line breaks don't
+/// count: they carry no command (submission trims them), so a one-line
+/// command followed by a break is still one line for the one-line-per-
+/// prompt shells (cmd, heuristic episodes).
+pub(crate) fn draft_is_multiline(draft: &str) -> bool {
+    draft.trim_end_matches('\n').contains('\n')
 }
 
 /// How many rows the draft editor needs (Bug E belt): rows come from the
@@ -1489,6 +1512,7 @@ impl ComposerState {
     fn queue_draft(&mut self) {
         let text = std::mem::take(&mut self.draft);
         self.recall = None;
+        self.clear_tab();
         self.pending.push_back(text.trim_end().to_string());
     }
 
@@ -1922,6 +1946,12 @@ impl ComposerState {
         // normalize exactly like Ctrl+V so a trailing CRLF can't pop the
         // multi-line editor. Drop-built inserts are already newline-free.
         let s = normalize_paste_text(s);
+        // polish-02: over an open Ctrl-R overlay the text used to land in
+        // the transient QUERY — and the next Esc restored the stash and
+        // silently dropped it (a dropped file's path, a middle-click
+        // paste, an async remote drop). The overlay closes first; the text
+        // joins the real draft, visible.
+        self.search_close_quiet();
         if !self.draft.is_empty() && !self.draft.ends_with(char::is_whitespace) {
             self.draft.push(' ');
         }
@@ -1942,7 +1972,13 @@ impl ComposerState {
         self.search_close_quiet();
         if !self.draft.is_empty() && self.draft != cmd {
             self.recall = Some((RecallSrc::History, self.draft.clone()));
+        } else if self.draft.is_empty() {
+            // polish-02: nothing displaced — a stash left from an earlier
+            // walk must not make ArrowDown "restore" an unrelated draft.
+            // (Re-inserting the SAME text keeps its stash, as before.)
+            self.recall = None;
         }
+        self.clear_tab();
         self.draft = cmd.to_string();
         self.caret_to_end = true;
         self.want_focus = true;
@@ -2031,6 +2067,7 @@ impl ComposerState {
         }
         let text = std::mem::take(&mut self.draft);
         self.recall = None;
+        self.clear_tab();
         // Stay in the editor: a Run from a Raw-armable state arms it too.
         self.want_focus = true;
         self.dispatch_submission(backend, cover_line, cwd, &text, Instant::now())
@@ -2061,7 +2098,7 @@ impl ComposerState {
         // upstream; a multi-line history Run or a pasted-\n queued item lands
         // here). Restore it to the visible draft — nothing fires uninspected,
         // nothing is lost.
-        if (self.is_cmd || heur_sub) && !spacer && text.contains('\n') {
+        if (self.is_cmd || heur_sub) && !spacer && draft_is_multiline(text) {
             self.draft = text.to_string();
             self.caret_to_end = true;
             return (Vec::new(), false);
@@ -2071,7 +2108,12 @@ impl ComposerState {
         // synthetic block); spacers stay honest bare-`\r` Input (a blank line
         // is not a command — no record). Every other path keeps P3 bytes.
         let bytes = if (self.is_cmd || heur_sub) && !spacer {
-            self.pending_submit_cmd = Some(text.trim().to_string());
+            // The daemon types this line into the shell itself; a TAB in
+            // it would be a completion keystroke there too (cmd.exe never
+            // brackets) — same rule as `submission_bytes`.
+            let bracketed = backend.mode().contains(TermMode::BRACKETED_PASTE);
+            self.pending_submit_cmd =
+                Some(unbracketed_text(text.trim(), bracketed).into_owned());
             Vec::new()
         } else {
             submission_bytes(backend, text)
@@ -2588,6 +2630,10 @@ impl ComposerState {
     /// (a cross-session insert stashed the draft) starts the walk at the
     /// newest rec, carrying the stash along.
     pub fn recall_prev(&mut self, recs: &[BlockRec]) {
+        // polish-02: a recalled line is a new line — a Tab cycle left over
+        // from when the same text was last completed (`cd src\` ⇥ ⏎ … ↑)
+        // must not re-attach and cycle the OLD directory's candidates.
+        self.clear_tab();
         let taken = self.recall.take();
         let was_history = matches!(taken, Some((RecallSrc::History, _)));
         let (start, saved, shown) = match taken {
@@ -2607,7 +2653,9 @@ impl ComposerState {
             }
         };
         let mut found = None;
-        let mut i = start;
+        // polish-02: a full Blocks resync can SHRINK `recs` under a live
+        // walk; an index past the end used to panic here.
+        let mut i = start.min(recs.len());
         while i > 0 {
             i -= 1;
             let c = &recs[i].cmd;
@@ -2644,6 +2692,7 @@ impl ComposerState {
         let Some((src, saved)) = self.recall.take() else {
             return;
         };
+        self.clear_tab();
         let idx = match src {
             RecallSrc::Recs(i) => i,
             RecallSrc::History => {
@@ -2670,6 +2719,15 @@ impl ComposerState {
                 self.recall = Some((RecallSrc::Recs(i), saved));
             }
             None => self.draft = saved, // past the newest: restore
+        }
+    }
+
+    /// Esc mid-walk (polish-02): end the recall and restore the draft the
+    /// walk started from, exactly.
+    pub(crate) fn recall_revert(&mut self) {
+        if let Some((_, saved)) = self.recall.take() {
+            self.draft = saved;
+            self.clear_tab();
         }
     }
 
@@ -2863,6 +2921,34 @@ impl ComposerState {
         self.draft.chars().count()
     }
 
+    /// Ctrl+C at a prompt (polish-02): abandon the line being typed. The
+    /// draft empties and every edit-derived side state goes with it (a
+    /// recall walk, a Tab cycle, a parked remote Tab). Editor-local: the
+    /// caller sends nothing to the PTY and records the text as an undo
+    /// point first, so the gesture is reversible with Ctrl+Z.
+    pub(crate) fn cancel_line(&mut self) {
+        self.draft.clear();
+        self.recall = None;
+        self.clear_tab();
+    }
+
+    /// Drop any Tab cycle and any parked remote Tab: the draft they were
+    /// computed against is gone (submitted, queued, recalled, replaced).
+    fn clear_tab(&mut self) {
+        self.tab = None;
+        self.tab_wait = None;
+    }
+
+    /// The empty-Enter spacer gesture spends a whitespace-only draft
+    /// (polish-02). Only ever whitespace: a draft with any visible
+    /// character is never touched here.
+    fn clear_blank_draft(&mut self) {
+        if self.draft.trim().is_empty() {
+            self.draft.clear();
+            self.recall = None;
+        }
+    }
+
     // ── Ctrl-R history search (Tier-2b #1) ───────────────────────────────
 
     pub fn search_active(&self) -> bool {
@@ -2886,6 +2972,16 @@ impl ComposerState {
         if let Some(s) = &mut self.search {
             if n > 0 {
                 s.sel = (s.sel + 1) % n;
+            }
+        }
+    }
+
+    /// Ctrl+Shift+R while open (polish-02): step back toward the best
+    /// match, wrapping — the reverse of `search_cycle`.
+    pub fn search_cycle_back(&mut self, n: usize) {
+        if let Some(s) = &mut self.search {
+            if n > 0 {
+                s.sel = (s.sel + n - 1) % n;
             }
         }
     }
@@ -2967,11 +3063,19 @@ pub(crate) struct SearchHit {
 /// see fuzzy.rs). The sort is stable, so equal scores keep recency order,
 /// and an empty query is simply the most-recent-first list. Pure derivation
 /// — recomputed per frame while the overlay is open, never stored.
+///
+/// polish-02 (Neon #15 via polish-03): LEADING whitespace in the query is
+/// ignored (it can only knock prefix matches out; an all-space query is the
+/// plain recency list), and entries dedupe on their TRIMMED text, so `ls`
+/// and `ls ` are one row (the newest spelling wins). A trailing query space
+/// still counts: `git ` deliberately means "git followed by a word".
 pub(crate) fn search_results(recs: &[BlockRec], query: &str, cap: usize) -> Vec<SearchHit> {
+    let query = query.trim_start();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut scored: Vec<(i32, SearchHit)> = Vec::new();
     for r in recs.iter().rev() {
-        if r.cmd.trim().is_empty() || !seen.insert(r.cmd.as_str()) {
+        let key = r.cmd.trim();
+        if key.is_empty() || !seen.insert(key) {
             continue;
         }
         let disp = r.cmd.replace(['\r', '\n'], " ");
@@ -2989,6 +3093,41 @@ pub(crate) fn search_results(recs: &[BlockRec], query: &str, cap: usize) -> Vec<
     scored.sort_by_key(|s| std::cmp::Reverse(s.0));
     scored.truncate(cap);
     scored.into_iter().map(|(_, h)| h).collect()
+}
+
+/// `search_results`, memoized per editor in egui temp data (polish-02, Neon
+/// #15): the overlay used to rank the whole history TWICE per frame (key
+/// handling + paint). The cache key covers the query, the cap and a cheap
+/// identity fingerprint of every record (epoch, seq, offsets, cmd length),
+/// so any history change — append, resync, trim — recomputes; nothing
+/// stale is ever shown.
+pub(crate) fn search_results_cached(
+    ctx: &egui::Context,
+    id: Id,
+    recs: &[BlockRec],
+    query: &str,
+    cap: usize,
+) -> std::sync::Arc<Vec<SearchHit>> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    query.hash(&mut h);
+    cap.hash(&mut h);
+    recs.len().hash(&mut h);
+    for r in recs {
+        (r.epoch, r.n, r.start_off, r.end_off, r.cmd.len()).hash(&mut h);
+    }
+    let key = h.finish();
+    let slot = id.with("polish02_search_cache");
+    if let Some((k, hits)) =
+        ctx.data(|d| d.get_temp::<(u64, std::sync::Arc<Vec<SearchHit>>)>(slot))
+    {
+        if k == key {
+            return hits;
+        }
+    }
+    let hits = std::sync::Arc::new(search_results(recs, query, cap));
+    ctx.data_mut(|d| d.insert_temp(slot, (key, hits.clone())));
+    hits
 }
 
 /// Predictive history ghost (Tier-2a #2, PSReadLine-prediction parity — the
@@ -3590,6 +3729,113 @@ fn set_caret_chars(ctx: &egui::Context, id: Id, chars: usize) {
     st.store(ctx, id);
 }
 
+/// The editor holds a non-empty selection (primary ≠ secondary).
+fn editor_has_selection(ctx: &egui::Context, id: Id) -> bool {
+    egui::text_edit::TextEditState::load(ctx, id)
+        .and_then(|s| s.cursor.char_range())
+        .is_some_and(|r| r.primary != r.secondary)
+}
+
+/// The caret sits, collapsed, at the very end of the draft. No edit state
+/// yet ⇒ the end (`caret_byte_of`'s default).
+fn caret_at_draft_end(ctx: &egui::Context, id: Id, text: &str) -> bool {
+    match egui::text_edit::TextEditState::load(ctx, id).and_then(|s| s.cursor.char_range()) {
+        Some(r) => r.primary == r.secondary && r.primary.index.0 >= text.chars().count(),
+        None => true,
+    }
+}
+
+/// Record `text` (with the editor's current caret, clamped) as an undo
+/// point BEFORE a composer-authored edit replaces it: Ctrl+Z then returns
+/// to exactly this text. egui's undoer only snapshots after a second of
+/// stillness, so without this a programmatic edit made right after typing
+/// would undo straight past what was typed.
+fn push_undo_point(ctx: &egui::Context, id: Id, text: &str) {
+    let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    let n = text.chars().count();
+    let clamp = |c: egui::text::CCursor| egui::text::CCursor::new(c.index.0.min(n));
+    let range = st
+        .cursor
+        .char_range()
+        .map(|r| egui::text::CCursorRange::two(clamp(r.secondary), clamp(r.primary)))
+        .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(n)));
+    let mut undoer = st.undoer();
+    undoer.add_undo(&(range, text.to_owned()));
+    st.set_undoer(undoer);
+    st.store(ctx, id);
+}
+
+/// Consume every press of `key` whose modifiers satisfy `want` and return
+/// how many there were (key repeat delivers several per frame). egui's
+/// `consume_key` matches modifiers LOGICALLY — `Modifiers::NONE` also
+/// takes the Shift- and Alt-held presses — which is wrong wherever Shift
+/// carries its own meaning (Shift+Enter = new line, Shift+arrows = select).
+fn consume_presses(ui: &mut Ui, key: Key, want: fn(&Modifiers) -> bool) -> u32 {
+    ui.input_mut(|i| {
+        let mut n = 0u32;
+        i.events.retain(|e| {
+            let hit = matches!(
+                e,
+                egui::Event::Key { key: k, pressed: true, modifiers, .. }
+                    if *k == key && want(modifiers)
+            );
+            n += u32::from(hit);
+            !hit
+        });
+        n
+    })
+}
+
+/// An Enter that submits/queues: what `consume_key(NONE, Enter)` matched,
+/// minus Shift (Alt+Enter keeps submitting, as it always has).
+fn enter_submits(m: &Modifiers) -> bool {
+    !m.shift && !m.ctrl && !m.command
+}
+
+/// Shift+Enter: the editor's line break.
+fn enter_is_newline(m: &Modifiers) -> bool {
+    m.shift && !m.ctrl && !m.command
+}
+
+/// A bare arrow (Alt tolerated, as before): history walk / ghost accept.
+/// Shift (selection) and Ctrl (word motion) stay the TextEdit's.
+fn plain_arrow(m: &Modifiers) -> bool {
+    !m.shift && !m.ctrl && !m.command
+}
+
+/// Ctrl+Alt held = AltGr on Windows (same predicate as term_view's
+/// `altgr_synthesized`): a Copy/Cut/Paste under it is a composed
+/// character's chord, not a clipboard gesture.
+fn altgr_held(m: &Modifiers) -> bool {
+    m.alt && (m.ctrl || m.command)
+}
+
+/// Ctrl (Windows stamps `command` too) without Shift/Alt.
+fn ctrl_only(m: &Modifiers) -> bool {
+    (m.ctrl || m.command) && !m.shift && !m.alt
+}
+
+/// Ctrl+Shift without Alt.
+fn ctrl_shift_only(m: &Modifiers) -> bool {
+    (m.ctrl || m.command) && m.shift && !m.alt
+}
+
+/// Ctrl+arrow (word motion) without Shift/Alt.
+fn word_arrow(m: &Modifiers) -> bool {
+    ctrl_only(m)
+}
+
+/// The next word of a history-ghost remainder: its leading whitespace plus
+/// the run of non-whitespace after it (`" commit -m x"` → `" commit"`,
+/// `"sers\\proj"` → `"sers\\proj"`). Never empty for a non-empty remainder.
+fn ghost_next_word(rest: &str) -> &str {
+    let lead = rest.len() - rest.trim_start().len();
+    let word = rest[lead..]
+        .find(char::is_whitespace)
+        .unwrap_or(rest.len() - lead);
+    &rest[..lead + word]
+}
+
 /// Tiny painter keyboard glyph (mouse-first: labels get icons, not hotkeys).
 /// One Ctrl-R overlay row's layout job: base-colored text with the matched
 /// chars lifted to the accent (Tier-2b #1). `hl` = ascending CHAR indices
@@ -4132,7 +4378,10 @@ pub fn show(
     // InsertNewline path). The user splits or edits it back to one line.
     // D2: heuristic episodes share the constraint (the synthetic-block
     // ledger records one command per submission — N lines would be a lie).
-    let cmd_multiline = (state.is_cmd || heur_episode) && state.draft.contains('\n');
+    // polish-02: a TRAILING line break is not a second line — `dir` +
+    // Shift+Enter (or the fusion guard's newline) used to refuse a
+    // visibly one-line draft. Submission drops it (`dispatch_submission`).
+    let cmd_multiline = (state.is_cmd || heur_episode) && draft_is_multiline(&state.draft);
     // Submission gating: an external submit / spoofed exec disables Enter
     // until the next prompt (inv. 4 — the editor never loses focus over it),
     // and the typeahead window holds Enter until its resolution.
@@ -4206,6 +4455,14 @@ pub fn show(
     let over_hist = hover_pos.is_some_and(|p| hist_rect.contains(p));
     let row_h = ui.fonts_mut(|f| f.row_height(&font)).max(8.0);
 
+    // polish-02: an egui Modal above the strip (Settings is one, and it is
+    // not in the caller's `overlay_open`) owns the keyboard exactly like the
+    // listed overlays: without this the composer ate its Tab navigation,
+    // re-grabbed focus every frame, could turn its Ctrl+C into an interrupt
+    // and its Enter into a dead-tab relaunch. Same stand-down, one flag.
+    let overlay_open =
+        overlay_open || !ui.ctx().memory(|m| m.allows_interaction(ui.layer_id()));
+
     match state.mode {
         ComposerMode::Compose => {
             let ed_id = Id::new(("composer", terminal_id));
@@ -4223,13 +4480,26 @@ pub fn show(
             // recomputes so the painted rows are never stale.
             if !overlay_open {
                 if state.search_active() {
-                    let hits = search_results(recs, &state.draft, SEARCH_MAX);
+                    let hits =
+                        search_results_cached(ui.ctx(), ed_id, recs, &state.draft, SEARCH_MAX);
+                    // polish-02: Ctrl+Shift+R walks the other way (wrapping)
+                    // — read FIRST, since the logical Ctrl+R match below
+                    // would swallow the shifted press as a forward step.
+                    let back = consume_presses(ui, Key::R, ctrl_shift_only);
+                    for _ in 0..back {
+                        state.search_cycle_back(hits.len());
+                    }
                     // Ctrl-R again: cycle to the next match (readline
                     // parity), wrapping. Key repeat delivers several.
                     let cyc = ui
                         .input_mut(|i| i.count_and_consume_key(Modifiers::COMMAND, Key::R));
                     for _ in 0..cyc {
                         state.search_cycle(hits.len());
+                    }
+                    // polish-02: Ctrl+G aborts like Esc (readline's abort
+                    // in reverse-i-search).
+                    if consume_presses(ui, Key::G, ctrl_only) > 0 {
+                        state.search_cancel();
                     }
                     // Up/Down: walk the list (up = older/worse, clamped).
                     let up = ui
@@ -4298,14 +4568,33 @@ pub fn show(
             // no longer see the chord). The win32 ^C ships, queued blind
             // submissions abort (nothing may fire after a cancel), the
             // visible draft is kept. Must run BEFORE the TextEdit is shown.
-            if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+            // polish-02 (R4-F2 parity with the grid): Windows reports AltGr
+            // as Ctrl+Alt and egui-winit synthesizes Copy/Cut/Paste from the
+            // Ctrl+C/X/V chord without excluding Alt — so AltGr+C (Polish
+            // ć), AltGr+V (Hungarian @) arrive as clipboard events. In the
+            // editor they would interrupt a running command, cancel the
+            // line, cut the selection or paste the clipboard. Dropped: the
+            // composed character is lost upstream either way, but nothing
+            // is ever harmed.
+            if !overlay_open && ui.input(|i| altgr_held(&i.modifiers)) {
+                ui.input_mut(|i| {
+                    i.events.retain(|e| {
+                        !matches!(e, egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))
+                    })
+                });
+            }
+            // polish-02: never while an overlay (modal, launcher, history
+            // panel, rename…) owns the keyboard — its own text field's
+            // Ctrl+C must reach it, and a copy there must never be turned
+            // into a `^C` that kills the command running behind it.
+            if !overlay_open
+                && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
+            {
                 if let Some(text) = backend.selection_text().filter(|t| !t.is_empty()) {
                     ui.ctx().copy_text(text);
                     ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Copy)));
                 } else {
-                    let editor_sel = egui::text_edit::TextEditState::load(ui.ctx(), ed_id)
-                        .and_then(|s| s.cursor.char_range())
-                        .is_some_and(|r| r.primary != r.secondary);
+                    let editor_sel = editor_has_selection(ui.ctx(), ed_id);
                     // D2: a live heuristic latch counts as "at a prompt" —
                     // the interrupt chord must NEVER fire at a prompt we
                     // only detected heuristically (honest degradation: no
@@ -4334,6 +4623,31 @@ pub fn show(
                                 "[composer] Ctrl+C while busy → interrupt (buffer aborted)"
                             );
                         }
+                    } else if !editor_sel
+                        && state.has_focus
+                        && !overlay_open
+                        && !state.search_active()
+                        && !state.buffering()
+                        && !state.draft.is_empty()
+                    {
+                        // polish-02: Ctrl+C at a PROMPT with nothing
+                        // selected abandons the line being typed — the
+                        // shell gesture (PSReadLine CancelLine, readline's
+                        // ^C) the composer used to swallow as an empty copy.
+                        // Editor-local only: NO byte reaches the PTY (the
+                        // shell's own line is already empty under the
+                        // composer). Undoable: the abandoned text becomes
+                        // an undo point first, so Ctrl+Z brings it back.
+                        // Never inside the post-submit window: a Ctrl+C a
+                        // beat after Enter is aimed at the command just
+                        // submitted, not at the next line being typed — that
+                        // window keeps its old behaviour exactly.
+                        ui.input_mut(|i| {
+                            i.events.retain(|e| !matches!(e, egui::Event::Copy))
+                        });
+                        push_undo_point(ui.ctx(), ed_id, &state.draft);
+                        state.cancel_line();
+                        set_caret_chars(ui.ctx(), ed_id, 0);
                     }
                 }
             }
@@ -4349,11 +4663,16 @@ pub fn show(
             // !overlay_open (an overlay's own text field keeps native
             // paste). Genuinely multi-line pastes keep their interior
             // newlines and still open the popup.
+            // polish-02: while the lane holds the Ctrl-R QUERY a pasted
+            // newline would pop the multi-line editor over the results and
+            // match nothing (results are single-line) — flattened to spaces.
             if !overlay_open {
+                let query = state.search_active();
                 ui.input_mut(|i| {
                     for e in &mut i.events {
                         if let egui::Event::Paste(t) = e {
-                            *t = normalize_paste_text(t);
+                            let n = normalize_paste_text(t);
+                            *t = if query { n.replace('\n', " ") } else { n };
                         }
                     }
                 });
@@ -4393,23 +4712,37 @@ pub fn show(
                 // key delivers several repeats per frame, and any press left
                 // unconsumed falls into the TextEdit as a stray newline
                 // (scope #3 — the held-Enter flood).
-                let consume_all_enters = |ui: &mut Ui| {
-                    let mut n = 0u32;
-                    while ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-                        n += 1;
-                    }
-                    n
-                };
+                // polish-02: Shift+Enter is NOT one of them. egui matches
+                // `Modifiers::NONE` logically (Shift ignored), so the old
+                // `consume_key(NONE, Enter)` swallowed Shift+Enter and
+                // SUBMITTED the draft while the hint slot promised
+                // "Shift+Enter — new line". Left unconsumed, the TextEdit
+                // inserts the line break at the caret.
+                let consume_all_enters =
+                    |ui: &mut Ui| consume_presses(ui, Key::Enter, enter_submits);
+                // Shift+Enter on an EMPTY draft has nothing to separate: a
+                // bare newline would only grow the editor. Swallowed.
+                if state.draft.is_empty() {
+                    let _ = consume_presses(ui, Key::Enter, enter_is_newline);
+                }
                 // Queue while the typeahead buffer is engaged OR across the
                 // whole busy span (permanent editor): Enter during a running
                 // command queues the draft as a blind submission that fires
                 // at the prompt-byte — faster than any human could re-type.
-                match enter_action(
+                let action = match enter_action(
                     can_submit,
                     has_draft,
                     (buffering || busy_hold) && !cmd_multiline,
                     state.sends_to_program(&inputs),
                 ) {
+                    // polish-02: on a one-line-per-prompt shell a draft that
+                    // is ALREADY multi-line can never submit (the hint slot
+                    // says so); another Enter only stacked more blank lines
+                    // onto it. Swallowed — the user splits or edits it.
+                    EnterAction::InsertNewline if cmd_multiline => EnterAction::Swallow,
+                    a => a,
+                };
+                match action {
                     EnterAction::Submit => {
                         let n = consume_all_enters(ui);
                         if n > 0 {
@@ -4429,6 +4762,13 @@ pub fn show(
                                 for _ in 0..n {
                                     state.push_spacer();
                                 }
+                                // polish-02: a whitespace-only draft is
+                                // spent by the gesture like a typed blank
+                                // line in a shell — it used to linger and
+                                // prefix the NEXT command with stray
+                                // spaces (bash's ignorespace then silently
+                                // drops that command from history).
+                                state.clear_blank_draft();
                             }
                         }
                     }
@@ -4450,6 +4790,7 @@ pub fn show(
                                     for _ in 0..n {
                                         state.push_spacer();
                                     }
+                                    state.clear_blank_draft();
                                 }
                             }
                         } else if !has_draft {
@@ -4476,13 +4817,37 @@ pub fn show(
                     EnterAction::InsertNewline => {}
                 }
                 let (line, total) = caret_line(ui.ctx(), ed_id, &state.draft);
-                if line == 0 && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                // polish-02: Shift+Up/Down are the TextEdit's selection
+                // gestures, never a history walk (same logical-match trap
+                // as Shift+Enter above). A recall that changed the draft
+                // lands the caret at the END of the recalled command —
+                // shell parity; the caret used to stay at its old char
+                // index, so typing after ArrowUp spliced mid-command.
+                if line == 0 && consume_presses(ui, Key::ArrowUp, plain_arrow) > 0 {
+                    let before = state.draft.clone();
                     state.recall_prev(recs);
+                    if state.draft != before {
+                        set_caret_chars(ui.ctx(), ed_id, state.draft.chars().count());
+                    }
                 }
-                if line + 1 == total
-                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown))
-                {
+                if line + 1 == total && consume_presses(ui, Key::ArrowDown, plain_arrow) > 0 {
+                    let before = state.draft.clone();
                     state.recall_next(recs);
+                    if state.draft != before {
+                        set_caret_chars(ui.ctx(), ed_id, state.draft.chars().count());
+                    }
+                }
+                // polish-02: Esc during an ArrowUp walk puts back the line
+                // the user was typing (PSReadLine RevertLine) and eats that
+                // one Esc — the same one-Esc-per-layer rule the Tab cycle
+                // and the Ctrl-R overlay follow; the next Esc blurs as
+                // always. (A history-panel insert keeps its ArrowDown
+                // restore and does not claim Esc.)
+                if matches!(state.recall, Some((RecallSrc::Recs(_), _)))
+                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                {
+                    state.recall_revert();
+                    set_caret_chars(ui.ctx(), ed_id, state.draft.chars().count());
                 }
                 // History ghost accept (Tier-2a #2): Right-arrow with the
                 // caret at the very END of the draft appends the ghosted
@@ -4493,16 +4858,38 @@ pub fn show(
                 // native caret movement and no binding is stolen: Right at
                 // end-of-text is otherwise a TextEdit no-op. End is left
                 // alone (it has row-end semantics under soft wrap).
-                if !state.tab_active() && state.recall.is_none() {
+                // polish-02: Ctrl+Right at the end accepts the ghost's NEXT
+                // WORD only (PSReadLine AcceptNextSuggestionWord / fish).
+                // Both need a collapsed caret: Right over a selection is the
+                // TextEdit's collapse gesture (Ctrl+A → Right), and Shift+
+                // arrows are selection — neither may splice a suggestion.
+                // Each acceptance is one undo step.
+                // The history scan runs only when a Right press is actually
+                // pending (it used to run every frame here, on top of the
+                // paint's own scan).
+                let right_pending = ui.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key { key: Key::ArrowRight, pressed: true, .. })
+                    })
+                });
+                if right_pending
+                    && !state.tab_active()
+                    && state.recall.is_none()
+                    && caret_at_draft_end(ui.ctx(), ed_id, &state.draft)
+                {
                     if let Some(rest) =
                         history_ghost(recs, &state.draft, &state.fam, prompt_cwd)
                     {
-                        if caret_byte_of(ui.ctx(), ed_id, &state.draft) == state.draft.len()
-                            && ui.input_mut(|i| {
-                                i.consume_key(Modifiers::NONE, Key::ArrowRight)
-                            })
-                        {
-                            let caret = state.ghost_accept(&rest);
+                        let chunk = if consume_presses(ui, Key::ArrowRight, plain_arrow) > 0 {
+                            Some(rest.as_str())
+                        } else if consume_presses(ui, Key::ArrowRight, word_arrow) > 0 {
+                            Some(ghost_next_word(&rest))
+                        } else {
+                            None
+                        };
+                        if let Some(chunk) = chunk {
+                            push_undo_point(ui.ctx(), ed_id, &state.draft);
+                            let caret = state.ghost_accept(chunk);
                             set_caret_chars(ui.ctx(), ed_id, caret);
                         }
                     }
@@ -4532,19 +4919,38 @@ pub fn show(
                 // draft is still byte-identical to the press (`tab_retry`).
                 // Ahead of the key reads so a fresh press this frame always
                 // supersedes the stale wait.
-                if let Some(caret) = state.tab_retry(prompt_cwd, remote) {
-                    set_caret_chars(ui.ctx(), ed_id, caret);
+                // polish-02: a FRESH completion is one undo step — the
+                // typed token becomes an undo point before it is replaced,
+                // so Ctrl+Z returns exactly what was typed (egui only takes
+                // undo points after a second of stillness, so a quick
+                // `cd Us⇥` used to undo past the token). Steps WITHIN a
+                // cycle add none: Esc is the cycle's own revert.
+                if state.tab_wait.is_some() {
+                    let pre_tab = state.draft.clone();
+                    if let Some(caret) = state.tab_retry(prompt_cwd, remote) {
+                        push_undo_point(ui.ctx(), ed_id, &pre_tab);
+                        set_caret_chars(ui.ctx(), ed_id, caret);
+                    }
                 }
-                if state.tab_active() && ui.input(|i| i.key_pressed(Key::Escape)) {
-                    ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+                // polish-02: test-and-consume in ONE step — `key_pressed`
+                // matched Ctrl+Esc that `consume_key(NONE)` then failed to
+                // eat, so one press both reverted the token and blurred.
+                if state.tab_active()
+                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                {
                     if let Some(caret) = state.tab_escape() {
                         set_caret_chars(ui.ctx(), ed_id, caret);
                     }
                 } else if fwd != back {
                     let caret_byte = caret_byte_of(ui.ctx(), ed_id, &state.draft);
+                    let fresh = !state.tab_active();
+                    let pre_tab = state.draft.clone();
                     if let Some(caret) =
                         state.tab_press(prompt_cwd, caret_byte, fwd - back, remote)
                     {
+                        if fresh {
+                            push_undo_point(ui.ctx(), ed_id, &pre_tab);
+                        }
                         set_caret_chars(ui.ctx(), ed_id, caret);
                     }
                 }
@@ -4567,6 +4973,26 @@ pub fn show(
                         )
                     })
                 });
+            }
+
+            // polish-02: the Ctrl-R query and the draft share one TextEdit,
+            // so they shared one undo history — Ctrl+Z inside the search
+            // dug the stashed draft up as a query, and Ctrl+Z after Esc
+            // turned the restored draft back into the old query. Each time
+            // the overlay opens or closes the editor's undo history starts
+            // fresh (detected as an edge, so every open/close path counts,
+            // the click-driven ones included).
+            {
+                let edge_id = ed_id.with("polish02_search_edge");
+                let now_searching = state.search_active();
+                let was = ui.ctx().data(|d| d.get_temp::<bool>(edge_id)).unwrap_or(false);
+                if was != now_searching {
+                    if let Some(mut es) = egui::text_edit::TextEditState::load(ui.ctx(), ed_id) {
+                        es.clear_undoer();
+                        es.store(ui.ctx(), ed_id);
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(edge_id, now_searching));
+                }
             }
 
             // ── The static editor: `❯ {cwd} {draft}` in the lane, ALWAYS —
@@ -6267,6 +6693,10 @@ mod paint_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "composer_behaviour_tests.rs"]
+mod behaviour_tests;
 
 #[cfg(test)]
 mod tests {
