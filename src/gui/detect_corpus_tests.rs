@@ -8,9 +8,9 @@
 //!
 //! - composer gating / prompt detection (`ComposerState::tick` driven by the
 //!   backend's own hook counters; `looks_like_shell_prompt`, `pre_shell`);
-//! - the interactive-prompt detectors (`inline_interactive_prompt`,
-//!   `detect_auth_prompt`), read off `TermBackend::cursor_row_text` exactly
-//!   as production reads them;
+//! - the interactive-prompt detectors (`prompt_detect::classify` over
+//!   `prompt_detect::probe`, and `detect_auth_prompt`, which delegates to
+//!   it), read off the live grid exactly as production reads them;
 //! - CLI attribution (`tracker::analyze_cmdline[_with_cd]`,
 //!   `nested_shell_cmd`, `crosses_to_posix`) and the NeedsYou prompt
 //!   signature (`TermBackend::looks_like_prompt`);
@@ -30,9 +30,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::composer::{
-    detect_auth_prompt, inline_interactive_prompt, looks_like_shell_prompt, nested_shell_cmd,
-    search_results, AuthPrompt, ComposerMode, ComposerState, RawReason,
+    detect_auth_prompt, looks_like_shell_prompt, nested_shell_cmd, search_results, AuthPrompt,
+    ComposerMode, ComposerState, RawReason,
 };
+use super::prompt_detect;
 use super::term_backend::{GridSize, TermBackend};
 use crate::daemon::tracker;
 use crate::state::BlockRec;
@@ -646,7 +647,7 @@ fn corpus_composer_gating() {
             shown(bytes),
             Dest::Program,
             s.dest(),
-            Some("B01-cursor-hidden-ui"),
+            None  /* r2-02: prompts' `? Project name: › …` row is a survey question */,
         );
     }
 
@@ -734,37 +735,37 @@ fn corpus_composer_gating() {
             "ask/npx (y)",
             "npx create-vite",
             "Need to install the following packages:\r\ncreate-vite@5.2.3\r\nOk to proceed? (y) ",
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "ask/git add -p",
             "git add -p",
             "\x1b[1;34m(1/3) Stage this hunk [y,n,q,a,d,j,J,g,/,e,?]? \x1b[m",
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "ask/git https username",
             "git push",
             "Username for 'https://github.com': ",
-            Some("B02-credential-username"),
+            None,
         ),
         (
             "ask/git https password (URL colon)",
             "git push",
             "Password for 'https://bot@github.com': ",
-            Some("B02-password-colon-in-target"),
+            None,
         ),
         (
             "ask/terraform Enter a value",
             "terraform apply",
             "  Only 'yes' will be accepted to approve.\r\n\r\n  \x1b[1mEnter a value:\x1b[0m ",
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "ask/rm -i",
             "rm -i notes.txt",
             "rm: remove regular file 'notes.txt'? ",
-            Some("B02-choice-shapes"),
+            None,
         ),
     ] {
         let mut s = Sim::hooked();
@@ -779,13 +780,13 @@ fn corpus_composer_gating() {
             "ask/cmd pause",
             "pause",
             "Press any key to continue . . . ",
-            Some("B02-press-any-key"),
+            None,
         ),
         (
             "ask/pwsh confirm",
             "Remove-Item C:\\tmp\\x -Recurse",
             "\r\nConfirm\r\nThe item at C:\\tmp\\x has children and the Recurse parameter was not specified.\r\n[Y] Yes  [A] Yes to All  [N] No  [L] No to All  [S] Suspend  [?] Help (default is \"Y\"): ",
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "ask/cmd del (Y/N)?",
@@ -797,13 +798,13 @@ fn corpus_composer_gating() {
             "ask/winget agreements",
             "winget install jq",
             "Do you agree to all the source agreements terms?\r\n[Y] Yes  [N] No: ",
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "ask/ssh passphrase, Windows key path",
             "ssh -i C:\\Users\\alice\\.ssh\\id_ed25519 ubuntu@vps-trader",
             "Enter passphrase for key 'C:\\Users\\alice/.ssh/id_ed25519': ",
-            Some("B02-password-colon-in-target"),
+            None,
         ),
         (
             "ask/ssh host key",
@@ -858,7 +859,7 @@ fn corpus_composer_gating() {
             shown(bytes),
             false,
             super::composer::kbd_toggle_available(&s.st, &s.b, true),
-            Some("B01-kbd-toggle-over-password"),
+            None,
         );
     }
 
@@ -1078,7 +1079,7 @@ fn corpus_user_workflow() {
 
 // ══════════════ 3. interactive-prompt detectors (section 02) ══════════════
 
-/// `inline_interactive_prompt(cursor_row_text())` — the busy-yield signal —
+/// `prompt_detect::classify(probe())` — the busy-yield signal —
 /// over real prompt transcripts, plus ordinary output that must NOT trip it.
 #[test]
 fn corpus_interactive_prompts() {
@@ -1163,168 +1164,168 @@ fn corpus_interactive_prompts() {
             "Enter passphrase for key 'C:\\Users\\alice/.ssh/id_ed25519': ",
             160,
             true,
-            Some("B02-password-colon-in-target"),
+            None,
         ),
         (
             "ssh-add (Windows path)",
             "Enter passphrase for C:\\Users\\alice/.ssh/id_ed25519: ",
             160,
             true,
-            Some("B02-password-colon-in-target"),
+            None,
         ),
         (
             "git https password",
             "Password for 'https://bot@github.com': ",
             160,
             true,
-            Some("B02-password-colon-in-target"),
+            None,
         ),
         (
             "git https username",
             "Username for 'https://github.com': ",
             160,
             true,
-            Some("B02-credential-username"),
+            None,
         ),
         (
             "docker login username",
             "Username: ",
             160,
             true,
-            Some("B02-credential-username"),
+            None,
         ),
         (
             "openssl pass phrase",
             "Enter pass phrase for server.key:",
             160,
             true,
-            Some("B02-pass-phrase-spelling"),
+            None,
         ),
         (
             "openssl PEM",
             "Enter PEM pass phrase:",
             160,
             true,
-            Some("B02-pass-phrase-spelling"),
+            None,
         ),
         (
             "FIDO PIN",
             "Enter PIN for authenticator: ",
             160,
             true,
-            Some("B02-pin-otp"),
+            None,
         ),
         (
             "2FA code",
             "Verification code: ",
             160,
             true,
-            Some("B02-pin-otp"),
+            None,
         ),
         (
             "ssh host key retry",
             "Please type 'yes', 'no' or the fingerprint: ",
             160,
             true,
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "npx",
             "Ok to proceed? (y) ",
             160,
             true,
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "conda",
             "Proceed ([y]/n)? ",
             160,
             true,
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "git add -p",
             "\x1b[1;34m(1/3) Stage this hunk [y,n,q,a,d,j,J,g,/,e,?]? \x1b[m",
             160,
             true,
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "unzip",
             "replace README.md? [y]es, [n]o, [A]ll, [N]one, [r]ename: ",
             160,
             true,
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "cp -i",
             "cp: overwrite 'b.txt'? ",
             160,
             true,
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "rm -i",
             "rm: remove regular file 'notes.txt'? ",
             160,
             true,
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "terraform",
             "  Enter a value: ",
             160,
             true,
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "pwsh confirm",
             "[Y] Yes  [A] Yes to All  [N] No  [L] No to All  [S] Suspend  [?] Help (default is \"Y\"): ",
             160,
             true,
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "winget",
             "[Y] Yes  [N] No: ",
             160,
             true,
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "choco",
             "Do you want to run the script?([Y]es/[A]ll - yes to all/[N]o/[P]rint): ",
             160,
             true,
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "cmd choice",
             "Continue [Y,N]?",
             160,
             true,
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "cmd pause",
             "Press any key to continue . . . ",
             160,
             true,
-            Some("B02-press-any-key"),
+            None,
         ),
         (
             "pwsh pause",
             "Press Enter to continue...: ",
             160,
             true,
-            Some("B02-press-any-key"),
+            None,
         ),
         (
             "npm init",
             "package name: (bot) ",
             160,
             true,
-            Some("B02-choice-shapes"),
+            None,
         ),
         // A prompt wider than the grid: only its wrapped TAIL is on the
         // cursor row (80 columns, like a split pane).
@@ -1333,7 +1334,7 @@ fn corpus_interactive_prompts() {
             "[sudo] password for a-very-long-service-account-name-used-by-the-trading-bot-deploy: ",
             80,
             true,
-            Some("B02-wrapped-prompt-tail"),
+            None,
         ),
         (
             "wrapped apt prompt (20 cols)",
@@ -1397,7 +1398,9 @@ fn corpus_interactive_prompts() {
     ];
     for (id, bytes, cols, want, known) in cases {
         let b = grid(bytes.as_bytes(), *cols);
-        let got = inline_interactive_prompt(&b.cursor_row_text());
+        // r2-02: the busy-yield signal is now `prompt_detect` over the
+        // cursor's logical line (soft-wrapped rows joined) — any tier.
+        let got = prompt_detect::classify(&prompt_detect::probe(&b)).is_some();
         l.eq(
             *id,
             format!(
@@ -1441,37 +1444,37 @@ fn corpus_interactive_prompts() {
             "key passphrase, Windows path",
             "Enter passphrase for key 'C:\\Users\\alice/.ssh/hosting.pem': ",
             AuthPrompt::Password,
-            Some("B02-password-colon-in-target"),
+            None,
         ),
         (
             "FIDO PIN",
             "Enter PIN for authenticator: ",
             AuthPrompt::Password,
-            Some("B02-pin-otp"),
+            None,
         ),
         (
             "google-authenticator PAM",
             "Verification code: ",
             AuthPrompt::Password,
-            Some("B02-pin-otp"),
+            None,
         ),
         (
             "host key retry",
             "Please type 'yes', 'no' or the fingerprint: ",
             AuthPrompt::HostKey,
-            Some("B02-choice-shapes"),
+            None,
         ),
         (
             "qualifier with a colon",
             "Enter password (user:root): ",
             AuthPrompt::Password,
-            Some("B02-password-colon-in-target"),
+            None,
         ),
         (
             "log tail ending in a colon",
             "error: invalid password:",
             AuthPrompt::None,
-            Some("B02-log-line-false-positive"),
+            None,
         ),
         (
             "banner",
