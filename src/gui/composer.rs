@@ -3667,6 +3667,115 @@ fn draw_lock(painter: &egui::Painter, c: Pos2, color: Color32) {
     }
 }
 
+/// Gap between a strip verb's label and its painter `▸`, and the triangle's
+/// width. The `▸` is a painter shape (S14: never a font glyph): U+25B8 is
+/// absent from Segoe UI Variable, and the README captures show `Run □`
+/// wherever the fallback chain misses it.
+const VERB_TRI_GAP: f32 = 5.0;
+const VERB_TRI_W: f32 = 4.0;
+
+/// Small right-pointing play triangle (`▸`), centered on `c`.
+fn draw_play_tri(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let h = VERB_TRI_W * 1.5;
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            c + Vec2::new(-VERB_TRI_W / 2.0, -h / 2.0),
+            c + Vec2::new(VERB_TRI_W / 2.0, 0.0),
+            c + Vec2::new(-VERB_TRI_W / 2.0, h / 2.0),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// Size of a strip verb (`Run ▸`, `Wake ▸`, `Retry ▸`): 12px label + the
+/// painter triangle. One measurement shared by hit-test and paint.
+fn verb_size(painter: &egui::Painter, label: &str) -> Vec2 {
+    let g = painter.layout_no_wrap(label.to_string(), FontId::proportional(12.0), super::TEXT);
+    Vec2::new(g.size().x + VERB_TRI_GAP + VERB_TRI_W, g.size().y)
+}
+
+/// Paint a strip verb with its left edge at `min_x`, vertically centered on
+/// `cy`.
+fn paint_verb(painter: &egui::Painter, min_x: f32, cy: f32, label: &str, color: Color32) {
+    let g = painter.layout_no_wrap(label.to_string(), FontId::proportional(12.0), color);
+    let w = g.size().x;
+    painter.galley(Pos2::new(min_x, cy - g.size().y / 2.0), g, color);
+    draw_play_tri(
+        painter,
+        Pos2::new(min_x + w + VERB_TRI_GAP + VERB_TRI_W / 2.0, cy + 0.5),
+        color,
+    );
+}
+
+/// `paint_verb` centered in `rect` (the fixed Run slot).
+fn paint_verb_centered(painter: &egui::Painter, rect: Rect, label: &str, color: Color32) {
+    let w = verb_size(painter, label).x;
+    paint_verb(painter, rect.center().x - w / 2.0, rect.center().y, label, color);
+}
+
+/// Colour a hover fade lands on: `t` in 0..=1 from `from` to `to` (the
+/// cluster's hover states ride HOVER_T instead of snapping in one frame).
+fn lerp_col(from: Color32, to: Color32, t: f32) -> Color32 {
+    from.lerp_to_gamma(to, t.clamp(0.0, 1.0))
+}
+
+/// The composer editors' caret and selection: a 2px ACCENT beam (the same
+/// width as the grid's beam cursor, in the colour of the `❯` it follows —
+/// egui's default is an off-palette light blue), and selected glyphs stay
+/// TEXT on the accent wash (the global selection stroke recolours them to
+/// ACCENT, which nearly vanishes on an ACCENT@30 background).
+fn style_editor(ui: &mut Ui) {
+    let v = ui.visuals_mut();
+    v.text_cursor.stroke = Stroke::new(2.0, super::ACCENT);
+    v.selection.stroke.color = super::TEXT;
+}
+
+/// The Working dot's breathing (alpha multiplier): the sidebar's and the
+/// dashboard's calm 1Hz sine, so the strip's busy dot pulses in step with
+/// the sidebar dot beside it (it used to bounce at 2Hz on a rectified sine).
+fn busy_pulse(time: f64) -> f32 {
+    0.75 + 0.25 * (time as f32 * std::f32::consts::TAU).sin()
+}
+
+/// The busy dot with the sidebar's soft halo, centered on `c`.
+fn paint_busy_dot(painter: &egui::Painter, c: Pos2, r: f32, time: f64, alpha: f32) {
+    let pulse = busy_pulse(time);
+    painter.circle_filled(c, r + 2.0, super::ACCENT.gamma_multiply(0.20 * pulse * alpha));
+    painter.circle_filled(c, r, super::ACCENT.gamma_multiply(pulse * alpha));
+}
+
+/// Animated hover amount for one strip control (0 at rest, 1 hovered).
+fn hover_t(ui: &Ui, terminal_id: Uuid, slot: &'static str, on: bool) -> f32 {
+    ui.ctx()
+        .animate_bool_with_time(Id::new(("composer_hover", terminal_id, slot)), on, super::HOVER_T)
+}
+
+/// The draft's caret line plus one, or the `\n` count, whichever is larger:
+/// a line break the user just made with the caret ON the new empty line
+/// counts as a row (otherwise the caret renders clipped below the 36px
+/// strip until the next keystroke), while an unnormalized trailing newline
+/// with the caret elsewhere still does not (the Bug E belt in
+/// `editor_rows`).
+fn draft_rows(ctx: &egui::Context, id: Id, draft: &str) -> usize {
+    editor_rows(draft).max(caret_line(ctx, id, draft).0 + 1)
+}
+
+/// Should the draft leave the 36px lane for the upward editor? Hard rows
+/// (`draft_rows`) or a single line wider than the lane: the lane editor
+/// soft-wraps, and a wrapped second row would render below the strip, out
+/// of sight, while the user keeps typing into it.
+fn lane_overflows(rows: usize, draft_w: f32, lane_w: f32) -> bool {
+    rows > 1 || draft_w > lane_w
+}
+
+/// Height of the upward editor for `visual_rows` laid-out rows, capped at
+/// EDITOR_MAX_ROWS (it scrolls past that) and at the grid above it.
+fn pop_height(visual_rows: usize, row_h: f32, grid_h: f32) -> f32 {
+    let want = (visual_rows.clamp(1, EDITOR_MAX_ROWS) as f32) * row_h + 12.0;
+    want.min((grid_h - 16.0).max(row_h + 12.0))
+}
+
 /// Paint the composer's prompt prefix — accent `❯` + dimmed live cwd — on a
 /// covered grid row, returning the x where the command text begins. Shared
 /// by the live editor and the SubmitHold ghost so the two are pixel-identical
@@ -3692,13 +3801,32 @@ pub(crate) fn paint_prompt_prefix_sigil(
     font: &FontId,
     sigil: &str,
 ) -> f32 {
+    paint_prefix_tinted(painter, row, cwd, font, sigil, super::ACCENT)
+}
+
+/// The prefix paint with the sigil's colour chosen by the caller: the live
+/// lane dims its `❯` while the editor does not hold the keyboard (the
+/// composer's focus signal, like the grid's hollow cursor). Geometry is
+/// identical at every tint, so a history cover painted at full ACCENT lines
+/// up with the lane pixel for pixel.
+fn paint_prefix_tinted(
+    painter: &egui::Painter,
+    row: Rect,
+    cwd: Option<&str>,
+    font: &FontId,
+    sigil: &str,
+    sigil_col: Color32,
+) -> f32 {
     let mut x = row.min.x;
-    let glyph = painter.layout_no_wrap(sigil.into(), font.clone(), super::ACCENT);
-    let gy = row.center().y - glyph.size().y / 2.0;
+    let glyph = painter.layout_no_wrap(sigil.into(), font.clone(), sigil_col);
+    let ppp = painter.pixels_per_point();
+    let gy = row_top(row, glyph.size().y, ppp);
     let gw = glyph.size().x;
-    painter.galley(Pos2::new(x, gy), glyph, super::ACCENT);
+    painter.galley(Pos2::new(x, gy), glyph, sigil_col);
     x += gw + 8.0;
-    if let Some(cwd) = cwd {
+    // An empty cwd (a remote world that has not reported one yet) gets no
+    // phantom gap after the sigil.
+    if let Some(cwd) = cwd.filter(|c| !c.is_empty()) {
         let g = painter.layout_no_wrap(
             super::middle_ellipsize(cwd, 32),
             font.clone(),
@@ -3706,13 +3834,25 @@ pub(crate) fn paint_prompt_prefix_sigil(
         );
         let w = g.size().x;
         painter.galley(
-            Pos2::new(x, row.center().y - g.size().y / 2.0),
+            Pos2::new(x, row_top(row, g.size().y, ppp)),
             g,
             super::TEXT_SECONDARY,
         );
         x += w + 12.0;
     }
     x
+}
+
+/// Top of a `h`-tall text row centered in `row`, snapped to the physical
+/// pixel grid. EVERY text the lane paints on its row (sigil, cwd, the live
+/// editor, the frozen submit ghost) takes its top from here: unsnapped, the
+/// editor's layout rounding and the painter's text rounding could land a
+/// half-pixel tie on different pixels and the draft sat 1px off the `❯ cwd`
+/// baseline (measured in the sandbox: above it before, below it with a
+/// plain centre). The tessellator rounds text to pixels anyway, so for a
+/// painter galley this is the same pixel it always got.
+fn row_top(row: Rect, h: f32, ppp: f32) -> f32 {
+    ((row.center().y - h / 2.0) * ppp).round() / ppp
 }
 
 /// The fixed ⌨ slot inside a strip rect. ONE geometry source: `show` paints
@@ -3958,7 +4098,10 @@ pub fn show(
     // The right-aligned text slot left of History: the Compose hints and the
     // Raw ❯ Compose affordance share it (one slot, never two occupants).
     let slot_right = hist_rect.min.x - 8.0;
-    let lane_x = strip_rect.min.x + 14.0;
+    // The lane's left edge IS the grid's text column (term_view's PAD_L):
+    // the live `❯ cwd` sits exactly under the history covers' `❯ cwd`
+    // above it, so a submitted line commits upward without a sideways step.
+    let lane_x = strip_rect.min.x + super::term_view::PAD_L;
     let lane_rect = Rect::from_min_max(
         Pos2::new(lane_x, strip_rect.min.y),
         Pos2::new(slot_right, strip_rect.max.y),
@@ -3971,14 +4114,10 @@ pub fn show(
     // (Not for a held session another device holds or whose end was not
     // confirmed: there the strip's single restart is the only verb — E1.)
     let retry_rect = (dead_lane && state.is_ssh && state.held_retry.is_none()).then(|| {
-        let g = painter.layout_no_wrap(
-            "Retry \u{25b8}".to_string(),
-            FontId::proportional(12.0),
-            super::ACCENT,
-        );
+        let sz = verb_size(&painter, "Retry");
         Rect::from_min_size(
-            Pos2::new(slot_right - g.size().x, strip_rect.center().y - g.size().y / 2.0),
-            g.size(),
+            Pos2::new(slot_right - sz.x, strip_rect.center().y - sz.y / 2.0),
+            sz,
         )
     });
 
@@ -4446,11 +4585,25 @@ pub fn show(
             let heur_cwd = heur_armed
                 .then(|| heur_prompt_cwd(&backend.cursor_row_text()))
                 .flatten();
+            // Focus signal: the sigil is full ACCENT while the editor holds
+            // the keyboard (and the window is active), dimmed otherwise —
+            // the composer's equivalent of the grid's hollow cursor, faded
+            // at the one hover rate. Colour only: zero geometry change.
+            let kb_here = state.has_focus && ui.input(|i| i.focused);
+            let focus_t = ui.ctx().animate_bool_with_time(
+                Id::new(("composer_focus", terminal_id)),
+                kb_here,
+                super::HOVER_T,
+            );
+            let sigil_col = super::ACCENT.gamma_multiply(0.5 + 0.5 * focus_t);
             let x = if heur_episode {
-                paint_prompt_prefix_sigil(&painter, lane_rect, heur_cwd.as_deref(), &font, "#")
+                paint_prefix_tinted(&painter, lane_rect, heur_cwd.as_deref(), &font, "#", sigil_col)
             } else {
-                paint_prompt_prefix(&painter, lane_rect, prompt_cwd, &font)
+                paint_prefix_tinted(&painter, lane_rect, prompt_cwd, &font, "\u{276f}", sigil_col)
             };
+            // The editor column never collapses: a very long cwd at a large
+            // font on a narrow window leaves at least a sliver to type into.
+            let x = x.min(slot_right - 40.0).max(lane_rect.min.x);
             if heur_episode {
                 let chip = Rect::from_min_max(
                     Pos2::new(lane_rect.min.x, strip_rect.min.y),
@@ -4485,7 +4638,22 @@ pub fn show(
             // is open — every prediction/hint surface over the draft stands
             // down (ghost text, frozen submit ghost, busy chip, Tab cycle).
             let searching = state.search_active();
-            let n_lines = editor_rows(&state.draft);
+            let n_lines = draft_rows(ui.ctx(), ed_id, &state.draft);
+            // The lane editor's column, and whether the draft still fits in
+            // it on one row. A wider single line is promoted to the upward
+            // editor (where it wraps in sight) instead of soft-wrapping below
+            // the strip. Never for the Ctrl-R query: its results own the
+            // space above the strip.
+            let lane_w = (slot_right - x).max(0.0);
+            let draft_w = if n_lines == 1 && !searching && !state.draft.is_empty() {
+                painter
+                    .layout_no_wrap(state.draft.clone(), font.clone(), super::TEXT)
+                    .size()
+                    .x
+            } else {
+                0.0
+            };
+            let popped = lane_overflows(n_lines, draft_w, lane_w);
             // Prompt syntax highlighting (Tier-2a #1): both TextEdits render
             // through this layouter — a token-level colorizer over the SAME
             // lexer Tab completion uses (highlight.rs). Presentation only:
@@ -4495,7 +4663,11 @@ pub fn show(
             // closure tokenizes the text it is HANDED (never a cached draft:
             // mid-frame edits re-layout before `state.draft` settles); one
             // O(len) pass per call, galley cache absorbs repeat jobs.
-            let hl_fam = state.fam.clone();
+            // The family of the shell actually in front of the user — the
+            // same world Tab completion reads (an `ssh host` typed in a cmd
+            // terminal highlights POSIX quoting, not cmd's).
+            let hl_fam = state.tab_fam(prompt_cwd);
+            let ghost_fam = hl_fam.clone();
             let hl_font = font.clone();
             // Tier-2b: while the lane holds the search QUERY, colorizing it
             // as a command would be a lie — plain TEXT, geometry-identical
@@ -4517,20 +4689,58 @@ pub fn show(
                     };
                     lui.fonts_mut(|f| f.layout_job(job))
                 };
-            let resp = if n_lines > 1 {
-                let h = (n_lines.min(EDITOR_MAX_ROWS) as f32) * row_h + 12.0;
-                let h = h.min(grid_rect.height().max(row_h + 12.0));
+            let mut tail_w = 0.0f32;
+            let resp = if popped {
+                // The upward editor: its text column is the grid's text
+                // column (lane_x — the same x as the `❯` below and every
+                // line of output above), its height follows the LAID-OUT
+                // rows (soft wraps included, so a long line never clips
+                // inside a too-short box), and it is the same lifted
+                // surface as the history popup — SURFACE fill, soft shadow,
+                // 6px above the strip — so it reads as Pulse's own input
+                // growing upward, not text floating over scrollback.
+                // The lane under it says where the draft went, so `❯ cwd`
+                // never trails off into an empty row.
+                if n_lines > 1 {
+                    tail_w = painter
+                        .text(
+                            Pos2::new(x, strip_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            format!("{n_lines} lines"),
+                            FontId::proportional(11.0),
+                            super::TEXT_MUTED,
+                        )
+                        .width();
+                }
+                let pad_x = 8.0;
+                let pop_l = lane_x - pad_x;
+                let pop_r = strip_rect.max.x - 4.0;
+                let inner_w = (pop_r - pop_l - 2.0 * pad_x).max(40.0);
+                let visual_rows = ui
+                    .fonts_mut(|f| {
+                        f.layout_job(super::highlight::layout_job(
+                            &ghost_fam,
+                            &state.draft,
+                            &font,
+                            inner_w,
+                        ))
+                    })
+                    .rows
+                    .len()
+                    .max(n_lines);
+                let h = pop_height(visual_rows, row_h, grid_rect.height());
                 let pop = Rect::from_min_max(
-                    Pos2::new(strip_rect.min.x + 8.0, strip_rect.min.y - h),
-                    Pos2::new(strip_rect.max.x - 8.0, strip_rect.min.y),
+                    Pos2::new(pop_l, strip_rect.min.y - 6.0 - h),
+                    Pos2::new(pop_r, strip_rect.min.y - 6.0),
                 );
                 egui::Area::new(Id::new(("composer_pop", terminal_id)))
                     .order(egui::Order::Foreground)
                     .fixed_pos(pop.min)
                     .show(ui.ctx(), |aui| {
+                        style_editor(aui);
                         // Depth by shadow + background, never by strokes.
                         egui::Frame::new()
-                            .fill(super::TERM_BG)
+                            .fill(super::SURFACE)
                             .corner_radius(CornerRadius::same(8))
                             .shadow(egui::epaint::Shadow {
                                 offset: [0, 6],
@@ -4538,9 +4748,9 @@ pub fn show(
                                 spread: 0,
                                 color: Color32::from_black_alpha(150),
                             })
-                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .inner_margin(egui::Margin::symmetric(pad_x as i8, 6))
                             .show(aui, |aui| {
-                                aui.set_width(pop.width() - 20.0);
+                                aui.set_width(inner_w);
                                 egui::ScrollArea::vertical()
                                     .max_height(h - 12.0)
                                     .show(aui, |aui| {
@@ -4561,39 +4771,94 @@ pub fn show(
                     })
                     .inner
             } else {
+                // The draft's row is centered on the strip exactly like the
+                // `❯ cwd` prefix and the frozen submit ghost (all three at
+                // `center - row_h/2`), so the draft shares their baseline and
+                // the Enter handoff moves zero pixels. Clamped into the strip
+                // for fonts taller than it.
+                // The laid-out row height (pixel-rounded by the galley), not
+                // the font's fractional `row_height`: the prefix centres its
+                // galleys by this same number, so both land on one pixel.
+                let text_h = painter
+                    .layout_no_wrap("M".into(), font.clone(), super::TEXT)
+                    .size()
+                    .y;
+                let ed_top = row_top(strip_rect, text_h, painter.pixels_per_point())
+                    .max(strip_rect.min.y);
                 let ed_rect = Rect::from_min_max(
-                    Pos2::new(x, strip_rect.min.y + (STRIP_H - row_h) / 2.0 - 1.0),
-                    Pos2::new(slot_right, strip_rect.max.y - 4.0),
+                    Pos2::new(x, ed_top),
+                    Pos2::new(slot_right.max(x + 1.0), strip_rect.max.y),
                 );
                 let mut ed_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(ed_rect)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
+                style_editor(&mut ed_ui);
+                // The placeholder never wraps: a multiline TextEdit wraps its
+                // hint, and on a narrow lane `Type a command…` broke into a
+                // clipped second row below the strip. Shown only if it fits.
+                let placeholder = if searching {
+                    "search history\u{2026}"
+                } else if lane_ghost.is_some() {
+                    ""
+                } else {
+                    "Type a command\u{2026}"
+                };
+                let placeholder_w = painter
+                    .layout_no_wrap(
+                        placeholder.to_string(),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        super::TEXT,
+                    )
+                    .size()
+                    .x;
+                let placeholder = if placeholder_w <= ed_rect.width() {
+                    placeholder
+                } else {
+                    ""
+                };
                 // `.show` (not `.add`): the rich output's galley anchors the
                 // history ghost right after the draft's last glyph.
                 let te = egui::TextEdit::multiline(&mut state.draft)
                     .id(ed_id)
                     .font(font.clone())
                     .layouter(&mut hl_layouter)
-                    .hint_text(if searching {
-                        "search history\u{2026}"
-                    } else if lane_ghost.is_some() {
-                        ""
-                    } else {
-                        "Type a command\u{2026}"
-                    })
+                    .hint_text(placeholder)
                     .desired_rows(1)
                     .desired_width(ed_rect.width())
                     .lock_focus(true)
                     .frame(egui::Frame::NONE)
                     .show(&mut ed_ui);
+                // The lane's text area: everything the lane paints after the
+                // prefix stops at the hint slot, never under History / Run.
+                let text_clip = painter.clip_rect().intersect(Rect::from_min_max(
+                    Pos2::new(x, strip_rect.min.y),
+                    Pos2::new(slot_right.max(x), strip_rect.max.y),
+                ));
+                // How far the lane's text reaches right of `x` this frame
+                // (draft, history ghost, frozen ghost or placeholder): the
+                // hint slot only paints clear of it.
+                let end = te.galley.pos_from_cursor(te.galley.end());
+                tail_w = end.max.x;
+                if state.draft.is_empty() && !placeholder.is_empty() {
+                    tail_w = placeholder_w;
+                }
                 if let Some(g) = &lane_ghost {
                     if !g.is_empty() {
-                        let galley =
-                            painter.layout_no_wrap(g.clone(), font.clone(), super::TEXT);
-                        painter.galley(
-                            Pos2::new(x, strip_rect.center().y - galley.size().y / 2.0),
+                        // Same colours the draft had a frame ago: Enter must
+                        // not flash the syntax colours to plain white (the
+                        // colour settles with the history cover, when the
+                        // line commits upward).
+                        let galley = painter.layout_job(super::highlight::layout_job(
+                            &ghost_fam,
+                            g,
+                            &font,
+                            f32::INFINITY,
+                        ));
+                        tail_w = tail_w.max(galley.size().x);
+                        painter.with_clip_rect(text_clip).galley(
+                            Pos2::new(x, row_top(strip_rect, galley.size().y, painter.pixels_per_point())),
                             galley,
                             super::TEXT,
                         );
@@ -4609,7 +4874,16 @@ pub fn show(
                 // Tier-2b: hidden while the Ctrl-R overlay is open (the
                 // draft is the query — predicting a command off it would
                 // paint noise under the results).
+                // Painted only where Right can take it — caret at the very
+                // end, nothing selected (the accept's own condition): a
+                // ghost trailing a mid-draft caret or a selection would
+                // promise an accept that cannot happen.
+                let caret_at_end = te.cursor_range.is_none_or(|r| {
+                    r.primary.index == r.secondary.index
+                        && r.primary.index.0 == state.draft.chars().count()
+                });
                 if state.has_focus
+                    && caret_at_end
                     && !state.tab_active()
                     && state.recall.is_none()
                     && !searching
@@ -4617,18 +4891,21 @@ pub fn show(
                     if let Some(rest) =
                         history_ghost(recs, &state.draft, &state.fam, prompt_cwd)
                     {
-                        let end = te.galley.pos_from_cursor(te.galley.end());
                         let pos = Pos2::new(
                             te.galley_pos.x + end.max.x,
                             te.galley_pos.y + end.min.y,
                         );
-                        let g =
-                            painter.layout_no_wrap(rest, font.clone(), super::TEXT_FAINT);
-                        let clip = painter.clip_rect().intersect(Rect::from_min_max(
-                            pos,
-                            Pos2::new(slot_right, strip_rect.max.y),
-                        ));
-                        painter.with_clip_rect(clip).galley(pos, g, super::TEXT_FAINT);
+                        if pos.x < text_clip.max.x {
+                            let g = painter.layout_no_wrap(
+                                rest,
+                                font.clone(),
+                                super::TEXT_MUTED,
+                            );
+                            tail_w += g.size().x;
+                            painter
+                                .with_clip_rect(text_clip)
+                                .galley(pos, g, super::TEXT_MUTED);
+                        }
                     }
                 }
                 te.response.response
@@ -4741,67 +5018,95 @@ pub fn show(
                         None => "running \u{2014} Enter queues".to_string(),
                     }
                 });
-            let hint = if searching {
+            // (text, colour): signals that need the user (a refusal, a
+            // shell that is not answering) read in TEXT_MUTED; guidance
+            // stays TEXT_FAINT.
+            let hint: Option<(&str, Color32)> = if searching {
                 // The overlay's one line of guidance rides the EXISTING
                 // hint slot — zero new chrome (F3 stable geometry).
-                Some("Enter inserts \u{b7} Esc restores \u{b7} Ctrl+R next")
+                Some((
+                    "Enter inserts \u{b7} Esc restores \u{b7} Ctrl+R next",
+                    super::TEXT_FAINT,
+                ))
             } else if lane_ghost.is_some() || busy_chip.is_some() {
                 None
             } else if cmd_multiline {
                 // P6b §6 / D2: the refusal is announced, never silent.
-                Some(if state.is_cmd {
-                    "cmd runs one line at a time"
-                } else {
-                    "one line at a time in this shell"
-                })
+                Some((
+                    if state.is_cmd {
+                        "cmd runs one line at a time"
+                    } else {
+                        "one line at a time in this shell"
+                    },
+                    super::TEXT_MUTED,
+                ))
             } else if !can_submit {
-                (!quiet).then_some("waiting for prompt\u{2026}")
-            } else if state.has_focus && state.draft.is_empty() {
-                Some("Shift+Enter \u{2014} new line")
+                (!quiet).then_some(("waiting for prompt\u{2026}", super::TEXT_MUTED))
+            } else if state.has_focus && state.draft.is_empty() && strip_hover {
+                // Hover-only: at rest an idle prompt shows nothing but the
+                // prompt (hotkeys are silent accelerators; the hint is
+                // there when the pointer comes looking).
+                Some(("Shift+Enter \u{2014} new line", super::TEXT_FAINT))
             } else {
                 None
             };
-            if busy_chip.is_some() || hint.is_some() {
-                let last = state.draft.lines().last().unwrap_or("");
-                let tw = if last.is_empty() {
-                    0.0
-                } else {
-                    painter
-                        .layout_no_wrap(last.to_string(), font.clone(), super::TEXT)
-                        .size()
-                        .x
-                };
-                let text: &str = busy_chip.as_deref().or(hint).unwrap_or_default();
-                let hg = painter.layout_no_wrap(
-                    text.into(),
-                    FontId::proportional(10.0),
-                    super::TEXT_FAINT,
-                );
-                // The chip's dot needs its slice of the slot too.
-                let dot = busy_chip.is_some();
-                let extra = if dot { 13.0 } else { 0.0 };
-                if x + tw + 24.0 < slot_right - hg.size().x - extra {
-                    let tx = slot_right - hg.size().x;
-                    if dot {
-                        // Pulse + live elapsed: the same ~100ms cadence the
-                        // Busy lane asks for (silent long-running commands
-                        // produce no repaints of their own).
-                        ui.ctx().request_repaint_after(Duration::from_millis(100));
-                        let time = ui.input(|i| i.time);
-                        let pulse =
-                            0.6 + 0.4 * (time as f32 * std::f32::consts::TAU).sin().abs();
-                        painter.circle_filled(
-                            Pos2::new(tx - 10.0, strip_rect.center().y),
-                            3.0,
-                            super::ACCENT.gamma_multiply(pulse),
-                        );
-                    }
-                    painter.galley(
-                        Pos2::new(tx, strip_rect.center().y - hg.size().y / 2.0),
-                        hg,
-                        super::TEXT_FAINT,
+            let slot: Option<(String, Color32, bool)> = busy_chip
+                .map(|s| (s, super::TEXT_MUTED, true))
+                .or(hint.map(|(s, c)| (s.to_string(), c, false)));
+            let hint_font = FontId::proportional(11.0);
+            // Painted only clear of the lane's text (the lane owns the full
+            // width; the hint floats over its empty tail). The chip's dot
+            // needs its slice of the slot too.
+            let fits = |s: &(String, Color32, bool)| {
+                let w = painter
+                    .layout_no_wrap(s.0.clone(), hint_font.clone(), s.1)
+                    .size()
+                    .x;
+                x + tail_w + 24.0 < slot_right - w - if s.2 { 13.0 } else { 0.0 }
+            };
+            let slot = slot.filter(|s| fits(s));
+            // Fade in/out at the one hover rate instead of popping; the last
+            // occupant is remembered so it can fade OUT after it is gone.
+            let slot_mem = Id::new(("composer_hint_last", terminal_id));
+            let slot_t = ui.ctx().animate_bool_with_time(
+                Id::new(("composer_hint", terminal_id)),
+                slot.is_some(),
+                super::HOVER_T,
+            );
+            let slot = match slot {
+                Some(s) => {
+                    ui.ctx().data_mut(|m| m.insert_temp(slot_mem, s.clone()));
+                    Some(s)
+                }
+                None if slot_t > 0.0 => ui
+                    .ctx()
+                    .data(|m| m.get_temp::<(String, Color32, bool)>(slot_mem))
+                    .filter(|s| fits(s)),
+                None => None,
+            };
+            if let Some((text, col, dot)) = slot {
+                let col = col.gamma_multiply(slot_t);
+                let hg = painter.layout_no_wrap(text, hint_font.clone(), col);
+                let tx = slot_right - hg.size().x;
+                if dot {
+                    // Pulse + live elapsed: the same ~100ms cadence the
+                    // Busy lane asks for (silent long-running commands
+                    // produce no repaints of their own). The same calm 1Hz
+                    // breathing as the sidebar's Working dot.
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    paint_busy_dot(
+                        &painter,
+                        Pos2::new(tx - 10.0, strip_rect.center().y),
+                        3.0,
+                        ui.input(|i| i.time),
+                        slot_t,
                     );
                 }
+                painter.galley(
+                    Pos2::new(tx, strip_rect.center().y - hg.size().y / 2.0),
+                    hg,
+                    col,
+                );
             }
 
             if strip_resp.clicked() {
@@ -4871,14 +5176,20 @@ pub fn show(
                 state.search_clamp(hits.len());
                 let sel = state.search.as_ref().map(|s| s.sel).unwrap_or(0);
                 let mut clicked: Option<String> = None;
-                let pop_w = strip_rect.width() - 16.0;
+                // Same box as the upward editor and the history popup:
+                // SURFACE lift + soft shadow, 6px above the strip, edges at
+                // the editor's (so the two upward surfaces are one shape).
+                let pop_l = lane_x - 8.0;
+                // Capped: on a wide window a list of commands does not need
+                // to span the whole card.
+                let pop_w = (strip_rect.max.x - 4.0 - pop_l).min(960.0);
                 egui::Area::new(Id::new(("composer_search", terminal_id)))
                     .order(egui::Order::Foreground)
                     .pivot(Align2::LEFT_BOTTOM)
-                    .fixed_pos(Pos2::new(strip_rect.min.x + 8.0, strip_rect.min.y))
+                    .fixed_pos(Pos2::new(pop_l, strip_rect.min.y - 6.0))
                     .show(ui.ctx(), |aui| {
                         egui::Frame::new()
-                            .fill(super::TERM_BG)
+                            .fill(super::SURFACE)
                             .corner_radius(CornerRadius::same(8))
                             .shadow(egui::epaint::Shadow {
                                 offset: [0, 6],
@@ -4898,8 +5209,8 @@ pub fn show(
                                         Pos2::new(rect.min.x + 6.0, rect.center().y),
                                         Align2::LEFT_CENTER,
                                         "no matches",
-                                        FontId::proportional(10.0),
-                                        super::TEXT_FAINT,
+                                        FontId::proportional(11.0),
+                                        super::TEXT_MUTED,
                                     );
                                     return;
                                 }
@@ -4944,7 +5255,12 @@ pub fn show(
                                     // honest truncation, indices stay true
                                     // (an ellipsis would shift the
                                     // highlight spans).
-                                    rp.with_clip_rect(rect).galley(pos, g, base);
+                                    // Clipped 6px inside the row on BOTH
+                                    // sides (the text starts 6px in).
+                                    rp.with_clip_rect(rect.shrink2(Vec2::new(6.0, 0.0)))
+                                        .galley(pos, g, base);
+                                    let rresp =
+                                        rresp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                     if rresp.clicked() {
                                         clicked = Some(hit.cmd.clone());
                                     }
@@ -4993,6 +5309,33 @@ pub fn show(
             // cycle killer). The right cluster below never reacts to any of
             // this.
             let open_rec = recs.iter().rev().find(|r| r.end_off.is_none());
+            // One geometry for every Raw arm: icons centered on ONE column
+            // (their left edge on the lane's text column), labels starting
+            // on ONE column, and a clip that ends before whatever the fixed
+            // text slot holds right now (`❯ Compose`, `Retry ▸`) — on a
+            // narrow window a long label stops short instead of painting
+            // over the controls.
+            let icon_c = Pos2::new(lane_x + 8.0, strip_rect.center().y);
+            let label_x = lane_x + 22.0;
+            let compose_w = painter
+                .layout_no_wrap(
+                    "\u{276f} Compose".into(),
+                    FontId::proportional(12.0),
+                    super::ACCENT,
+                )
+                .size()
+                .x;
+            let mut lane_right = slot_right;
+            if arm_available {
+                lane_right = lane_right.min(slot_right - compose_w - 12.0);
+            }
+            if let Some(rr) = retry_rect {
+                lane_right = lane_right.min(rr.min.x - 12.0);
+            }
+            let lp = painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_min_max(
+                Pos2::new(strip_rect.min.x, strip_rect.min.y),
+                Pos2::new(lane_right.max(lane_x), strip_rect.max.y),
+            )));
             // Re-evaluated here rather than reusing the frame-top `lane_now`
             // (which the peek/alpha decisions had to compute before this
             // match): `state` may have moved since, and the lane paint must
@@ -5005,7 +5348,7 @@ pub fn show(
                     // affordance (Bug 4 — the field screenshot's near-
                     // invisible label under raw client_loop noise). The text
                     // names the gesture and what it re-runs (fix a).
-                    painter.text(
+                    lp.text(
                         Pos2::new(lane_x, strip_rect.center().y),
                         Align2::LEFT_CENTER,
                         match state.held_retry {
@@ -5025,14 +5368,14 @@ pub fn show(
                     // the Snapshot-stamped progress; the auto lane keeps
                     // the plain label.
                     super::toast::spinner(
-                        &painter,
-                        Pos2::new(lane_x + 6.0, strip_rect.center().y),
+                        &lp,
+                        icon_c,
                         5.0,
                         ui.input(|i| i.time),
                         super::ACCENT,
                     );
-                    painter.text(
-                        Pos2::new(lane_x + 18.0, strip_rect.center().y),
+                    lp.text(
+                        Pos2::new(label_x, strip_rect.center().y),
                         Align2::LEFT_CENTER,
                         retry_lane_label(state.retry_attempt, state.retry_next_s),
                         FontId::proportional(12.0),
@@ -5048,14 +5391,14 @@ pub fn show(
                     // below — stable chrome F3: same slot, dim-never-
                     // unmount); its click is handled with the strip's.
                     super::draw_moon(
-                        &painter,
-                        Pos2::new(lane_x + 6.0, strip_rect.center().y),
+                        &lp,
+                        icon_c,
                         5.0,
                         super::TEXT_MUTED,
                         super::TERM_BG,
                     );
-                    painter.text(
-                        Pos2::new(lane_x + 18.0, strip_rect.center().y),
+                    lp.text(
+                        Pos2::new(label_x, strip_rect.center().y),
                         Align2::LEFT_CENTER,
                         "asleep",
                         FontId::proportional(12.0),
@@ -5088,7 +5431,7 @@ pub fn show(
                     // collapsed it appears only inside the hover-peek
                     // overlay (reveal rides the peek fade, over the wash).
                     if reveal > 0.0 {
-                        painter.text(
+                        lp.text(
                             Pos2::new(lane_x, strip_rect.center().y),
                             Align2::LEFT_CENTER,
                             "Keys go to the app",
@@ -5105,15 +5448,28 @@ pub fn show(
                     // same frame the `❯ cwd cmd` row appears in the grid:
                     // the line visibly commits upward, like a terminal.
                     let x = paint_prompt_prefix(&painter, lane_rect, prompt_cwd, &font);
+                    // First line only, in the draft's own syntax colours,
+                    // clipped at the hint slot — exactly what the editor
+                    // showed the frame before (the Compose-mode frozen ghost
+                    // paints the same way), so the handoff moves no pixel.
                     let ghost = state
                         .submit_hold
                         .as_ref()
-                        .map(|h| h.ghost.clone())
+                        .map(|h| h.ghost.lines().next().unwrap_or("").to_string())
                         .unwrap_or_default();
                     if !ghost.is_empty() {
-                        let g = painter.layout_no_wrap(ghost, font.clone(), super::TEXT);
-                        painter.galley(
-                            Pos2::new(x, strip_rect.center().y - g.size().y / 2.0),
+                        let g = painter.layout_job(super::highlight::layout_job(
+                            &state.tab_fam(prompt_cwd),
+                            &ghost,
+                            &font,
+                            f32::INFINITY,
+                        ));
+                        let clip = painter.clip_rect().intersect(Rect::from_min_max(
+                            Pos2::new(x, strip_rect.min.y),
+                            Pos2::new(slot_right.max(x), strip_rect.max.y),
+                        ));
+                        painter.with_clip_rect(clip).galley(
+                            Pos2::new(x, row_top(strip_rect, g.size().y, painter.pixels_per_point())),
                             g,
                             super::TEXT,
                         );
@@ -5155,12 +5511,11 @@ pub fn show(
                     // generic line. No timers, no repaint asks — the row
                     // text only changes with output, which repaints anyway.
                     let rec = open_rec.expect("guard matched Some");
-                    let icon_c = Pos2::new(lane_x + 6.0, strip_rect.center().y);
                     match nested_shell_line(&backend.cursor_row_text()) {
                         NestedShellLine::Password => {
-                            draw_lock(&painter, icon_c, super::TEXT_FAINT);
-                            painter.text(
-                                Pos2::new(lane_x + 20.0, strip_rect.center().y),
+                            draw_lock(&lp, icon_c, super::TEXT_FAINT);
+                            lp.text(
+                                Pos2::new(label_x, strip_rect.center().y),
                                 Align2::LEFT_CENTER,
                                 "password \u{2014} keys go straight to the shell, \
                                  never shown or stored",
@@ -5169,27 +5524,24 @@ pub fn show(
                             );
                         }
                         NestedShellLine::Generic => {
-                            draw_keyboard(&painter, icon_c, super::TEXT_FAINT);
+                            draw_keyboard(&lp, icon_c, super::TEXT_FAINT);
                             let cmd = super::middle_ellipsize(
                                 &rec.cmd.replace(['\r', '\n'], " "),
                                 24,
                             );
-                            let g = painter.layout_no_wrap(
+                            let g = lp.layout_no_wrap(
                                 cmd,
                                 FontId::monospace(12.0),
                                 super::TEXT_SECONDARY,
                             );
                             let cw = g.size().x;
-                            painter.galley(
-                                Pos2::new(
-                                    lane_x + 20.0,
-                                    strip_rect.center().y - g.size().y / 2.0,
-                                ),
+                            lp.galley(
+                                Pos2::new(label_x, strip_rect.center().y - g.size().y / 2.0),
                                 g,
                                 super::TEXT_SECONDARY,
                             );
-                            painter.text(
-                                Pos2::new(lane_x + 26.0 + cw, strip_rect.center().y),
+                            lp.text(
+                                Pos2::new(label_x + 6.0 + cw, strip_rect.center().y),
                                 Align2::LEFT_CENTER,
                                 "\u{2014} no Pulse integration in this shell; \
                                  typing goes to the terminal",
@@ -5208,29 +5560,33 @@ pub fn show(
                         // 1s-period sine into a frozen dot. Ask for the
                         // ~100ms cadence ourselves.
                         ui.ctx().request_repaint_after(Duration::from_millis(100));
-                        let time = ui.input(|i| i.time);
-                        let pulse =
-                            0.6 + 0.4 * (time as f32 * std::f32::consts::TAU).sin().abs();
-                        painter.circle_filled(
-                            Pos2::new(lane_x + 4.0, strip_rect.center().y),
-                            3.5,
-                            super::ACCENT.gamma_multiply(pulse),
-                        );
-                        let cmd =
-                            super::middle_ellipsize(&rec.cmd.replace(['\r', '\n'], " "), 48);
-                        let g = painter.layout_no_wrap(
-                            cmd,
-                            FontId::monospace(12.0),
-                            super::TEXT_SECONDARY,
-                        );
-                        let cw = g.size().x;
-                        painter.galley(
-                            Pos2::new(lane_x + 16.0, strip_rect.center().y - g.size().y / 2.0),
-                            g,
-                            super::TEXT_SECONDARY,
-                        );
+                        paint_busy_dot(&lp, icon_c, 3.5, ui.input(|i| i.time), 1.0);
                         let dur = super::term_view::fmt_duration(
                             now_ms().saturating_sub(rec.started_ms),
+                        );
+                        // The elapsed time is the live part: the command
+                        // gives up characters before the timer is clipped.
+                        let dur_w = lp
+                            .layout_no_wrap(
+                                dur.clone(),
+                                FontId::proportional(11.0),
+                                super::TEXT_MUTED,
+                            )
+                            .size()
+                            .x;
+                        let mono = FontId::monospace(12.0);
+                        let char_w = ui.fonts_mut(|f| f.glyph_width(&mono, 'm')).max(1.0);
+                        let fit = ((lane_right - label_x - 8.0 - dur_w) / char_w).floor();
+                        let cmd = super::middle_ellipsize(
+                            &rec.cmd.replace(['\r', '\n'], " "),
+                            (fit.max(8.0) as usize).min(48),
+                        );
+                        let g = lp.layout_no_wrap(cmd, mono, super::TEXT_SECONDARY);
+                        let cw = g.size().x;
+                        lp.galley(
+                            Pos2::new(label_x, strip_rect.center().y - g.size().y / 2.0),
+                            g,
+                            super::TEXT_SECONDARY,
                         );
                         // cli-strip-parity: no CLI caption here any more — an
                         // attributed CLI session no longer reaches this arm at
@@ -5239,8 +5595,8 @@ pub fn show(
                         // left is the ORDINARY busy row, unchanged: a long
                         // `cargo build` keeps its pulsing dot, command and
                         // live elapsed timer exactly as before.
-                        painter.text(
-                            Pos2::new(lane_x + 24.0 + cw, strip_rect.center().y),
+                        lp.text(
+                            Pos2::new(label_x + 8.0 + cw, strip_rect.center().y),
                             Align2::LEFT_CENTER,
                             dur,
                             FontId::proportional(11.0),
@@ -5277,14 +5633,13 @@ pub fn show(
                             super::TEXT_FAINT,
                         ),
                     };
-                    let icon_c = Pos2::new(lane_x + 6.0, strip_rect.center().y);
                     if auth == AuthPrompt::Password {
-                        draw_lock(&painter, icon_c, super::TEXT_FAINT);
+                        draw_lock(&lp, icon_c, super::TEXT_FAINT);
                     } else {
-                        draw_keyboard(&painter, icon_c, super::TEXT_FAINT);
+                        draw_keyboard(&lp, icon_c, super::TEXT_FAINT);
                     }
-                    painter.text(
-                        Pos2::new(lane_x + 20.0, strip_rect.center().y),
+                    lp.text(
+                        Pos2::new(label_x, strip_rect.center().y),
                         Align2::LEFT_CENTER,
                         label,
                         FontId::proportional(12.0),
@@ -5314,13 +5669,9 @@ pub fn show(
                     ),
                     None => ("Typing goes to the terminal", super::TEXT_FAINT),
                 };
-                draw_keyboard(
-                    &painter,
-                    Pos2::new(lane_x + 6.0, strip_rect.center().y),
-                    super::TEXT_FAINT,
-                );
-                painter.text(
-                    Pos2::new(lane_x + 20.0, strip_rect.center().y),
+                draw_keyboard(&lp, icon_c, super::TEXT_FAINT);
+                lp.text(
+                    Pos2::new(label_x, strip_rect.center().y),
                     Align2::LEFT_CENTER,
                     label,
                     FontId::proportional(12.0),
@@ -5338,12 +5689,14 @@ pub fn show(
                     // ❯ Compose in its FIXED slot left of History (the same
                     // slot the Compose hints use) — text that brightens on
                     // hover, never a bordered button (seamless doctrine).
-                    let over = hover_pos.is_some_and(|p| strip_rect.contains(p));
-                    let col = if over {
-                        super::ACCENT_HOVER
-                    } else {
-                        super::ACCENT.gamma_multiply(0.85)
-                    };
+                    // History and ⌨ are their own controls: hovering them
+                    // must not light up the Compose promise. Faded at the
+                    // one hover rate.
+                    let over = hover_pos.is_some_and(|p| strip_rect.contains(p))
+                        && !over_hist
+                        && !over_kbd;
+                    let t = hover_t(ui, terminal_id, "compose", over);
+                    let col = lerp_col(super::ACCENT.gamma_multiply(0.85), super::ACCENT_HOVER, t);
                     let g = painter.layout_no_wrap(
                         "\u{276f} Compose".into(),
                         FontId::proportional(12.0),
@@ -5447,21 +5800,20 @@ pub fn show(
         // the Enter gesture. SLEEP §7.3: an asleep lane swaps this slot to
         // the accent `Wake ▸` (S15 — the input-shaped affordance in the
         // stationary input furniture; same slot, zero chrome movement).
+        // Every slot's hover fades at the one hover rate (HOVER_T, like the
+        // titlebar's icon buttons) instead of snapping in a frame.
+        let run_t = hover_t(ui, terminal_id, "run", over_run);
+        let accent_verb = lerp_col(super::ACCENT, super::ACCENT_HOVER, run_t);
+        // The verbs' `▸` is a painter triangle (see VERB_TRI_W).
         if asleep_lane {
-            painter.text(
-                run_rect.center(),
-                Align2::CENTER_CENTER,
-                "Wake \u{25b8}",
-                FontId::proportional(12.0),
-                if over_run { super::ACCENT_HOVER } else { super::ACCENT },
-            );
+            paint_verb_centered(&painter, run_rect, "Wake", accent_verb);
         } else if recon_lane {
             painter.text(
                 run_rect.center(),
                 Align2::CENTER_CENTER,
                 "Cancel",
                 FontId::proportional(12.0),
-                if over_run { super::ACCENT_HOVER } else { super::ACCENT },
+                accent_verb,
             );
         } else if dead_lane {
             // Fix a: verb + silent keyboard accelerator (`↻ Restore  ⏎`),
@@ -5473,7 +5825,7 @@ pub fn show(
                 Align2::CENTER_CENTER,
                 "\u{21bb} Restore  \u{23ce}",
                 FontId::proportional(12.0),
-                if over_run { super::ACCENT_HOVER } else { super::ACCENT },
+                accent_verb,
             );
             // Fix b: the second verb — `Retry ▸` (ssh only): keep trying
             // until the host is back, bounded and cancellable. Quieter than
@@ -5481,70 +5833,102 @@ pub fn show(
             if let Some(rr) = retry_rect {
                 let over =
                     hover_pos.is_some_and(|p| rr.expand2(Vec2::new(6.0, 8.0)).contains(p));
-                let col = if over {
-                    super::ACCENT_HOVER
-                } else {
-                    super::ACCENT.gamma_multiply(0.85)
-                };
-                let g = painter.layout_no_wrap(
-                    "Retry \u{25b8}".to_string(),
-                    FontId::proportional(12.0),
-                    col,
-                );
-                painter.galley(rr.min, g, col);
+                let t = hover_t(ui, terminal_id, "retry", over);
+                let col = lerp_col(super::ACCENT.gamma_multiply(0.85), super::ACCENT_HOVER, t);
+                paint_verb(&painter, rr.min.x, rr.center().y, "Retry", col);
             }
         } else {
+        // Run is lit exactly when a click on it DOES something with the
+        // draft: runs it, queues it (the typeahead window or a running
+        // command — the click queues there, so the button must not look
+        // dead), or sends it to the program. Never while the lane holds the
+        // Ctrl-R query: a click there only closes the search.
         let run_on = compose
             && has_draft
-            && (can_submit || buffering || state.sends_to_program(&inputs))
-            && !cmd_multiline;
-        let run_col = if !run_on {
-            super::TEXT_FAINT
-        } else if over_run {
-            super::ACCENT_HOVER
+            && !state.search_active()
+            && !cmd_multiline
+            && (can_submit
+                || buffering
+                || state.sends_to_program(&inputs)
+                || (busy_hold && state.pending_has_room()));
+        let run_col = if run_on {
+            accent_verb
         } else {
-            super::ACCENT
+            super::TEXT_FAINT
         };
-        painter.text(
-            run_rect.center(),
-            Align2::CENTER_CENTER,
-            "Run \u{25b8}",
-            FontId::proportional(12.0),
-            run_col.gamma_multiply(slot_alpha),
-        );
+        paint_verb_centered(&painter, run_rect, "Run", run_col.gamma_multiply(slot_alpha));
+        if compose && over_run && slot_alpha > 0.0 {
+            let tip = if state.search_active() {
+                Some("Close the search")
+            } else if !run_on {
+                None
+            } else if can_submit {
+                Some("Run the command")
+            } else if state.sends_to_program(&inputs) {
+                Some("Send the line to the running program")
+            } else {
+                Some("Queue it for the next prompt")
+            };
+            if let Some(tip) = tip {
+                let _ = strip_resp
+                    .clone()
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+            }
+        }
         }
         let hist_active = !inputs.alt;
+        let hist_t = hover_t(ui, terminal_id, "hist", hist_active && over_hist);
+        // Hover = a soft surface shift behind the icon (the titlebar icon
+        // buttons' look), never a stroke.
+        if hist_t > 0.0 && slot_alpha > 0.0 {
+            painter.rect_filled(
+                hist_rect,
+                CornerRadius::same(6),
+                super::SURFACE_2.gamma_multiply(hist_t * slot_alpha),
+            );
+        }
         super::draw_icon(
             &painter,
             hist_rect.shrink(5.0),
             super::Icon::History,
-            (if hist_active && over_hist {
-                super::TEXT
-            } else {
-                super::TEXT_FAINT
-            })
-            .gamma_multiply(slot_alpha),
+            lerp_col(super::TEXT_FAINT, super::TEXT, hist_t).gamma_multiply(slot_alpha),
         );
+        if hist_active && over_hist && !collapsed {
+            let _ = strip_resp
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Command history");
+        }
         // KBD: the input-ownership toggle, BOTH directions. Live wherever
         // `kbd_toggle_available` says so - which now includes the busy and
         // CLI-session Raw states, the ones with no other route back. The
         // hard raw states (alt/dead/asleep) keep the glyph faint and inert
         // (dim, never vanish). An active Editor override paints it accented:
         // the strip must say the routing is manual right now.
+        let kbd_t = hover_t(ui, terminal_id, "kbd", kbd_on && over_kbd);
+        if kbd_t > 0.0 {
+            painter.rect_filled(
+                kbd_rect,
+                CornerRadius::same(6),
+                super::SURFACE_2.gamma_multiply(kbd_t * cluster_alpha),
+            );
+        }
         draw_keyboard(
             &painter,
             kbd_rect.center(),
             (if state.editor_override() {
                 super::ACCENT
-            } else if kbd_on && over_kbd {
-                super::TEXT
             } else {
-                super::TEXT_FAINT
+                lerp_col(super::TEXT_FAINT, super::TEXT, kbd_t)
             })
             .gamma_multiply(cluster_alpha),
         );
         if kbd_on && over_kbd {
-            let _ = strip_resp.clone().on_hover_text(if compose {
+            let _ = strip_resp
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if compose {
                 "Send the keyboard to the terminal"
             } else {
                 "Type here instead \u{2014} take the keyboard back"
@@ -5553,6 +5937,335 @@ pub fn show(
     }
 
     out
+}
+
+/// Paint/layout contract of the composer strip (polish wave, section 01),
+/// driven through real egui frames and asserted on the painted shapes.
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+    use crate::gui::term_backend::GridSize;
+    use egui::epaint::ClippedShape;
+    use egui::Shape;
+
+    const STRIP: Rect = Rect {
+        min: Pos2::new(0.0, 564.0),
+        max: Pos2::new(800.0, 600.0),
+    };
+    const GRID: Rect = Rect {
+        min: Pos2::ZERO,
+        max: Pos2::new(800.0, 564.0),
+    };
+
+    fn clean_prompt() -> TermBackend {
+        let mut b = TermBackend::new(GridSize::default());
+        b.set_stream_pos(0);
+        b.enable_block_scan();
+        let hex: String = r#"{"e":0,"n":1,"d":"C:"}"#
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut data = format!("\x1b]7717;0;pre;{hex}\x07").into_bytes();
+        data.extend_from_slice(b"PS C:\\> ");
+        data.extend_from_slice(b"\x1b]133;B\x07");
+        b.advance_live(&data);
+        assert!(b.cursor_at_prompt_end());
+        b
+    }
+
+    fn armed(b: &TermBackend, recs: &[BlockRec]) -> ComposerState {
+        let mut st = ComposerState::default();
+        let now = Instant::now();
+        st.on_stream_events(b.hook_counters(), now);
+        st.tick(b, recs, true, true, false, now);
+        assert_eq!(st.mode, ComposerMode::Compose);
+        st
+    }
+
+    struct Harness {
+        ctx: egui::Context,
+        b: TermBackend,
+        recs: Vec<BlockRec>,
+    }
+
+    impl Harness {
+        fn new(recs: Vec<BlockRec>) -> Self {
+            Self { ctx: egui::Context::default(), b: clean_prompt(), recs }
+        }
+
+        /// One frame; returns the output and every painted shape (all
+        /// layers, nested shape lists flattened).
+        fn frame(
+            &self,
+            st: &mut ComposerState,
+            events: Vec<egui::Event>,
+            pointer: Option<Pos2>,
+        ) -> (ComposerOutput, Vec<Shape>) {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            if let Some(p) = pointer {
+                raw.events.push(egui::Event::PointerMoved(p));
+            }
+            let mut out = None;
+            let full = self.ctx.run_ui(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    out = Some(show(
+                        ui,
+                        STRIP,
+                        GRID,
+                        Uuid::nil(),
+                        st,
+                        &self.b,
+                        &self.recs,
+                        1,
+                        true,
+                        false,
+                        false,
+                        FontId::monospace(13.0),
+                        None,
+                        Some("C:\\Temp"),
+                        None,
+                    ));
+                });
+            });
+            let o = out.unwrap();
+            st.has_focus = o.has_focus; // the app's per-frame sync
+            let mut shapes = Vec::new();
+            fn flat(s: &Shape, acc: &mut Vec<Shape>) {
+                match s {
+                    Shape::Vec(v) => v.iter().for_each(|s| flat(s, acc)),
+                    s => acc.push(s.clone()),
+                }
+            }
+            for ClippedShape { shape, .. } in &full.shapes {
+                flat(shape, &mut shapes);
+            }
+            (o, shapes)
+        }
+    }
+
+    fn texts(shapes: &[Shape]) -> Vec<&egui::epaint::TextShape> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn text_shape<'a>(shapes: &'a [Shape], text: &str) -> Option<&'a egui::epaint::TextShape> {
+        texts(shapes).into_iter().find(|t| t.galley.text() == text)
+    }
+
+    /// Absolute baseline of a text shape's first glyph (pre-rounding).
+    fn baseline(t: &egui::epaint::TextShape) -> f32 {
+        let row = &t.galley.rows[0];
+        t.pos.y + row.pos.y + row.glyphs[0].pos.y
+    }
+
+    #[test]
+    fn draft_shares_the_prefix_baseline_and_the_grid_column() {
+        let h = Harness::new(Vec::new());
+        let mut st = armed(&h.b, &h.recs);
+        h.frame(&mut st, vec![], None);
+        h.frame(&mut st, vec![egui::Event::Text("Temp".into())], None);
+        assert_eq!(st.draft, "Temp");
+        let (_, shapes) = h.frame(&mut st, vec![], None);
+        let sigil = text_shape(&shapes, "\u{276f}").expect("lane sigil painted");
+        let cwd = text_shape(&shapes, "C:\\Temp").expect("lane cwd painted");
+        let draft = text_shape(&shapes, "Temp").expect("draft painted");
+        // The lane `❯` sits on the grid's text column (term_view PAD_L),
+        // the column every history cover's `❯` uses.
+        assert_eq!(sigil.pos.x, STRIP.min.x + super::super::term_view::PAD_L);
+        // The draft, the cwd and the sigil share one baseline: the Enter
+        // handoff (draft → frozen ghost → history cover) moves zero pixels.
+        assert!(
+            (baseline(cwd) - baseline(draft)).abs() < 0.01,
+            "cwd baseline {} vs draft baseline {}",
+            baseline(cwd),
+            baseline(draft)
+        );
+    }
+
+    fn ed_id() -> Id {
+        Id::new(("composer", Uuid::nil()))
+    }
+
+    /// The draft's painted galley, wherever it lives (lane or upward box).
+    fn draft_shape<'a>(shapes: &'a [Shape], draft: &str) -> &'a egui::epaint::TextShape {
+        text_shape(shapes, draft).expect("draft painted")
+    }
+
+    #[test]
+    fn a_line_wider_than_the_lane_rises_into_sight_instead_of_wrapping_below() {
+        let h = Harness::new(Vec::new());
+        let mut st = armed(&h.b, &h.recs);
+        h.frame(&mut st, vec![], None);
+        // Short: stays on the strip row.
+        h.frame(&mut st, vec![egui::Event::Text("ls -la".into())], None);
+        let (_, shapes) = h.frame(&mut st, vec![], None);
+        let t = draft_shape(&shapes, "ls -la");
+        assert!(STRIP.y_range().contains(t.pos.y), "short draft stays in the lane");
+        // Long: one line, no `\n`, far wider than the ~600px lane.
+        let long = "Get-ChildItem -Recurse ".repeat(8);
+        h.frame(&mut st, vec![egui::Event::Text(long[6..].into())], None);
+        assert_eq!(st.draft, format!("ls -la{}", &long[6..]));
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = h.frame(&mut st, vec![], None).1; // Area sizing pass
+        }
+        let t = draft_shape(&shapes, &st.draft);
+        assert!(t.galley.rows.len() > 1, "the long line wraps — in sight");
+        assert!(
+            t.pos.y + t.galley.size().y <= STRIP.min.y,
+            "every wrapped row sits ABOVE the strip (bottom {} vs strip top {})",
+            t.pos.y + t.galley.size().y,
+            STRIP.min.y
+        );
+        // Its text column is the grid's (lane_x), like the `❯` below.
+        assert_eq!(t.pos.x, STRIP.min.x + super::super::term_view::PAD_L);
+    }
+
+    #[test]
+    fn a_line_break_with_the_caret_on_it_opens_upward_a_stray_one_does_not() {
+        let h = Harness::new(Vec::new());
+        let mut st = armed(&h.b, &h.recs);
+        h.frame(&mut st, vec![], None);
+        // Shift+Enter at the end of `echo a`: the caret is on the new,
+        // empty second line — it must be visible, so the editor rises.
+        st.draft = "echo a\n".into();
+        set_caret_chars(&h.ctx, ed_id(), 7);
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = h.frame(&mut st, vec![], None).1;
+        }
+        let t = draft_shape(&shapes, "echo a\n");
+        assert!(t.pos.y + t.galley.size().y <= STRIP.min.y, "caret row in sight");
+        // The Bug E belt: an unnormalized trailing newline with the caret
+        // elsewhere keeps the one-row lane.
+        set_caret_chars(&h.ctx, ed_id(), 0);
+        let (_, shapes) = h.frame(&mut st, vec![], None);
+        let t = draft_shape(&shapes, "echo a\n");
+        assert!(STRIP.y_range().contains(t.pos.y), "stray newline stays in the lane");
+    }
+
+    #[test]
+    fn strip_verbs_paint_their_triangle_never_a_font_glyph() {
+        let h = Harness::new(Vec::new());
+        let mut st = armed(&h.b, &h.recs);
+        let (_, shapes) = h.frame(&mut st, vec![], None);
+        assert!(text_shape(&shapes, "Run").is_some(), "Run label painted");
+        assert!(
+            texts(&shapes).iter().all(|t| !t.galley.text().contains('\u{25b8}')),
+            "no U+25B8 glyph anywhere (tofu in Segoe UI Variable)"
+        );
+    }
+
+    #[test]
+    fn the_idle_shift_enter_hint_is_hover_only() {
+        let h = Harness::new(Vec::new());
+        let mut st = armed(&h.b, &h.recs);
+        let hint = "Shift+Enter \u{2014} new line";
+        let away = Some(Pos2::new(400.0, 200.0));
+        h.frame(&mut st, vec![], away);
+        let (o, shapes) = h.frame(&mut st, vec![], away);
+        assert!(o.has_focus && st.draft.is_empty());
+        assert!(text_shape(&shapes, hint).is_none(), "nothing at rest");
+        let (_, shapes) = h.frame(&mut st, vec![], Some(Pos2::new(400.0, 582.0)));
+        assert!(text_shape(&shapes, hint).is_some(), "there when the pointer looks");
+    }
+
+    #[test]
+    fn the_history_ghost_shows_only_where_right_arrow_can_take_it() {
+        let recs = vec![rec_cmd("git status --short")];
+        let h = Harness::new(recs);
+        let mut st = armed(&h.b, &h.recs);
+        h.frame(&mut st, vec![], None);
+        h.frame(&mut st, vec![egui::Event::Text("git".into())], None);
+        let rest = history_ghost(&h.recs, "git", &st.fam, Some("C:\\Temp")).expect("a ghost");
+        let (_, shapes) = h.frame(&mut st, vec![], None);
+        assert!(text_shape(&shapes, &rest).is_some(), "caret at end: ghost painted");
+        set_caret_chars(&h.ctx, ed_id(), 1);
+        let (_, shapes) = h.frame(&mut st, vec![], None);
+        assert!(text_shape(&shapes, &rest).is_none(), "mid-draft caret: no ghost");
+    }
+
+    #[test]
+    fn hovering_history_lifts_a_soft_surface_never_a_stroke() {
+        let h = Harness::new(Vec::new());
+        let mut st = armed(&h.b, &h.recs);
+        // Fixed slot geometry: Run is 58 wide ending 44px from the right;
+        // History is the 22px square 16px left of Run's left edge.
+        let hist = Rect::from_center_size(
+            Pos2::new(STRIP.max.x - 44.0 - 58.0 - 16.0, STRIP.center().y),
+            Vec2::splat(22.0),
+        );
+        let fill_at = |shapes: &[Shape]| {
+            shapes.iter().any(|s| match s {
+                Shape::Rect(r) => r.rect == hist && r.fill.a() > 0,
+                _ => false,
+            })
+        };
+        let (_, shapes) = h.frame(&mut st, vec![], Some(Pos2::new(400.0, 200.0)));
+        assert!(!fill_at(&shapes), "nothing behind History at rest");
+        let mut shapes = Vec::new();
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(40));
+            shapes = h.frame(&mut st, vec![], Some(hist.center())).1;
+        }
+        assert!(fill_at(&shapes), "hover fades a surface in behind History");
+        assert!(
+            shapes.iter().all(|s| match s {
+                // (the ⌨ glyph's 16px body is a drawn icon, not a border)
+                Shape::Rect(r) => r.stroke.width == 0.0 || r.rect.width() <= 16.0,
+                _ => true,
+            }),
+            "seamless doctrine: no stroked box anywhere on the strip"
+        );
+    }
+
+    fn rec_cmd(cmd: &str) -> BlockRec {
+        BlockRec {
+            epoch: 1,
+            n: 0,
+            cmd: cmd.into(),
+            cwd: None,
+            exit: Some(0),
+            started_ms: 0,
+            ended_ms: Some(1),
+            start_off: 0,
+            end_off: Some(1),
+            truncated: false,
+            shell: 0,
+        }
+    }
+
+    #[test]
+    fn layout_helpers() {
+        // Promotion: hard rows or a too-wide single line.
+        assert!(!lane_overflows(1, 100.0, 400.0));
+        assert!(lane_overflows(1, 401.0, 400.0));
+        assert!(lane_overflows(2, 0.0, 400.0));
+        // The upward box follows laid-out rows, capped by EDITOR_MAX_ROWS
+        // and by the grid it floats over.
+        assert_eq!(pop_height(3, 16.0, 600.0), 3.0 * 16.0 + 12.0);
+        assert_eq!(pop_height(40, 16.0, 600.0), EDITOR_MAX_ROWS as f32 * 16.0 + 12.0);
+        assert_eq!(pop_height(8, 16.0, 100.0), 84.0);
+        // Snapped row tops agree for equal heights, whatever the ppp.
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            let t = row_top(STRIP, 15.3, ppp);
+            assert_eq!((t * ppp).fract(), 0.0);
+        }
+        // The busy dot breathes between 0.5 and 1.0 like the sidebar's.
+        for k in 0..40 {
+            let p = busy_pulse(k as f64 * 0.05);
+            assert!((0.5..=1.0).contains(&p));
+        }
+    }
 }
 
 #[cfg(test)]
