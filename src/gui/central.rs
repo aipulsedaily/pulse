@@ -778,7 +778,7 @@ impl App {
                 if let Some(st) = self.composers.get_mut(&id) {
                     st.want_focus = true;
                 }
-            } else if plain_mods {
+            } else if plain_mods && block_action.is_none() {
                 // r2-02 busy-scoped click-to-yield: WHILE A COMMAND RUNS (no
                 // latch, no cover, no armed episode), a plain click on the
                 // live rows (the cursor's row and below) hands the keyboard
@@ -797,7 +797,11 @@ impl App {
                         .get(&id)
                         .map(|bl| bl.recs.as_slice())
                         .unwrap_or(&[]);
-                    let live = super::prompt_detect::live_rows_contain(b, card, pos.y);
+                    // The scrollbar lives in the right padding: a click on
+                    // its track is scrolling, not answering.
+                    let on_scrollbar = pos.x > card.max.x - super::term_view::PAD_R - 4.0;
+                    let live =
+                        !on_scrollbar && super::prompt_detect::live_rows_contain(b, card, pos.y);
                     st.busy_click_yield(b, recs, live, now);
                 }
             }

@@ -322,24 +322,24 @@ pub(crate) enum AuthPrompt {
     None,
 }
 
+/// r2-02: ONE definition of "secret" and "host key" — the interactive-prompt
+/// classifier's (`prompt_detect`), projected onto the three labels. Before,
+/// this kept its own keyword scan, which read the colon inside a quoted
+/// target (`Enter passphrase for key 'C:\Users\…':`, `Password for
+/// 'https://…':`) as the end of the keyword run and missed every Windows key
+/// passphrase and git HTTPS password; it also knew no PIN / one-time code,
+/// no `pass phrase` spelling, no host-key re-ask, and fired on status lines
+/// like `error: invalid password:`. The daemon's host-key checks
+/// (reestablish / nesthook / completion) read the same verdict, so they
+/// now also stand down at OpenSSH's `Please type 'yes', 'no' or the
+/// fingerprint:` re-ask.
 pub(crate) fn detect_auth_prompt(row: &str) -> AuthPrompt {
-    let t = row.trim_end();
-    if t.ends_with("(yes/no)?") || t.ends_with("(yes/no/[fingerprint])?") {
-        return AuthPrompt::HostKey;
+    use super::prompt_detect::{classify_row, PromptKind};
+    match classify_row(row, 0).map(|p| p.kind) {
+        Some(PromptKind::Secret) => AuthPrompt::Password,
+        Some(PromptKind::HostKey) => AuthPrompt::HostKey,
+        _ => AuthPrompt::None,
     }
-    if let Some(body) = t.strip_suffix(':') {
-        let lower = body.to_lowercase();
-        for kw in ["password", "passphrase", "passcode"] {
-            if let Some(i) = lower.rfind(kw) {
-                // The keyword's run must reach the colon with no earlier
-                // colon in between (the `[^:]*:` tail of the pattern).
-                if !lower[i + kw.len()..].contains(':') {
-                    return AuthPrompt::Password;
-                }
-            }
-        }
-    }
-    AuthPrompt::None
 }
 
 /// Bug D (`sudo su` composer honesty): does this open block's command spawn
@@ -1774,8 +1774,10 @@ impl ComposerState {
     /// anticipated). Only `on_live_rows` clicks count (the caller's
     /// geometry: the cursor's row and below), so a click into scrollback to
     /// select or read output keeps typing in the editor, and a click AT a
-    /// prompt is a strict no-op (Bug 4: pointer never disarms). Returns
-    /// whether it yielded.
+    /// prompt is a strict no-op (Bug 4: pointer never disarms). The click is
+    /// the newest deliberate gesture, so it also ends an Editor override
+    /// (`⌨` took the keyboard back; clicking the program hands it over
+    /// again). Returns whether it yielded.
     pub fn busy_click_yield(
         &mut self,
         backend: &TermBackend,
@@ -1783,7 +1785,7 @@ impl ComposerState {
         on_live_rows: bool,
         now: Instant,
     ) -> bool {
-        if self.mode != ComposerMode::Compose || self.editor_override() || !on_live_rows {
+        if self.mode != ComposerMode::Compose || !on_live_rows {
             return false;
         }
         let at_prompt = self.at_prompt_since.is_some() || self.heur_live(backend);
@@ -1793,6 +1795,11 @@ impl ComposerState {
         }
         if trace_enabled() {
             log::info!("[composer] grid click while busy → editor yields raw");
+        }
+        // Without this the Raw arm's override belt would put the editor
+        // straight back next frame.
+        if self.editor_override() {
+            self.input_override = None;
         }
         self.yield_to_program(now);
         true
@@ -4084,6 +4091,69 @@ fn paint_busy_dot(painter: &egui::Painter, c: Pos2, r: f32, time: f64, alpha: f3
     painter.circle_filled(c, r, super::ACCENT.gamma_multiply(pulse * alpha));
 }
 
+/// r2-02: the lane's one-click answers to a running program's question,
+/// right-aligned in `slot` (its right edge is the fixed text slot
+/// `❯ Compose` uses, which nothing else occupies while a command runs).
+/// Text verbs that brighten on hover, never bordered buttons; the program's
+/// default (or only) answer in the accent. A click appends its keystrokes to
+/// `write` (the composer's one sanctioned byte path) and stands the verbs
+/// down until the program has produced output again (`feed_gen` moved) AND
+/// 300ms passed, so a double click can never answer the NEXT question too.
+/// Returns the left edge of the verbs (`slot.max.x` when none are shown),
+/// for the label's clip.
+fn quick_answer_verbs(
+    ui: &Ui,
+    painter: &egui::Painter,
+    terminal_id: Uuid,
+    slot: Rect,
+    feed_gen: u64,
+    answers: &[super::prompt_detect::QuickAnswer],
+    write: &mut Vec<u8>,
+) -> f32 {
+    let gate_id = Id::new(("prompt_answered", terminal_id));
+    let t = ui.input(|i| i.time);
+    let answered: Option<(u64, f64)> = ui.ctx().memory(|m| m.data.get_temp(gate_id));
+    if answered.is_some_and(|(g, at)| g == feed_gen || t - at < 0.3) {
+        return slot.max.x;
+    }
+    let font = FontId::proportional(12.0);
+    let cy = slot.center().y;
+    let mut x = slot.max.x;
+    for (i, a) in answers.iter().enumerate().rev() {
+        let w = painter
+            .layout_no_wrap(a.label.to_string(), font.clone(), super::TEXT)
+            .size()
+            .x;
+        let r = Rect::from_min_max(Pos2::new(x - w - 12.0, cy - 11.0), Pos2::new(x, cy + 11.0));
+        let resp = ui
+            .interact(r, Id::new(("prompt_answer", terminal_id, i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(match a.send {
+                "\r" => "Sends Enter to the program".to_string(),
+                s => format!(
+                    "Sends \u{201c}{}\u{201d}{} to the program",
+                    s.trim_end_matches('\r'),
+                    if s.ends_with('\r') { " + Enter" } else { "" }
+                ),
+            });
+        let ht = hover_t(ui, terminal_id, a.label, resp.hovered());
+        let col = if a.primary {
+            lerp_col(super::ACCENT.gamma_multiply(0.85), super::ACCENT_HOVER, ht)
+        } else {
+            lerp_col(super::TEXT_SECONDARY, super::TEXT, ht)
+        };
+        let g = painter.layout_no_wrap(a.label.to_string(), font.clone(), col);
+        painter.galley(Pos2::new(r.center().x - w / 2.0, cy - g.size().y / 2.0), g, col);
+        if resp.clicked() {
+            write.extend_from_slice(a.send.as_bytes());
+            ui.ctx()
+                .memory_mut(|m| m.data.insert_temp(gate_id, (feed_gen, t)));
+        }
+        x = r.min.x - 2.0;
+    }
+    x + 2.0
+}
+
 /// Animated hover amount for one strip control (0 at rest, 1 hovered).
 fn hover_t(ui: &Ui, terminal_id: Uuid, slot: &'static str, on: bool) -> f32 {
     ui.ctx()
@@ -4228,7 +4298,14 @@ pub fn kbd_toggle_available(st: &ComposerState, backend: &TermBackend, running: 
         return false;
     }
     let c = backend.hook_counters();
-    !pre_shell(running, alt, c.pre_seen, c.exec_seen, st.at_prompt_latched())
+    if pre_shell(running, alt, c.pre_seen, c.exec_seen, st.at_prompt_latched()) {
+        return false;
+    }
+    // r2-02: never offer a visible editor over a password prompt (the
+    // pre-shell veto above only covers ssh's own auth phase; `sudo`, a typed
+    // `ssh` and a git credential ask from inside a hooked shell).
+    !super::prompt_detect::classify(&super::prompt_detect::probe(backend))
+        .is_some_and(|p| p.kind == super::prompt_detect::PromptKind::Secret)
 }
 
 /// Draw the composer and route its input. Returns bytes to ship and whether
@@ -5866,7 +5943,7 @@ pub fn show(
             // tick's yield, so the lane never claims a question the editor
             // did not step aside for.
             let lane_prompt = match (lane, open_rec) {
-                (LaneContent::Busy, Some(_)) => {
+                (LaneContent::Busy | LaneContent::Quiet, Some(_)) => {
                     use super::prompt_detect::{probe, verdict, Verdict};
                     match verdict(&probe(backend), backend.last_output_at(), now) {
                         Verdict::Yield(p) => Some(p),
@@ -5887,6 +5964,12 @@ pub fn show(
             let lane_prompt = lane_prompt.filter(|p| {
                 !(lane_nested && p.kind == super::prompt_detect::PromptKind::Secret)
             });
+            // Something waiting on the user is a signal (taste rule 3): it
+            // never sits out the REVEAL hysteresis as a blank Quiet lane.
+            let lane = match (lane, lane_prompt) {
+                (LaneContent::Quiet, Some(_)) => LaneContent::Busy,
+                _ => lane,
+            };
             match lane {
                 LaneContent::Editor => unreachable!("mode is Raw"),
                 LaneContent::SessionEnded => {
@@ -6045,63 +6128,15 @@ pub fn show(
                     let who = open_rec
                         .filter(|_| !lane_nested)
                         .and_then(|r| super::prompt_detect::asker(&r.cmd));
-                    let answers = super::prompt_detect::quick_answers(&p);
-                    // A click answers once: the chips stand down until the
-                    // program has produced output again AND 300ms passed, so
-                    // a double click can never answer the NEXT question too.
-                    let gate_id = Id::new(("prompt_answered", terminal_id));
-                    let t = ui.input(|i| i.time);
-                    let answered: Option<(u64, f64)> =
-                        ui.ctx().memory(|m| m.data.get_temp(gate_id));
-                    let armed = answered
-                        .is_none_or(|(g, at)| g != backend.feed_gen && t - at >= 0.3);
-                    let mut chips_left = slot_right;
-                    if armed {
-                        let font = FontId::proportional(12.0);
-                        let mut x = slot_right;
-                        for (i, a) in answers.iter().enumerate().rev() {
-                            let g = painter.layout_no_wrap(
-                                a.label.to_string(),
-                                font.clone(),
-                                super::TEXT,
-                            );
-                            let w = g.size().x;
-                            let r = Rect::from_min_max(
-                                Pos2::new(x - w - 12.0, strip_rect.center().y - 11.0),
-                                Pos2::new(x, strip_rect.center().y + 11.0),
-                            );
-                            let resp = ui
-                                .interact(r, Id::new(("prompt_answer", terminal_id, i)), Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(match a.send {
-                                    "\r" => "Sends Enter to the program".to_string(),
-                                    s => format!(
-                                        "Sends \u{201c}{}\u{201d}{} to the program",
-                                        s.trim_end_matches('\r'),
-                                        if s.ends_with('\r') { " + Enter" } else { "" }
-                                    ),
-                                });
-                            let ht = hover_t(ui, terminal_id, a.label, resp.hovered());
-                            let col = if a.primary {
-                                lerp_col(super::ACCENT.gamma_multiply(0.85), super::ACCENT_HOVER, ht)
-                            } else {
-                                lerp_col(super::TEXT_SECONDARY, super::TEXT, ht)
-                            };
-                            let g = painter.layout_no_wrap(a.label.to_string(), font.clone(), col);
-                            painter.galley(
-                                Pos2::new(r.center().x - w / 2.0, r.center().y - g.size().y / 2.0),
-                                g,
-                                col,
-                            );
-                            if resp.clicked() {
-                                out.write.extend_from_slice(a.send.as_bytes());
-                                ui.ctx()
-                                    .memory_mut(|m| m.data.insert_temp(gate_id, (backend.feed_gen, t)));
-                            }
-                            x = r.min.x - 2.0;
-                            chips_left = r.min.x;
-                        }
-                    }
+                    let chips_left = quick_answer_verbs(
+                        ui,
+                        &painter,
+                        terminal_id,
+                        Rect::from_min_max(strip_rect.min, Pos2::new(slot_right, strip_rect.max.y)),
+                        backend.feed_gen,
+                        &super::prompt_detect::quick_answers(&p),
+                        &mut out.write,
+                    );
                     if p.kind == super::prompt_detect::PromptKind::Secret {
                         draw_lock(&lp, icon_c, super::TEXT_FAINT);
                     } else {
@@ -6246,7 +6281,28 @@ pub fn show(
                 // in the hooks-never-arrived case, which is the honest
                 // reading (the terminal IS raw passthrough there).
                 LaneContent::Label if pre_shell_now && state.is_ssh => {
-                    let auth = detect_auth_prompt(&backend.cursor_row_text());
+                    let row = backend.cursor_row_text();
+                    let auth = detect_auth_prompt(&row);
+                    // r2-02: the host-key question gets the same one-click
+                    // yes / no as a running command's (`yes`/`no` words,
+                    // neither in the accent: trusting a key is the user's
+                    // call).
+                    let chips_left = match super::prompt_detect::classify_row(&row, 0) {
+                        Some(p) if auth == AuthPrompt::HostKey => quick_answer_verbs(
+                            ui,
+                            &painter,
+                            terminal_id,
+                            Rect::from_min_max(strip_rect.min, Pos2::new(slot_right, strip_rect.max.y)),
+                            backend.feed_gen,
+                            &super::prompt_detect::quick_answers(&p),
+                            &mut out.write,
+                        ),
+                        _ => slot_right,
+                    };
+                    let lp = lp.with_clip_rect(lp.clip_rect().intersect(Rect::from_min_max(
+                        strip_rect.min,
+                        Pos2::new((chips_left - 12.0).max(lane_x), strip_rect.max.y),
+                    )));
                     let (label, label_col) = match auth {
                         AuthPrompt::Password => (
                             "password \u{2014} keys go straight to ssh, never shown or stored",
@@ -12165,7 +12221,8 @@ mod tests {
             let t0 = Instant::now();
             let (mut st, mut b, recs) = busy_compose("git push", t0);
             b.advance_live(row);
-            st.tick(&b, &recs, true, true, false, t0 + Duration::from_millis(50));
+            let quiet = b.last_output_at().unwrap() + crate::gui::prompt_detect::SHAPE_QUIET;
+            st.tick(&b, &recs, true, true, false, quiet);
             assert_eq!(
                 st.mode,
                 ComposerMode::Raw(RawReason::Busy),
@@ -12222,7 +12279,8 @@ mod tests {
         );
         let (row, _) = b.cursor_prefix_gap();
         assert!(!row.contains("[Y] Yes"), "precondition: the prompt wrapped ({row:?})");
-        st.tick(&b, &recs, true, true, false, t0 + Duration::from_millis(50));
+        let quiet = b.last_output_at().unwrap() + crate::gui::prompt_detect::SHAPE_QUIET;
+        st.tick(&b, &recs, true, true, false, quiet);
         assert_eq!(st.mode, ComposerMode::Raw(RawReason::Busy));
     }
 
@@ -12258,13 +12316,6 @@ mod tests {
             "a click into scrollback keeps the editor"
         );
         assert_eq!(st.mode, ComposerMode::Compose);
-        st.toggle_keyboard_owner(); // Compose -> Raw(UserRaw)
-        st.toggle_keyboard_owner(); // Raw -> Compose with the Editor override
-        assert!(
-            !st.busy_click_yield(&b, &recs, true, t1),
-            "the user's explicit Editor override outranks a click"
-        );
-        st.input_override = None;
         let ep_before = st.episode_used;
         assert!(st.busy_click_yield(&b, &recs, true, t1), "live-row click yields");
         assert_eq!(st.mode, ComposerMode::Raw(RawReason::Busy));
@@ -12273,6 +12324,15 @@ mod tests {
         assert!(!st.want_focus && !st.has_focus);
         assert_eq!(st.episode_used, ep_before);
         assert!(!st.busy_click_yield(&b, &recs, true, t1), "already Raw: inert");
+
+        // Under the Editor override (⌨ took the keyboard back) a live-row
+        // click is the newer gesture: it yields AND ends the override, or
+        // the Raw arm's belt would put the editor straight back.
+        st.toggle_keyboard_owner(); // Raw -> Compose with the Editor override
+        assert_eq!(st.mode, ComposerMode::Compose);
+        assert!(st.busy_click_yield(&b, &recs, true, t1));
+        st.tick(&b, &recs, true, true, false, t1);
+        assert_eq!(st.mode, ComposerMode::Raw(RawReason::Busy), "stays with the program");
 
         // The fresh prompt re-arms AutoArm.
         let mut d = b"done\r\n".to_vec();
@@ -12309,9 +12369,12 @@ mod tests {
         let t0 = Instant::now();
         let (mut st, mut b, recs) = busy_compose("sudo apt install nginx", t0);
         b.advance_live(b"Do you want to continue? [Y/n] ");
-        st.tick(&b, &recs, true, true, false, t0 + Duration::from_millis(50));
+        let quiet = b.last_output_at().unwrap() + crate::gui::prompt_detect::SHAPE_QUIET;
+        st.tick(&b, &recs, true, true, false, quiet);
         assert_eq!(st.mode, ComposerMode::Raw(RawReason::Busy));
         st.busy_since = Some(Instant::now() - Duration::from_secs(2)); // revealed
+        // show() reads the real clock: let apt's question sit out its quiet.
+        std::thread::sleep(crate::gui::prompt_detect::SHAPE_QUIET);
 
         let ctx = egui::Context::default();
         let strip = Rect::from_min_max(Pos2::new(0.0, 564.0), Pos2::new(800.0, 600.0));
@@ -12366,6 +12429,137 @@ mod tests {
         let _ = frame(&mut st, vec![click(true)]);
         let o = frame(&mut st, vec![click(false)]);
         assert!(o.write.is_empty(), "a second click before any output sends nothing");
+    }
+
+    /// One headless show() frame on the 800x600 test card.
+    fn strip_frame(
+        ctx: &egui::Context,
+        st: &mut ComposerState,
+        b: &TermBackend,
+        recs: &[BlockRec],
+        events: Vec<egui::Event>,
+    ) -> ComposerOutput {
+        let strip = Rect::from_min_max(Pos2::new(0.0, 564.0), Pos2::new(800.0, 600.0));
+        let grid = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 564.0));
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = None;
+        let _ = ctx.run_ui(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                out = Some(show(
+                    ui,
+                    strip,
+                    grid,
+                    Uuid::nil(),
+                    st,
+                    b,
+                    recs,
+                    1,
+                    true,
+                    false,
+                    false,
+                    FontId::monospace(13.0),
+                    None,
+                    None,
+                    None,
+                ));
+            });
+        });
+        out.unwrap()
+    }
+
+    /// Click the lane's quick answer `i` (press + release frames); returns
+    /// the bytes the release frame shipped.
+    fn click_answer(
+        ctx: &egui::Context,
+        st: &mut ComposerState,
+        b: &TermBackend,
+        recs: &[BlockRec],
+        i: usize,
+    ) -> Vec<u8> {
+        let r = ctx
+            .read_response(Id::new(("prompt_answer", Uuid::nil(), i)))
+            .expect("the answer is on the lane");
+        let p = r.rect.center();
+        let ev = |pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = strip_frame(ctx, st, b, recs, vec![egui::Event::PointerMoved(p), ev(true)]);
+        strip_frame(ctx, st, b, recs, vec![ev(false)]).write
+    }
+
+    /// A question that appears within REVEAL of the exec (sudo asks in
+    /// milliseconds) is a signal: the lane shows it at once instead of the
+    /// blank Quiet hysteresis lane (Neon 02 #10).
+    #[test]
+    fn lane_prompt_skips_the_quiet_reveal() {
+        let t0 = Instant::now();
+        let (mut st, mut b, recs) = busy_compose("sudo apt install nginx", t0);
+        b.advance_live(b"Do you want to continue? [Y/n] ");
+        let quiet = b.last_output_at().unwrap() + crate::gui::prompt_detect::SHAPE_QUIET;
+        st.tick(&b, &recs, true, true, false, quiet);
+        assert_eq!(st.mode, ComposerMode::Raw(RawReason::Busy));
+        st.busy_since = Some(Instant::now()); // NOT revealed: lane_content says Quiet
+        assert_eq!(
+            lane_content(&st, true, false, true, Instant::now()),
+            LaneContent::Quiet
+        );
+        std::thread::sleep(crate::gui::prompt_detect::SHAPE_QUIET);
+        let ctx = egui::Context::default();
+        let _ = strip_frame(&ctx, &mut st, &b, &recs, vec![]);
+        assert_eq!(click_answer(&ctx, &mut st, &b, &recs, 1), b"n\r", "No sends n + Enter");
+    }
+
+    /// ssh's own host-key question in the pre-shell phase (an ssh terminal,
+    /// no shell yet): the lane offers `yes` / `no` as words, the only
+    /// answers OpenSSH accepts.
+    #[test]
+    fn preshell_host_key_quick_answers() {
+        let mut b = TermBackend::new(GridSize {
+            cols: 100,
+            rows: 6,
+            cell_width: 8.0,
+            cell_height: 16.0,
+        });
+        b.set_stream_pos(0);
+        b.enable_block_scan();
+        b.advance_live(
+            b"The authenticity of host 'vps (203.0.113.10)' can't be established.\r\n\
+              Are you sure you want to continue connecting (yes/no/[fingerprint])? ",
+        );
+        let mut st = ComposerState {
+            is_ssh: true,
+            mode: ComposerMode::Raw(RawReason::NoPrompt),
+            ..Default::default()
+        };
+        let recs: Vec<BlockRec> = Vec::new();
+        let ctx = egui::Context::default();
+        let o = strip_frame(&ctx, &mut st, &b, &recs, vec![]);
+        assert!(o.write.is_empty());
+        assert_eq!(click_answer(&ctx, &mut st, &b, &recs, 0), b"yes\r");
+    }
+
+    /// Neon 02 #8: a read boundary that splits an ordinary output line right
+    /// after a `[Y/n]` must not yield the editor for the rest of the command:
+    /// the line's end arrives within SHAPE_QUIET and the question is gone.
+    #[test]
+    fn split_output_line_never_yields() {
+        let t0 = Instant::now();
+        let (mut st, mut b, recs) = busy_compose("cat install.log", t0);
+        b.advance_live(b"step 3: Do you want to continue? [Y/n]");
+        let fed = b.last_output_at().unwrap();
+        st.tick(&b, &recs, true, true, false, fed);
+        assert_eq!(st.mode, ComposerMode::Compose, "a fresh [Y/n] waits a few frames");
+        b.advance_live(b" -> answered yes by --assume-yes\r\n");
+        let fed = b.last_output_at().unwrap();
+        st.tick(&b, &recs, true, true, false, fed + Duration::from_secs(1));
+        assert_eq!(st.mode, ComposerMode::Compose, "the rest of the line arrived: no question");
     }
 
     /// The immediate tier on a bare cursor-row string: the predicate the

@@ -163,8 +163,7 @@ pub(crate) fn quick_answers(p: &Prompt) -> Vec<QuickAnswer> {
                     // A lone `(y)` (npm) is the only answer there is. A host
                     // key is never pushed visually: trusting a key is the
                     // user's decision.
-                    primary: p.kind == PromptKind::Confirm
-                        && (p.default == Some(true) || !p.no),
+                    primary: p.kind == PromptKind::Confirm && (p.default == Some(true) || !p.no),
                 });
             }
             if p.no {
@@ -195,9 +194,6 @@ pub(crate) struct CursorProbe {
     pub gap: usize,
     /// An arrow-key menu hint is on screen near the cursor.
     pub menu_hint: bool,
-    /// The cursor sits at column 0 of an empty row and this is the row
-    /// above it (trim-end'd): `echo "Continue? [y/N]"; read ans`.
-    pub above: Option<String>,
 }
 
 /// Read the probe from the live grid: one bounded walk (≤ LOGICAL_ROWS rows
@@ -249,9 +245,6 @@ pub(crate) fn probe(backend: &TermBackend) -> CursorProbe {
         text = row_string(line, cols) + &text;
         line -= 1;
     }
-    let above = (text.is_empty() && col == 0 && in_grid(cur - 1))
-        .then(|| row_string(cur - 1, cols).trim_end().to_string())
-        .filter(|s| !s.is_empty());
     let mut menu_hint = false;
     if (0..rows).contains(&cur) {
         let lo = (cur - MENU_SCAN_ROWS).max(0);
@@ -279,7 +272,6 @@ pub(crate) fn probe(backend: &TermBackend) -> CursorProbe {
         text,
         gap,
         menu_hint,
-        above,
     }
 }
 
@@ -353,26 +345,15 @@ pub(crate) fn verdict(p: &CursorProbe, last_output: Option<Instant>, now: Instan
     }
 }
 
-/// Classify a probe: the row classifier, the menu hint, then a confirm
-/// printed on the row above an empty cursor row (free-text tier: only a
-/// program that has gone quiet there is waiting).
+/// Classify a probe: the row classifier, then the menu hint. A question
+/// printed on the row ABOVE an empty cursor row is deliberately not read:
+/// `Are you sure (y/n)?` followed by a newline is ordinary output far more
+/// often than it is `echo …; read ans` (click-to-yield covers that one).
 pub(crate) fn classify(p: &CursorProbe) -> Option<Prompt> {
     if let Some(found) = classify_row(&p.text, p.gap) {
         return Some(found);
     }
-    if p.menu_hint {
-        return Some(Prompt::new(PromptKind::Menu, true));
-    }
-    let above = p.above.as_deref()?;
-    let found = classify_row(above, 1)?;
-    matches!(
-        found.kind,
-        PromptKind::Confirm | PromptKind::HostKey | PromptKind::AnyKey
-    )
-    .then_some(Prompt {
-        immediate: false,
-        ..found
-    })
+    p.menu_hint.then(|| Prompt::new(PromptKind::Menu, true))
 }
 
 /// Normalize a row's tail: fullwidth `：`/`？` to ASCII, and a box-drawing
@@ -441,8 +422,8 @@ fn host_key(t: &str) -> Option<Prompt> {
     })
 }
 
-/// Replace every character inside '…' or "…" with a space (same length in
-/// chars), so `Password for 'https://u@github.com':` and `Enter passphrase
+/// Replace every character inside '…', "…", (…) and […] with a space
+/// (same length in chars), so `Enter password (user:root):`, `Password for 'https://u@github.com':` and `Enter passphrase
 /// for key 'C:\Users\…\id_ed25519':` keep no colon but their last one. The
 /// old auth classifier read the URL's (or the drive letter's) colon as the
 /// end of the keyword run: git's HTTPS credential prompts and every Windows
@@ -461,8 +442,14 @@ fn blank_quoted(s: &str) -> String {
             None => {
                 // An apostrophe INSIDE a word (`alice@box's password:`) is
                 // not a quote: only one at a word start opens a run.
-                if (c == '\'' || c == '"') && !prev.is_some_and(char::is_alphanumeric) {
+                let quote_open =
+                    (c == '\'' || c == '"') && !prev.is_some_and(char::is_alphanumeric);
+                if quote_open {
                     quote = Some(c);
+                } else if c == '(' {
+                    quote = Some(')');
+                } else if c == '[' {
+                    quote = Some(']');
                 }
                 out.push(c);
             }
@@ -470,6 +457,15 @@ fn blank_quoted(s: &str) -> String {
         prev = Some(c);
     }
     out
+}
+
+/// A colon that ENDS a label, as opposed to one inside a path or URL:
+/// `C:\Users\…`, `C:/…`, `https://…` are followed by a slash.
+fn has_label_colon(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.iter()
+        .enumerate()
+        .any(|(i, &c)| c == b':' && !matches!(b.get(i + 1), Some(b'/') | Some(b'\\')))
 }
 
 /// A word character for keyword boundaries (`my_password_hash` is one word).
@@ -499,8 +495,17 @@ fn rfind_word(s: &str, kw: &str) -> Option<usize> {
 /// Words that make a `password:`-shaped row a STATUS line, not a question
 /// (`Error: invalid password:`, `Password changed:`).
 const STATUS_WORDS: &[&str] = &[
-    "invalid", "incorrect", "wrong", "failed", "denied", "mismatch", "expired", "error",
-    "changed", "updated", "unchanged",
+    "invalid",
+    "incorrect",
+    "wrong",
+    "failed",
+    "denied",
+    "mismatch",
+    "expired",
+    "error",
+    "changed",
+    "updated",
+    "unchanged",
 ];
 
 /// `<keyword>…:` at the row end with no colon between the keyword and the
@@ -520,7 +525,7 @@ fn keyword_colon(t: &str, keywords: &[&str]) -> bool {
     }
     keywords
         .iter()
-        .any(|kw| rfind_word(&l, kw).is_some_and(|i| !l[i + kw.len()..].contains(':')))
+        .any(|kw| rfind_word(&l, kw).is_some_and(|i| !has_label_colon(&l[i + kw.len()..])))
 }
 
 /// `src/auth.rs:42:` / `main.c:7:3:`: a compiler or grep location prefix.
@@ -564,7 +569,15 @@ fn is_secret(t: &str) -> bool {
 fn is_login(t: &str) -> bool {
     keyword_colon(
         t,
-        &["username", "user name", "login", "login as", "email", "e-mail", "email address"],
+        &[
+            "username",
+            "user name",
+            "login",
+            "login as",
+            "email",
+            "e-mail",
+            "email address",
+        ],
     )
 }
 
@@ -657,7 +670,8 @@ fn parse_choices(interior: &str) -> Option<Choices> {
     // zsh: `[yn]`, `[nyae]` (distinct letters, no separators).
     if (2..=5).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase()) {
         let mut seen = [false; 26];
-        if s.bytes().all(|b| !std::mem::replace(&mut seen[(b - b'a') as usize], true))
+        if s.bytes()
+            .all(|b| !std::mem::replace(&mut seen[(b - b'a') as usize], true))
             && s.contains('y')
             && s.contains('n')
         {
@@ -688,11 +702,24 @@ fn parse_choices(interior: &str) -> Option<Choices> {
             None => tok.to_ascii_lowercase(),
         };
         let is_letter = lower.chars().count() == 1
-            && lower.chars().all(|ch| ch.is_ascii_alphabetic() || ch == '?');
+            && lower
+                .chars()
+                .all(|ch| ch.is_ascii_alphabetic() || ch == '?');
         let is_word = matches!(
             lower.as_str(),
-            "yes" | "no" | "all" | "none" | "quit" | "skip" | "always" | "never" | "cancel"
-                | "abort" | "help" | "retry" | "ignore"
+            "yes"
+                | "no"
+                | "all"
+                | "none"
+                | "quit"
+                | "skip"
+                | "always"
+                | "never"
+                | "cancel"
+                | "abort"
+                | "help"
+                | "retry"
+                | "ignore"
         );
         if !is_letter && !is_word {
             return None;
@@ -752,13 +779,20 @@ fn confirm(t: &str) -> Option<Prompt> {
             .flatten()
             .filter(|c| c.yes && c.no)
     })?;
+    // cmd's `choice` reads one key: `Continue [Y,N]?`, capital letters
+    // and the `?` glued to the bracket.
+    let choice_exe = closer == ']'
+        && t.trim_end().ends_with("]?")
+        && interior
+            .split(',')
+            .all(|l| l.len() == 1 && l.bytes().all(|b| b.is_ascii_uppercase()));
     Some(Prompt {
         yes: parsed.yes,
         no: parsed.no,
         words: parsed.words,
         default: parsed.default.or(default),
         // e2fsck reads one key (`Fix<y>? `), and so does zsh (`[yn]?`).
-        single_key: closer == '>' || parsed.letter_run,
+        single_key: closer == '>' || parsed.letter_run || choice_exe,
         answerable: !parsed.long_comma,
         ..Prompt::new(PromptKind::Confirm, true)
     })
@@ -769,7 +803,11 @@ fn confirm(t: &str) -> Option<Prompt> {
 /// `[Y] Yes  [N] No:`.
 fn ps_choice(t: &str) -> Option<Prompt> {
     let body = t.strip_suffix(':')?.trim_end();
-    let squeezed = body.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    let squeezed = body
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if !(squeezed.contains("[y] yes") && squeezed.contains("[n] no")) {
         return None;
     }
@@ -804,7 +842,7 @@ fn letter_word_choice(t: &str) -> Option<Prompt> {
     if run.len() < 2 {
         return None;
     }
-    let has = |c: char| run.iter().any(|r| *r == c);
+    let has = |c: char| run.contains(&c);
     Some(Prompt {
         yes: has('y') || has('Y'),
         no: has('n'),
@@ -860,9 +898,9 @@ fn survey(t: &str) -> Option<Prompt> {
 
 /// Words that make a `…:` row a question rather than a status label.
 const ASK_WORDS: &[&str] = &[
-    "enter", "type", "choose", "select", "input", "provide", "specify", "please", "pick",
-    "answer", "retype", "re-enter", "confirm", "name", "value", "choice", "option", "number",
-    "what", "which", "where",
+    "enter", "type", "choose", "select", "input", "provide", "specify", "please", "pick", "answer",
+    "retype", "re-enter", "confirm", "name", "value", "choice", "option", "number", "what",
+    "which", "where",
 ];
 
 /// Free-text questions (the quiet tier): `…?` rows, and `…:` rows that
@@ -913,9 +951,11 @@ fn looks_like_log_line(t: &str) -> bool {
     if s.starts_with('[') && s.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
         return true;
     }
-    [" INFO", " DEBUG", " WARN", " ERROR", " TRACE", "INFO:", "DEBUG:", "WARNING:", "ERROR:"]
-        .iter()
-        .any(|lvl| s.contains(lvl))
+    [
+        " INFO", " DEBUG", " WARN", " ERROR", " TRACE", "INFO:", "DEBUG:", "WARNING:", "ERROR:",
+    ]
+    .iter()
+    .any(|lvl| s.contains(lvl))
 }
 
 /// The program named in a lane label: the command's first real word
@@ -934,7 +974,10 @@ pub(crate) fn asker(cmd: &str) -> Option<String> {
             .iter()
             .find_map(|ext| lower.strip_suffix(ext))
             .unwrap_or(&lower);
-        if matches!(stem, "sudo" | "doas" | "env" | "time" | "nohup" | "nice" | "command" | "exec") {
+        if matches!(
+            stem,
+            "sudo" | "doas" | "env" | "time" | "nohup" | "nice" | "command" | "exec"
+        ) {
             // Skip the wrapper's own flags (`sudo -E`, `nice -n 5`).
             while words.peek().is_some_and(|n| n.starts_with('-')) {
                 words.next();
@@ -960,7 +1003,9 @@ pub(crate) fn lane_label(p: &Prompt, who: Option<&str>) -> String {
         PromptKind::Confirm => format!("{who} is asking"),
         PromptKind::AnyKey => format!("{who} is waiting for a key"),
         PromptKind::Menu => format!("{who} is asking \u{2014} arrow keys to choose, Enter to pick"),
-        PromptKind::Question => format!("{who} is asking \u{2014} type your answer in the terminal"),
+        PromptKind::Question => {
+            format!("{who} is asking \u{2014} type your answer in the terminal")
+        }
     }
 }
 
@@ -996,6 +1041,9 @@ mod tests {
             ("(current) UNIX password: ", Secret, true),
             ("PASSCODE:", Secret, true),
             ("(alice@host) Password:", Secret, true),
+            ("Enter passphrase for C:\\Users\\alice/.ssh/id_ed25519: ", Secret, true),
+            ("Enter password (user:root): ", Secret, true),
+            ("Passcode or option (1-1): ", Secret, true),
             // host keys
             ("Are you sure you want to continue connecting (yes/no/[fingerprint])? ", HostKey, true),
             ("Are you sure you want to continue connecting (yes/no)? ", HostKey, true),
@@ -1143,7 +1191,10 @@ mod tests {
     #[test]
     fn choice_defaults_and_answer_style() {
         let p = classify_row("Do you want to continue? [Y/n]", 1).unwrap();
-        assert_eq!((p.yes, p.no, p.words, p.default), (true, true, false, Some(true)));
+        assert_eq!(
+            (p.yes, p.no, p.words, p.default),
+            (true, true, false, Some(true))
+        );
         let p = classify_row("Is this ok [y/N]:", 1).unwrap();
         assert_eq!(p.default, Some(false));
         let p = classify_row("Proceed ([y]/n)?", 1).unwrap();
@@ -1164,10 +1215,15 @@ mod tests {
         assert!(p.single_key);
         let p = classify_row("zsh: correct 'gti' to 'git' [nyae]?", 1).unwrap();
         assert!(p.single_key);
+        let p = classify_row("Continue [Y,N]?", 0).unwrap();
+        assert!(p.single_key, "cmd choice reads one key");
         let p = classify_row("(A)gree/(C)ancel:", 1).unwrap();
         assert_eq!((p.kind, p.yes, p.no), (PromptKind::Confirm, false, false));
         let p = classify_row("(1/1) Stage this hunk [y,n,q,a,d,e,?]?", 1).unwrap();
-        assert!(!p.answerable, "git's singleKey menus get no one-click answers");
+        assert!(
+            !p.answerable,
+            "git's singleKey menus get no one-click answers"
+        );
     }
 
     #[test]
@@ -1193,7 +1249,10 @@ mod tests {
             vec![("Yes", "yes\r", false), ("No", "no\r", false)]
         );
         assert_eq!(send("Fix<y>?"), vec![("Yes", "y", true)]);
-        assert_eq!(send("Press any key to continue . . ."), vec![("Continue", "\r", true)]);
+        assert_eq!(
+            send("Press any key to continue . . ."),
+            vec![("Continue", "\r", true)]
+        );
         assert!(send("[sudo] password for alice:").is_empty());
         assert!(send("(A)gree/(C)ancel:").is_empty());
         assert!(send("(1/1) Stage this hunk [y,n,q,a,d,e,?]?").is_empty());
@@ -1210,18 +1269,33 @@ mod tests {
         // A secret yields the instant it appears.
         assert!(matches!(
             verdict(&at("[sudo] password for alice:"), Some(now), now),
-            Verdict::Yield(Prompt { kind: PromptKind::Secret, .. })
+            Verdict::Yield(Prompt {
+                kind: PromptKind::Secret,
+                ..
+            })
         ));
         // A confirm waits out a few frames (a split output line).
         let confirm = at("Do you want to continue? [Y/n]");
-        assert_eq!(verdict(&confirm, Some(now), now), Verdict::Pending(now + SHAPE_QUIET));
-        assert!(matches!(verdict(&confirm, Some(now), now + SHAPE_QUIET), Verdict::Yield(_)));
+        assert_eq!(
+            verdict(&confirm, Some(now), now),
+            Verdict::Pending(now + SHAPE_QUIET)
+        );
+        assert!(matches!(
+            verdict(&confirm, Some(now), now + SHAPE_QUIET),
+            Verdict::Yield(_)
+        ));
         // A free-text question waits for real silence.
         let q = at("  Enter a value:");
-        assert_eq!(verdict(&q, Some(now), now), Verdict::Pending(now + QUESTION_QUIET));
+        assert_eq!(
+            verdict(&q, Some(now), now),
+            Verdict::Pending(now + QUESTION_QUIET)
+        );
         assert!(matches!(
             verdict(&q, Some(now), now + QUESTION_QUIET),
-            Verdict::Yield(Prompt { kind: PromptKind::Question, .. })
+            Verdict::Yield(Prompt {
+                kind: PromptKind::Question,
+                ..
+            })
         ));
         assert!(matches!(verdict(&q, None, now), Verdict::Yield(_)));
         // Arrow-key menu hint near the cursor.
@@ -1232,27 +1306,25 @@ mod tests {
         };
         assert!(matches!(
             verdict(&menu, None, now),
-            Verdict::Yield(Prompt { kind: PromptKind::Menu, .. })
+            Verdict::Yield(Prompt {
+                kind: PromptKind::Menu,
+                ..
+            })
         ));
-        // A confirm on the row ABOVE an empty cursor row: free-text tier.
-        let above = CursorProbe {
-            above: Some("Continue? [y/N]".into()),
-            ..Default::default()
-        };
-        assert_eq!(verdict(&above, Some(now), now), Verdict::Pending(now + QUESTION_QUIET));
-        let plain_above = CursorProbe {
-            above: Some("Compiling serde v1.0".into()),
-            ..Default::default()
-        };
-        assert_eq!(verdict(&plain_above, None, now), Verdict::None);
     }
 
     #[test]
     fn asker_names_the_program() {
         assert_eq!(asker("sudo apt install nginx").as_deref(), Some("apt"));
         assert_eq!(asker("sudo -E npm i").as_deref(), Some("npm"));
-        assert_eq!(asker("IS_SANDBOX=1 terraform apply").as_deref(), Some("terraform"));
-        assert_eq!(asker("C:\\tools\\choco.exe install x").as_deref(), Some("choco"));
+        assert_eq!(
+            asker("IS_SANDBOX=1 terraform apply").as_deref(),
+            Some("terraform")
+        );
+        assert_eq!(
+            asker("C:\\tools\\choco.exe install x").as_deref(),
+            Some("choco")
+        );
         assert_eq!(asker("/usr/bin/pip3 uninstall x").as_deref(), Some("pip3"));
         assert_eq!(asker("   ").as_deref(), None);
     }
@@ -1261,7 +1333,14 @@ mod tests {
     fn blank_quoted_hides_quoted_colons() {
         assert_eq!(blank_quoted("for 'a:b' x"), "for '   ' x");
         assert!(is_secret("Password for 'https://alice@github.com':"));
-        assert!(is_secret("Enter passphrase for key 'C:\\Users\\z\\.ssh\\id_ed25519':"));
+        assert!(is_secret(
+            "Enter passphrase for key 'C:\\Users\\z\\.ssh\\id_ed25519':"
+        ));
         assert!(!is_secret("password reset: done"));
+        // Unquoted drive path (ssh-add): a SECRET, not merely a question.
+        assert!(is_secret(
+            r"Enter passphrase for C:\Users\alice/.ssh/id_ed25519:"
+        ));
+        assert!(is_secret("Enter password (user:root):"));
     }
 }
