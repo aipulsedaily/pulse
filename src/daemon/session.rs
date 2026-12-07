@@ -1253,7 +1253,8 @@ pub fn spawn_with(
                                 | super::blocks::HookVerb::Beacon { .. }
                                 | super::blocks::HookVerb::PromptStart
                                 | super::blocks::HookVerb::Comp { .. }
-                                | super::blocks::HookVerb::Holder { .. } => {}
+                                | super::blocks::HookVerb::Holder { .. }
+                                | super::blocks::HookVerb::Hist { .. } => {}
                             }
                             ingest_core.on_block_event_of(id, Some(gen), ev_abs, ev);
                         }

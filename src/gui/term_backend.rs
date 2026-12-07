@@ -748,7 +748,8 @@ impl TermBackend {
                 HookVerb::Init { .. }
                 | HookVerb::Beacon { .. }
                 | HookVerb::Comp { .. }
-                | HookVerb::Holder { .. } => {}
+                | HookVerb::Holder { .. }
+                | HookVerb::Hist { .. } => {}
             }
         }
         self.parser.advance(&mut self.term, &bytes[done..]);

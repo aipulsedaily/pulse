@@ -1685,6 +1685,11 @@ pub struct App {
     /// listings (`CompCache`). Empty for every purely local terminal — a
     /// Windows or WSL plan answers from `read_dir` and never looks here.
     comp_cache: HashMap<Uuid, CompCache>,
+    /// r2-04: per-terminal shell worlds from the daemon (`D2C::ShellHistory`)
+    /// — which shell is in front and each world's own history — that the
+    /// composer scopes its Up arrow by. Absent for a terminal none of whose
+    /// shells reported a world (PowerShell, cmd): its walk is unscoped.
+    shell_hist: HashMap<Uuid, std::sync::Arc<crate::protocol::ShellHistView>>,
     /// The blocks recall panel (P2), open for the selected terminal only.
     blocks_panel: Option<BlocksPanel>,
     /// This frame's header Blocks-button rect: click-outside panel closing
@@ -2207,6 +2212,7 @@ impl App {
             blocks: HashMap::new(),
             composers: HashMap::new(),
             comp_cache: HashMap::new(),
+            shell_hist: HashMap::new(),
             blocks_panel: None,
             blocks_btn_rect: None,
             history: None,
@@ -3202,6 +3208,12 @@ impl App {
             }
             match msg {
                 D2C::Snapshot { state } => self.apply_snapshot(state),
+                // r2-04: the whole view; the newest frame wins. Kept across
+                // exits and relaunches on purpose — an old shell's world is
+                // what scopes the records it left behind.
+                D2C::ShellHistory { id, view } => {
+                    self.shell_hist.insert(id, std::sync::Arc::new(view));
+                }
                 D2C::RemoteSessions { id, host, sessions, error, incomplete } => {
                     if let Some(Modal::RemoteSessions { id: mid, host: h, list, error: e, incomplete: inc, confirm_end }) = self.modal.as_mut() {
                         if *mid == id {
@@ -3890,6 +3902,7 @@ impl App {
             self.blocks_stamp = self.blocks_stamp.wrapping_add(1);
         }
         self.composers.retain(|id, _| ids.contains(id));
+        self.shell_hist.retain(|id, _| ids.contains(id));
         // r2-M1: asleep/dead grids keep a full 10k-line history that the
         // wake/restart Reset discards anyway (fresh backend, replay-rebuilt)
         // — shrink them to the replay ceiling and truly free the rows

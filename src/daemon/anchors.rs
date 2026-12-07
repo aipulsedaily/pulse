@@ -483,7 +483,8 @@ fn scan_events(region: &[u8], region_base: u64) -> Vec<(u64, EvKind)> {
                 | HookVerb::Beacon { .. }
                 | HookVerb::PromptStart
                 | HookVerb::Comp { .. }
-                | HookVerb::Holder { .. } => continue,
+                | HookVerb::Holder { .. }
+                | HookVerb::Hist { .. } => continue,
             };
             events.push((abs + ev.offset_in_chunk as u64, kind));
         }

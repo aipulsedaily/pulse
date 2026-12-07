@@ -928,6 +928,21 @@ pub struct ComposerState {
     chord_pre: Option<u64>,
     /// History recall: (walk source, draft saved before recall began).
     recall: Option<(RecallSrc, String)>,
+    /// r2-04: the commands a `RecallSrc::Recs` walk steps through, frozen
+    /// when the walk began (oldest first). A walk indexes THIS, never the
+    /// live records: a Blocks resync, a `MAX_RECS` eviction or a shell
+    /// coming to the front mid-walk can no longer shift the index under it.
+    /// Trusted only while `recall` is `Some(Recs(_))`.
+    recall_list: Option<std::sync::Arc<[String]>>,
+    /// r2-04: this terminal's shell worlds (`D2C::ShellHistory`), set by the
+    /// app every frame: the Up arrow, the history ghost and Ctrl-R walk the
+    /// FRONT shell's world (`scoped_history`). None = unscoped (every record
+    /// of the terminal, exactly as before).
+    pub(crate) shell_hist: Option<std::sync::Arc<crate::protocol::ShellHistView>>,
+    /// r2-04: `scoped_history`'s last answer, keyed by a fingerprint of its
+    /// inputs (the records and the view) — the ghost asks every painted
+    /// frame, and the answer only changes when they do.
+    scoped_cache: Option<(u64, std::sync::Arc<Vec<BlockRec>>)>,
     /// Ctrl-R history search overlay, when open (Tier-2b #1).
     search: Option<HistSearch>,
     /// One-frame flag: place the editor caret at the draft's end before the
@@ -1074,6 +1089,9 @@ impl Default for ComposerState {
             kbd_click_resolved: false,
             chord_pre: None,
             recall: None,
+            recall_list: None,
+            shell_hist: None,
+            scoped_cache: None,
             search: None,
             caret_to_end: false,
             want_focus: false,
@@ -2664,6 +2682,13 @@ impl ComposerState {
     /// dedupe). The first recall saves the draft. A History-sourced recall
     /// (a cross-session insert stashed the draft) starts the walk at the
     /// newest rec, carrying the stash along.
+    ///
+    /// r2-04: `recs` is the history the walk may see — the caller passes the
+    /// SCOPED list (`scoped_history`: the front shell's world, its own
+    /// history beneath). A new walk freezes it (`recall_list`); every later
+    /// step of the same walk ignores `recs` and steps the frozen list. The
+    /// "equal to what is shown" skip compares TRIMMED text, so `ls` and
+    /// `ls ` (visually identical) are one step.
     pub fn recall_prev(&mut self, recs: &[BlockRec]) {
         // polish-02: a recalled line is a new line — a Tab cycle left over
         // from when the same text was last completed (`cd src\` ⇥ ⏎ … ↑)
@@ -2671,30 +2696,29 @@ impl ComposerState {
         self.clear_tab();
         let taken = self.recall.take();
         let was_history = matches!(taken, Some((RecallSrc::History, _)));
+        let list = self.recall_corpus(recs, !matches!(taken, Some((RecallSrc::Recs(_), _))));
         let (start, saved, shown) = match taken {
             Some((RecallSrc::Recs(idx), saved)) => {
-                let shown = recs
-                    .get(idx)
-                    .map(|r| r.cmd.clone())
-                    .unwrap_or_else(|| saved.clone());
+                let shown = list.get(idx).cloned().unwrap_or_else(|| saved.clone());
                 (idx, saved, shown)
             }
             // The inserted command is what's shown; the stash rides along.
-            Some((RecallSrc::History, saved)) => (recs.len(), saved, self.draft.clone()),
+            Some((RecallSrc::History, saved)) => (list.len(), saved, self.draft.clone()),
             None => {
                 let saved = std::mem::take(&mut self.draft);
                 let shown = saved.clone();
-                (recs.len(), saved, shown)
+                (list.len(), saved, shown)
             }
         };
         let mut found = None;
         // polish-02: a full Blocks resync can SHRINK `recs` under a live
-        // walk; an index past the end used to panic here.
-        let mut i = start.min(recs.len());
+        // walk; an index past the end used to panic here. (r2-04: the walk
+        // steps its frozen list now; the clamp stays as the belt.)
+        let mut i = start.min(list.len());
         while i > 0 {
             i -= 1;
-            let c = &recs[i].cmd;
-            if c.trim().is_empty() || *c == shown {
+            let c = &list[i];
+            if c.trim().is_empty() || c.trim() == shown.trim() {
                 continue;
             }
             found = Some(i);
@@ -2702,12 +2726,12 @@ impl ComposerState {
         }
         match found {
             Some(i) => {
-                self.draft = recs[i].cmd.clone();
+                self.draft = list[i].clone();
                 self.recall = Some((RecallSrc::Recs(i), saved));
             }
-            None if start < recs.len() => {
+            None if start < list.len() => {
                 // Already at the oldest distinct entry: stay there.
-                self.draft = recs[start].cmd.clone();
+                self.draft = list[start].clone();
                 self.recall = Some((RecallSrc::Recs(start), saved));
             }
             None if was_history => {
@@ -2722,7 +2746,8 @@ impl ComposerState {
     /// ArrowDown at the draft's last line: walk forward; past the newest
     /// entry the saved draft is restored and the recall ends. A History
     /// stash is conceptually already past-newest, so one ArrowDown restores
-    /// the displaced draft directly (spec §3.4 / D12).
+    /// the displaced draft directly (spec §3.4 / D12). r2-04: steps the list
+    /// frozen when the walk began (`recall_prev`).
     pub fn recall_next(&mut self, recs: &[BlockRec]) {
         let Some((src, saved)) = self.recall.take() else {
             return;
@@ -2736,13 +2761,14 @@ impl ComposerState {
                 return;
             }
         };
-        let shown = recs.get(idx).map(|r| r.cmd.clone()).unwrap_or_default();
+        let list = self.recall_corpus(recs, false);
+        let shown = list.get(idx).cloned().unwrap_or_default();
         let mut found = None;
         let mut i = idx;
-        while i + 1 < recs.len() {
+        while i + 1 < list.len() {
             i += 1;
-            let c = &recs[i].cmd;
-            if c.trim().is_empty() || *c == shown {
+            let c = &list[i];
+            if c.trim().is_empty() || c.trim() == shown.trim() {
                 continue;
             }
             found = Some(i);
@@ -2750,11 +2776,49 @@ impl ComposerState {
         }
         match found {
             Some(i) => {
-                self.draft = recs[i].cmd.clone();
+                self.draft = list[i].clone();
                 self.recall = Some((RecallSrc::Recs(i), saved));
             }
             None => self.draft = saved, // past the newest: restore
         }
+    }
+
+    /// r2-04: the history this terminal's composer walks right now — the
+    /// records scoped to the front shell's world, with that shell's own
+    /// history beneath (`scoped_history`) — or None when there is nothing to
+    /// scope by (the caller then uses `recs` itself, exactly as before).
+    /// Memoized: the inputs are fingerprinted, never trusted by length.
+    pub(crate) fn scoped_recs(&mut self, recs: &[BlockRec]) -> Option<std::sync::Arc<Vec<BlockRec>>> {
+        use std::hash::{Hash, Hasher};
+        let view = self.shell_hist.clone()?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (std::sync::Arc::as_ptr(&view) as usize).hash(&mut h);
+        recs.len().hash(&mut h);
+        for r in recs {
+            (r.epoch, r.start_off, r.shell, &r.cmd).hash(&mut h);
+        }
+        let key = h.finish();
+        if let Some((k, v)) = &self.scoped_cache {
+            if *k == key {
+                return Some(v.clone());
+            }
+        }
+        let v = std::sync::Arc::new(scoped_history(recs, &view)?);
+        self.scoped_cache = Some((key, v.clone()));
+        Some(v)
+    }
+
+    /// r2-04: the command list a recall walk steps — frozen at the walk's
+    /// start (`fresh`), reused for every later step of the same walk.
+    fn recall_corpus(&mut self, recs: &[BlockRec], fresh: bool) -> std::sync::Arc<[String]> {
+        if !fresh {
+            if let Some(l) = &self.recall_list {
+                return l.clone();
+            }
+        }
+        let l: std::sync::Arc<[String]> = recs.iter().map(|r| r.cmd.clone()).collect();
+        self.recall_list = Some(l.clone());
+        l
     }
 
     /// Esc mid-walk (polish-02): end the recall and restore the draft the
@@ -3149,7 +3213,10 @@ pub(crate) fn search_results_cached(
     cap.hash(&mut h);
     recs.len().hash(&mut h);
     for r in recs {
-        (r.epoch, r.n, r.start_off, r.end_off, r.cmd.len()).hash(&mut h);
+        // r2-04: the TEXT and the shell, not just the length — a scoped list
+        // (another world's history, a shell coming to the front) can repeat
+        // every length and offset of the one before it.
+        (r.epoch, r.n, r.start_off, r.end_off, r.shell, &r.cmd).hash(&mut h);
     }
     let key = h.finish();
     let slot = id.with("polish02_search_cache");
@@ -3163,6 +3230,77 @@ pub(crate) fn search_results_cached(
     let hits = std::sync::Arc::new(search_results(recs, query, cap));
     ctx.data_mut(|d| d.insert_temp(slot, (key, hits.clone())));
     hits
+}
+
+/// r2-04 — the history the composer walks INSIDE a remote or nested shell:
+/// the front shell's world only, with that shell's own history beneath.
+///
+/// Before this, the Up arrow (and the ghost, and Ctrl-R) walked every
+/// record the terminal ever made, whatever shell made it: inside `ssh prod`
+/// typed from PowerShell, Up offered `ssh prod`, `dir`, `cd C:\…`; in
+/// `sudo su`, the login user's commands; back at PowerShell, root's Linux
+/// ones. And a fresh ssh tab had nothing at all — the server's own history
+/// was never asked for.
+///
+/// `view` (the daemon's, `D2C::ShellHistory`) says which shell is in front
+/// and the world (`user@host`) of every shell that reported one. A record
+/// is kept when its shell's world is the front shell's world; a record
+/// whose shell never reported one (a PowerShell or cmd shell, an unhooked
+/// nested shell's composer submission, anything from before worlds existed)
+/// is kept only at an OUTER prompt that itself has no world or is the
+/// terminal's own shell — never inside a nested one. With no world in front
+/// (a PowerShell prompt), exactly the world-less records are kept: the
+/// local walk, minus what ran on the far side of a typed ssh.
+///
+/// Beneath them comes the front world's own history tail (the shell's
+/// `history` when it last reported), minus any command the kept records
+/// already hold — the newest occurrence wins, so a session's commands are
+/// never walked twice. Those entries carry no cwd (the ghost treats a
+/// path-sensitive one as "cwd unknown" and never suggests it) and no exit.
+///
+/// None: nothing to scope by (no front shell known) — the caller walks
+/// `recs` unchanged.
+pub(crate) fn scoped_history(
+    recs: &[BlockRec],
+    view: &crate::protocol::ShellHistView,
+) -> Option<Vec<BlockRec>> {
+    if view.front == 0 {
+        return None;
+    }
+    let world_of = |shell: u64| {
+        view.idents
+            .iter()
+            .rev()
+            .find(|(s, _)| *s == shell && shell != 0)
+            .map(|(_, w)| w.as_str())
+    };
+    let front = world_of(view.front);
+    let keep = |r: &BlockRec| match (front, world_of(r.shell)) {
+        (Some(w), Some(rw)) => rw == w,
+        (Some(_), None) => !view.front_nested,
+        (None, Some(_)) => false,
+        (None, None) => true,
+    };
+    let own: Vec<&BlockRec> = recs.iter().filter(|r| keep(r)).collect();
+    let mut out: Vec<BlockRec> = Vec::new();
+    if let Some(tail) = front.and_then(|w| view.worlds.iter().rev().find(|(x, _)| x == w)) {
+        let seen: std::collections::HashSet<&str> = own.iter().map(|r| r.cmd.trim()).collect();
+        out.extend(tail.1.iter().filter(|c| !seen.contains(c.trim())).map(|c| BlockRec {
+            epoch: 0,
+            n: 0,
+            cmd: c.clone(),
+            cwd: None,
+            exit: None,
+            started_ms: 0,
+            ended_ms: None,
+            start_off: 0,
+            end_off: Some(0),
+            truncated: false,
+            shell: 0,
+        }));
+    }
+    out.extend(own.into_iter().cloned());
+    Some(out)
 }
 
 /// Predictive history ghost (Tier-2a #2, PSReadLine-prediction parity — the
@@ -4228,6 +4366,11 @@ pub fn show(
     };
     let now = Instant::now();
     let inputs = state.gate_inputs(backend, recs, running, now);
+    // r2-04: what the history features (Up/Down recall, the ghost, Ctrl-R)
+    // walk — scoped to the shell in front. Everything else (gating, the
+    // open-block checks) keeps reading the terminal's real records.
+    let scoped = state.scoped_recs(recs);
+    let hrecs: &[BlockRec] = scoped.as_deref().map_or(recs, |v| v.as_slice());
     // D2: this terminal is inside a marker-silent nested-shell episode
     // (heuristic composer), and whether the latch is live RIGHT NOW. The
     // episode flag outlives per-cycle latch drops (echo output tears the
@@ -4516,7 +4659,7 @@ pub fn show(
             if !overlay_open {
                 if state.search_active() {
                     let hits =
-                        search_results_cached(ui.ctx(), ed_id, recs, &state.draft, SEARCH_MAX);
+                        search_results_cached(ui.ctx(), ed_id, hrecs, &state.draft, SEARCH_MAX);
                     // polish-02: Ctrl+Shift+R walks the other way (wrapping)
                     // — read FIRST, since the logical Ctrl+R match below
                     // would swallow the shifted press as a forward step.
@@ -4858,16 +5001,29 @@ pub fn show(
                 // lands the caret at the END of the recalled command —
                 // shell parity; the caret used to stay at its old char
                 // index, so typing after ArrowUp spliced mid-command.
-                if line == 0 && consume_presses(ui, Key::ArrowUp, plain_arrow) > 0 {
+                // r2-04 (Neon #13): EVERY press queued this frame is a step —
+                // a held arrow on a busy frame delivers several, and all but
+                // one used to vanish.
+                let ups = if line == 0 { consume_presses(ui, Key::ArrowUp, plain_arrow) } else { 0 };
+                if ups > 0 {
                     let before = state.draft.clone();
-                    state.recall_prev(recs);
+                    for _ in 0..ups {
+                        state.recall_prev(hrecs);
+                    }
                     if state.draft != before {
                         set_caret_chars(ui.ctx(), ed_id, state.draft.chars().count());
                     }
                 }
-                if line + 1 == total && consume_presses(ui, Key::ArrowDown, plain_arrow) > 0 {
+                let downs = if ups == 0 && line + 1 == total {
+                    consume_presses(ui, Key::ArrowDown, plain_arrow)
+                } else {
+                    0
+                };
+                if downs > 0 {
                     let before = state.draft.clone();
-                    state.recall_next(recs);
+                    for _ in 0..downs {
+                        state.recall_next(hrecs);
+                    }
                     if state.draft != before {
                         set_caret_chars(ui.ctx(), ed_id, state.draft.chars().count());
                     }
@@ -4913,7 +5069,7 @@ pub fn show(
                     && caret_at_draft_end(ui.ctx(), ed_id, &state.draft)
                 {
                     if let Some(rest) =
-                        history_ghost(recs, &state.draft, &state.fam, prompt_cwd)
+                        history_ghost(hrecs, &state.draft, &state.tab_fam(prompt_cwd), prompt_cwd)
                     {
                         let chunk = if consume_presses(ui, Key::ArrowRight, plain_arrow) > 0 {
                             Some(rest.as_str())
@@ -5350,7 +5506,7 @@ pub fn show(
                     && !searching
                 {
                     if let Some(rest) =
-                        history_ghost(recs, &state.draft, &state.fam, prompt_cwd)
+                        history_ghost(hrecs, &state.draft, &state.tab_fam(prompt_cwd), prompt_cwd)
                     {
                         let pos = Pos2::new(
                             te.galley_pos.x + end.max.x,
@@ -5633,7 +5789,7 @@ pub fn show(
             // on last frame's list (what the user actually saw). Depth by
             // shadow + background, selection by fill shift — no strokes.
             if searching && !overlay_open {
-                let hits = search_results_cached(ui.ctx(), ed_id, recs, &state.draft, SEARCH_MAX);
+                let hits = search_results_cached(ui.ctx(), ed_id, hrecs, &state.draft, SEARCH_MAX);
                 state.search_clamp(hits.len());
                 let sel = state.search.as_ref().map(|s| s.sel).unwrap_or(0);
                 let mut clicked: Option<String> = None;
@@ -6732,6 +6888,10 @@ mod paint_tests {
 #[cfg(test)]
 #[path = "composer_behaviour_tests.rs"]
 mod behaviour_tests;
+
+#[cfg(test)]
+#[path = "remote_history_tests.rs"]
+mod remote_history_tests;
 
 #[cfg(test)]
 mod tests {

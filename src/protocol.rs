@@ -20,7 +20,7 @@ pub const MAX_FRAME: u32 = 32 * 1024 * 1024;
 /// This build's protocol generation — the single source for `DaemonInfo::
 /// proto` and `C2D::Hello2::proto`. History lives at the `proto:` field in
 /// `daemon::run` (src\daemon\mod.rs).
-pub const PROTO: u32 = 16;
+pub const PROTO: u32 = 17;
 
 /// G10: may a GUI speaking protocol `proto` (0 = the legacy Hello) talk to
 /// this daemon? Older ones cannot decode its Snapshot (PersistStatus and
@@ -467,6 +467,34 @@ pub enum D2C {
         /// `sessions` is not all of them — never "none are running".
         incomplete: String,
     },
+    /// r2-04 (proto 17): terminal `id`'s shell worlds — which shell is in
+    /// front and whose history the composer's Up arrow walks there (see
+    /// `ShellHistView`). Sent to proto ≥ 17 clients attached to `id`: at
+    /// attach, and whenever it changes (a shell's history report lands, or
+    /// another shell comes to the front — `sudo su`, `exit`, a typed ssh).
+    /// Always the WHOLE view: the newest frame wins. APPENDED.
+    ShellHistory { id: Uuid, view: ShellHistView },
+}
+
+/// r2-04: one terminal's shell worlds, as the composer's history recall
+/// needs them. A "world" is `user@host` as the shell itself reported it
+/// (`id -un`, `$HOSTNAME`/`$HOST`): a root shell from `sudo su` and the
+/// login shell it came from are two worlds, a WSL shell and an ssh host are
+/// two more. Shells that never reported (PowerShell, cmd, an unhooked
+/// nested shell, a record from before this existed) have no world.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellHistView {
+    /// The shell that spoke last (`blocks::shell_id` of its hook token — the
+    /// same id `BlockRec::shell` carries); 0 = not known yet.
+    pub front: u64,
+    /// The front shell is a nested one (injected), not the shell Pulse
+    /// spawned.
+    pub front_nested: bool,
+    /// Shell id → its world, for every shell that reported one (bounded).
+    pub idents: Vec<(u64, String)>,
+    /// World → that shell's own history tail when it last reported, oldest
+    /// first (bounded).
+    pub worlds: Vec<(String, Vec<String>)>,
 }
 
 /// `AnchorHint.kind`: the row is a recorded block's prompt+command row; join
@@ -1140,7 +1168,7 @@ mod mixed_version_fixture {
             Ok(C2D::PersistHostAnswer { id: got, allow: false, host, nonce: 77 }) => assert_eq!((got, host.as_str()), (id, "u@h")),
             other => panic!("{other:?}"),
         }
-        assert_eq!(PROTO, 16, "the answer's shape changed: the generation moved");
+        assert!(PROTO >= 16, "the answer's shape changed in generation 16");
     }
 
     /// The proto-15 PersistStatus, frozen.
