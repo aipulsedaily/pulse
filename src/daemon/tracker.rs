@@ -35,12 +35,9 @@ pub struct TrackSample {
 enum Match {
     /// Match by executable stem, e.g. ["codex"].
     ExeStem(&'static [&'static str]),
-    /// A runtime (node/bun/python) whose argv names the tool.
-    RuntimeArgv {
-        runtimes: &'static [&'static str],
-        needle: &'static str,
-    },
-    /// Either an exe-stem match or a runtime+argv match.
+    /// Either an exe-stem match or a runtime (node/bun/python) whose argv
+    /// names the tool. (r2-03: the runtime-only form went with gemini's move
+    /// here — every carried CLI is also typed by its own name.)
     Either {
         stems: &'static [&'static str],
         runtimes: &'static [&'static str],
@@ -52,9 +49,6 @@ impl Match {
     fn matches(&self, stem: &str, argv: &[String]) -> bool {
         match self {
             Match::ExeStem(stems) => stems.contains(&stem),
-            Match::RuntimeArgv { runtimes, needle } => {
-                runtimes.contains(&stem) && argv_names_tool(argv, needle)
-            }
             Match::Either {
                 stems,
                 runtimes,
@@ -3475,11 +3469,12 @@ mod tests {
 
     #[test]
     fn matcher_runtime_argv() {
-        let m = Match::RuntimeArgv { runtimes: NODE_RT, needle: "gemini" };
+        let m = Match::Either { stems: &["gemini"], runtimes: NODE_RT, needle: "gemini" };
         assert!(m.matches("node", &s(&["node", "C:\\nvm\\v22\\node_modules\\@google\\gemini-cli\\dist\\index.js"])));
         assert!(m.matches("node", &s(&["node", "C:\\Users\\z\\AppData\\Roaming\\npm\\node_modules\\.bin\\gemini"])));
         assert!(!m.matches("node", &s(&["node", "server.js"])));
-        assert!(!m.matches("gemini", &s(&["gemini"]))); // stem not in runtimes for RuntimeArgv
+        assert!(m.matches("gemini", &s(&["gemini"]))); // r2-03: typed by its own name too
+        assert!(!m.matches("python", &s(&["python", "gemini.py"]))); // not one of its runtimes
         let e = Match::Either { stems: &["amp"], runtimes: NODE_RT, needle: "amp" };
         assert!(e.matches("amp", &s(&["amp", "threads", "continue", "T-1"])));
         // "examples/…" must not fuzzy-match "amp".

@@ -1366,6 +1366,9 @@ pub fn spawn_with(
 /// write exempt is the cancelled drain's startup cursor answer in the
 /// ingest (`PSEUDOCONSOLE_INHERIT_CURSOR`): that spawn was given up, and
 /// unanswered its console never lets the drain end.
+// r2-03 wiring: production calls `respond_to_queries_with`; this empty-prefix
+// form remains for the existing tests that pin the reply contract.
+#[cfg(test)]
 pub(super) fn respond_to_queries(
     id: uuid::Uuid,
     events: &mpsc::Receiver<Event>,
