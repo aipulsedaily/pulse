@@ -143,12 +143,17 @@ pub(crate) fn parse_listing(shell: &str, list: &str) -> Vec<String> {
         }
     }
     let keep = |cmd: &str| {
-        !cmd.trim().is_empty()
-            && cmd.chars().count() <= MAX_CMD_CHARS
-            && !cmd.chars().any(|c| c.is_control() || c == '\u{fffd}')
-            && !(shell == "zsh" && cmd.contains("\\n"))
-            && !cmd.contains("__tc_")
-            && !cmd.contains("__pulse_")
+        if cmd.trim().is_empty() || cmd.chars().count() > MAX_CMD_CHARS {
+            return false;
+        }
+        if cmd.chars().any(|c| c.is_control() || c == '\u{fffd}') {
+            return false;
+        }
+        // zsh's `fc -l` prints an inner newline as the two characters `\n`.
+        if shell == "zsh" && cmd.contains("\\n") {
+            return false;
+        }
+        !cmd.contains("__tc_") && !cmd.contains("__pulse_")
     };
     let mut out: Vec<String> = items
         .into_iter()
