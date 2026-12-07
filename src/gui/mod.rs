@@ -931,6 +931,9 @@ struct ActivityState {
     /// running — Working without guessing from output gaps.
     agent_live: bool,
     agent_working: bool,
+    /// r2-03 wiring: the cached `screen_shows_agent_working` verdict (rescanned
+    /// with `prompt_sig`, on consumed bytes only).
+    screen_working: bool,
 }
 
 impl ActivityState {
@@ -954,6 +957,7 @@ impl ActivityState {
             unread_base_gen: u64::MAX,
             agent_live: false,
             agent_working: false,
+            screen_working: false,
         }
     }
 }
@@ -1061,6 +1065,22 @@ fn activity_for(meta: Option<&TerminalMeta>, sig: Option<&ActivityState>) -> Act
         None if asleep => Activity::Asleep,
         None if dead => Activity::Dead,
         None => Activity::Idle,
+    }
+}
+
+/// r2-03 wiring (pure, unit-tested): is the agent in this terminal mid-turn?
+/// Its own report decides when there is one (OSC 7501 `working`); without a
+/// report, its spinner line on screen (`screen_working`) does — while the
+/// stream still backs it: a spinner frozen past the stale window is a dead
+/// program's last frame.
+fn agent_working(
+    reported: Option<crate::daemon::program_status::AgentState>,
+    screen_working: bool,
+    quiet: Duration,
+) -> bool {
+    match reported {
+        Some(s) => s == crate::daemon::program_status::AgentState::Working,
+        None => screen_working && quiet < term_backend::AGENT_WORKING_STALE,
     }
 }
 
@@ -4171,7 +4191,6 @@ impl App {
             // r2-03 wiring: the agent's own OSC 7501 status, sampled once.
             let agent = backend.agent_status().map(|a| a.state);
             st.agent_live = agent.is_some();
-            st.agent_working = agent == Some(crate::daemon::program_status::AgentState::Working);
             // task #22 CLI attention: claude-kind terminals and shells whose
             // tracker reports a known inner CLI — and (r2-03) any terminal
             // whose agent reports its own status, attributed or not.
@@ -4188,7 +4207,15 @@ impl App {
             if st.scanned_gen != backend.feed_gen {
                 st.scanned_gen = backend.feed_gen;
                 st.prompt_sig = backend.looks_like_prompt();
+                // r2-03 wiring: the heuristic Working cue (an agent's
+                // spinner line on screen) — CLI terminals only.
+                st.screen_working = is_cli && backend.screen_shows_agent_working();
             }
+            // r2-03 wiring: no status report ⇒ a spinner on screen is the
+            // Working evidence (agents in ConPTY tabs never report) — while
+            // it still animates: a spinner frozen past the stale window is a
+            // dead program's last frame.
+            st.agent_working = agent_working(agent, st.screen_working, st.last_output.elapsed());
             // Bug A: latch + view-ack live in the pure step (unit-tested);
             // all three sources are gated on `st.armed` so an acked terminal
             // stays quiet until the user sends input (`rearm_attention`).
@@ -4197,8 +4224,17 @@ impl App {
             let quiet = st.last_output.elapsed();
             // r2-03 wiring: a reporting agent's done/blocked arrive as `sig`
             // (looks_like_prompt); the output-quiet guess is only the
-            // fallback for CLIs that do not report.
-            step_attention(st, bell, sig, is_cli && !st.agent_live, quiet, viewing);
+            // fallback for CLIs that do not report — and is held off while
+            // the agent is evidently mid-turn (a quiet pause in a long tool
+            // call is not "done").
+            step_attention(
+                st,
+                bell,
+                sig,
+                is_cli && !st.agent_live && !st.agent_working,
+                quiet,
+                viewing,
+            );
             if st.needs_you && !was && !focused && !self.attention_flashed.contains(&id) {
                 flash = true;
                 self.attention_flashed.insert(id);
@@ -9140,6 +9176,28 @@ mod tests {
         st.cli_stream = true; // idle repaint
         step_attention(&mut st, false, false, true, ms(3_500), false);
         assert!(!st.needs_you);
+    }
+
+    /// r2-03 wiring: the agent's report decides when it reports; otherwise
+    /// a live spinner on screen does, and a frozen one stops counting.
+    #[test]
+    fn agent_working_evidence() {
+        use crate::daemon::program_status::AgentState as S;
+        use std::time::Duration as D;
+        let fresh = D::from_millis(200);
+        let frozen = term_backend::AGENT_WORKING_STALE;
+        assert!(agent_working(Some(S::Working), false, frozen));
+        assert!(!agent_working(Some(S::Done), true, fresh), "the report outranks the screen");
+        assert!(agent_working(None, true, fresh), "no report: the spinner");
+        assert!(!agent_working(None, true, frozen), "a frozen spinner is not work");
+        assert!(!agent_working(None, false, fresh));
+        // A working agent never takes the output-gap "done" latch: the
+        // caller passes `is_cli && !agent_live && !agent_working`.
+        let mut st = ActivityState::new();
+        st.cli_stream = true;
+        let working = agent_working(None, true, D::from_secs(5));
+        step_attention(&mut st, false, false, !working, D::from_secs(5), false);
+        assert!(!st.needs_you, "a 5s pause mid-turn is not done");
     }
 
     /// Unread ack machine: the pure verdict table (`unread_should_mark`).

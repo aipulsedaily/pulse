@@ -291,12 +291,13 @@ pub fn parse_report(body: &str) -> Option<Report> {
         "error" => AgentState::Error,
         _ => return None,
     };
-    let kind = (state == AgentState::Blocked).then(|| match kind {
+    let kind = match kind {
         Some("permission") => BlockKind::Permission,
         Some("question") => BlockKind::Question,
         Some("auth") => BlockKind::Auth,
         _ => BlockKind::Other,
-    });
+    };
+    let kind = (state == AgentState::Blocked).then_some(kind);
     let app = app
         .filter(|a| {
             !a.is_empty()

@@ -1727,6 +1727,39 @@ impl TermBackend {
         Some(st)
     }
 
+    /// r2-03: does the bottom of the screen show an agent's in-progress
+    /// spinner line (`row_agent_working`)? The heuristic Working cue for
+    /// agents that do not report their status. Callers gate it on the
+    /// terminal being a CLI session and on consumed bytes (a grid walk).
+    pub fn screen_shows_agent_working(&self) -> bool {
+        let grid = self.term.grid();
+        let cols = self.size.cols as usize;
+        let mut seen = 0usize;
+        let mut text = String::with_capacity(cols);
+        for line in (0..self.size.rows as i32).rev() {
+            if seen >= 12 {
+                break;
+            }
+            let row = &grid[Line(line)];
+            text.clear();
+            for c in 0..cols {
+                let cell = &row[Column(c)];
+                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    text.push(cell.c);
+                }
+            }
+            let t = text.trim_end_matches(|ch: char| ch == '\0' || ch.is_whitespace());
+            if t.is_empty() {
+                continue;
+            }
+            seen += 1;
+            if row_agent_working(t) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// r2-03: is an agent CLI live on this stream RIGHT NOW, as far as the
     /// stream itself can tell — it reports its own status (OSC 7501), or the
     /// latest exec hook launched one and no prompt has returned since. The
@@ -2536,6 +2569,41 @@ fn row_needs_you(t: &str) -> bool {
             .any(|s| tail.ends_with(s))
 }
 
+/// r2-03: does one screen row show an agent CLI's IN-PROGRESS spinner line —
+/// the heuristic "working" cue for agents that do not report their status
+/// (every ConPTY tab, see `daemon::program_status`)? Two shapes:
+///   - a status glyph, a space, then a Capitalised verb ending in `…`
+///     (`✻ Cogitating… (23s · ↓ 1.2k tokens)`, `· Brewing…`) — claude's
+///     spinner, whose verbs are user-configurable (`spinnerVerbs`), so the
+///     SHAPE is matched, never a verb list. The finished line is past tense
+///     without the ellipsis (`✻ Worked for 1m 3s`);
+///   - an interrupt hint (`esc to interrupt`), which claude's older spinner,
+///     codex's `Working (5s • Esc to interrupt)` and gemini's `(esc to
+///     cancel, 5s)` all show only while a turn runs.
+fn row_agent_working(t: &str) -> bool {
+    let lower_hit = |needle: &str| {
+        t.as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    };
+    if lower_hit("esc to interrupt") || lower_hit("(esc to cancel,") {
+        return true;
+    }
+    let s = t.trim_start();
+    let mut cs = s.chars();
+    let Some(glyph) = cs.next() else { return false };
+    if glyph.is_alphanumeric() || glyph.is_ascii_punctuation() && glyph != '*' {
+        return false;
+    }
+    let rest = cs.as_str();
+    let Some(word) = rest.strip_prefix(' ') else { return false };
+    let Some((verb, _)) = word.split_once('\u{2026}') else { return false };
+    let mut vc = verb.chars();
+    vc.next().is_some_and(char::is_uppercase)
+        && verb.len() >= 3
+        && vc.all(|c| c.is_alphabetic() || c == '\'' || c == '-')
+}
+
 /// `❯` / `›` / `●`, optional spaces, digits, `. ` — a TUI menu cursor on a
 /// numbered option.
 fn menu_cursor_on_option(t: &str) -> bool {
@@ -2803,6 +2871,41 @@ mod tests {
         let mut b = TermBackend::new(GridSize::default());
         b.advance("\u{1f916} Do you want to proceed?\r\n".as_bytes());
         assert!(b.looks_like_prompt());
+    }
+
+    /// r2-03: the heuristic Working cue — claude's spinner SHAPE (any verb,
+    /// they are user-configurable), the interrupt hints of claude / codex /
+    /// gemini — and never the finished line, prose, or a shell prompt.
+    #[test]
+    fn agent_working_spinner_shapes() {
+        for yes in [
+            "\u{273b} Cogitating\u{2026} (23s \u{b7} \u{2193} 1.2k tokens \u{b7} esc to interrupt)",
+            "\u{2722} Brewing\u{2026}",
+            "\u{b7} Dilly-dallying\u{2026} (3s)",
+            "* Clauding\u{2026}",
+            "\u{2022} Working (5s \u{2022} Esc to interrupt)",
+            "\u{280b} Thinking (esc to cancel, 5s)",
+        ] {
+            assert!(row_agent_working(yes), "{yes}");
+        }
+        for no in [
+            "\u{273b} Worked for 1m 3s",
+            "\u{273b} Brewed for 12s",
+            "Loading\u{2026}",
+            "root@vps-trader:/root/bot# ",
+            "> ",
+            "- Reading\u{2026}",
+            "\u{25cf} Bash(systemctl restart bot)",
+            "\u{273b} it\u{2026}",
+        ] {
+            assert!(!row_agent_working(no), "{no}");
+        }
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance("\u{273b} Cogitating\u{2026} (2s)\r\n\r\n> \r\n".as_bytes());
+        assert!(b.screen_shows_agent_working());
+        b.advance("\r\n\u{273b} Worked for 2s\r\n".as_bytes());
+        b.advance(b"\x1b[2J\x1b[H> \r\n");
+        assert!(!b.screen_shows_agent_working());
     }
 
     fn status(body: &str) -> Vec<u8> {
