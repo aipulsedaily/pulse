@@ -19,6 +19,7 @@ use egui::{
 // Local copies of the app tokens (the term_view precedent — theme consts are
 // module-private in mod.rs).
 const SURFACE: Color32 = Color32::from_rgb(0x14, 0x17, 0x1F);
+const SURFACE_3: Color32 = Color32::from_rgb(0x22, 0x26, 0x34);
 const TEXT: Color32 = Color32::from_rgb(0xE7, 0xE9, 0xEF);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA9, 0xAF, 0xC0);
 const TEXT_MUTED: Color32 = Color32::from_rgb(0x6B, 0x71, 0x85);
@@ -29,10 +30,20 @@ const DANGER: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x6C);
 /// evicts the oldest non-Progress toast first (§5.1) — a Progress toast is a
 /// live upload's only cancel affordance, so it survives longest.
 const CAP: usize = 4;
-const WIDTH: f32 = 320.0;
+const WIDTH: f32 = 340.0;
+/// Detail lines shown at most; past it the rest folds into "+N more" (a
+/// 30-folder drop refusal no longer grows a toast taller than the window).
+const MAX_DETAIL: usize = 6;
 const GAP: f32 = 8.0;
 const MARGIN: f32 = 12.0;
 const FADE: f32 = 0.12;
+/// Stack reflow: when a toast arrives or leaves, the others glide to their
+/// new slots over this long instead of jumping a whole toast height.
+const SLIDE: f32 = 0.16;
+/// A new toast rises this far into its slot while it fades in.
+const RISE: f32 = 8.0;
+/// The ✕ hit/hover target (its glyph is 7px; the target is finger-sized).
+const X_HIT: f32 = 20.0;
 
 pub type ToastId = u64;
 
@@ -78,6 +89,9 @@ struct Item {
     /// (egui initializes an unseen animate id AT the target — without the
     /// seed a new toast would pop in rather than fade).
     seeded: bool,
+    /// Pushed or morphed since the last rendered frame: its countdown
+    /// starts once it has been on screen.
+    fresh: bool,
 }
 
 #[derive(Default)]
@@ -119,6 +133,7 @@ impl Toasts {
             remaining,
             closing: false,
             seeded: false,
+            fresh: true,
         });
         id
     }
@@ -130,6 +145,7 @@ impl Toasts {
         if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
             f(&mut it.t);
             it.remaining = it.t.ttl;
+            it.fresh = true;
         }
     }
 
@@ -145,7 +161,12 @@ impl Toasts {
     fn tick(&mut self, dt: Duration, hovered: Option<ToastId>) -> Vec<ToastId> {
         let mut expired = Vec::new();
         for it in &mut self.items {
-            if it.closing || hovered == Some(it.id) {
+            // A toast not yet shown since it was pushed or morphed spends
+            // none of its budget: the first `dt` after a long unpainted
+            // stretch (window minimized while an upload ran) would
+            // otherwise expire a fresh failure verdict before its first
+            // frame.
+            if it.closing || it.fresh || hovered == Some(it.id) {
                 continue;
             }
             if let Some(rem) = &mut it.remaining {
@@ -203,6 +224,11 @@ impl Toasts {
                 gone.push(it.id);
                 continue;
             }
+            // The slot glides (an unseen id starts AT its target, so a new
+            // toast lands in place; only later reflows animate), and a new
+            // toast rises the last few px into it as it fades in.
+            let slot = ctx.animate_value_with_time(Id::new(("toast-y", it.id)), bottom, SLIDE);
+            let rise = if it.closing { 0.0 } else { (1.0 - alpha) * RISE };
 
             // (frame rect, hovered, ✕ clicked, body clicked) — interaction
             // happens INSIDE the area on its own layer, so egui's modal-layer
@@ -212,10 +238,12 @@ impl Toasts {
             let title = it.t.title.clone();
             let detail = it.t.detail.clone();
             let closing = it.closing;
+            let has_action = it.t.action.is_some();
+            it.fresh = false;
             let aresp = egui::Area::new(Id::new(("toast", it.id)))
                 .order(egui::Order::Foreground)
                 .pivot(Align2::RIGHT_BOTTOM)
-                .fixed_pos(Pos2::new(right, bottom))
+                .fixed_pos(Pos2::new(right, slot + rise))
                 .show(ctx, |ui| {
                     ui.multiply_opacity(alpha);
                     let fr = egui::Frame::new()
@@ -260,12 +288,27 @@ impl Toasts {
                                         )
                                         .truncate(),
                                     );
-                                    for d in &detail {
+                                    // Detail lines WRAP: they carry the
+                                    // fix ("set up a key…", "accept the
+                                    // host key…"), which an ellipsis cut
+                                    // off. A long list is capped.
+                                    let (lines, more) = detail_rows(&detail);
+                                    for d in lines {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(d)
                                                     .size(12.0)
                                                     .color(TEXT_SECONDARY),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    if more > 0 {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("+{more} more"))
+                                                    .size(12.0)
+                                                    .color(TEXT_MUTED),
                                             )
                                             .truncate(),
                                         );
@@ -283,29 +326,41 @@ impl Toasts {
                             Id::new(("toast-hit", tid)),
                             Sense::click(),
                         );
-                        hovered_now = body.hovered();
-                        let xc = Pos2::new(frect.max.x - 14.0, frect.min.y + 14.0);
-                        let xrect = Rect::from_center_size(xc, Vec2::splat(16.0));
-                        if hovered_now {
-                            // Ghost ✕, hover-revealed: dismiss (Error/Info)
-                            // or the Progress action (cancel).
-                            let over_x = ui
-                                .ctx()
-                                .pointer_hover_pos()
-                                .is_some_and(|p| xrect.contains(p));
-                            close_glyph(
-                                ui.painter(),
-                                xc,
-                                3.5,
-                                if over_x { TEXT } else { TEXT_MUTED },
-                            );
-                        }
-                        if body.clicked() {
-                            if body.interact_pointer_pos().is_some_and(|p| xrect.contains(p)) {
-                                x_clicked = true;
-                            } else {
-                                body_clicked = true;
+                        // Whole-card hover (also while the pointer is on
+                        // the ✕, which sits above the body): holds the
+                        // countdown and keeps the ✕ shown.
+                        hovered_now = ui.rect_contains_pointer(frect);
+                        // The ✕ centres on the title row (10px top margin
+                        // + the 18px glyph row), not above it.
+                        let xc = Pos2::new(frect.max.x - 14.0, frect.min.y + 19.0);
+                        let xrect = Rect::from_center_size(xc, Vec2::splat(X_HIT));
+                        let x = ui.interact(xrect, Id::new(("toast-x", tid)), Sense::click());
+                        // Ghost ✕, hover-revealed at the one hover rate:
+                        // dismiss (Error/Info) or the Progress action
+                        // (cancel, said in its tooltip).
+                        let shown = ui.ctx().animate_bool_with_time(
+                            Id::new(("toast-x-fade", tid)),
+                            hovered_now,
+                            FADE,
+                        );
+                        if shown > 0.0 {
+                            let p = ui.painter();
+                            if x.hovered() {
+                                p.circle_filled(xc, X_HIT / 2.0 - 1.0, SURFACE_3);
                             }
+                            let col = if x.hovered() { TEXT } else { TEXT_MUTED };
+                            close_glyph(p, xc, 3.5, col.gamma_multiply(shown));
+                        }
+                        let x = x.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let x = if kind == ToastKind::Progress {
+                            x.on_hover_text("Cancel upload")
+                        } else {
+                            x
+                        };
+                        x_clicked = x.clicked();
+                        body_clicked = body.clicked();
+                        if kind == ToastKind::Info && has_action && body.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                     }
                     (frect, hovered_now, x_clicked, body_clicked)
@@ -327,7 +382,9 @@ impl Toasts {
                 }
             }
 
-            bottom = frect.min.y - GAP;
+            // Stack from the slot TARGET, not the gliding rect: the targets
+            // stay exact while the shown positions catch up.
+            bottom -= frect.height() + GAP;
             if bottom < anchor.min.y + 40.0 {
                 break; // never stack past the top of the central area
             }
@@ -337,14 +394,16 @@ impl Toasts {
             self.items.retain(|i| !gone.contains(&i.id));
         }
 
-        // Wakeups: spinners animate at the chrome cadence; ttl expiries need
-        // a frame at the deadline (fades self-schedule via ctx.animate_*).
+        // Wakeups: a spinner turns at ~30fps (the lifecycle card's spinner
+        // cadence; at 10fps it stepped ~14° a frame and visibly stuttered);
+        // ttl expiries need a frame at the deadline (fades and glides
+        // self-schedule via ctx.animate_*).
         if self
             .items
             .iter()
             .any(|i| !i.closing && i.t.kind == ToastKind::Progress)
         {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(33));
         } else if let Some(min) = self
             .items
             .iter()
@@ -355,6 +414,18 @@ impl Toasts {
             ctx.request_repaint_after(min + Duration::from_millis(10));
         }
         action
+    }
+}
+
+/// The detail lines a toast shows and how many fold into "+N more": all of
+/// them up to `MAX_DETAIL`, else the first `MAX_DETAIL - 1` plus the fold
+/// (the fold takes the last row, so the toast never exceeds the cap).
+fn detail_rows(detail: &[String]) -> (&[String], usize) {
+    if detail.len() <= MAX_DETAIL {
+        (detail, 0)
+    } else {
+        let shown = MAX_DETAIL - 1;
+        (&detail[..shown], detail.len() - shown)
     }
 }
 
@@ -397,6 +468,49 @@ mod tests {
         ts.items.iter().filter(|i| !i.closing).map(|i| i.id).collect()
     }
 
+    /// What a rendered frame does to the bookkeeping: every toast has now
+    /// been on screen.
+    fn shown(ts: &mut Toasts) {
+        for it in &mut ts.items {
+            it.fresh = false;
+        }
+    }
+
+    /// A toast pushed (or morphed) during a long unpainted stretch spends
+    /// none of that stretch: its countdown starts once it has been shown.
+    #[test]
+    fn unshown_toast_keeps_its_budget() {
+        let mut ts = Toasts::default();
+        let p = ts.push(toast(ToastKind::Progress, None));
+        shown(&mut ts);
+        // The upload fails while the window is minimized...
+        ts.update(p, |t| {
+            t.kind = ToastKind::Error;
+            t.ttl = Some(Duration::from_secs(8));
+        });
+        let e = ts.push(toast(ToastKind::Error, Some(Duration::from_secs(8))));
+        // ...and the first frame back carries a ten-minute dt.
+        assert!(ts.tick(Duration::from_secs(600), None).is_empty());
+        assert_eq!(ts.items[0].remaining, Some(Duration::from_secs(8)));
+        assert_eq!(ts.items[1].remaining, Some(Duration::from_secs(8)));
+        shown(&mut ts);
+        assert_eq!(ts.tick(Duration::from_secs(9), None), vec![p, e]);
+    }
+
+    /// Detail rows: all of them up to the cap; past it the last row is the
+    /// "+N more" fold, so a toast never shows more than MAX_DETAIL rows.
+    #[test]
+    fn detail_rows_fold_past_the_cap() {
+        let d = |n: usize| (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>();
+        let six = d(MAX_DETAIL);
+        assert_eq!(detail_rows(&six), (&six[..], 0));
+        let thirty = d(30);
+        let (rows, more) = detail_rows(&thirty);
+        assert_eq!(rows.len() + 1, MAX_DETAIL);
+        assert_eq!(more, 30 - (MAX_DETAIL - 1));
+        assert_eq!(rows[0], "f0");
+    }
+
     /// §5.1 cap: pushing past 4 evicts the oldest non-Progress first; an
     /// all-Progress stack falls back to the oldest Progress.
     #[test]
@@ -425,6 +539,7 @@ mod tests {
     fn ttl_pause_math() {
         let mut ts = Toasts::default();
         let id = ts.push(toast(ToastKind::Info, Some(Duration::from_secs(5))));
+        shown(&mut ts);
         assert!(ts.tick(Duration::from_secs(2), None).is_empty());
         assert_eq!(ts.items[0].remaining, Some(Duration::from_secs(3)));
         // Hovered frames hold the budget.
@@ -435,6 +550,72 @@ mod tests {
         assert!(ts.items[0].closing);
         // Already-closing items never re-expire.
         assert!(ts.tick(Duration::from_secs(4), None).is_empty());
+    }
+
+    /// Headless frames of the stack: (toasts, pointer) -> the action, if any.
+    fn frame(ctx: &egui::Context, ts: &mut Toasts, pointer: Option<Pos2>, click: bool) -> Option<ToastAction> {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut events = Vec::new();
+        if let Some(p) = pointer {
+            events.push(egui::Event::PointerMoved(p));
+            if click {
+                for pressed in [true, false] {
+                    events.push(egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+        }
+        let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let mut action = None;
+        let _ = ctx.run_ui(raw, |ui| action = ts.show(ui.ctx(), screen, true));
+        action
+    }
+
+    /// The ✕ is its own (topmost) target now: resting the pointer on it
+    /// still counts as hovering the toast (the countdown holds), and a
+    /// click on it is the Progress action, never a body click.
+    #[test]
+    fn close_target_holds_hover_and_cancels_progress() {
+        let ctx = egui::Context::default();
+        let mut ts = Toasts::default();
+        let mut t = toast(ToastKind::Progress, None);
+        t.action = Some(ToastAction::CancelUpload(7));
+        let id = ts.push(t);
+        for _ in 0..3 {
+            frame(&ctx, &mut ts, None, false);
+        }
+        let r = ctx.memory(|m| m.area_rect(Id::new(("toast", id)))).expect("toast laid out");
+        let xc = Pos2::new(r.max.x - 14.0, r.min.y + 19.0);
+        for _ in 0..2 {
+            frame(&ctx, &mut ts, Some(xc), false);
+        }
+        assert_eq!(ts.hovered, Some(id), "pointer on the ✕ is a hover of the toast");
+        let mut got = None;
+        for click in [true, false] {
+            got = got.or(frame(&ctx, &mut ts, Some(xc), click));
+        }
+        assert_eq!(got, Some(ToastAction::CancelUpload(7)));
+        assert!(!ts.items[0].closing, "cancel is the consumer's call, not a dismiss");
+    }
+
+    /// Error/Info ✕ dismisses (fades out); the stack drops it once faded.
+    #[test]
+    fn close_target_dismisses_info() {
+        let ctx = egui::Context::default();
+        let mut ts = Toasts::default();
+        let id = ts.push(toast(ToastKind::Info, Some(Duration::from_secs(60))));
+        for _ in 0..3 {
+            frame(&ctx, &mut ts, None, false);
+        }
+        let r = ctx.memory(|m| m.area_rect(Id::new(("toast", id)))).expect("toast laid out");
+        let xc = Pos2::new(r.max.x - 14.0, r.min.y + 19.0);
+        frame(&ctx, &mut ts, Some(xc), false);
+        assert_eq!(frame(&ctx, &mut ts, Some(xc), true), None);
+        assert!(ts.items[0].closing);
     }
 
     /// Sticky Progress never counts down; a morph to Error re-seeds the

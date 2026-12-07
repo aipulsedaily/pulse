@@ -4,6 +4,22 @@
 
 use super::*;
 
+/// The dialog card's padding. egui's default modal frame is `Frame::popup`
+/// (6px menu margin, 6px menu radius): dialog text and the footer buttons
+/// sat 6px from the card's edge. A dialog breathes like a card instead.
+const DIALOG_MARGIN: Margin = Margin {
+    left: 22,
+    right: 22,
+    top: 18,
+    bottom: 18,
+};
+/// The one gap between a dialog's content and its button row.
+const FOOTER_GAP: f32 = 20.0;
+/// Body copy: 13px secondary text with a reading line height (multi-line
+/// consent/sleep copy was set at the font's tight default leading).
+const BODY_SIZE: f32 = 13.0;
+const BODY_LINE_H: f32 = 19.0;
+
 /// Centered dialog with dimmed, input-blocking backdrop. Esc or a click
 /// outside closes it (via `should_close`).
 fn show_dialog<R>(
@@ -12,24 +28,126 @@ fn show_dialog<R>(
     width: f32,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::ModalResponse<R> {
-    egui::Modal::new(egui::Id::new("tc-dialog")).show(ctx, |ui| {
-        // Scale-in / fade-in (V6): alpha ramp over ~120ms.
-        let t = ui
-            .ctx()
-            .animate_bool_with_time(Id::new("tc-dialog-fade"), true, 0.12);
-        ui.multiply_opacity(t);
-        if t < 1.0 {
-            ui.ctx().request_repaint();
-        }
-        ui.set_width(width);
-        ui.add_space(4.0);
-        ui.label(RichText::new(title).font(semibold(15.0)).color(TEXT));
-        ui.add_space(12.0);
-        content(ui)
-    })
+    // Fade-in (V6): alpha ramp over ~120ms — of the WHOLE dialog: the dim
+    // backdrop and the card (fill + shadow) ramp with the content, instead
+    // of popping in at full strength around fading text.
+    let t = ctx.animate_bool_with_time(Id::new("tc-dialog-fade"), true, 0.12);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    let style = ctx.global_style();
+    let mut shadow = style.visuals.popup_shadow;
+    shadow.color = shadow.color.gamma_multiply(t);
+    let frame = egui::Frame::popup(&style)
+        .inner_margin(DIALOG_MARGIN)
+        .corner_radius(style.visuals.window_corner_radius)
+        .fill(style.visuals.window_fill.gamma_multiply(t))
+        .shadow(shadow);
+    // Never wider than the window (a half-screen window at 150-200% DPI).
+    let room = ctx.content_rect().width()
+        - 48.0
+        - f32::from(DIALOG_MARGIN.left + DIALOG_MARGIN.right);
+    let width = width.min(room.max(260.0));
+    egui::Modal::new(egui::Id::new("tc-dialog"))
+        .backdrop_color(Color32::from_black_alpha((100.0 * t) as u8))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.multiply_opacity(t);
+            ui.set_width(width);
+            ui.label(RichText::new(title).font(semibold(15.0)).color(TEXT));
+            ui.add_space(10.0);
+            content(ui)
+        })
 }
 
-/// Styled single-line dialog input (D29). Returns whether Enter was pressed.
+/// A dialog's body paragraph (one look for every dialog).
+fn dialog_body(ui: &mut egui::Ui, text: impl Into<String>) {
+    ui.label(
+        RichText::new(text)
+            .size(BODY_SIZE)
+            .line_height(Some(BODY_LINE_H))
+            .color(TEXT_SECONDARY),
+    );
+}
+
+/// The right-aligned button row, a fixed gap below the content (the
+/// dialogs used 16 or 20 at random).
+fn dialog_footer(ui: &mut egui::Ui, buttons: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(FOOTER_GAP);
+    ui.with_layout(Layout::right_to_left(Align::Center), buttons);
+}
+
+/// An inset well for previews and lists inside a dialog (paste lines, the
+/// files of a drop, the terminals a folder sleep takes): the input fill
+/// (D29), so it reads as content set into the card — a background shift,
+/// never a border.
+fn dialog_well<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.0;
+            add(ui)
+        })
+        .inner
+}
+
+/// A dialog checkbox, painted: a 16px rounded box and a 13px label, the
+/// whole row clickable. egui's native checkbox inherits the global 8px
+/// widget radius (a circle that reads as a radio button) and a SURFACE_2
+/// rest fill that all but vanishes on the SURFACE_3 dialog card.
+fn dialog_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
+    const BOX: f32 = 16.0;
+    const GAP: f32 = 9.0;
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(BODY_SIZE),
+        TEXT_SECONDARY,
+    );
+    let size = Vec2::new(BOX + GAP + galley.size().x, BOX.max(galley.size().y).max(22.0));
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    let on = *checked;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label));
+    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
+    let boxr = Rect::from_center_size(Pos2::new(rect.min.x + BOX / 2.0, rect.center().y), Vec2::splat(BOX));
+    let p = ui.painter();
+    let fill = if on {
+        if t > 0.5 { ACCENT_HOVER } else { ACCENT }
+    } else {
+        SURFACE_4
+    };
+    p.rect_filled(boxr, CornerRadius::same(4), fill);
+    if !on {
+        // A touch lighter than SURFACE_4 at rest (the empty box must read
+        // on the SURFACE_3 card), lighter again on hover.
+        let lift = 8.0 + 14.0 * t;
+        p.rect_filled(boxr, CornerRadius::same(4), Color32::from_white_alpha(lift as u8));
+    }
+    if on {
+        let c = boxr.center();
+        p.add(egui::Shape::line(
+            vec![c + Vec2::new(-3.6, 0.2), c + Vec2::new(-1.0, 2.8), c + Vec2::new(3.8, -2.6)],
+            Stroke::new(1.8, ON_ACCENT),
+        ));
+    }
+    let text_col = if t > 0.5 { TEXT } else { TEXT_SECONDARY };
+    p.galley_with_override_text_color(
+        Pos2::new(boxr.max.x + GAP, rect.center().y - galley.size().y / 2.0),
+        galley,
+        text_col,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Styled single-line dialog input (D29). Returns whether Enter submitted
+/// it: the field's own Enter (egui's singleline `lost_focus` + Enter
+/// idiom), not an Enter pressed anywhere while the dialog is up.
 fn dialog_input(ui: &mut egui::Ui, text: &mut String, hint: &str) -> bool {
     let resp = ui.add(
         egui::TextEdit::singleline(text)
@@ -38,8 +156,11 @@ fn dialog_input(ui: &mut egui::Ui, text: &mut String, hint: &str) -> bool {
             .font(FontId::proportional(13.0))
             .margin(Margin::symmetric(10, 8)),
     );
+    let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    // The dialog's one field owns the keyboard (re-requesting focus the
+    // field already has is a no-op, so an IME composition is untouched).
     resp.request_focus();
-    ui.input(|i| i.key_pressed(egui::Key::Enter))
+    submitted
 }
 
 /// R15-E (Astra 5, with B1): the holder instance a session row shows: the
@@ -149,7 +270,7 @@ impl App {
         match &mut modal {
             Modal::RemoteSessions { id, host, list, error, incomplete, confirm_end } => {
                 let tab = *id;
-                let title = if host.is_empty() { "Sessions on this host".to_string() } else { format!("Sessions on {host}") };
+                let title = if host.is_empty() { "Sessions on this host".to_string() } else { format!("Sessions on {}", middle_ellipsize(host, 40)) };
                 let mut select: Option<Uuid> = None;
                 // The list arrives later and changes the dialog's size: keep it
                 // laid out (and centred) on its real size.
@@ -157,14 +278,24 @@ impl App {
                 let mr = show_dialog(ctx, &title, SESSIONS_W, |ui| {
                     match list.as_ref() {
                         None => {
-                            ui.label(RichText::new("Asking the host\u{2026}").size(13.0).color(TEXT_MUTED));
+                            // Busy reads as busy: the toast spinner beside
+                            // the words (the dialog repaints at 10Hz here).
+                            ui.horizontal(|ui| {
+                                let (g, _) = ui.allocate_exact_size(Vec2::new(14.0, 18.0), Sense::hover());
+                                let time = ui.input(|i| i.time);
+                                toast::spinner(ui.painter(), g.center(), 5.0, time, TEXT_MUTED);
+                                ui.label(RichText::new("Asking the host\u{2026}").size(13.0).color(TEXT_MUTED));
+                            });
                         }
                         Some(v) if v.is_empty() && error.is_empty() && incomplete.is_empty() => {
                             ui.label(RichText::new("No sessions are running there.").size(13.0).color(TEXT_SECONDARY));
                         }
                         Some(v) if v.is_empty() => {}
                         Some(v) => {
-                            egui::ScrollArea::vertical().max_height(320.0).max_width(SESSIONS_W).auto_shrink([true, true]).show(ui, |ui| {
+                            // Rows are SESSIONS_W, or the dialog's width when a
+                            // narrow window clamped it.
+                            let row_w = SESSIONS_W.min(ui.available_width());
+                            egui::ScrollArea::vertical().max_height(320.0).max_width(row_w).auto_shrink([true, true]).show(ui, |ui| {
                                 for s in v {
                                     // One quiet line per session, the full width
                                     // of the dialog: who it belongs to, its
@@ -182,19 +313,32 @@ impl App {
                                         (false, None) => "detached".to_string(),
                                     };
                                     let busy = if s.idle_prompt { "at a prompt" } else { "running something" };
-                                    let (row, _) = ui.allocate_exact_size(egui::vec2(SESSIONS_W, 30.0), egui::Sense::hover());
+                                    let (row, _) = ui.allocate_exact_size(egui::vec2(row_w, 32.0), egui::Sense::hover());
                                     let hovered = ui.rect_contains_pointer(row);
                                     // R15-E: the confirmation is of THIS row: its
                                     // session AND the instance it showed.
                                     let sure = confirm_end.as_deref() == Some(confirm_key(s).as_str());
+                                    // The row under the pointer (or armed for
+                                    // End) lifts a step, so the hover-revealed
+                                    // actions visibly belong to it.
+                                    let lift = ui.ctx().animate_bool_with_time(
+                                        Id::new(("tc-session-row", confirm_key(s))),
+                                        hovered || sure,
+                                        HOVER_T,
+                                    );
+                                    if lift > 0.0 {
+                                        ui.painter().rect_filled(row, CornerRadius::same(8), OV_HOVER.gamma_multiply(lift));
+                                    }
                                     let actions_w = if hovered || sure { 150.0 } else { 0.0 };
-                                    let text_rect = egui::Rect::from_min_max(row.min, egui::pos2(row.max.x - actions_w, row.max.y));
+                                    let text_rect = egui::Rect::from_min_max(egui::pos2(row.min.x + 10.0, row.min.y), egui::pos2(row.max.x - actions_w, row.max.y));
                                     let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::left_to_right(Align::Center)));
                                     text_ui.set_clip_rect(text_rect);
-                                    text_ui.label(RichText::new(&who).size(13.0).color(TEXT));
-                                    text_ui.label(RichText::new(format!("{state} \u{b7} {busy}")).size(12.0).color(TEXT_MUTED));
+                                    // Elided, never sliced mid-glyph by the clip
+                                    // when the hover actions take the row's end.
+                                    text_ui.add(egui::Label::new(RichText::new(&who).size(13.0).color(TEXT)).truncate());
+                                    text_ui.add(egui::Label::new(RichText::new(format!("{state} \u{b7} {busy}")).size(12.0).color(TEXT_MUTED)).truncate());
                                     if hovered || sure {
-                                        let act_rect = egui::Rect::from_min_max(egui::pos2(row.max.x - actions_w, row.min.y), row.max);
+                                        let act_rect = egui::Rect::from_min_max(egui::pos2(row.max.x - actions_w, row.min.y), egui::pos2(row.max.x - 2.0, row.max.y));
                                         let mut actions_ui = ui.new_child(egui::UiBuilder::new().max_rect(act_rect).layout(Layout::right_to_left(Align::Center)));
                                         let end_label = if sure { "End it" } else { "End" };
                                         let end_col = if sure { DANGER_HOVER } else { TEXT_MUTED };
@@ -232,8 +376,7 @@ impl App {
                         ui.add_space(8.0);
                         ui.label(RichText::new(format!("Could not read the host's sessions: {error}")).size(12.0).color(TEXT_SECONDARY));
                     }
-                    ui.add_space(16.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    dialog_footer(ui, |ui| {
                         if ghost_button_auto(ui, "Close", TEXT_SECONDARY).clicked() {
                             keep = false;
                         }
@@ -254,9 +397,8 @@ impl App {
             Modal::NewFolder(name) => {
                 let mr = show_dialog(ctx, "New folder", 440.0, |ui| {
                     let enter = dialog_input(ui, name, "Folder name");
-                    ui.add_space(16.0);
                     let valid = !name.trim().is_empty();
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    dialog_footer(ui, |ui| {
                         if primary_button(ui, "Create", false, valid).clicked() || (enter && valid) {
                             actions.push(C2D::CreateFolder {
                                 name: name.trim().to_string(),
@@ -273,23 +415,23 @@ impl App {
                     keep = false;
                 }
             }
-            Modal::ConfirmDeleteTerminal(id) => {
+            Modal::ConfirmDeleteTerminal(id) => 'arm: {
                 let id = *id;
-                let name = self
-                    .state
-                    .terminal(id)
-                    .map(|t| t.name.clone())
-                    .unwrap_or_default();
+                // Gone meanwhile (deleted from pulse-ctl or another
+                // window): nothing is left to confirm — close, rather than
+                // ask about an empty name.
+                let Some(name) = self.state.terminal(id).map(|t| middle_ellipsize(&t.name, 40)) else {
+                    keep = false;
+                    break 'arm;
+                };
                 let mr = show_dialog(ctx, "Delete terminal", 440.0, |ui| {
-                    ui.label(
-                        RichText::new(format!(
+                    dialog_body(
+                        ui,
+                        format!(
                             "Delete \u{201C}{name}\u{201D}? The process is killed and its saved scrollback is erased."
-                        ))
-                        .size(13.0)
-                        .color(TEXT_SECONDARY),
+                        ),
                     );
-                    ui.add_space(20.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    dialog_footer(ui, |ui| {
                         if primary_button(ui, "Delete", true, true).clicked() {
                             // Move selection to a neighbor before it vanishes so
                             // the user isn't dumped to the empty state. This
@@ -317,13 +459,12 @@ impl App {
                     keep = false;
                 }
             }
-            Modal::ConfirmSleep(id) => {
+            Modal::ConfirmSleep(id) => 'arm: {
                 let id = *id;
-                let name = self
-                    .state
-                    .terminal(id)
-                    .map(|t| t.name.clone())
-                    .unwrap_or_default();
+                let Some(name) = self.state.terminal(id).map(|t| middle_ellipsize(&t.name, 40)) else {
+                    keep = false; // gone meanwhile: nothing to confirm
+                    break 'arm;
+                };
                 // Re-read the evidence at paint time — the block may have
                 // closed while the modal sat open; the copy stays honest.
                 let evidence = match self.sleep_gate_evidence(id) {
@@ -342,13 +483,12 @@ impl App {
                     } else {
                         format!(
                             "{evidence} Sleeping kills the process tree mid-command — the journal \
-                             keeps what has streamed (a claude mid-response resumes from its last \
+                             keeps what has streamed (a Claude mid-response resumes from its last \
                              saved message), and Wake restores \u{201C}{name}\u{201D}."
                         )
                     };
-                    ui.label(RichText::new(body).size(13.0).color(TEXT_SECONDARY));
-                    ui.add_space(20.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    dialog_body(ui, body);
+                    dialog_footer(ui, |ui| {
                         if primary_button(ui, "Sleep", false, true).clicked() {
                             actions.push(C2D::SleepTerminal { id });
                             keep = false;
@@ -363,15 +503,18 @@ impl App {
                     keep = false;
                 }
             }
-            Modal::ConfirmSleepFolder(fid) => {
+            Modal::ConfirmSleepFolder(fid) => 'arm: {
                 let fid = *fid;
-                let fname = self
+                let Some(fname) = self
                     .state
                     .folders
                     .iter()
                     .find(|f| f.id == fid)
-                    .map(|f| f.name.clone())
-                    .unwrap_or_default();
+                    .map(|f| middle_ellipsize(&f.name, 40))
+                else {
+                    keep = false; // gone meanwhile: nothing to confirm
+                    break 'arm;
+                };
                 // The target list: every presented-Running member (S16) —
                 // name + what it's doing (open-block cmd in danger red, else
                 // the OSC title, muted). Moon-marked members are omitted.
@@ -401,40 +544,56 @@ impl App {
                     .collect();
                 let n = members.len();
                 let mr = show_dialog(ctx, "Sleep folder", 480.0, |ui| {
-                    ui.label(
-                        RichText::new(format!(
+                    dialog_body(
+                        ui,
+                        format!(
                             "Sleep every running terminal in \u{201C}{fname}\u{201D}? Processes are \
                              killed to free memory; scrollback, blocks and resume identity are \
                              kept, and Wake all restores them."
-                        ))
-                        .size(13.0)
-                        .color(TEXT_SECONDARY),
+                        ),
                     );
                     ui.add_space(12.0);
-                    for (name, doing, busy) in &members {
-                        ui.horizontal(|ui| {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(middle_ellipsize(name, 28)).size(13.0).color(TEXT),
-                            );
-                            if let Some(d) = doing {
-                                ui.label(
-                                    RichText::new(middle_ellipsize(d, 36))
-                                        .font(FontId::monospace(12.0))
-                                        .color(if *busy { DANGER } else { TEXT_MUTED }),
-                                );
-                            }
-                        });
-                    }
                     if members.is_empty() {
                         ui.label(
                             RichText::new("No running terminals in this folder.")
                                 .size(12.0)
                                 .color(TEXT_MUTED),
                         );
+                    } else {
+                        // The targets sit in one inset well; a big folder
+                        // scrolls inside it instead of growing the dialog
+                        // past the window.
+                        dialog_well(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(220.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for (name, doing, busy) in &members {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(middle_ellipsize(name, 28))
+                                                    .size(13.0)
+                                                    .color(TEXT),
+                                            );
+                                            if let Some(d) = doing {
+                                                // What it is doing takes the
+                                                // rest of the row, elided at
+                                                // its end (no overflow).
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(d)
+                                                            .font(FontId::monospace(12.0))
+                                                            .color(if *busy { DANGER } else { TEXT_MUTED }),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            }
+                                        });
+                                    }
+                                });
+                        });
                     }
-                    ui.add_space(20.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    dialog_footer(ui, |ui| {
                         if primary_button(
                             ui,
                             &format!("Sleep {n} terminal{}", if n == 1 { "" } else { "s" }),
@@ -456,25 +615,26 @@ impl App {
                     keep = false;
                 }
             }
-            Modal::ConfirmDeleteFolder(id) => {
+            Modal::ConfirmDeleteFolder(id) => 'arm: {
                 let id = *id;
-                let name = self
+                let Some(name) = self
                     .state
                     .folders
                     .iter()
                     .find(|f| f.id == id)
-                    .map(|f| f.name.clone())
-                    .unwrap_or_default();
+                    .map(|f| middle_ellipsize(&f.name, 40))
+                else {
+                    keep = false; // gone meanwhile: nothing to confirm
+                    break 'arm;
+                };
                 let mr = show_dialog(ctx, "Delete folder", 440.0, |ui| {
-                    ui.label(
-                        RichText::new(format!(
+                    dialog_body(
+                        ui,
+                        format!(
                             "Delete folder \u{201C}{name}\u{201D}? Its terminals are kept and moved to Ungrouped."
-                        ))
-                        .size(13.0)
-                        .color(TEXT_SECONDARY),
+                        ),
                     );
-                    ui.add_space(20.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    dialog_footer(ui, |ui| {
                         if primary_button(ui, "Delete", true, true).clicked() {
                             actions.push(C2D::DeleteFolder { id });
                             keep = false;
@@ -498,43 +658,52 @@ impl App {
                 let lines: Vec<&str> = text.lines().collect();
                 let n = lines.len().max(1);
                 let more = lines.len().saturating_sub(3);
-                let bytes = text.len();
+                // Characters, not UTF-8 bytes (an accented or CJK line
+                // over-counted 2-3x).
+                let chars = text.chars().count();
                 let mut confirm = false;
                 let mr = show_dialog(ctx, "Paste into terminal", 460.0, |ui| {
-                    ui.label(
-                        RichText::new(if n > 1 {
+                    dialog_body(
+                        ui,
+                        if n > 1 {
                             format!(
                                 "This shell runs each line the moment it arrives \u{2014} \
                                  paste {n} lines?"
                             )
+                        } else if text.ends_with(['\n', '\r']) {
+                            // One line that ends in a newline RUNS on arrival
+                            // too: the prompt must say so, not "characters".
+                            "This line ends in a newline, so the shell runs it the \
+                             moment it arrives \u{2014} paste it?"
+                                .to_string()
                         } else {
-                            format!("Paste {bytes} characters into the shell?")
-                        })
-                        .size(13.0)
-                        .color(TEXT_SECONDARY),
+                            format!("Paste {chars} characters into the shell?")
+                        },
                     );
                     ui.add_space(10.0);
-                    for l in lines.iter().take(3) {
-                        ui.label(
-                            RichText::new(middle_ellipsize(l, 58))
-                                .font(FontId::monospace(12.0))
-                                .color(TEXT),
-                        );
-                    }
-                    if more > 0 {
-                        ui.label(
-                            RichText::new(format!(
-                                "+{more} more line{}",
-                                if more == 1 { "" } else { "s" }
-                            ))
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                        );
-                    }
-                    ui.add_space(12.0);
-                    ui.checkbox(dont_warn, "Don't warn again");
-                    ui.add_space(16.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // The preview reads as code: monospace in an inset well.
+                    dialog_well(ui, |ui| {
+                        for l in lines.iter().take(3) {
+                            ui.label(
+                                RichText::new(middle_ellipsize(l, 56))
+                                    .font(FontId::monospace(12.0))
+                                    .color(TEXT),
+                            );
+                        }
+                        if more > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "+{more} more line{}",
+                                    if more == 1 { "" } else { "s" }
+                                ))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                            );
+                        }
+                    });
+                    ui.add_space(14.0);
+                    dialog_checkbox(ui, dont_warn, "Don't warn again");
+                    dialog_footer(ui, |ui| {
                         if primary_button(ui, "Paste", false, true).clicked() {
                             confirm = true;
                             keep = false;
@@ -582,7 +751,7 @@ impl App {
                             .collect();
                         let n = names.len();
                         let mut go = false;
-                        let mr = show_dialog(ctx, &format!("Upload to {host}?"), 460.0, |ui| {
+                        let mr = show_dialog(ctx, &format!("Upload to {}?", middle_ellipsize(&host, 40)), 460.0, |ui| {
                             let body = if n == 1 {
                                 format!(
                                     "This will copy \u{201C}{}\u{201D} to {host} over SFTP, \
@@ -597,28 +766,31 @@ impl App {
                                      into the terminal. Continue?"
                                 )
                             };
-                            ui.label(RichText::new(body).size(13.0).color(TEXT_SECONDARY));
+                            dialog_body(ui, body);
                             if n > 1 {
                                 ui.add_space(10.0);
-                                for name in names.iter().take(5) {
-                                    ui.label(
-                                        RichText::new(middle_ellipsize(name, 44))
-                                            .size(12.0)
-                                            .color(TEXT_MUTED),
-                                    );
-                                }
-                                if n > 5 {
-                                    ui.label(
-                                        RichText::new(format!("+ {} more", n - 5))
-                                            .size(12.0)
-                                            .color(TEXT_MUTED),
-                                    );
-                                }
+                                dialog_well(ui, |ui| {
+                                    for name in names.iter().take(5) {
+                                        ui.label(
+                                            RichText::new(middle_ellipsize(name, 52))
+                                                .size(12.0)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    }
+                                    if n > 5 {
+                                        // The same "+N more" form as the
+                                        // paste preview and the toasts.
+                                        ui.label(
+                                            RichText::new(format!("+{} more", n - 5))
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
+                                });
                             }
-                            ui.add_space(12.0);
-                            ui.checkbox(&mut pending.dont_ask_again, "Never show this again");
-                            ui.add_space(16.0);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(14.0);
+                            dialog_checkbox(ui, &mut pending.dont_ask_again, "Never show this again");
+                            dialog_footer(ui, |ui| {
                                 if primary_button(ui, "Continue", false, true).clicked() {
                                     go = true;
                                     keep = false;
@@ -664,29 +836,28 @@ impl App {
                         let mut verdict: Option<bool> = None;
                         let mr = show_dialog(
                             ctx,
-                            &format!("Add Claude Code session tracker to {host}?"),
+                            &format!("Add Claude Code session tracker to {}?", middle_ellipsize(&host, 32)),
                             460.0,
                             |ui| {
-                                ui.label(
-                                    RichText::new(format!(
+                                dialog_body(
+                                    ui,
+                                    format!(
                                         "This installs a small hook script on {host} \
                                          (~/.tc/claude-hook.sh, plus two entries merged \
                                          into ~/.claude/settings.json) so Claude Code \
                                          reports its live session id to this terminal. \
                                          Enables exact conversation restore — /clear and \
-                                         /resume included — for claude sessions on this \
+                                         /resume included — for Claude sessions on this \
                                          host."
-                                    ))
-                                    .size(13.0)
-                                    .color(TEXT_SECONDARY),
+                                    ),
                                 );
                                 ui.add_space(12.0);
-                                ui.checkbox(
+                                dialog_checkbox(
+                                    ui,
                                     &mut pending.always,
-                                    "Always \u{2014} don't show again (applies to all future hosts)",
+                                    "Use this answer for every future host",
                                 );
-                                ui.add_space(16.0);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                dialog_footer(ui, |ui| {
                                     if primary_button(ui, "Yes, add it", false, true).clicked() {
                                         verdict = Some(true);
                                         keep = false;
@@ -742,7 +913,7 @@ impl App {
                         let lane = pending.lane.clone();
                         let terminal = pending.terminal;
                         let key = lane.key();
-                        let label = codex_key_label(&key);
+                        let label = middle_ellipsize(&codex_key_label(&key), 32);
                         let title = if lane.is_local() {
                             format!("Enable Codex session tracking on {label}?")
                         } else {
@@ -752,34 +923,32 @@ impl App {
                             CodexLane::LocalWindows => (
                                 "~/.codex/hooks.json (plus one trust entry in \
                                  ~/.codex/config.toml)",
-                                "Always \u{2014} enable for WSL distros too",
+                                "Use this answer for WSL distros too",
                             ),
                             CodexLane::LocalWsl { .. } => (
                                 "~/.codex/hooks.json + trust entry, plus a small hook \
                                  script (~/.tc/codex-hook.sh) in that distro",
-                                "Always \u{2014} apply to all WSL distros",
+                                "Use this answer for every WSL distro",
                             ),
                             CodexLane::Ssh { .. } => (
                                 "a small hook script (~/.tc/codex-hook.sh) plus a merged \
                                  ~/.codex/hooks.json + trust entry on that host",
-                                "Always \u{2014} don't show again (applies to all future hosts)",
+                                "Use this answer for every future host",
                             ),
                         };
                         let mut verdict: Option<bool> = None;
-                        let mr = show_dialog(ctx, &title, 470.0, |ui| {
-                            ui.label(
-                                RichText::new(format!(
+                        let mr = show_dialog(ctx, &title, 460.0, |ui| {
+                            dialog_body(
+                                ui,
+                                format!(
                                     "This adds {target} so Codex reports its live session id \
                                      to this terminal. Enables exact session restore across \
                                      close/reboot — in-TUI /resume, /new and /fork included."
-                                ))
-                                .size(13.0)
-                                .color(TEXT_SECONDARY),
+                                ),
                             );
                             ui.add_space(12.0);
-                            ui.checkbox(&mut pending.always, always_label);
-                            ui.add_space(16.0);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            dialog_checkbox(ui, &mut pending.always, always_label);
+                            dialog_footer(ui, |ui| {
                                 if primary_button(ui, "Yes, enable it", false, true).clicked() {
                                     verdict = Some(true);
                                     keep = false;
@@ -809,7 +978,7 @@ impl App {
                                     }
                                     CodexLane::LocalWindows => {
                                         self.prefs.codex_hook_local = Some(yes);
-                                        // "enable for WSL distros too"
+                                        // "Use this answer for WSL distros too"
                                         if pending.always {
                                             self.prefs.codex_hook_wsl = Some(yes);
                                         }
@@ -818,7 +987,7 @@ impl App {
                                         self.prefs
                                             .codex_hook_wsl_distros
                                             .insert(distro.clone(), yes);
-                                        // "apply to all WSL distros"
+                                        // "Use this answer for every WSL distro"
                                         if pending.always {
                                             self.prefs.codex_hook_wsl = Some(yes);
                                         }
@@ -867,6 +1036,81 @@ impl App {
         }
         if keep {
             self.modal = Some(modal);
+        } else {
+            // Closed: re-arm the fade now. A consent scan in the next
+            // frame's logic() can queue the next dialog before this
+            // function ever sees a modal-less frame — it popped in at full
+            // opacity.
+            ctx.animate_bool_with_time(Id::new("tc-dialog-fade"), false, 0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(ctx: &egui::Context, checked: &mut bool, click_at: Option<Pos2>) -> Rect {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let mut events = Vec::new();
+        if let Some(p) = click_at {
+            events.push(egui::Event::PointerMoved(p));
+            for pressed in [true, false] {
+                events.push(egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let mut rect = Rect::NOTHING;
+        let _ = ctx.run_ui(raw, |ui| rect = dialog_checkbox(ui, checked, "Don't warn again").rect);
+        rect
+    }
+
+    /// The dialog field takes the keyboard on its own, and its Enter submits
+    /// (through the field's lost_focus, not a global key read).
+    #[test]
+    fn dialog_input_enter_submits() {
+        let ctx = egui::Context::default();
+        let mut name = String::new();
+        let run = |name: &mut String, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            let mut enter = false;
+            let _ = ctx.run_ui(raw, |ui| enter = dialog_input(ui, name, "Folder name"));
+            enter
+        };
+        assert!(!run(&mut name, vec![]));
+        assert!(!run(&mut name, vec![egui::Event::Text("Work".into())]));
+        assert_eq!(name, "Work", "the field had the keyboard without a click");
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(run(&mut name, vec![enter]));
+    }
+
+    /// The painted dialog checkbox behaves like one: a click anywhere on
+    /// the row (box or label) toggles it — the row is one target.
+    #[test]
+    fn dialog_checkbox_toggles_on_box_and_label() {
+        let ctx = egui::Context::default();
+        let mut on = false;
+        let r = frame(&ctx, &mut on, None);
+        assert!(r.width() > 100.0, "box + label are one row: {r:?}");
+        frame(&ctx, &mut on, Some(Pos2::new(r.min.x + 8.0, r.center().y)));
+        assert!(on, "a click on the box checks it");
+        frame(&ctx, &mut on, None);
+        frame(&ctx, &mut on, Some(Pos2::new(r.max.x - 6.0, r.center().y)));
+        assert!(!on, "a click on the label unchecks it");
     }
 }
