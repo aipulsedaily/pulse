@@ -1706,6 +1706,14 @@ pub struct App {
     /// #34 lifecycle: the one-time first-run welcome card (Velopack
     /// on_first_run latch). Dismiss = gone forever.
     welcome_card: bool,
+    /// polish-10 (for section 08): the daemon's first state snapshot has
+    /// been applied this process. Until then an empty `state` means "not
+    /// known yet", not "no terminals" — a cold start must not flash the
+    /// "Start a terminal" empty state (or an empty dashboard) for the
+    /// moment before the terminals arrive. Set once, never cleared: a
+    /// reconnect keeps the last known state on screen. Child modules
+    /// (central.rs) read the field directly.
+    first_snapshot_applied: bool,
     selected: Option<Uuid>,
     unread: HashSet<Uuid>,
     /// Per-terminal activity bookkeeping (V-A).
@@ -1957,6 +1965,52 @@ pub(crate) fn disconnected_line(starting: Option<&daemon_gate::StartUnderWay>, n
     }
 }
 
+/// How long a transient notice (R8a restart, block copy) stays up.
+const NOTICE_TTL: Duration = Duration::from_secs(6);
+/// How long a daemon error (R4) stays up unless dismissed.
+const ERROR_TTL: Duration = Duration::from_secs(10);
+/// Banner pill fade-in, seconds (egui animation) and as a Duration.
+const BANNER_FADE_IN: f32 = 0.15;
+const BANNER_FADE_IN_DUR: Duration = Duration::from_millis(150);
+/// A timed banner pill's fade-out at the end of its life.
+const BANNER_FADE_OUT_DUR: Duration = Duration::from_millis(300);
+
+/// Which banner a floating status pill carries (`App::banner_overlay_ui`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BannerKind {
+    /// Daemon unreachable (danger dot).
+    Down,
+    /// A service start under way (spinner).
+    Starting,
+    /// A notice: transient (restart, copy) or the standing skew refusal.
+    Notice,
+    /// A daemon error: dismissable.
+    Error,
+}
+
+/// polish-10 (pure): a timed banner pill's opacity `elapsed` into a `ttl`
+/// life — fades in over BANNER_FADE_IN_DUR, out over the last
+/// BANNER_FADE_OUT_DUR, fully up in between, 0 once the life is over.
+pub(crate) fn banner_alpha(elapsed: Duration, ttl: Duration) -> f32 {
+    let fade_in = elapsed.as_secs_f32() / BANNER_FADE_IN_DUR.as_secs_f32();
+    let left = ttl.saturating_sub(elapsed);
+    let fade_out = left.as_secs_f32() / BANNER_FADE_OUT_DUR.as_secs_f32();
+    fade_in.min(fade_out).clamp(0.0, 1.0)
+}
+
+/// polish-10 (pure): the titlebar search's match count. Nothing before a
+/// query is typed (a bare "0/0" read as "searched, nothing found"); `n/total`
+/// once there are matches; "0/0" when the query found nothing.
+pub(crate) fn search_count_text(query_empty: bool, current: usize, total: usize) -> String {
+    if query_empty {
+        String::new()
+    } else if total == 0 {
+        "0/0".to_string()
+    } else {
+        format!("{current}/{total}")
+    }
+}
+
 /// R14-E (pure): what a connect's result leaves as the start under way the
 /// GUI says (and the next connect watches): the one a failed connect
 /// reported, or nothing (a connect that succeeded, or failed otherwise:
@@ -2155,6 +2209,7 @@ impl App {
             update_popover: None,
             update_health_due: None,
             welcome_card: crate::FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed),
+            first_snapshot_applied: false,
             selected: None,
             unread: HashSet::new(),
             activity: HashMap::new(),
@@ -2856,8 +2911,15 @@ impl App {
     /// Dispatches the one action a click requested.
     fn toasts_ui(&mut self, ctx: &egui::Context) {
         let Some(mut anchor) = self.central_rect else { return };
+        // polish-10: lift over the strip exactly when the layout reserved
+        // it (`layout_for`'s rule), not on `hooked`: a collapsed strip (a
+        // full-screen TUI) left toasts floating over empty space, and an
+        // unhooked terminal that still shows its strip (session ended,
+        // reconnecting) had toasts over the strip's buttons.
         if self.central_view == CentralView::Terminal
-            && self.selected.is_some_and(|id| self.hooked(id))
+            && self
+                .selected
+                .is_some_and(|id| self.strip_eligible(id) && !self.strip_collapsed(id))
         {
             anchor.max.y -= composer::STRIP_H;
         }
@@ -3646,6 +3708,7 @@ impl App {
     fn apply_snapshot(&mut self, state: SharedState) {
         self.state = state;
         self.state_gen += 1;
+        self.first_snapshot_applied = true;
         // R15-E: a delete this window asked for is over once the terminal
         // has left the snapshot (its id is never reused).
         let present: HashSet<Uuid> = self.state.terminals.iter().map(|t| t.id).collect();
@@ -5262,10 +5325,22 @@ impl App {
                 }
             }
 
+            // polish-10 (polish-03 #20): the popup opens over the History
+            // button that opened it — right edge on the button's — instead
+            // of at the far left of the strip; it never pokes out past the
+            // strip's left edge. No button rect (keyboard open before the
+            // strip painted it): the old left anchor.
+            let (pivot, anchor_x) = match btn_rect {
+                Some(b) => (
+                    Align2::RIGHT_BOTTOM,
+                    b.max.x.clamp(strip_rect.left() + width, strip_rect.right().max(strip_rect.left() + width)),
+                ),
+                None => (Align2::LEFT_BOTTOM, strip_rect.left()),
+            };
             let area = egui::Area::new(Id::new(("history_popup", id)))
                 .order(egui::Order::Foreground)
-                .pivot(Align2::LEFT_BOTTOM)
-                .fixed_pos(Pos2::new(strip_rect.left(), strip_rect.top() - 6.0));
+                .pivot(pivot)
+                .fixed_pos(Pos2::new(anchor_x, strip_rect.top() - 6.0));
             let aresp = area.show(ctx, |ui| {
                 // Depth by shadow + surface, never stroke (seamless doctrine).
                 egui::Frame::new()
@@ -5291,9 +5366,24 @@ impl App {
                                     .desired_width(240.0)
                                     .hint_text("Search command history")
                                     .font(FontId::proportional(12.0))
-                                    .margin(Margin::symmetric(8, 5)),
+                                    // polish-10 (polish-03 #2): a custom
+                                    // frame — the default draws the 1px
+                                    // accent focus stroke the whole time
+                                    // the popup is open.
+                                    .frame(
+                                        egui::Frame::new()
+                                            .fill(SURFACE_2)
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::symmetric(8, 5)),
+                                    ),
                             );
-                            te.request_focus();
+                            // polish-10 (polish-03 #2): take focus when
+                            // nothing holds it, instead of re-requesting it
+                            // every frame (which fought any other focused
+                            // widget and disturbed IME composition).
+                            if !te.has_focus() && ui.ctx().memory(|m| m.focused().is_none()) {
+                                te.request_focus();
+                            }
                             if te.changed() {
                                 popup.hits = history::filter(&popup.entries, &popup.query);
                                 popup.sel = 0;
@@ -5338,13 +5428,17 @@ impl App {
                             return;
                         }
                         const ROW_H: f32 = 44.0;
+                        // polish-10 (polish-03 #5): show_rows lays rows out
+                        // at ROW_H + item spacing (48px), so steering by 44
+                        // drifted further off the selection on every row.
+                        let row_pitch = ROW_H + ui.spacing().item_spacing.y;
                         let mut scroll = egui::ScrollArea::vertical().max_height(420.0);
                         if popup.kb_moved {
                             // Keep the keyboard selection in view: show_rows
                             // renders only visible rows, so an off-screen sel
                             // can't scroll_to_me — steer the offset instead.
                             let target =
-                                (popup.sel as f32 * ROW_H - 180.0).max(0.0);
+                                (popup.sel as f32 * row_pitch - 180.0).max(0.0);
                             scroll = scroll.vertical_scroll_offset(target);
                         }
                         scroll.show_rows(ui, ROW_H, popup.hits.len(), |ui, range| {
@@ -5354,7 +5448,13 @@ impl App {
                                     Vec2::new(ui.available_width(), ROW_H),
                                     Sense::click(),
                                 );
-                                let hovered = rowresp.hovered();
+                                // polish-10 (polish-03 #1): containment, not
+                                // `rowresp.hovered()` — the Copy/Run buttons
+                                // are their own widgets on top of the row, so
+                                // over them the row stopped counting as
+                                // hovered, the cluster vanished under the
+                                // pointer and the click was lost.
+                                let hovered = ui.rect_contains_pointer(rect);
                                 let p = ui.painter().clone();
                                 // Selection/hover = background shift only.
                                 if ri == popup.sel {
@@ -5430,7 +5530,10 @@ impl App {
                                     name_col,
                                 );
                                 let sgw = sg.size().x;
-                                p.galley(
+                                // polish-10 (polish-03 #6): line 2 clips to the
+                                // same lane as the command (a long terminal
+                                // name ran under the time / action cluster).
+                                cp.galley(
                                     Pos2::new(
                                         rect.min.x + 32.0,
                                         line2_y - sg.size().y / 2.0,
@@ -5439,7 +5542,7 @@ impl App {
                                     name_col,
                                 );
                                 if e.count > 1 {
-                                    p.text(
+                                    cp.text(
                                         Pos2::new(rect.min.x + 40.0 + sgw, line2_y),
                                         Align2::LEFT_CENTER,
                                         format!("\u{00d7}{}", e.count),
@@ -5719,14 +5822,25 @@ impl App {
                 );
                 let max_rect = close_rect.translate(Vec2::new(-btn_w, 0.0));
                 let min_rect = max_rect.translate(Vec2::new(-btn_w, 0.0));
-                if caption_button(ui, min_rect, Icon::WinMin, false).clicked() {
+                // polish-10: the native captions' tooltips (a frameless
+                // window loses them with the system caption).
+                if caption_button(ui, min_rect, Icon::WinMin, false)
+                    .on_hover_text("Minimize")
+                    .clicked()
+                {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
                 let max_icon = if maximized { Icon::WinRestore } else { Icon::WinMax };
-                if caption_button(ui, max_rect, max_icon, false).clicked() {
+                if caption_button(ui, max_rect, max_icon, false)
+                    .on_hover_text(if maximized { "Restore down" } else { "Maximize" })
+                    .clicked()
+                {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
-                if caption_button(ui, close_rect, Icon::Close, true).clicked() {
+                if caption_button(ui, close_rect, Icon::Close, true)
+                    .on_hover_text("Close")
+                    .clicked()
+                {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
@@ -5763,11 +5877,28 @@ impl App {
                         .layout(Layout::right_to_left(Align::Center)),
                 );
                 rui.spacing_mut().item_spacing.x = 4.0;
-                if icon_button(&mut rui, Icon::Grid, false)
-                    .on_hover_text("Dashboard \u{2014} all terminals")
-                    .clicked()
+                // polish-10: the bar's toggles show when their surface is
+                // open (a resting fill shift), and the dashboard glyph is a
+                // real toggle — a second click on the all-terminals view
+                // goes back to the terminal, like the dashboard's own Back.
+                let in_all_dashboard = self.central_view == CentralView::Dashboard(None);
+                if active_icon_button(
+                    &mut rui,
+                    Icon::Grid,
+                    matches!(self.central_view, CentralView::Dashboard(_)),
+                    if in_all_dashboard && self.selected.is_some() {
+                        "Back to the terminal"
+                    } else {
+                        "Dashboard \u{2014} all terminals"
+                    },
+                )
+                .clicked()
                 {
-                    self.enter_dashboard(None);
+                    if in_all_dashboard && self.selected.is_some() {
+                        self.central_view = CentralView::Terminal;
+                    } else {
+                        self.enter_dashboard(None);
+                    }
                 }
                 self.split_plus_button(&mut rui, ctx);
                 self.attention_pill(&mut rui);
@@ -5780,9 +5911,13 @@ impl App {
                     // (✕ confirm, dead-row ↻). The bar keeps the read/search
                     // surfaces only.
                     // Magnifier toggle (V4): the visible entry point.
-                    if icon_button(&mut rui, Icon::Search, false)
-                        .on_hover_text("Search scrollback")
-                        .clicked()
+                    if active_icon_button(
+                        &mut rui,
+                        Icon::Search,
+                        self.search.is_some(),
+                        "Search scrollback",
+                    )
+                    .clicked()
                     {
                         if self.search.is_some() {
                             self.search = None;
@@ -5801,8 +5936,12 @@ impl App {
                             .get_mut(&id)
                             .map(|b| b.failed_count())
                             .unwrap_or(0);
-                        let resp = icon_button(&mut rui, Icon::Blocks, false)
-                            .on_hover_text("Command blocks");
+                        let resp = active_icon_button(
+                            &mut rui,
+                            Icon::Blocks,
+                            self.blocks_panel.is_some(),
+                            "Command blocks",
+                        );
                         if failed > 0 {
                             rui.painter().circle_filled(
                                 Pos2::new(resp.rect.max.x - 7.0, resp.rect.min.y + 7.0),
@@ -5830,7 +5969,13 @@ impl App {
                     // earns the bar), dim "sleeping…" during the transient.
                     match self.presented(id) {
                         PresentedStatus::Asleep => {
-                            if ghost_button_auto(&mut rui, "Wake", ACCENT).clicked() {
+                            // polish-10: the bar-sized ghost (24px, r6,
+                            // hand cursor) — the 32px dialog ghost nearly
+                            // filled the 36px bar and had no hand cursor.
+                            if row_ghost_button(&mut rui, "Wake", ACCENT)
+                                .on_hover_text("Wake this terminal")
+                                .clicked()
+                            {
                                 self.send(C2D::RestartTerminal { id });
                             }
                         }
@@ -5896,6 +6041,10 @@ impl App {
                             .layout(Layout::left_to_right(Align::Center)),
                     );
                     lui.spacing_mut().item_spacing.x = 4.0;
+                    // polish-10: never paint past the right cluster — on a
+                    // narrow window the identity + search flow is clipped at
+                    // its own lane instead of drawing over the bar buttons.
+                    lui.set_clip_rect(nr.intersect(lui.clip_rect()));
                     // Activity dot (the old header's status dot); asleep
                     // presents the moon (SLEEP S14 — bar surface bite).
                     let bar_presented = presented_status(*status, *asleep);
@@ -5963,11 +6112,19 @@ impl App {
                         let nresp = nresp
                             .on_hover_cursor(egui::CursorIcon::Text)
                             .on_hover_text("Rename");
-                        if nresp.hovered() {
+                        // polish-10: the fill-shift pill fades at the one
+                        // chrome rate (HOVER_T) like every other bar control,
+                        // instead of snapping on.
+                        let ht = lui.ctx().animate_bool_with_time(
+                            nresp.id,
+                            nresp.hovered(),
+                            HOVER_T,
+                        );
+                        if ht > 0.0 {
                             lui.painter().rect_filled(
                                 nr2,
-                                CornerRadius::same(4),
-                                SURFACE_2,
+                                CornerRadius::same(6),
+                                SURFACE_2.gamma_multiply(ht),
                             );
                         }
                         let tp = Pos2::new(
@@ -5983,7 +6140,10 @@ impl App {
                             );
                         }
                     }
-                    if show_cwd {
+                    // polish-10: not while renaming in place — the editor
+                    // is wider than the name it replaces and would shove the
+                    // cwd (and an open search) toward the right cluster.
+                    if show_cwd && !renaming_bar {
                         lui.add_space(4.0);
                         lui.label(RichText::new(cwd_full).font(cwd_font).color(TEXT_MUTED));
                     }
@@ -6003,12 +6163,25 @@ impl App {
                         });
                         let mut q =
                             self.search.as_ref().map(|s| s.query.clone()).unwrap_or_default();
+                        // polish-10: a custom frame — the default one draws
+                        // the 1px accent focus stroke (selection.stroke) for
+                        // as long as the field is open, a hairline in the
+                        // bar; the field reads by its fill shift instead.
+                        // polish-10: the field gives way first on a narrow
+                        // bar (180 down to 90px) so count + arrows + close
+                        // stay inside the lane (~150px besides the field).
+                        let field_w = (lui.available_width() - 150.0).clamp(90.0, 180.0);
                         let te = lui.add(
                             egui::TextEdit::singleline(&mut q)
-                                .desired_width(180.0)
+                                .desired_width(field_w)
                                 .hint_text("Search scrollback")
                                 .font(FontId::proportional(13.0))
-                                .margin(Margin::symmetric(8, 6)),
+                                .frame(
+                                    egui::Frame::new()
+                                        .fill(SURFACE_2)
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 6)),
+                                ),
                         );
                         te.request_focus();
                         if te.changed() {
@@ -6018,27 +6191,42 @@ impl App {
                             }
                             self.recompute_search(id);
                         }
-                        let (cur, total) = self
+                        let (query_empty, cur, total) = self
                             .search
                             .as_ref()
-                            .map(|s| (s.current + 1, s.matches.len()))
-                            .unwrap_or((0, 0));
-                        let count = if total == 0 {
-                            "0/0".to_string()
-                        } else {
-                            format!("{cur}/{total}")
-                        };
-                        lui.label(RichText::new(count).size(11.0).color(TEXT_MUTED));
-                        let prev = icon_button(&mut lui, Icon::ChevronUp, false)
-                            .on_hover_text("Previous match");
-                        let next = icon_button(&mut lui, Icon::ChevronDown, false)
-                            .on_hover_text("Next match");
+                            .map(|s| (s.query.is_empty(), s.current + 1, s.matches.len()))
+                            .unwrap_or((true, 0, 0));
+                        // polish-10: a fixed-width slot, so the ▲▼✕ buttons
+                        // hold still while the count grows (1/9 → 10/24
+                        // used to shove them right), and no "0/0" before
+                        // anything was typed.
+                        let count = search_count_text(query_empty, cur, total);
+                        let count_font = FontId::proportional(11.0);
+                        let slot_w = lui
+                            .painter()
+                            .layout_no_wrap("888/888".into(), count_font.clone(), TEXT_MUTED)
+                            .size()
+                            .x;
+                        let cg = lui.painter().layout_no_wrap(count, count_font, TEXT_MUTED);
+                        let (cr, _) = lui.allocate_exact_size(
+                            Vec2::new(slot_w.max(cg.size().x), 20.0),
+                            Sense::hover(),
+                        );
+                        lui.painter().galley(
+                            Pos2::new(cr.center().x - cg.size().x / 2.0, cr.center().y - cg.size().y / 2.0),
+                            cg,
+                            TEXT_MUTED,
+                        );
+                        // polish-10: the arrows go quiet (faint, no hover)
+                        // while there is nothing to step through.
+                        let prev = nav_icon_button(&mut lui, Icon::ChevronUp, total > 0, "Previous match", "No matches");
+                        let next = nav_icon_button(&mut lui, Icon::ChevronDown, total > 0, "Next match", "No matches");
                         let close =
                             icon_button(&mut lui, Icon::Close, false).on_hover_text("Close search");
-                        if next.clicked() || (enter && !shift) {
+                        if next || (enter && !shift) {
                             self.search_step(id, true);
                         }
-                        if prev.clicked() || (enter && shift) {
+                        if prev || (enter && shift) {
                             self.search_step(id, false);
                         }
                         if close.clicked() || esc {
@@ -6066,10 +6254,23 @@ impl App {
             HOVER_T,
         );
         let painter = aui.painter();
+        // polish-10: a press now reads as a press (SURFACE_3 — the old 7%
+        // OV_PRESSED overlay REPLACED the SURFACE_2 hover pill, so the pill
+        // all but vanished under the click), the radius matches the r6 icon
+        // buttons beside it, and the hovered half gets a faint extra lift so
+        // the two click zones (create / choose) read as two.
         if main.is_pointer_button_down_on() || chev.is_pointer_button_down_on() {
-            painter.rect_filled(rect, CornerRadius::same(8), OV_PRESSED);
+            painter.rect_filled(rect, CornerRadius::same(6), SURFACE_3);
         } else if t > 0.0 {
-            painter.rect_filled(rect, CornerRadius::same(8), SURFACE_2.gamma_multiply(t));
+            painter.rect_filled(rect, CornerRadius::same(6), SURFACE_2.gamma_multiply(t));
+            let (zone, cr) = if chev.hovered() {
+                (chev_zone, CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 })
+            } else {
+                (main_zone, CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 })
+            };
+            if main.hovered() || chev.hovered() {
+                painter.rect_filled(zone, cr, SURFACE_3.gamma_multiply(0.55 * t));
+            }
         }
         let fg = lerp_col(TEXT_SECONDARY, TEXT, t);
         let ir = Rect::from_center_size(
@@ -6128,8 +6329,17 @@ impl App {
                 .layout_no_wrap(label, FontId::proportional(12.0), ATTENTION);
         let w = galley.size().x + 34.0;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        let fill = if resp.hovered() { SURFACE_3 } else { SURFACE_2 };
+        let resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Jump to the next waiting terminal");
+        // polish-10: hover fades at HOVER_T (was a hard swap) and a press
+        // reads, like the split-+ beside it.
+        let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
+        let fill = if resp.is_pointer_button_down_on() {
+            SURFACE_4
+        } else {
+            lerp_col(SURFACE_2, SURFACE_3, t)
+        };
         ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
         // Amber dot + text.
         let dot_c = Pos2::new(rect.min.x + 13.0, rect.center().y);
@@ -6166,16 +6376,21 @@ impl App {
         use egui::ResizeDirection as RD;
         const T: f32 = 6.0; // edge thickness
         const C: f32 = 12.0; // corner square
+        // polish-10: the top corners are only as tall as the top edge. A
+        // full 12px square at the top right sat over a third of the Close
+        // caption: its upper-right flipped to a resize cursor and swallowed
+        // the click. The corner stays easy to grab along the edge.
+        const TOP_C: f32 = T;
         let (l, r, t, b) = (full.min.x, full.max.x, full.min.y, full.max.y);
         let handles: [(Rect, RD, CursorIcon); 8] = [
             // Corners first (they win over edges where they overlap).
-            (Rect::from_min_max(Pos2::new(l, t), Pos2::new(l + C, t + C)), RD::NorthWest, CursorIcon::ResizeNwSe),
-            (Rect::from_min_max(Pos2::new(r - C, t), Pos2::new(r, t + C)), RD::NorthEast, CursorIcon::ResizeNeSw),
+            (Rect::from_min_max(Pos2::new(l, t), Pos2::new(l + C, t + TOP_C)), RD::NorthWest, CursorIcon::ResizeNwSe),
+            (Rect::from_min_max(Pos2::new(r - C, t), Pos2::new(r, t + TOP_C)), RD::NorthEast, CursorIcon::ResizeNeSw),
             (Rect::from_min_max(Pos2::new(l, b - C), Pos2::new(l + C, b)), RD::SouthWest, CursorIcon::ResizeNeSw),
             (Rect::from_min_max(Pos2::new(r - C, b - C), Pos2::new(r, b)), RD::SouthEast, CursorIcon::ResizeNwSe),
             // Edges (between the corners).
-            (Rect::from_min_max(Pos2::new(l, t + C), Pos2::new(l + T, b - C)), RD::West, CursorIcon::ResizeHorizontal),
-            (Rect::from_min_max(Pos2::new(r - T, t + C), Pos2::new(r, b - C)), RD::East, CursorIcon::ResizeHorizontal),
+            (Rect::from_min_max(Pos2::new(l, t + TOP_C), Pos2::new(l + T, b - C)), RD::West, CursorIcon::ResizeHorizontal),
+            (Rect::from_min_max(Pos2::new(r - T, t + TOP_C), Pos2::new(r, b - C)), RD::East, CursorIcon::ResizeHorizontal),
             (Rect::from_min_max(Pos2::new(l + C, t), Pos2::new(r - C, t + T)), RD::North, CursorIcon::ResizeVertical),
             (Rect::from_min_max(Pos2::new(l + C, b - T), Pos2::new(r - C, b)), RD::South, CursorIcon::ResizeVertical),
         ];
@@ -6192,81 +6407,176 @@ impl App {
         }
     }
 
-    fn disconnected_banner(&mut self, root: &mut egui::Ui) {
+    /// The status banners — daemon unreachable / service starting (N8,
+    /// R14-E), the restart and copy notices and the skew refusal (R8a, J14),
+    /// and daemon errors (R4) — as one stack of floating pills at the top
+    /// center of the central area.
+    ///
+    /// polish-10: they used to be `Panel::top` rows, so every banner that
+    /// came and went pushed the sidebar and the terminal down and back up:
+    /// the grid lost two rows and the PTY was resized twice for a one-line
+    /// "Block output copied.", and a daemon restart reflowed every shell
+    /// exactly while its sessions were being restored. The unreachable
+    /// banner also drew a 1px hairline (the doctrine forbids those). A pill
+    /// takes no layout row: depth by shadow, a signal dot, fade in and out,
+    /// text wraps instead of running off the window, and hovering holds a
+    /// timed one up. What is said, and for how long, is unchanged.
+    fn banner_overlay_ui(&mut self, ctx: &egui::Context) {
+        // Expiry. The skew refusal's notice stays up while it is the case
+        // (each failed connect re-says it; letting it lapse in between made
+        // it blink).
+        if self.notice.as_ref().is_some_and(|(_, t)| !self.skew_refused && t.elapsed() >= NOTICE_TTL) {
+            self.notice = None;
+        }
+        if self.last_error.as_ref().is_some_and(|(_, t)| t.elapsed() >= ERROR_TTL) {
+            self.last_error = None;
+        }
+
+        // What shows, top to bottom: (kind, text, glyph colour, text colour,
+        // opacity).
+        let mut pills: Vec<(BannerKind, String, Color32, Color32, f32)> = Vec::new();
+
         let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
         // N8: the very first connect, still under way, is not "unreachable".
         let first_pending = self.ipc.is_none() && self.connecting.is_some() && self.last_daemon_pid.is_none() && !self.first_connect_done;
-        if disconnected_banner_hidden(connected, self.skew_refused, first_pending) {
+        let down_shown = !disconnected_banner_hidden(connected, self.skew_refused, first_pending);
+        // Persistent pills fade in once; hidden, the animation snaps back to
+        // 0 so the next appearance fades in again.
+        let down_a = ctx.animate_bool_with_time(Id::new("banner-down"), down_shown, if down_shown { BANNER_FADE_IN } else { 0.0 });
+        if down_shown {
+            let (line, danger) = disconnected_line(if connected { None } else { self.starting.as_ref() }, daemon_gate::filetime_now());
+            if self.starting.is_some() {
+                // Its seconds count up (and it escalates) while it is shown.
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+            let kind = if danger { BannerKind::Down } else { BannerKind::Starting };
+            pills.push((kind, line, if danger { DANGER } else { ACCENT }, TEXT_SECONDARY, down_a));
+        }
+        let skew = self.skew_refused && self.notice.is_some();
+        let skew_a = ctx.animate_bool_with_time(Id::new("banner-skew"), skew, if skew { BANNER_FADE_IN } else { 0.0 });
+        if let Some((msg, t)) = &self.notice {
+            let a = if skew { skew_a } else { banner_alpha(t.elapsed(), NOTICE_TTL) };
+            pills.push((BannerKind::Notice, msg.clone(), ACCENT, TEXT_SECONDARY, a));
+        }
+        if let Some((msg, t)) = &self.last_error {
+            pills.push((BannerKind::Error, msg.clone(), DANGER, TEXT, banner_alpha(t.elapsed(), ERROR_TTL)));
+        }
+        if pills.is_empty() {
             return;
         }
-        let (line, danger) = disconnected_line(if connected { None } else { self.starting.as_ref() }, daemon_gate::filetime_now());
-        if self.starting.is_some() {
-            // Its seconds count up (and it escalates) while it is shown.
-            root.ctx().request_repaint_after(Duration::from_secs(1));
-        }
-        egui::Panel::top("disconnected")
-            .frame(
-                egui::Frame::new()
-                    .fill(SURFACE)
-                    .inner_margin(Margin::symmetric(12, 8)),
-            )
-            .show(root, |ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, if danger { DANGER } else { ACCENT });
-                    ui.label(RichText::new(line).size(13.0).color(TEXT_SECONDARY));
-                });
-                // Danger hairline under the banner.
-                let rect = ui.max_rect();
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(rect.min.x - 12.0, rect.max.y + 8.0),
-                        Pos2::new(rect.max.x + 12.0, rect.max.y + 8.0),
-                    ],
-                    Stroke::new(1.0, if danger { DANGER } else { ACCENT }.gamma_multiply(0.5)),
-                );
-            });
-    }
+        let Some(central) = self.central_rect else { return };
 
-    /// Transient restart notice (R8a) and dismissable error banner (R4).
-    fn banners(&mut self, root: &mut egui::Ui) {
-        if let Some((msg, t)) = self.notice.clone() {
-            if t.elapsed() > Duration::from_secs(6) {
-                self.notice = None;
-            } else {
-                egui::Panel::top("notice")
-                    .frame(egui::Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(12, 8)))
-                    .show(root, |ui| {
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                            ui.painter().circle_filled(r.center(), 4.0, ACCENT);
-                            ui.label(RichText::new(msg).size(13.0).color(TEXT_SECONDARY));
-                        });
-                    });
+        let max_w = (central.width() - 48.0).clamp(160.0, 620.0);
+        let mut hovered: Vec<BannerKind> = Vec::new();
+        let mut dismiss = false;
+        egui::Area::new(Id::new("banner-stack"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::CENTER_TOP)
+            .fixed_pos(Pos2::new(central.center().x, central.min.y + 10.0))
+            .show(ctx, |ui| {
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for (kind, text, dot, fg, alpha) in &pills {
+                        let closable = *kind == BannerKind::Error;
+                        let fr = ui
+                            .scope(|ui| {
+                                ui.multiply_opacity(*alpha);
+                                egui::Frame::new()
+                                    .fill(SURFACE)
+                                    .corner_radius(CornerRadius::same(10))
+                                    .shadow(egui::epaint::Shadow {
+                                        offset: [0, 6],
+                                        blur: 28,
+                                        spread: 0,
+                                        color: Color32::from_black_alpha(150),
+                                    })
+                                    .inner_margin(Margin {
+                                        left: 12,
+                                        right: if closable { 8 } else { 14 },
+                                        top: 8,
+                                        bottom: 8,
+                                    })
+                                    .show(ui, |ui| {
+                                        // The copy is laid out here, wrapped at
+                                        // the pill's max width, so the pill
+                                        // hugs its text exactly.
+                                        let text_w = (max_w - 18.0 - if closable { 26.0 } else { 0.0 }).max(60.0);
+                                        let galley = ui.painter().layout(
+                                            text.clone(),
+                                            FontId::proportional(13.0),
+                                            *fg,
+                                            text_w,
+                                        );
+                                        let line_h = galley.size().y / galley.rows.len().max(1) as f32;
+                                        ui.horizontal_top(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            // Signal glyph on the first line's
+                                            // axis: a spinner while a start is
+                                            // under way (live progress), a dot
+                                            // otherwise.
+                                            let (g, _) = ui.allocate_exact_size(Vec2::new(10.0, line_h), Sense::hover());
+                                            if *kind == BannerKind::Starting {
+                                                toast::spinner(ui.painter(), g.center(), 4.5, ui.input(|i| i.time), *dot);
+                                            } else {
+                                                ui.painter().circle_filled(g.center(), 3.5, *dot);
+                                            }
+                                            let (tr, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                                            ui.painter().galley(tr.min, galley, *fg);
+                                            if closable {
+                                                let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                                let xresp = xresp
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text("Dismiss");
+                                                let xt = ui.ctx().animate_bool_with_time(xresp.id, xresp.hovered(), HOVER_T);
+                                                if xt > 0.0 {
+                                                    ui.painter().rect_filled(xr, CornerRadius::same(5), SURFACE_3.gamma_multiply(xt));
+                                                }
+                                                draw_icon(ui.painter(), xr.shrink(5.0), Icon::Close, lerp_col(TEXT_MUTED, TEXT, xt));
+                                                if xresp.clicked() {
+                                                    dismiss = true;
+                                                }
+                                            }
+                                        });
+                                    })
+                            })
+                            .inner;
+                        if ui.rect_contains_pointer(fr.response.rect) {
+                            hovered.push(*kind);
+                        }
+                    }
+                });
+            });
+
+        // Hover holds a timed pill fully up (restarts its budget just past
+        // the fade-in), like the toast stack's hover-to-hold.
+        let held = Instant::now() - BANNER_FADE_IN_DUR;
+        if hovered.contains(&BannerKind::Error) {
+            if let Some((_, t)) = &mut self.last_error {
+                *t = (*t).max(held);
             }
         }
-        if let Some((msg, t)) = self.last_error.clone() {
-            if t.elapsed() > Duration::from_secs(10) {
-                self.last_error = None;
-            } else {
-                let mut dismiss = false;
-                egui::Panel::top("error")
-                    .frame(egui::Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(12, 8)))
-                    .show(root, |ui| {
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                            ui.painter().circle_filled(r.center(), 4.0, DANGER);
-                            ui.label(RichText::new(msg).size(13.0).color(DANGER_HOVER));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ghost_button_auto(ui, "Dismiss", TEXT_SECONDARY).clicked() {
-                                    dismiss = true;
-                                }
-                            });
-                        });
-                    });
-                if dismiss {
-                    self.last_error = None;
-                }
+        if hovered.contains(&BannerKind::Notice) && !self.skew_refused {
+            if let Some((_, t)) = &mut self.notice {
+                *t = (*t).max(held);
+            }
+        }
+        if dismiss {
+            self.last_error = None;
+        }
+        // Frames while anything fades; otherwise one when the next fade-out
+        // starts.
+        if pills.iter().any(|p| p.4 < 1.0) {
+            ctx.request_repaint();
+        } else {
+            let next = [
+                self.notice.as_ref().filter(|_| !self.skew_refused).map(|(_, t)| NOTICE_TTL.saturating_sub(t.elapsed())),
+                self.last_error.as_ref().map(|(_, t)| ERROR_TTL.saturating_sub(t.elapsed())),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            if let Some(left) = next {
+                ctx.request_repaint_after(left.saturating_sub(BANNER_FADE_OUT_DUR));
             }
         }
     }
@@ -6771,8 +7081,8 @@ impl eframe::App for App {
 
         let mut cui = ui.new_child(UiBuilder::new().max_rect(content).layout(*ui.layout()));
         self.titlebar(&mut cui, &ctx, maximized);
-        self.disconnected_banner(&mut cui);
-        self.banners(&mut cui);
+        // (The status banners float — `banner_overlay_ui` below — so they
+        // never take a layout row from the sidebar and the terminal.)
         self.sidebar(&mut cui);
         self.central(&mut cui);
 
@@ -6786,6 +7096,10 @@ impl eframe::App for App {
 
         // #34 lifecycle: the one-time first-run welcome card.
         self.welcome_card_ui(&ctx);
+
+        // Status banners (unreachable, notices, daemon errors): floating
+        // pills at the top of the central area (polish-10).
+        self.banner_overlay_ui(&ctx);
 
         // ssh-drop (#26): the toast stack paints over the panels; an open
         // modal blocks its clicks (egui modal layer + the interactive gate).
@@ -6934,6 +7248,23 @@ fn time_ago_ms(started_ms: u64) -> String {
 /// visuals is the entire affordance — fills, never strokes (doctrine). Call
 /// at the top of every context-menu / submenu closure (submenus build their
 /// style from the ctx, not the parent menu Ui, so each closure needs it).
+/// polish-10: a titlebar toggle — `icon_button` plus a resting SURFACE_2 fill
+/// while its surface is open (search field, blocks panel, dashboard), so the
+/// bar says which one is up. The fill goes into a shape slot reserved BEFORE
+/// the button paints, so the glyph stays on top; a background shift, never
+/// a stroke.
+fn active_icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, tip: &str) -> egui::Response {
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let resp = icon_button(ui, icon, false).on_hover_text(tip);
+    if active {
+        ui.painter().set(
+            slot,
+            egui::epaint::RectShape::filled(resp.rect, CornerRadius::same(6), SURFACE_2),
+        );
+    }
+    resp
+}
+
 fn menu_item_style(ui: &mut egui::Ui) {
     ui.spacing_mut().button_padding = Vec2::new(8.0, 5.0);
     ui.spacing_mut().item_spacing.y = 2.0;
@@ -8804,5 +9135,36 @@ mod tests {
         assert_eq!(lifecycle_menu_label(PresentedStatus::Asleep), Some("Wake"));
         assert_eq!(lifecycle_menu_label(PresentedStatus::Dead), Some("Restore"));
         assert_eq!(lifecycle_menu_label(PresentedStatus::Sleeping), None);
+    }
+
+    /// polish-10: a timed banner pill fades in, holds fully up, fades out
+    /// over its last 300ms, and is gone at (and past) the end of its life.
+    #[test]
+    fn banner_alpha_fades_in_holds_and_fades_out() {
+        let ms = Duration::from_millis;
+        let ttl = NOTICE_TTL;
+        assert_eq!(banner_alpha(ms(0), ttl), 0.0, "starts invisible: fades in, never pops");
+        let a = banner_alpha(ms(75), ttl);
+        assert!(a > 0.4 && a < 0.6, "half way through the fade-in: {a}");
+        assert_eq!(banner_alpha(ms(150), ttl), 1.0);
+        assert_eq!(banner_alpha(ms(3000), ttl), 1.0, "held fully up mid-life");
+        assert_eq!(banner_alpha(ttl - ms(300), ttl), 1.0, "the fade-out starts 300ms from the end");
+        let b = banner_alpha(ttl - ms(150), ttl);
+        assert!(b > 0.4 && b < 0.6, "half way through the fade-out: {b}");
+        assert_eq!(banner_alpha(ttl, ttl), 0.0);
+        assert_eq!(banner_alpha(ttl + ms(500), ttl), 0.0, "past its life: gone, no underflow");
+        // The hover hold sets the clock just past the fade-in: fully up.
+        assert_eq!(banner_alpha(BANNER_FADE_IN_DUR, ERROR_TTL), 1.0);
+    }
+
+    /// polish-10: the titlebar search count says nothing before a query is
+    /// typed, `n/total` with matches, "0/0" for a query that found nothing.
+    #[test]
+    fn search_count_text_table() {
+        assert_eq!(search_count_text(true, 0, 0), "");
+        assert_eq!(search_count_text(true, 1, 5), "", "an empty query never shows a count");
+        assert_eq!(search_count_text(false, 0, 0), "0/0");
+        assert_eq!(search_count_text(false, 1, 24), "1/24");
+        assert_eq!(search_count_text(false, 24, 24), "24/24");
     }
 }
