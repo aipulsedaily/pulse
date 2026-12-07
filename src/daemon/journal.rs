@@ -148,6 +148,13 @@ impl Journal {
         self.base + self.len
     }
 
+    /// Absolute offset of the oldest byte the file still holds (everything
+    /// before it was compacted away). r2-06 follow-up: offset scans clamp to
+    /// it — `read_range` returns bytes from here for any older start.
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
     /// Appends `bytes`; returns `Some(new base)` when the append triggered a
     /// compaction, so the caller can evict block records that now point
     /// before the file's head (forwarded AFTER the journal lock is released —

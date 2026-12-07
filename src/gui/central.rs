@@ -65,6 +65,13 @@ pub(super) fn relaunch_on_click(
     dead_plain && plain_mods && press_clean && !chrome_action
 }
 
+/// r2-09 (integrated, Neon #1): the terminal's open nested-shell chain
+/// crossed to another machine — one of its openers is a typed interactive
+/// `ssh host` (`tracker::typed_ssh_argv`). A `sudo su` alone stays local.
+pub(super) fn nested_chain_is_remote(chain: Option<&crate::state::NestedChain>) -> bool {
+    chain.is_some_and(|c| c.cmds.iter().any(|cmd| crate::daemon::tracker::typed_ssh_argv(cmd).is_some()))
+}
+
 /// How many preview rows fit between `top` and `bottom` at `row_h` each,
 /// capped at `max` and never below one.
 pub(super) fn preview_rows_fit(top: f32, bottom: f32, row_h: f32, max: usize) -> usize {
@@ -515,6 +522,7 @@ impl App {
         let mut cover_rect = None;
         let mut grid_resp: Option<egui::Response> = None;
         let mut rclick_forwarded = false;
+        let mut chrome_click = false;
         let mut middle_paste = false;
         let mut paste_pending: Option<String> = None;
         // Composer prompt-row cover intent (P3, seamless redesign): when the
@@ -526,7 +534,7 @@ impl App {
         // raw rendering. A live SubmitHold pins the cover to its recorded row
         // through the handoff (Bug 3) regardless of mode and cursor — the
         // single-source gate lives in composer::cover_line_for (unit-tested).
-        let cover_line = match (self.composers.get(&id), self.terms.get(&id)) {
+        let mut cover_line = match (self.composers.get(&id), self.terms.get(&id)) {
             (Some(st), Some(b)) => composer::cover_line_for(st, b, comp_active, now),
             _ => None,
         };
@@ -646,6 +654,14 @@ impl App {
                 // down and the editor's focus request below is honored.
                 comp_active =
                     self.composers.get(&id).map(|c| c.mode) == Some(ComposerMode::Compose);
+                // r2-01 (integrated, Neon #18): the prompt-row cover follows
+                // the new owner THIS frame — handing the keyboard to the
+                // terminal used to keep the shell's prompt row blanked for a
+                // frame (and a take-back left it uncovered for one).
+                cover_line = match (self.composers.get(&id), self.terms.get(&id)) {
+                    (Some(st), Some(b)) => composer::cover_line_for(st, b, comp_active, now),
+                    _ => None,
+                };
                 if comp_active {
                     let ed_id = Id::new(("composer", id));
                     ui.ctx().memory_mut(|m| m.request_focus(ed_id));
@@ -723,12 +739,25 @@ impl App {
                 middle_paste = out.middle_paste;
                 paste_pending = out.paste_pending;
                 // Copy synthesis must match paint (§6): record the row the
-                // current-prompt cover actually BLANKED this frame so
-                // selection_text can substitute "" for it.
-                backend.cur_blank_line = if out.cover.is_some() { cover_line } else { None };
+                // current-prompt cover keeps out of view this frame so
+                // selection_text can substitute "" for it. r2-10: that is
+                // `blanked_line` — at a settled prompt the bottom pin retires
+                // the blanked row just below the edge, so `out.cover` is None
+                // there and Select All + Copy leaked the raw prompt row.
+                backend.cur_blank_line = out.blanked_line;
+                // r2-10: a click consumed by the view's chrome (toolbar
+                // buttons incl. Copy command, the jump pill, the scrollbar, a
+                // Ctrl+click link) — true on its press and release frames.
+                chrome_click = out.chrome_click;
                 write = out.write;
                 block_action = out.block;
             }
+        }
+        // r2-09/r2-10: a press the view's chrome consumed is not a clean
+        // body press (the dead-relaunch gate is decided at the press, before
+        // the view ran this frame).
+        if chrome_click && ui.input(|i| i.pointer.primary_pressed()) {
+            ui.ctx().data_mut(|d| d.insert_temp(press_key, false));
         }
         if !write.is_empty() {
             // D7: ANY raw bytes headed for this PTY (keys, grid paste,
@@ -794,7 +823,7 @@ impl App {
             });
             let plain_mods = ui.ctx().input(|i| i.modifiers.is_none());
             let press_clean = ui.ctx().data(|d| d.get_temp::<bool>(press_key)).unwrap_or(false);
-            if relaunch_on_click(dead_plain, plain_mods, press_clean, block_action.is_some()) {
+            if relaunch_on_click(dead_plain, plain_mods, press_clean, block_action.is_some() || chrome_click) {
                 self.send(C2D::RestartTerminal { id });
             }
             // A click on the covered prompt row is a click on OUR prompt —
@@ -812,7 +841,7 @@ impl App {
                 if let Some(st) = self.composers.get_mut(&id) {
                     st.want_focus = true;
                 }
-            } else if plain_mods && block_action.is_none() {
+            } else if plain_mods && block_action.is_none() && !chrome_click {
                 // r2-02 busy-scoped click-to-yield: WHILE A COMMAND RUNS (no
                 // latch, no cover, no armed episode), a plain click on the
                 // live rows (the cursor's row and below) hands the keyboard
@@ -1033,6 +1062,9 @@ impl App {
             // r2-04: the shell worlds the composer's Up arrow is scoped by.
             if let Some(st) = self.composers.get_mut(&id) {
                 st.shell_hist = self.shell_hist.get(&id).cloned();
+                // r2-09 (integrated): the nested chain crossed to another
+                // machine (a typed ssh) — Tab's remote witness for WSL tabs.
+                st.nested_remote = nested_chain_is_remote(self.state.terminal(id).and_then(|t| t.nested_chain.as_ref()));
             }
             // remote-completion: disjoint field borrows — the cache is read
             // beside the composer it serves, never through it.
@@ -1296,7 +1328,7 @@ impl App {
         {
             // Like ← Back: this frame still paints the dashboard (no blank
             // frame), the next one the terminal.
-            self.central_view = CentralView::Terminal;
+            self.leave_dashboard();
         }
 
         // A folder deleted while its dashboard is up: fall back to the
@@ -1348,7 +1380,7 @@ impl App {
                 ui.set_height(40.0);
                 ui.horizontal_centered(|ui| {
                     if ghost_button_auto(ui, "\u{2190} Back", TEXT_SECONDARY).clicked() {
-                        self.central_view = CentralView::Terminal;
+                        self.leave_dashboard();
                     }
                     ui.add_space(4.0);
                     // Title + count as ONE single-line job: the two sizes
@@ -1859,6 +1891,15 @@ mod tests {
     #[test]
     fn dead_click_relaunches_only_a_plain_body_click() {
         assert!(relaunch_on_click(true, true, true, false), "the plain body click");
+        // r2-09 (integrated): the nested-remote witness for Tab.
+        let chain = |cmds: &[&str]| crate::state::NestedChain {
+            cmds: cmds.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(nested_chain_is_remote(Some(&chain(&["ssh ubuntu@vps-trader"]))));
+        assert!(nested_chain_is_remote(Some(&chain(&["ssh ubuntu@vps-trader", "sudo su"]))));
+        assert!(!nested_chain_is_remote(Some(&chain(&["sudo su"]))), "a local sudo su");
+        assert!(!nested_chain_is_remote(None));
         assert!(!relaunch_on_click(false, true, true, false), "running / asleep / reconnecting");
         assert!(!relaunch_on_click(true, false, true, false), "a modifier click (Ctrl = link)");
         assert!(

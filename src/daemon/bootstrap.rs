@@ -2009,6 +2009,13 @@ pub fn mint_token() -> String {
     format!("{v:016x}")
 }
 
+/// Test seam: the generated ps1 body (no banner), for tests outside this
+/// module that run it in a real PowerShell (`session::dot_source`).
+#[cfg(test)]
+pub(crate) fn tests_render_script(token: &str) -> String {
+    render_script(token, false)
+}
+
 /// The generated ps1 body for a spawn (testable core of `write_script`).
 fn render_script(token: &str, banner: bool) -> String {
     TEMPLATE

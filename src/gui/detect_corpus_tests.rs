@@ -1828,10 +1828,9 @@ fn corpus_cli_attribution() {
     for (cmd, known) in [
         ("ssh ubuntu@vps-trader", None),
         ("ssh -p 2222 ubuntu@vps-trader", None),
-        (
-            "ssh -tp 2222 ubuntu@vps-trader",
-            Some("B03-ssh-grammars-disagree"),
-        ),
+        // Fixed at the round-2 integration (`state::ssh_destination` reads
+        // flag clusters like `ssh_interactive_login`).
+        ("ssh -tp 2222 ubuntu@vps-trader", None),
     ] {
         l.eq(
             format!("ssh-argv/{cmd}"),

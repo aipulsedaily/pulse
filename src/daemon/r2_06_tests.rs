@@ -433,7 +433,7 @@ fn a_deleted_terminal_leaves_no_io_lane_behind() {
     let core = test_core();
     let id = Uuid::new_v4();
     super::lockorder_tests::add_ssh_terminal(&core, id);
-    core.completion.lock().insert(id, Default::default());
+    core.comp_on_init(id, 0, 0, "bash");
     core.nested_retry.lock().insert(id, 1);
     assert!(core.io_candidates().contains(&id), "premise: a hooked terminal is an io candidate");
     core.delete_terminal_inner(id);

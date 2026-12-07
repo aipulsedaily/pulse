@@ -54,6 +54,8 @@ mod r16_a_tests;
 mod r10_c_tests;
 #[cfg(test)]
 mod r2_06_tests;
+#[cfg(test)]
+mod r2_int_tests;
 
 /// TEST ONLY: named contested points on production paths. A test ARMS a
 /// point and gets told the moment the production path reaches it (right
@@ -6561,7 +6563,9 @@ impl Core {
         let mut ids: HashSet<Uuid> = HashSet::new();
         ids.extend(self.reestablish.lock().keys().copied());
         ids.extend(self.nesthooks.lock().keys().copied());
-        ids.extend(self.completion.lock().keys().copied());
+        // r2-06 follow-up: only terminals with completion work (see
+        // `CompState::needs_io`) — not every hooked pwsh/cmd tab.
+        ids.extend(self.completion.lock().iter().filter(|(_, s)| s.needs_io()).map(|(id, _)| *id));
         ids.extend(self.persist.lock().keys().copied());
         let owned = self.test_upload_scope();
         ids.extend(persist::upload_ids().into_iter().filter(|u| owned.as_ref().is_none_or(|o| o.contains(u))));

@@ -204,6 +204,46 @@ impl Core {
         true
     }
 
+    /// r2-06 follow-up (integrated at round 2): a terminal that has exited,
+    /// or is asleep / falling asleep, can never render a prompt, print the
+    /// awaited output or close a block — the code its waiter fails with, or
+    /// None while it lives. The sweeps that fail such waiters (`resolve_exit_
+    /// waiters`, sleep's `fail_waiters_for`) run once; a waiter listed just
+    /// AFTER its sweep was missed, and the post-push rechecks used to answer
+    /// from the blocks map alone — `wait --prompt` racing an exit answered
+    /// `Prompt` on a dead terminal (its dangling record had just closed).
+    /// A deleted id is `claim_back_if_deleted`'s.
+    fn ended_code(&self, id: Uuid) -> Option<(&'static str, &'static str)> {
+        let st = self.state.lock();
+        let t = st.terminal(id)?;
+        if t.asleep {
+            Some(("asleep", "the terminal fell asleep before the condition could occur"))
+        } else if t.status != crate::state::TermStatus::Running {
+            Some(("exited", "the session exited before the condition could occur"))
+        } else {
+            None
+        }
+    }
+
+    /// Claim this (listed) waiter back and fail it when its terminal ended
+    /// (`ended_code`). Returns true when handled.
+    fn claim_back_if_ended(&self, client: &Arc<ClientConn>, req_id: u64, id: Uuid) -> bool {
+        let Some((code, msg)) = self.ended_code(id) else {
+            return false;
+        };
+        if let Some(w) = self.claim_waiter(client, req_id) {
+            self.waiter_reply(
+                &w.client,
+                w.req_id,
+                CtlBody::Err {
+                    code: code.into(),
+                    msg: msg.into(),
+                },
+            );
+        }
+        true
+    }
+
     /// L-10: close the check→push TOCTOU. The registration-time immediate
     /// check and `push_waiter` share no lock; a resolution firing between
     /// them ran its resolve pass BEFORE this waiter was in the list, parking
@@ -226,7 +266,11 @@ impl Core {
             map.get(&id)
                 .and_then(|s| first_close_at_or_after(&s.recs, after_off).cloned())
         };
-        let Some(rec) = hit else { return };
+        let Some(rec) = hit else {
+            // No close to report, and none can come from an ended terminal.
+            self.claim_back_if_ended(client, req_id, id);
+            return;
+        };
         let Some(w) = self.claim_waiter(client, req_id) else { return };
         let body = match w.kind {
             WaiterKind::BlockClose {
@@ -250,7 +294,7 @@ impl Core {
         req_id: u64,
         id: Uuid,
     ) {
-        if self.claim_back_if_deleted(client, req_id, id) {
+        if self.claim_back_if_deleted(client, req_id, id) || self.claim_back_if_ended(client, req_id, id) {
             return;
         }
         let at_prompt = {
@@ -320,9 +364,34 @@ impl Core {
                 let _ = self.push_waiter(w);
                 return;
             };
+            // r2-06 follow-up: under a flood every claim window sees growth,
+            // so this loop could hold a connection thread past the wait's
+            // own deadline — the timeout sweep never sees a claimed waiter.
+            if w.deadline_ms <= now_ms() {
+                self.waiter_reply(
+                    &w.client,
+                    w.req_id,
+                    CtlBody::Err {
+                        code: "timeout".into(),
+                        msg: "condition did not occur within the timeout".into(),
+                    },
+                );
+                return;
+            }
             let mut hit = None;
             {
                 if journal.lock().absolute_len() <= ow.fed_to {
+                    if let Some((code, msg)) = self.ended_code(id) {
+                        self.waiter_reply(
+                            &w.client,
+                            w.req_id,
+                            CtlBody::Err {
+                                code: code.into(),
+                                msg: msg.into(),
+                            },
+                        );
+                        return;
+                    }
                     if self.push_waiter(w).is_err() {
                         self.waiter_reply(
                             &Arc::downgrade(client),
@@ -351,6 +420,11 @@ impl Core {
                     let chunk = {
                         let j = journal.lock();
                         let head = j.absolute_len();
+                        // r2-06 follow-up: a compaction may have cut the
+                        // head past `from`; `read_range` then returns bytes
+                        // from the new base, so counting them from the old
+                        // `from` re-read the same first window many times.
+                        from = from.max(j.base());
                         if from >= head {
                             break;
                         }
@@ -374,6 +448,19 @@ impl Core {
                     w.req_id,
                     CtlBody::Waited {
                         hit: WaitHit::Output { line, at_off },
+                    },
+                );
+                return;
+            }
+            // The gap is consumed with no match: an ended terminal will print
+            // nothing more (r2-06 follow-up — see `ended_code`).
+            if let Some((code, msg)) = self.ended_code(id) {
+                self.waiter_reply(
+                    &w.client,
+                    w.req_id,
+                    CtlBody::Err {
+                        code: code.into(),
+                        msg: msg.into(),
                     },
                 );
                 return;

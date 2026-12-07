@@ -473,6 +473,8 @@ mod tests {
             scope: crate::protocol::SCOPE_FULL,
             self_session: None,
             proto,
+            sock: None,
+            token: None,
         });
         core.clients.lock().push(c);
         rx

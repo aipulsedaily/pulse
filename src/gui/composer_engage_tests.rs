@@ -872,16 +872,27 @@ fn an_unreadable_nested_prompt_yields_after_the_stall() {
 /// gets the keys; a hidden-cursor spinner that keeps repainting does not.
 #[test]
 fn a_silent_hidden_cursor_ui_gets_the_keyboard() {
+    // (Integration: the row is no question `prompt_detect` reads, so the
+    // hidden-cursor rule itself is what decides here. A row it does read —
+    // prompts' `? Project name: › …` — yields even sooner, below.)
     let (mut b, mut st) = armed();
     let t = run(&mut st, &mut b, "npm create vite@latest");
     let recs = [open("npm create vite@latest")];
     st.tick(&b, &recs, true, false, false, t);
-    let t2 = out(&mut st, &mut b, "\x1b[?25l? Project name: \u{203a} vite-project".as_bytes());
+    let t2 = out(&mut st, &mut b, "\x1b[?25l  Scaffolding vite-project".as_bytes());
     let wake = st.tick(&b, &recs, true, false, false, t2 + HEUR_QUIET + Duration::from_millis(10));
     assert_eq!(st.mode, ComposerMode::Compose, "not silent long enough yet");
     assert!(wake.is_some_and(|w| w <= t2 + HIDDEN_QUIET));
     st.tick(&b, &recs, true, false, false, t2 + HIDDEN_QUIET + Duration::from_millis(5));
     assert!(yielded(&st), "the prompt UI owns the keys: {:?}", st.mode);
+
+    let (mut b, mut st) = armed();
+    let t = run(&mut st, &mut b, "npm create vite@latest");
+    let recs = [open("npm create vite@latest")];
+    st.tick(&b, &recs, true, false, false, t);
+    let t2 = out(&mut st, &mut b, "\x1b[?25l? Project name: \u{203a} vite-project".as_bytes());
+    st.tick(&b, &recs, true, false, false, t2 + HEUR_QUIET + Duration::from_millis(10));
+    assert!(yielded(&st), "r2-02's survey classifier answers before the hidden-cursor wait: {:?}", st.mode);
 
     let (mut b, mut st) = armed();
     let t = run(&mut st, &mut b, "npm install");
@@ -897,4 +908,43 @@ fn a_silent_hidden_cursor_ui_gets_the_keyboard() {
     for p in ["root@box:/#", "C:\\Users\\alice>", "tcp@host />", "PS /home/tcp>", "host%", "host#"] {
         assert!(looks_like_shell_prompt(p, 1), "{p:?} is still a shell prompt");
     }
+}
+
+/// r2-02 (integrated at round 2): a program's question that happens to end
+/// in a prompt sigil (`Press any key > `) is no nested shell prompt: the D2
+/// latch never mints over it (the classifier alone read `> ` as a prompt, and
+/// the composer armed over the question, taking its answer).
+#[test]
+fn a_question_ending_in_a_sigil_never_mints_the_heuristic_latch() {
+    let (mut b, mut st) = armed();
+    let t = run(&mut st, &mut b, "sudo su");
+    let recs = [open("sudo su")];
+    assert!(looks_like_shell_prompt("Press any key > ", 0), "premise: the shape alone passes");
+    let t2 = out(&mut st, &mut b, b"Press any key > ");
+    st.tick(&b, &recs, true, true, false, t);
+    st.tick(&b, &recs, true, true, false, settled(t2));
+    assert!(st.heur.is_none(), "a question is not a nested prompt");
+    assert!(st.heur_cover_row.is_none(), "nor covered as one");
+}
+
+/// r2-02 (integrated at round 2): the manual `❯ Compose` offer stands down
+/// over a question at the cursor. Without a live latch any question vetoes;
+/// under one only a secret does (a stale latch must never put a password in
+/// a visible editor), and a shell prompt never does.
+#[test]
+fn the_compose_offer_stands_down_over_a_question() {
+    let at = |row: &[u8]| {
+        let mut b = TermBackend::new(GridSize { cols: 60, rows: 8, cell_width: 8.0, cell_height: 16.0 });
+        b.advance_live(row);
+        b
+    };
+    let confirm = at(b"Proceed ([y]/n)? ");
+    let secret = at(b"[sudo] password for u: ");
+    let prompt = at(b"u@box:~$ ");
+    assert!(question_vetoes_arm(&confirm, false));
+    assert!(question_vetoes_arm(&secret, false));
+    assert!(!question_vetoes_arm(&prompt, false));
+    assert!(question_vetoes_arm(&secret, true), "a secret vetoes even under a latch");
+    assert!(!question_vetoes_arm(&confirm, true), "a certified prompt keeps its offer");
+    assert!(!question_vetoes_arm(&prompt, true));
 }

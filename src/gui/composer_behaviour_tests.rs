@@ -670,6 +670,20 @@ fn dropped_text_over_search_joins_the_real_draft() {
     assert_eq!(st.draft, "cat 'C:\\f.txt'");
 }
 
+/// r2-09 (integrated): only exactly Ctrl+R opens the history search —
+/// Ctrl+Shift+R (whose job is walking back once it is open) and Ctrl+Alt+R
+/// (AltGr+R on many layouts) do not.
+#[test]
+fn only_exactly_ctrl_r_opens_the_search() {
+    let mut r = Rig::new(&["git a", "git b"]);
+    r.press(Key::R, CTRL_SHIFT);
+    assert!(!r.st.search_active(), "Ctrl+Shift+R");
+    r.press(Key::R, CTRL | Modifiers::ALT);
+    assert!(!r.st.search_active(), "Ctrl+Alt+R");
+    r.press(Key::R, CTRL);
+    assert!(r.st.search_active(), "Ctrl+R");
+}
+
 /// Ctrl+Shift+R walks the results backwards (wrapping); Ctrl+G aborts and
 /// restores the stash; a multi-line paste into the query is flattened.
 #[test]

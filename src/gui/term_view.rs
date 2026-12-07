@@ -541,6 +541,11 @@ pub fn show(
         vs.deferred_click = None;
         vs.toolbar_press = None;
     }
+    // r2-07 (wired at the round-2 integration): while the user's drag is in
+    // progress, output never clears the selection (`clear_live_selection_on_
+    // output`). This is the one point per frame where `vs.dragging` is final
+    // (input processed, a lost release already un-held above).
+    backend.selection_held = vs.dragging;
     // Same class for a stranded right-click-forward latch (release lost to
     // focus loss / pointer leaving the grid mid-press): the app already
     // missed the release — never let the latch leak onto a future press.
@@ -4501,6 +4506,26 @@ mod tests {
         );
         assert!(o.write.is_empty(), "a drag is never forwarded");
         assert!(b.selection_text().is_some_and(|t| !t.is_empty()), "it selected");
+    }
+
+    /// r2-07 + r2-10 (wired at the round-2 integration): the view tells the
+    /// backend a selection drag is in progress (`selection_held`), so output
+    /// streaming meanwhile never clears the selection under the pointer; the
+    /// release (or a lost one) un-holds it.
+    #[test]
+    fn a_drag_in_progress_holds_the_selection_against_output() {
+        let mut b = backend_with_lines(24, 10);
+        let mut rig = Rig::new();
+        let none = egui::Modifiers::NONE;
+        let (a, z) = (cell_pos(2, 1), cell_pos(12, 1));
+        rig.frame(&mut b, vec![egui::Event::PointerMoved(a)], none);
+        rig.frame(&mut b, vec![press(a, PointerButton::Primary, true)], none);
+        rig.frame(&mut b, vec![egui::Event::PointerMoved(z)], none);
+        assert!(b.selection_held, "mid-drag: held");
+        b.advance_live(b"streamed line\r\n");
+        assert!(b.selection_text().is_some_and(|t| !t.is_empty()), "output kept the selection");
+        rig.frame(&mut b, vec![press(z, PointerButton::Primary, false)], none);
+        assert!(!b.selection_held, "released: no longer held");
     }
 
     /// BUG (r2-10, input latency): `Event::Key` was encoded with the

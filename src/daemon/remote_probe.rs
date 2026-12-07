@@ -449,9 +449,12 @@ pub fn sidecar_matches(s: &ProbeSidecar, cli: &InnerCli) -> bool {
 /// The sidecar's block_key must name a record whose command still parses to
 /// the same adapter (rec.cmd re-run through analyze_cmdline) — a daemon
 /// restart between M0 and M3 re-joins through the persisted blocks sidecar.
+/// r2-03 (integrated, Neon #22): through `analyze_cmdline_with_cd`, the
+/// classifier the hook path uses — the line Pulse itself types on a resume
+/// (`cd '<dir>' && claude --resume <id>`) re-parses to its adapter too.
 pub fn block_key_confirms(rec_cmd: Option<&str>, cli: &InnerCli) -> bool {
     rec_cmd.is_some_and(|cmd| {
-        super::tracker::analyze_cmdline(cmd, &cli.cwd).is_some_and(|i| i.adapter == cli.adapter)
+        super::tracker::analyze_cmdline_with_cd(cmd, &cli.cwd).is_some_and(|i| i.adapter == cli.adapter)
     })
 }
 
@@ -498,7 +501,7 @@ fn sidecar_valid(core: &super::Core, id: Uuid, s: &ProbeSidecar, cli: &InnerCli)
     };
     #[cfg(test)]
     super::testpoint::note_gen("probe-sidecar-finished", id, u64::from(finished));
-    block_key_confirms(rec_cmd.as_deref(), cli) && !finished && !later.iter().any(|c| super::tracker::analyze_cmdline(c, &cli.cwd).is_some())
+    block_key_confirms(rec_cmd.as_deref(), cli) && !finished && !later.iter().any(|c| super::tracker::analyze_cmdline_with_cd(c, &cli.cwd).is_some())
 }
 
 /// R15 (B4, Astra 8), pure: did the CLI command of a block record END on
@@ -1706,6 +1709,9 @@ mod tests {
         assert!(!block_key_confirms(Some("git status"), &cli));
         assert!(!block_key_confirms(Some("codex"), &cli));
         assert!(!block_key_confirms(None, &cli)); // key names no rec ⇒ invalid
+        // r2-03 (integrated): the resume line Pulse types re-parses too.
+        assert!(block_key_confirms(Some("cd '/srv/my bot' && claude --verbose"), &cli));
+        assert!(block_key_confirms(Some("cd /srv/bot; claude"), &cli));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

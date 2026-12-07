@@ -40,11 +40,21 @@ pub fn gui_proto_verdict(proto: u32) -> Result<(), String> {
 /// OLDER running service cannot read what it sends (its Snapshot and its
 /// session listing grew in this generation): refuse to connect, honestly,
 /// instead of failing to decode and retrying forever.
+///
+/// r2-06 follow-up (integrated at round 2): a NEWER service is refused too.
+/// It refuses this client's `Hello2` itself (`gui_proto_verdict` on its
+/// side), so connecting could only end in that refusal — an older window
+/// then reconnected every 2s forever instead of saying why.
 pub fn daemon_proto_verdict(daemon: u32) -> Result<(), String> {
     if daemon < PROTO {
         Err(format!(
             "the running Pulse service speaks protocol {daemon}, this Pulse speaks {PROTO}: \
              restart Pulse (quit it from the tray) so both come from the same version"
+        ))
+    } else if daemon > PROTO {
+        Err(format!(
+            "the running Pulse service is newer (protocol {daemon}) than this Pulse ({PROTO}): \
+             close this Pulse and open it again so both come from the same version"
         ))
     } else {
         Ok(())
@@ -1225,6 +1235,8 @@ mod mixed_version_fixture {
         assert!(!read_right, "a proto-15 reader cannot read a proto-16 listing");
         assert!(daemon_proto_verdict(PROTO - 1).is_err(), "a newer client refuses an older service");
         assert!(daemon_proto_verdict(PROTO).is_ok());
+        // r2-06 follow-up: and a newer service, which refuses this client.
+        assert!(daemon_proto_verdict(PROTO + 1).is_err(), "an older client is told about a newer service");
     }
 
     /// G10: why an older GUI is refused up front — a proto-16 status is

@@ -32,10 +32,31 @@ use crate::state::{path_namespace, shell_family, PathNamespace, ShellFamily, Ter
 /// written (disk error).
 const PS_PROMPT_WRAPPER: &str = "$o=$function:prompt; function prompt { $p=$ExecutionContext.SessionState.Path.CurrentLocation.Path; [Console]::Write(([char]27+']9;9;'+$p+[char]7)); if($o){& $o}else{'PS '+$p+'> '} }";
 
+/// r2-08 (integrated): the longest a pre-armed block close waits for its
+/// 133;A anchor while output keeps arriving (see the ingest loop).
+const PRE_CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Has a close armed at `since` waited past `PRE_CLOSE_DEADLINE`?
+fn pre_close_overdue(since: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(since) >= PRE_CLOSE_DEADLINE
+}
+
 /// Dot-source statement for the bootstrap script, single-quoted with embedded
 /// quotes doubled (same escaping as the Set-Location below).
+///
+/// r2-08 (integrated): the script's TEXT is read and dot-sourced as a script
+/// block, never as a script FILE. Windows' default execution policy
+/// (Restricted, on every machine nobody changed) refuses `. '<file>.ps1'`
+/// with a PSSecurityException — a fresh pwsh tab then showed a red error and
+/// had no hooks at all (no blocks, no composer arming, no cwd). Execution
+/// policy governs script files only; a script block built from text runs
+/// under any policy, so nothing about the user's policy is touched or needs
+/// to be. The file is read as UTF-8 (the generator writes UTF-8), on 5.1 too.
 fn dot_source(script: &Path) -> String {
-    format!(". '{}'", script.to_string_lossy().replace('\'', "''"))
+    format!(
+        ". ([ScriptBlock]::Create([IO.File]::ReadAllText('{}')))",
+        script.to_string_lossy().replace('\'', "''")
+    )
 }
 
 /// PowerShell args for a restore-spawn: the bootstrap dot-source (block
@@ -1092,10 +1113,28 @@ pub fn spawn_with(
                 // reordered text frame lands well inside it on slow rigs.
                 const PRE_CLOSE_QUIESCE: std::time::Duration =
                     std::time::Duration::from_millis(40);
+                // r2-08 (integrated): ...and when the stream NEVER goes quiet
+                // (a background job printing behind a prompt whose 133;A was
+                // lost), the close still lands once it has been armed for
+                // `PRE_CLOSE_DEADLINE` — the command ended at its pre; only
+                // the finer anchor is given up. Without it the block stayed
+                // open and the terminal read busy for as long as the output.
+                let mut armed_since: Option<Instant> = None;
                 loop {
-                    let first = if ingest_core.block_pre_close_armed(id) {
+                    let armed = ingest_core.block_pre_close_armed(id);
+                    if !armed {
+                        armed_since = None;
+                    }
+                    let first = if armed {
+                        let since = *armed_since.get_or_insert_with(Instant::now);
                         match chunk_rx.recv_timeout(PRE_CLOSE_QUIESCE) {
-                            Ok(c) => c,
+                            Ok(c) => {
+                                if pre_close_overdue(since, Instant::now()) {
+                                    ingest_core.flush_block_pre_close(id);
+                                    armed_since = None;
+                                }
+                                c
+                            }
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 ingest_core.flush_block_pre_close(id);
                                 continue;
@@ -1828,7 +1867,7 @@ mod path_tests {
             vec![
                 "-NoExit".to_string(),
                 "-Command".into(),
-                ". 'C:\\tc\\bootstrap\\a.ps1'; Set-Location -LiteralPath 'C:\\Users\\o''brien\\proj'; claude --resume 1234"
+                ". ([ScriptBlock]::Create([IO.File]::ReadAllText('C:\\tc\\bootstrap\\a.ps1'))); Set-Location -LiteralPath 'C:\\Users\\o''brien\\proj'; claude --resume 1234"
                     .into(),
             ]
         );
@@ -1836,8 +1875,73 @@ mod path_tests {
         let args = powershell_restore_command(Some(Path::new("C:\\b.ps1")), None, None);
         assert_eq!(
             args,
-            vec!["-NoExit".to_string(), "-Command".into(), ". 'C:\\b.ps1'".into()]
+            vec![
+                "-NoExit".to_string(),
+                "-Command".into(),
+                ". ([ScriptBlock]::Create([IO.File]::ReadAllText('C:\\b.ps1')))".into()
+            ]
         );
+    }
+
+    /// r2-08 (integrated): a pre-armed close waiting for its 133;A has an
+    /// absolute limit, so output that never goes quiet cannot hold the block
+    /// open (the quiescence timeout alone restarts with every chunk).
+    #[test]
+    fn a_pre_armed_close_has_a_deadline() {
+        let t = std::time::Instant::now();
+        assert!(!super::pre_close_overdue(t, t));
+        assert!(!super::pre_close_overdue(t, t + super::PRE_CLOSE_DEADLINE / 2));
+        assert!(super::pre_close_overdue(t, t + super::PRE_CLOSE_DEADLINE));
+        assert!(!super::pre_close_overdue(t + super::PRE_CLOSE_DEADLINE, t), "a clock step back never fires it");
+    }
+
+    /// r2-08 HIGH (integrated): the hooks load under Windows' DEFAULT
+    /// execution policy. Runs the real `dot_source` statement against a real
+    /// generated bootstrap in a real `powershell.exe -ExecutionPolicy
+    /// Restricted` (a process-scope flag for this one child; no machine or
+    /// user policy is read or changed) and requires the bootstrap's `init`
+    /// and, from the installed prompt, a `pre`. Control: in the same
+    /// Restricted process the old `. '<file>'` form loads nothing — when the
+    /// child really is Restricted (a Group Policy can override the flag; then
+    /// the control is skipped, the main assertion still holds).
+    #[test]
+    fn hooks_load_under_the_restricted_execution_policy() {
+        let dir = std::env::temp_dir().join(format!("pulse-dotsrc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A quote in the path exercises the escaping too.
+        let script = dir.join("o'brien.ps1");
+        std::fs::write(&script, crate::daemon::bootstrap::tests_render_script("0123456789abcdef")).unwrap();
+        let run = |cmd: String| {
+            let out = crate::hidden_command("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Restricted", "-Command"])
+                .arg(cmd)
+                .output()
+                .expect("powershell.exe runs");
+            (
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            )
+        };
+        let probe = "if ((Get-ExecutionPolicy) -eq 'Restricted') { [Console]::Write('<R>') }; ";
+        let (new_out, new_err) = run(format!("{probe}{}; $null = prompt", super::dot_source(&script)));
+        let (old_out, old_err) = run(format!(
+            "{probe}. '{}'; $null = prompt",
+            script.to_string_lossy().replace('\'', "''")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let init = "\x1b]7717;0123456789abcdef;init;";
+        let pre = "\x1b]7717;0123456789abcdef;pre;";
+        assert!(
+            new_out.contains(init) && new_out.contains(pre),
+            "the bootstrap must load and install its prompt: {new_out:?} {new_err:?}"
+        );
+        assert!(!new_err.contains("PSSecurityException"), "{new_err}");
+        if old_out.starts_with("<R>") {
+            assert!(
+                !old_out.contains(init),
+                "control: a Restricted process refuses the file form: {old_out:?} {old_err:?}"
+            );
+        }
     }
 
     /// The drive-root trap, now guarded for BOTH producers (OSC 9;9 and the

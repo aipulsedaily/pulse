@@ -502,8 +502,28 @@ fn leading_glyph_prompt(t: &str) -> bool {
     }
 }
 
+/// r2-09 (integrated, Neon #18): the cwd Tab completes in. Outside a
+/// heuristic episode, the terminal's tracked cwd. Inside one (a nested shell
+/// Pulse could not hook), the outer shell's cwd is a different shell's — it
+/// completed local Windows files at a root prompt on a server. There, only a
+/// POSIX-absolute cwd parsed from the nested prompt is used (completion then
+/// asks the remote lane, which answers or honestly declines); anything else
+/// (`~`, no parse) means no completion. `None` = Tab completes nothing
+/// (the press is still consumed: never a literal tab).
+fn tab_cwd_for<'a>(
+    heur_episode: bool,
+    heur_cwd: Option<&'a str>,
+    prompt_cwd: Option<&'a str>,
+) -> Option<Option<&'a str>> {
+    if !heur_episode {
+        return Some(prompt_cwd);
+    }
+    heur_cwd.filter(|c| c.starts_with('/')).map(Some)
+}
+
 /// D2: best-effort cwd parsed from the PROMPT TEXT itself (display only —
-/// never persisted, never fed to completion). Handles the two dominant
+/// never persisted; Tab uses it only when POSIX-absolute, `tab_cwd_for`).
+/// Handles the two dominant
 /// shapes: `user@host:path$ ` (the segment between the last `:` and the
 /// sigil, `@` required before the colon so `C:\…>` never parses) and the
 /// RHEL `[user@host dir]# ` bracket form (the last space-separated token).
@@ -1496,6 +1516,12 @@ pub struct ComposerState {
     /// r2-01: `last_pre` at the latest dispatch. A DEMOTE may only flush the
     /// queue into a prompt that came back AFTER it (`last_pre` moved on).
     dispatch_pre: u64,
+    /// r2-09 (integrated, Neon #1): the terminal's open nested-shell chain
+    /// crossed to another machine (a typed `ssh host` from this tab). Set by
+    /// the app each frame from `TerminalMeta::nested_chain`. A WSL tab's
+    /// POSIX cwd cannot tell its own distro from the server in front, so
+    /// this witness is what moves Tab to the remote lane there.
+    pub(crate) nested_remote: bool,
 }
 
 impl ComposerState {
@@ -1568,6 +1594,7 @@ impl Default for ComposerState {
             modes_on_since: None,
             latch_open: None,
             dispatch_pre: 0,
+            nested_remote: false,
         }
     }
 }
@@ -1623,7 +1650,7 @@ impl ComposerState {
     /// cursor row reads as a nested-shell prompt right now").
     fn cursor_row_is_prompt(&self, backend: &TermBackend) -> Option<i32> {
         let (prefix, gap) = backend.cursor_prefix_gap();
-        if !looks_like_shell_prompt(&prefix, gap) {
+        if !looks_like_shell_prompt(&prefix, gap) || cursor_row_asks(backend) {
             return None;
         }
         let line = backend.cursor_line();
@@ -1763,7 +1790,7 @@ impl ComposerState {
             return Some(deadline);
         }
         let (prefix, gap) = backend.cursor_prefix_gap();
-        if !looks_like_shell_prompt(&prefix, gap) {
+        if !looks_like_shell_prompt(&prefix, gap) || cursor_row_asks(backend) {
             return None;
         }
         let line = backend.cursor_line();
@@ -3018,6 +3045,10 @@ impl ComposerState {
         // runs first so this frame's gate/lane logic sees the real draft.
         if self.mode != ComposerMode::Compose {
             self.search_close_quiet();
+            // r2-09 (integrated, Neon #17): a Tab owed a remote listing is
+            // abandoned when the editor leaves Compose; coming back later
+            // with the same draft must not apply a stale completion.
+            self.tab_wait = None;
         }
         // D2 heuristic latch maintenance — BEFORE the gate reads inputs so
         // this frame's verdict sees the fresh truth. Drop a dead latch
@@ -3653,6 +3684,12 @@ impl ComposerState {
     /// `ShellFamily` forever while a POSIX shell sits in front of the user,
     /// and the tracked cwd is the witness that says so.
     fn tab_fam(&self, cwd: Option<&str>) -> complete::Family {
+        // r2-09 (integrated, Neon #1): a WSL tab with a typed ssh in front
+        // completed the LOCAL distro's `/etc`, `/home`… for a server's
+        // prompt; the nested-remote witness sends it to the remote lane.
+        if self.nested_remote && matches!(self.fam, complete::Family::Wsl { .. }) {
+            return complete::Family::Remote;
+        }
         complete::effective_family(&self.fam, cwd)
     }
 
@@ -3750,13 +3787,19 @@ impl ComposerState {
     /// honest cost of a directory on another machine, and it never touches
     /// the submit path: `comp_request` is a side channel, and a pending wait
     /// holds no lock, no byte and no key.
+    /// `caret_byte` is the editor caret now (None = unknown): r2-09
+    /// (integrated, Neon #17) — a caret moved since the press abandons the
+    /// wait too, like any edit (completing at the old caret would rewrite a
+    /// token the user has moved away from).
     pub(crate) fn tab_retry(
         &mut self,
         cwd: Option<&str>,
+        caret_byte: Option<usize>,
         remote: Option<&dyn complete::RemoteDirs>,
     ) -> Option<usize> {
         let w = self.tab_wait.as_ref()?;
-        if w.draft != self.draft || self.search.is_some() {
+        let moved = caret_byte.is_some_and(|c| c != w.caret_byte);
+        if w.draft != self.draft || self.search.is_some() || moved {
             self.tab_wait = None;
             return None;
         }
@@ -5212,6 +5255,29 @@ pub fn kbd_toggle_available(st: &ComposerState, backend: &TermBackend, running: 
         .is_some_and(|p| p.kind == super::prompt_detect::PromptKind::Secret)
 }
 
+/// r2-02 (integrated at round 2): the cursor row is a program's QUESTION by
+/// `prompt_detect`'s row classifier (`Press any key > `, `login: `,
+/// `Proceed ([y]/n)? `) — never a shell prompt for the heuristic latch's mint
+/// or its optimistic cover, whatever `looks_like_shell_prompt` reads into its
+/// sigil. The row classifier alone: the arrow-key menu hint scans rows
+/// AROUND the cursor, and a finished menu's footer left above a fresh nested
+/// prompt (claude exiting inside `sudo su`) must not keep that prompt raw.
+fn cursor_row_asks(backend: &TermBackend) -> bool {
+    let p = super::prompt_detect::probe(backend);
+    super::prompt_detect::classify_row(&p.text, p.gap).is_some()
+}
+
+/// The `arm_available` veto (see its call site).
+fn question_vetoes_arm(backend: &TermBackend, latched: bool) -> bool {
+    let p = super::prompt_detect::probe(backend);
+    if latched {
+        super::prompt_detect::classify_row(&p.text, p.gap)
+            .is_some_and(|q| q.kind == super::prompt_detect::PromptKind::Secret)
+    } else {
+        super::prompt_detect::classify(&p).is_some()
+    }
+}
+
 /// Draw the composer and route its input. Returns bytes to ship and whether
 /// the composer holds egui focus this frame.
 ///
@@ -5278,6 +5344,15 @@ pub fn show(
     // latch down; the episode spans the whole nested visit).
     let heur_episode = state.heur_episode;
     let heur_armed = heur_episode && state.heur_live(backend);
+    // r2-09 (integrated, Neon #18): the cwd Tab completes in — inside a
+    // heuristic episode, the nested shell's own (parsed from its prompt),
+    // never the outer shell's (`tab_cwd_for`).
+    let heur_tab_cwd = if heur_episode {
+        heur_armed.then(|| heur_prompt_cwd(&backend.cursor_row_text())).flatten()
+    } else {
+        None
+    };
+    let tab_cwd = tab_cwd_for(heur_episode, heur_tab_cwd.as_deref(), prompt_cwd);
     // SLEEP §7.3: the lane presents asleep this frame — swaps the Run slot
     // to the accent `Wake ▸` (same fixed slot, stable chrome F3). The flag
     // check covers the one-frame Snapshot-before-tick window.
@@ -5502,7 +5577,16 @@ pub fn show(
     let cold_ok = !recs.is_empty()
         && recs.iter().all(|r| r.end_off.is_some())
         && recs.last().is_some_and(|r| r.epoch == epoch);
-    let arm_available = core_passes && !pre_shell_now && (inputs.at_prompt || cold_ok);
+    // r2-02 (integrated at round 2): never offer `❯ Compose` over a program's
+    // question at the cursor — the keys are its answer. Without a live latch
+    // (the cold-attach path) any question vetoes; under a live latch (the
+    // hooks certified a prompt) only a secret row does, so a stale latch can
+    // never put a password into a visible editor, and a finished menu's
+    // footer above a fresh prompt never hides the offer.
+    let arm_available = core_passes
+        && !pre_shell_now
+        && (inputs.at_prompt || cold_ok)
+        && !question_vetoes_arm(backend, inputs.at_prompt);
 
     // C2: while collapsed the band's pixels belong to the GRID — registering
     // a widget over them would steal hover from the terminal response and
@@ -5614,9 +5698,11 @@ pub fn show(
                         // Tab cycle's restore.
                         state.search_cancel();
                     }
-                } else if state.has_focus
-                    && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R))
-                {
+                } else if state.has_focus && consume_presses(ui, Key::R, ctrl_only) > 0 {
+                    // r2-09 (integrated): exactly Ctrl+R. `consume_key`
+                    // matches logically, ignoring Shift and Alt, so
+                    // Ctrl+Shift+R and Ctrl+Alt+R (AltGr+R on many layouts)
+                    // opened the search too.
                     state.search_begin();
                 }
             }
@@ -6024,9 +6110,10 @@ pub fn show(
                 // undo points after a second of stillness, so a quick
                 // `cd Us⇥` used to undo past the token). Steps WITHIN a
                 // cycle add none: Esc is the cycle's own revert.
-                if state.tab_wait.is_some() {
+                if let (true, Some(tab_cwd)) = (state.tab_wait.is_some(), tab_cwd) {
                     let pre_tab = state.draft.clone();
-                    if let Some(caret) = state.tab_retry(prompt_cwd, remote) {
+                    let now_caret = caret_byte_of(ui.ctx(), ed_id, &state.draft);
+                    if let Some(caret) = state.tab_retry(tab_cwd, Some(now_caret), remote) {
                         push_undo_point(ui.ctx(), ed_id, &pre_tab);
                         set_caret_chars(ui.ctx(), ed_id, caret);
                     }
@@ -6040,12 +6127,12 @@ pub fn show(
                     if let Some(caret) = state.tab_escape() {
                         set_caret_chars(ui.ctx(), ed_id, caret);
                     }
-                } else if fwd != back {
+                } else if let (true, Some(tab_cwd)) = (fwd != back, tab_cwd) {
                     let caret_byte = caret_byte_of(ui.ctx(), ed_id, &state.draft);
                     let fresh = !state.tab_active();
                     let pre_tab = state.draft.clone();
                     if let Some(caret) =
-                        state.tab_press(prompt_cwd, caret_byte, fwd - back, remote)
+                        state.tab_press(tab_cwd, caret_byte, fwd - back, remote)
                     {
                         if fresh {
                             push_undo_point(ui.ctx(), ed_id, &pre_tab);
@@ -6107,9 +6194,7 @@ pub fn show(
             // text itself (display only, never persisted), never the outer
             // shell's hook-fed cwd (which would be a stale claim about a
             // different shell). A parse miss shows the bare sigil.
-            let heur_cwd = heur_armed
-                .then(|| heur_prompt_cwd(&backend.cursor_row_text()))
-                .flatten();
+            let heur_cwd = heur_tab_cwd.clone();
             // Focus signal: the sigil is full ACCENT while the editor holds
             // the keyboard (and the window is active), dimmed otherwise —
             // the composer's equivalent of the grid's hollow cursor, faded
@@ -8145,13 +8230,13 @@ mod tests {
         assert_eq!(st.take_comp_request(), None, "drained exactly once");
         // Still nothing: the retry keeps waiting rather than giving up or
         // re-asking (the app owns the send, and it dedupes).
-        assert_eq!(st.tab_retry(Some("/root"), Some(&rem)), None);
+        assert_eq!(st.tab_retry(Some("/root"), None, Some(&rem)), None);
         assert_eq!(st.take_comp_request(), None, "a retry never re-asks");
 
         // The answer lands → the parked press completes, in the direction it
         // was pressed in.
         rem.answer("/root", &[("bots", true), ("alpha", true)]);
-        let caret = st.tab_retry(Some("/root"), Some(&rem)).unwrap();
+        let caret = st.tab_retry(Some("/root"), None, Some(&rem)).unwrap();
         assert_eq!(st.draft, "cd alpha/");
         assert_eq!(caret, st.draft.chars().count());
         assert!(st.tab_active(), "it is a live cycle, not a one-shot");
@@ -8171,6 +8256,44 @@ mod tests {
         let mut st = drafted("cd al");
         assert_eq!(st.tab_press(Some(r"C:\nope\xyz"), 5, 1, Some(&rem)), None);
         assert_eq!(st.take_comp_request(), None, "a local plan never asks");
+    }
+
+    /// r2-09 (integrated, Neon #1): a WSL tab with a typed ssh in front
+    /// completes through the remote lane (the server's files), never the
+    /// local distro's; without the witness it keeps its own WSL lane.
+    #[test]
+    fn a_wsl_tab_with_a_typed_ssh_completes_remotely() {
+        let wsl = complete::Family::Wsl { distro: Some("Ubuntu".into()) };
+        let mut st = ComposerState::for_draft("cd /e", wsl.clone());
+        assert_eq!(st.tab_fam(Some("/home/u")), wsl, "its own distro");
+        st.nested_remote = true;
+        assert_eq!(st.tab_fam(Some("/home/u")), complete::Family::Remote, "the server in front");
+    }
+
+    /// r2-09 (integrated, Neon #17): a Tab owed a remote listing is dropped
+    /// when the caret moved since the press, and when the editor left
+    /// Compose — the late answer never rewrites a token the user left.
+    #[test]
+    fn a_parked_tab_is_dropped_by_a_caret_move_or_leaving_compose() {
+        let mut rem = FakeRemote::default();
+        let mut st = drafted("cd ");
+        assert_eq!(st.tab_press(Some("/root"), 3, 1, Some(&rem)), None);
+        rem.answer("/root", &[("bots", true)]);
+        assert_eq!(st.tab_retry(Some("/root"), Some(1), Some(&rem)), None, "caret moved");
+        assert!(st.tab_wait.is_none());
+        assert_eq!(st.draft, "cd ");
+        // Leaving Compose abandons it too.
+        let mut rem = FakeRemote::default();
+        let mut st = drafted("cd ");
+        assert_eq!(st.tab_press(Some("/root"), 3, 1, Some(&rem)), None);
+        assert!(st.tab_wait.is_some());
+        let b = TermBackend::new(crate::gui::term_backend::GridSize::default());
+        st.mode = ComposerMode::Raw(RawReason::UserRaw);
+        st.tick(&b, &[], true, true, false, Instant::now());
+        assert!(st.tab_wait.is_none(), "Raw drops the wait");
+        rem.answer("/root", &[("bots", true)]);
+        assert_eq!(st.tab_retry(Some("/root"), Some(3), Some(&rem)), None);
+        assert_eq!(st.draft, "cd ");
     }
 
     /// THE v0.1.20 FIELD BUG at the seam that shipped it: the very first Tab
@@ -8207,7 +8330,7 @@ mod tests {
             "/home/dev",
             &[("pre-migration-backup", true), ("pre", true), ("prod.log", false)],
         );
-        st.tab_retry(Some("/home/dev"), Some(&rem)).unwrap();
+        st.tab_retry(Some("/home/dev"), None, Some(&rem)).unwrap();
         assert_eq!(st.draft, "cd pre/");
         // His directory is the next candidate in the cycle, dirs first.
         st.tab_press(Some("/home/dev"), 7, 1, Some(&rem)).unwrap();
@@ -8227,13 +8350,13 @@ mod tests {
         st.draft.push('b');
         rem.answer("/root", &[("bots", true), ("alpha", true)]);
         assert_eq!(
-            st.tab_retry(Some("/root"), Some(&rem)),
+            st.tab_retry(Some("/root"), None, Some(&rem)),
             None,
             "the press was for a draft that no longer exists"
         );
         assert_eq!(st.draft, "cd b", "the late answer never touched it");
         // The wait is gone, so a second frame does nothing either.
-        assert_eq!(st.tab_retry(Some("/root"), Some(&rem)), None);
+        assert_eq!(st.tab_retry(Some("/root"), None, Some(&rem)), None);
         // A fresh press on the NEW draft completes from the same cache.
         st.tab_press(Some("/root"), 4, 1, Some(&rem)).unwrap();
         assert_eq!(st.draft, "cd bots/");
@@ -8248,7 +8371,7 @@ mod tests {
             sel: 0,
             saved: String::new(),
         });
-        assert_eq!(st.tab_retry(Some("/root"), Some(&rem)), None);
+        assert_eq!(st.tab_retry(Some("/root"), None, Some(&rem)), None);
         assert_eq!(st.draft, "cd ");
         st.search = None;
 
@@ -8257,7 +8380,7 @@ mod tests {
         let mut st = drafted("cd ");
         st.tab_press(Some("/root"), 3, -1, Some(&cold));
         let _ = st.take_comp_request();
-        st.tab_retry(Some("/root"), Some(&rem)).unwrap();
+        st.tab_retry(Some("/root"), None, Some(&rem)).unwrap();
         assert_eq!(st.draft, "cd bots/", "reverse entry = the last candidate");
     }
 
@@ -9517,6 +9640,12 @@ mod tests {
             Some("/var/log")
         );
         assert_eq!(heur_prompt_cwd("tcp@host:~$").as_deref(), Some("~"));
+        // r2-09 (integrated, Neon #18): Tab inside a heuristic episode uses
+        // the nested prompt's absolute cwd, never the outer shell's.
+        assert_eq!(tab_cwd_for(false, None, Some("C:\\dev")), Some(Some("C:\\dev")));
+        assert_eq!(tab_cwd_for(true, Some("/var/log"), Some("C:\\dev")), Some(Some("/var/log")));
+        assert_eq!(tab_cwd_for(true, Some("~"), Some("C:\\dev")), None, "no absolute cwd: no completion");
+        assert_eq!(tab_cwd_for(true, None, Some("C:\\dev")), None);
         assert_eq!(heur_prompt_cwd("[root@rocky9 ~]#").as_deref(), Some("~"));
         assert_eq!(heur_prompt_cwd("bash-5.2#"), None, "no @ ⇒ bare sigil chip");
         assert_eq!(

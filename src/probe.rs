@@ -7173,7 +7173,7 @@ fn comp_app_lane(
 
     // ...and the parked press completes, a frame later, for real.
     let moved = comp
-        .tab_retry(Some(&cwd), Some(&cache))
+        .tab_retry(Some(&cwd), None, Some(&cache))
         .ok_or_else(|| anyhow::anyhow!("the answered Tab still did nothing"))?;
     anyhow::ensure!(comp.draft == first, "expected {first:?}, got {:?}", comp.draft);
     anyhow::ensure!(moved == comp.draft.chars().count(), "caret {moved}");

@@ -296,6 +296,14 @@ fn heal_cwd(kind_tag: &str, cwd: &Path) -> PathBuf {
     win_dir(cwd)
 }
 
+/// `spec` with the cwd its spawn really uses (`heal_cwd`) — what the sticky
+/// prefs should record, so a poisoned spec converges instead of replaying.
+pub fn healed_spawn(spec: &SpawnSpec) -> SpawnSpec {
+    let mut s = spec.clone();
+    s.cwd = heal_cwd(&s.kind_tag, &s.cwd);
+    s
+}
+
 /// First free " 2"/" 3"/… suffix among `taken` (case-exact, D5/§12.1-1).
 pub fn uniquify_name(base: &str, taken: &[&str]) -> String {
     if !taken.contains(&base) {

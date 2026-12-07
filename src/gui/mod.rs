@@ -1719,6 +1719,18 @@ fn is_windows_profile_dir(cwd: &Path, home: Option<&Path>) -> bool {
         && !parts[2].is_empty()
 }
 
+/// The `recent_spawns` MRU ring of 8: `spec` moves to the front, replacing
+/// whatever was the SAME suggestion. r2-09 (integrated): "same" is
+/// `launcher::same_spawn` — Windows directories compared the way Windows
+/// does, and a custom command also by program and arguments. The old exact
+/// (kind_tag, cwd) key let `python bot.py` evict `node dash.js` run from
+/// the same folder, and kept `C:\Dev` and `c:\dev\` as two rows.
+fn note_recent_spawn(ring: &mut Vec<SpawnSpec>, spec: &SpawnSpec) {
+    ring.retain(|s| !launcher::same_spawn(s, spec));
+    ring.insert(0, spec.clone());
+    ring.truncate(8);
+}
+
 /// One-time (idempotent, every load) heal of persisted WSL spawn rows whose
 /// cwd is the WINDOWS profile dir: the pre-v0.1.1 default recorded
 /// `C:\Users\<u>` into `last_spawn`/`recent_spawns` for WSL tags, and
@@ -4503,6 +4515,30 @@ impl App {
         }
     }
 
+    /// r2-07 Neon #14 (integrated at round 2): a dialog that owns the
+    /// keyboard — a modal, Settings, an inline rename, the launcher palette.
+    /// The chrome fields (the titlebar's scrollback search, the blocks panel,
+    /// the history popup) stand down under it: they re-requested focus every
+    /// frame and read Esc/Enter first, so the Esc meant for Settings or a
+    /// rename closed the search or the panel, and Enter stepped a search.
+    fn dialog_owns_keys(&self) -> bool {
+        self.modal.is_some()
+            || self.settings.is_some()
+            || self.renaming.is_some()
+            || self.launcher.as_ref().is_some_and(|l| !l.embedded)
+    }
+
+    /// Back from the dashboard to the selected terminal (← Back, Esc, the
+    /// titlebar toggle). r2-07/r2-09 (integrated): through `select_terminal`,
+    /// so the terminal's armed composer takes focus and the popups the
+    /// dashboard closed stay closed — a bare `central_view = Terminal` left
+    /// the keyboard nowhere until the user clicked.
+    pub(super) fn leave_dashboard(&mut self) {
+        match self.selected {
+            Some(id) => self.select_terminal(id),
+            None => self.central_view = CentralView::Terminal,
+        }
+    }
     // ─────────────────────── inline rename (§5.4) ───────────────────────
 
     /// Begin an inline rename. Entry points: hover ✏ (terminal + folder
@@ -5074,7 +5110,9 @@ impl App {
         if self.blocks_panel.is_none() {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // r2-07 Neon #14: a dialog above owns Esc and the keyboard.
+        let yield_keys = self.dialog_owns_keys();
+        if !yield_keys && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.blocks_panel = None;
             return;
         }
@@ -5177,7 +5215,9 @@ impl App {
                                     .font(FontId::proportional(12.0))
                                     .margin(Margin::symmetric(8, 5)),
                             );
-                            te.request_focus();
+                            if !yield_keys {
+                                te.request_focus();
+                            }
                             let chip_label = if failed_total > 0 {
                                 format!("Failures {failed_total}")
                             } else {
@@ -5445,8 +5485,10 @@ impl App {
             return;
         }
         // Escape closes one layer (P4 §3.6). Search never coexists with the
-        // popup (§3.5 exclusion), but guard anyway: search-Esc wins.
-        if self.search.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // popup (§3.5 exclusion), but guard anyway: search-Esc wins. r2-07
+        // Neon #14: a dialog above owns Esc, Enter and the arrows.
+        let yield_keys = self.dialog_owns_keys();
+        if !yield_keys && self.search.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.history = None;
             if let Some(st) = self.composers.get_mut(&id) {
                 if st.mode == ComposerMode::Compose {
@@ -5495,13 +5537,17 @@ impl App {
         // Consume nav keys BEFORE the search TextEdit shows (the P3
         // consume-before-show pattern): a leaked arrow reaching the composer
         // recall or a leaked Enter reaching submit is a keystroke-loss bug.
-        let (up, down, enter) = ctx.input_mut(|i| {
-            (
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-            )
-        });
+        let (up, down, enter) = if yield_keys {
+            (false, false, false)
+        } else {
+            ctx.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                )
+            })
+        };
 
         // Run gate for the SELECTED terminal (D10) + its disabled reason.
         let running =
@@ -6166,7 +6212,7 @@ impl App {
                 .clicked()
                 {
                     if in_all_dashboard && self.selected.is_some() {
-                        self.central_view = CentralView::Terminal;
+                        self.leave_dashboard();
                     } else {
                         self.enter_dashboard(None);
                     }
@@ -6424,14 +6470,22 @@ impl App {
                     // identity cluster (its width is pre-reserved above).
                     if self.search.is_some() {
                         lui.add_space(8.0);
-                        // Read Enter/Shift/Esc before the field consumes them.
-                        let (enter, shift, esc) = lui.input(|i| {
-                            (
-                                i.key_pressed(egui::Key::Enter),
-                                i.modifiers.shift,
-                                i.key_pressed(egui::Key::Escape),
-                            )
-                        });
+                        // Read Enter/Shift/Esc before the field consumes them
+                        // — unless a dialog above owns them (r2-07 Neon #14:
+                        // the Esc that should close Settings or cancel a
+                        // rename closed the search, Enter stepped it).
+                        let yield_keys = self.dialog_owns_keys();
+                        let (enter, shift, esc) = if yield_keys {
+                            (false, false, false)
+                        } else {
+                            lui.input(|i| {
+                                (
+                                    i.key_pressed(egui::Key::Enter),
+                                    i.modifiers.shift,
+                                    i.key_pressed(egui::Key::Escape),
+                                )
+                            })
+                        };
                         let mut q =
                             self.search.as_ref().map(|s| s.query.clone()).unwrap_or_default();
                         // polish-10: a custom frame — the default one draws
@@ -6454,7 +6508,9 @@ impl App {
                                         .inner_margin(Margin::symmetric(8, 6)),
                                 ),
                         );
-                        te.request_focus();
+                        if !yield_keys {
+                            te.request_focus();
+                        }
                         if te.changed() {
                             if let Some(s) = self.search.as_mut() {
                                 s.query = q;
@@ -6880,13 +6936,9 @@ impl App {
     }
 
     /// Record a successful create into the sticky prefs: `last_spawn`
-    /// overwritten, `recent_spawns` MRU ring of 8 deduped by (kind_tag, cwd).
+    /// overwritten, `recent_spawns` MRU ring of 8 (`note_recent_spawn`).
     fn note_spawn(&mut self, spec: SpawnSpec) {
-        self.prefs
-            .recent_spawns
-            .retain(|s| !(s.kind_tag == spec.kind_tag && s.cwd == spec.cwd));
-        self.prefs.recent_spawns.insert(0, spec.clone());
-        self.prefs.recent_spawns.truncate(8);
+        note_recent_spawn(&mut self.prefs.recent_spawns, &spec);
         self.prefs.last_spawn = Some(spec);
         self.save_prefs();
     }
@@ -6911,7 +6963,10 @@ impl App {
         let name = nt.name.clone();
         self.send(C2D::CreateTerminal { spec: nt });
         self.pending_create = Some((name, Instant::now()));
-        self.note_spawn(last);
+        // r2-09 (integrated): record the cwd the spawn really used (a WSL-era
+        // `~` heals to the Windows home for a PowerShell tag), so the sticky
+        // spec converges instead of replaying the poisoned one.
+        self.note_spawn(launcher::healed_spawn(&last));
     }
 
     /// Open the launcher palette (§4.1): mutual exclusion with every other
@@ -8314,6 +8369,36 @@ mod tests {
     /// spawning /mnt/c/Users/<u> forever (the field bug, self-reinforcing
     /// via note_spawn and surviving reinstalls with the kept data dir).
     /// The load-boundary heal rewrites exactly those rows to `~`.
+    /// r2-09 (integrated): the recent-spawns ring dedupes by
+    /// `launcher::same_spawn` — two custom commands run from one folder stay
+    /// two rows, and one Windows folder spelled two ways is one row.
+    #[test]
+    fn recent_spawns_dedupe_like_the_launcher() {
+        let custom = |prog: &str, arg: &str| SpawnSpec {
+            kind_tag: "custom".into(),
+            program: prog.into(),
+            args: vec![arg.into()],
+            cwd: PathBuf::from("C:\\Dev\\bot"),
+        };
+        let ps = |cwd: &str| SpawnSpec {
+            kind_tag: "powershell".into(),
+            program: "powershell.exe".into(),
+            args: vec![],
+            cwd: PathBuf::from(cwd),
+        };
+        let mut ring = Vec::new();
+        note_recent_spawn(&mut ring, &custom("python", "bot.py"));
+        note_recent_spawn(&mut ring, &custom("node", "dash.js"));
+        assert_eq!(ring.len(), 2, "distinct custom commands from one folder are two suggestions");
+        note_recent_spawn(&mut ring, &ps("C:\\Dev"));
+        note_recent_spawn(&mut ring, &ps("c:\\dev\\"));
+        assert_eq!(ring.len(), 3, "one Windows folder spelled two ways is one suggestion");
+        assert_eq!(ring[0].cwd, PathBuf::from("c:\\dev\\"), "the newest spelling leads");
+        // And instant-create records the cwd its spawn really used: a WSL-era
+        // `~` under a PowerShell tag is the Windows home, never `~`.
+        assert_ne!(launcher::healed_spawn(&ps("~")).cwd, PathBuf::from("~"));
+    }
+
     #[test]
     fn wsl_profile_cwd_heal() {
         let wsl = |cwd: &str| SpawnSpec {
@@ -9786,6 +9871,58 @@ mod tests {
         app.blocks_panel = Some(BlocksPanel::new());
         app.enter_dashboard(None);
         assert!(app.history.is_none() && app.blocks_panel.is_none());
+    }
+
+    /// r2-07 Neon #14 (integrated): the blocks panel and the history popup
+    /// leave Esc (and the popup Enter / arrows) to a dialog above them; with
+    /// no dialog, Esc still closes them.
+    #[test]
+    fn chrome_popups_leave_the_keys_to_an_open_dialog() {
+        let (mut app, _peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        let esc = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
+        app.modal = Some(Modal::ConfirmPaste { id: x, text: "x".into(), dont_warn: false });
+        app.blocks_panel = Some(BlocksPanel::new());
+        app.history = Some(HistoryPopup::new());
+        let _ = ctx.run_ui(esc(), |ui| {
+            app.blocks_panel_ui(ui.ctx(), area, x);
+            app.history_popup_ui(ui.ctx(), area, x, None);
+        });
+        assert!(app.blocks_panel.is_some(), "Esc belongs to the dialog, not the blocks panel");
+        assert!(app.history.is_some(), "nor to the history popup");
+        // Control: no dialog — Esc closes them.
+        app.modal = None;
+        let _ = ctx.run_ui(esc(), |ui| app.blocks_panel_ui(ui.ctx(), area, x));
+        assert!(app.blocks_panel.is_none());
+        let _ = ctx.run_ui(esc(), |ui| app.history_popup_ui(ui.ctx(), area, x, None));
+        assert!(app.history.is_none());
+    }
+
+    /// r2-07/r2-09 (integrated): Back from the dashboard (← Back, Esc, the
+    /// titlebar toggle) goes through `select_terminal`, so the selected
+    /// terminal's armed composer takes the keyboard. A bare view flip left
+    /// focus nowhere until a click.
+    #[test]
+    fn back_from_the_dashboard_focuses_the_armed_composer() {
+        let (mut app, _peer, _ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        app.enter_dashboard(None);
+        let mut st = composer::ComposerState::default();
+        st.mode = ComposerMode::Compose;
+        app.composers.insert(x, st);
+        app.leave_dashboard();
+        assert!(app.central_view == CentralView::Terminal);
+        assert!(app.composers[&x].want_focus, "the armed composer takes the keyboard");
     }
 
     /// r2-07 (r2-09 request): the output-drift rebuild keeps the user on

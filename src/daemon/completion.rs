@@ -306,6 +306,22 @@ pub(super) struct CompState {
     parked: Option<Parked>,
 }
 
+impl CompState {
+    /// r2-06 follow-up (integrated at round 2): does this terminal give the
+    /// io pumps any completion work — a query in flight or owed, a parked
+    /// ask, or a shell the query lane may ever arm for (bash, by its own
+    /// `init`)? Every hooked terminal has a `CompState`, and each candidate
+    /// gets a terminal-io lane, a thread waking 4×/s: a local pwsh or cmd
+    /// tab (whose `init` names no shell) never uses the lane, so it gets
+    /// none. A typed ssh into bash at any depth makes it a candidate again.
+    pub(super) fn needs_io(&self) -> bool {
+        self.req.is_some()
+            || self.parked.is_some()
+            || self.owed
+            || self.shells.values().any(|s| bootstrap::comp_query_supported(s))
+    }
+}
+
 /// An ask waiting out a transient gate verdict (see `REQ_PARK`).
 struct Parked {
     dir: String,

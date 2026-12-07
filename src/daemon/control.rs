@@ -1055,6 +1055,9 @@ impl Core {
                             let chunk = {
                                 let j = j.lock();
                                 let head = j.absolute_len();
+                                // r2-06 follow-up: never count from before
+                                // a compaction's cut (see `Journal::base`).
+                                from = from.max(j.base());
                                 if from >= head {
                                     break;
                                 }

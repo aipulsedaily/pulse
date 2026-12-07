@@ -281,7 +281,8 @@ fn read_d2c<R: std::io::Read>(r: &mut R, scratch: &mut Vec<u8>) -> anyhow::Resul
 
 /// J14: the running service is of an OLDER protocol generation — what it
 /// sends cannot be read. Not a "not running": never spawn over it, never
-/// loop on decode failures; say so.
+/// loop on decode failures; say so. (r2-06 follow-up: a NEWER generation,
+/// which refuses this window, is said the same way.)
 #[derive(Debug)]
 pub struct ProtoSkew(pub String);
 
@@ -561,6 +562,15 @@ fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Judg
         // service at all: stale. A wedged service still accepts.
         if conn.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
             anyhow::bail!("daemon.json names protocol {} and port {}, where nothing listens: a stale record", info.proto, info.port);
+        }
+        // r2-06 follow-up (integrated at round 2): a NEWER service, alive at
+        // its pid and listening on its port (the stale cases bailed above),
+        // refuses this window's `Hello2` by design and closes. Connecting
+        // anyway reconnected every 2s forever with nothing said; no legacy
+        // probe applies to a layout this build cannot know. Say so.
+        if info.proto > crate::protocol::PROTO {
+            log::warn!("{msg}");
+            return Err(ProtoSkew(msg).into());
         }
         // R11-E (Astra 13): a listener row does not prove which socket
         // accepted THIS connection (shared bindings, a `::` that may or may
@@ -1490,6 +1500,42 @@ mod tests {
         .err()
         .expect("refused");
         assert!(err.is::<ProtoSkew>(), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// r2-06 follow-up (integrated at round 2): a record of a NEWER service
+    /// whose pid is a live Pulse owning its port is said as such (ProtoSkew)
+    /// — never connected to (it refuses this window's Hello2, and the GUI
+    /// reconnected every 2s forever), never spawned over. A newer record
+    /// whose pid is gone is stale like any other: a service starts.
+    #[test]
+    fn a_newer_service_is_said_not_looped_on() {
+        let (dir, info_path) = older_record_on(None);
+        let mut rec: DaemonInfo = serde_json::from_slice(&std::fs::read(&info_path).unwrap()).unwrap();
+        rec.proto = crate::protocol::PROTO + 1;
+        std::fs::write(&info_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+        let err = connect_or_spawn_with(egui::Context::default(), &info_path, |_| panic!("never spawned over"), &owning(RecordedPid::Pulse))
+            .err()
+            .expect("refused");
+        assert!(err.is::<ProtoSkew>(), "{err}");
+        assert!(err.to_string().contains("newer"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Control: the same newer record behind a dead pid is stale.
+        let (dir, info_path) = older_record_on(None);
+        let mut rec: DaemonInfo = serde_json::from_slice(&std::fs::read(&info_path).unwrap()).unwrap();
+        rec.proto = crate::protocol::PROTO + 1;
+        std::fs::write(&info_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+        let spawned = AtomicUsize::new(0);
+        let mut seen = None;
+        let client = connect_or_spawn_with(egui::Context::default(), &info_path, |_| {
+            spawned.fetch_add(1, Ordering::SeqCst);
+            seen = Some(fake_current_service(info_path.clone(), "new-token"));
+            Ok(())
+        }, &judge_record)
+        .expect("a newer record behind a dead pid is stale");
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        assert_eq!(client.proto, crate::protocol::PROTO);
+        drop(seen);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

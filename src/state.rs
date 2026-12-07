@@ -328,12 +328,25 @@ pub fn wsl_interactive_shell(args: &[&str]) -> bool {
 pub fn ssh_destination(args: &[String]) -> Option<&str> {
     let mut it = args.iter().enumerate();
     while let Some((idx, a)) = it.next() {
-        if a.starts_with('-') && a.len() == 2 && ssh_flag_takes_value(a.as_bytes()[1] as char) {
-            let _ = it.next(); // consume the flag's value
+        if let Some(flags) = a.strip_prefix('-') {
+            // A flag cluster, read like `ssh_interactive_login` reads it (one
+            // grammar — r2-03's corpus caught the two disagreeing on
+            // `ssh -tp 2222 host`): the first value-taking letter ends the
+            // cluster, glued (`-p2222`: the value rides along) or not (the
+            // NEXT token is its value). Long options stay booleans here.
+            if !flags.starts_with('-') {
+                let mut rest = flags;
+                while let Some(c) = rest.chars().next() {
+                    rest = &rest[c.len_utf8()..];
+                    if ssh_flag_takes_value(c) {
+                        if rest.is_empty() {
+                            let _ = it.next(); // consume the flag's value
+                        }
+                        break;
+                    }
+                }
+            }
             continue;
-        }
-        if a.starts_with('-') {
-            continue; // boolean flag (or -p2222 glued form: value rides along)
         }
         // Destination found; refuse when anything trails it (remote command).
         return (idx == args.len() - 1).then_some(a.as_str());
@@ -1154,6 +1167,24 @@ impl SharedState {
 #[cfg(test)]
 mod shell_family_tests {
     use super::*;
+
+    /// r2-03 corpus B03-ssh-grammars-disagree (integrated): the destination
+    /// scanner reads flag clusters exactly like `ssh_interactive_login` —
+    /// `-tp 2222` takes `2222` as the port, `-p2222` glues it, `-4` is a
+    /// boolean — so a typed `ssh -tp 2222 host` is one interactive login to
+    /// `host` for both classifiers.
+    #[test]
+    fn ssh_destination_reads_flag_clusters() {
+        let d = |v: &[&str]| ssh_destination(&s(v)).map(str::to_string);
+        assert_eq!(d(&["-tp", "2222", "ubuntu@vps"]).as_deref(), Some("ubuntu@vps"));
+        assert_eq!(d(&["-p2222", "ubuntu@vps"]).as_deref(), Some("ubuntu@vps"));
+        assert_eq!(d(&["-4", "-p", "22", "h"]).as_deref(), Some("h"));
+        assert_eq!(d(&["-i", "k.pem", "h"]).as_deref(), Some("h"));
+        assert_eq!(d(&["-tp", "2222", "h", "ls"]), None, "a remote command trails");
+        for v in [&["-tp", "2222", "ubuntu@vps"][..], &["-p2222", "h"], &["-t", "h"]] {
+            assert_eq!(ssh_destination(&s(v)).is_some(), ssh_interactive_login(v), "{v:?}: one grammar");
+        }
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
