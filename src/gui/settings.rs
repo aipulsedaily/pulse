@@ -174,6 +174,20 @@ pub(super) fn update_status_text(state: &UpdateUiState) -> Option<(String, bool)
     }
 }
 
+/// Whether the Updates "Check now" button is live. Off while it could only
+/// be a dead click: no update machinery in this build, a check already
+/// running, or a download/apply in flight (each says so on the status line
+/// beside it).
+pub(super) fn check_now_enabled(state: &UpdateUiState) -> bool {
+    !matches!(
+        state,
+        UpdateUiState::Unsupported
+            | UpdateUiState::Checking
+            | UpdateUiState::Downloading { .. }
+            | UpdateUiState::Applying { .. }
+    )
+}
+
 // ─────────────────────────── pure helpers ───────────────────────────
 
 /// Tri-state consent mapping: None→0 (Ask), Some(true)→1, Some(false)→2.
@@ -418,6 +432,11 @@ fn section_header(ui: &mut egui::Ui, label: &str) {
 /// which reports whether it changed). Row hover paints a soft SURFACE_4
 /// fill. `control_w` reserves the control's width so the sub-copy wraps
 /// around it instead of underneath it.
+///
+/// The hover fill follows the POINTER-IN-RECT, not `resp.hovered()`: egui
+/// un-hovers a hover-only widget the moment the pointer reaches a clickable
+/// one drawn over it, so moving onto the row's own control used to fade the
+/// row's fill out right as you used it.
 pub(super) fn setting_row(
     ui: &mut egui::Ui,
     label: &str,
@@ -425,16 +444,50 @@ pub(super) fn setting_row(
     control_w: f32,
     control: impl FnOnce(&mut egui::Ui) -> bool,
 ) -> bool {
+    setting_row_tinted(ui, label, sub, TEXT_MUTED, control_w, control)
+}
+
+/// `setting_row` with the sub-copy in `sub_col` — the Updates status line
+/// lifts news ("v0.2.0 is available.") to TEXT_SECONDARY over the muted
+/// routine states, as `update_status_text`'s flag always said it should.
+fn setting_row_tinted(
+    ui: &mut egui::Ui,
+    label: &str,
+    sub: Option<&str>,
+    sub_col: Color32,
+    control_w: f32,
+    control: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    setting_row_impl(ui, label, sub, sub_col, control_w, false, control).0
+}
+
+/// The row body. `clickable` makes the whole row one click target (toggle
+/// rows: the row lights up as a unit, so a click anywhere on it — label,
+/// sub-copy, empty middle — means the toggle). Returns (control changed,
+/// row clicked); a click ON the control is the control's alone (it sits on
+/// top), so the two never both fire.
+fn setting_row_impl(
+    ui: &mut egui::Ui,
+    label: &str,
+    sub: Option<&str>,
+    sub_col: Color32,
+    control_w: f32,
+    clickable: bool,
+    control: impl FnOnce(&mut egui::Ui) -> bool,
+) -> (bool, bool) {
     let avail = ui.available_width();
     let text_w = (avail - control_w - 30.0).max(80.0);
     let sub_galley = sub.map(|s| {
         ui.painter()
-            .layout(s.to_string(), FontId::proportional(11.0), TEXT_MUTED, text_w)
+            .layout(s.to_string(), FontId::proportional(11.0), sub_col, text_w)
     });
     let sub_h = sub_galley.as_ref().map_or(0.0, |g| g.size().y + 3.0);
     let h = (16.0 + 18.0 + sub_h).max(36.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail, h), Sense::hover());
-    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    let sense = if clickable { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail, h), sense);
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id, ui.rect_contains_pointer(rect), HOVER_T);
     let painter = ui.painter();
     if t > 0.0 {
         painter.rect_filled(rect, CornerRadius::same(6), SURFACE_4.gamma_multiply(t));
@@ -448,7 +501,7 @@ pub(super) fn setting_row(
             FontId::proportional(13.0),
             TEXT,
         );
-        painter.galley(Pos2::new(text_x, rect.min.y + 27.0), g, TEXT_MUTED);
+        painter.galley(Pos2::new(text_x, rect.min.y + 27.0), g, sub_col);
     } else {
         painter.text(
             Pos2::new(text_x, rect.center().y),
@@ -467,22 +520,36 @@ pub(super) fn setting_row(
             .max_rect(crect)
             .layout(Layout::right_to_left(Align::Center)),
     );
-    control(&mut cui)
+    let changed = control(&mut cui);
+    let row_clicked = clickable && resp.clicked();
+    if clickable {
+        resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    (changed, row_clicked)
 }
 
-/// 34×18 toggle pill (§5.2): track lerps SURFACE_4 → ACCENT, 14px thumb
+/// A control's own hover fill when it already rests inside a hovered
+/// SURFACE_4 row: one clear step above it.
+const CONTROL_HOVER: Color32 = Color32::from_rgb(0x39, 0x3F, 0x52);
+
+/// 34×18 toggle pill (§5.2): track lerps SURFACE_2 → ACCENT, 14px thumb
 /// slides, no strokes. Click toggles; the response reports `changed()`.
+///
+/// The off track rests on SURFACE_2 — the same inset tone as the segmented
+/// control's container. It used to rest on SURFACE_4, which is exactly the
+/// hovered row's fill: hovering a row with an OFF toggle (anywhere but the
+/// pill itself) erased the track, leaving a bare thumb floating.
 pub(super) fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
-    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
+    let t = ui.ctx().animate_bool_with_time(resp.id, *on, HOVER_T);
     let hov = ui
         .ctx()
-        .animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.12);
-    let off_track = lerp_col(SURFACE_4, Color32::from_rgb(0x39, 0x3F, 0x52), hov);
+        .animate_bool_with_time(resp.id.with("hov"), resp.hovered(), HOVER_T);
+    let off_track = lerp_col(SURFACE_2, CONTROL_HOVER, hov);
     let on_track = lerp_col(ACCENT, ACCENT_HOVER, hov);
     let track = lerp_col(off_track, on_track, t);
     let painter = ui.painter();
@@ -496,11 +563,32 @@ pub(super) fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response 
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Toggle row over `setting_row`: returns Some(new value) when clicked.
+/// Toggle row over `setting_row`: returns Some(new value) when the switch
+/// or anywhere else on the row is clicked (mouse-first: the whole row
+/// highlights, so the whole row answers).
 fn toggle_row(ui: &mut egui::Ui, label: &str, sub: Option<&str>, value: bool) -> Option<bool> {
     let mut on = value;
-    let changed = setting_row(ui, label, sub, 44.0, |ui| toggle_switch(ui, &mut on).changed());
-    changed.then_some(on)
+    let (changed, row_clicked) = setting_row_impl(ui, label, sub, TEXT_MUTED, 44.0, true, |ui| {
+        toggle_switch(ui, &mut on).changed()
+    });
+    toggle_row_result(value, on, changed, row_clicked)
+}
+
+/// What a toggle row reports: the switch's own flip, else a row click
+/// flips `value`, else nothing. Pure so the no-double-flip rule is pinned.
+fn toggle_row_result(
+    value: bool,
+    switch_value: bool,
+    switch_changed: bool,
+    row_clicked: bool,
+) -> Option<bool> {
+    if switch_changed {
+        Some(switch_value)
+    } else if row_clicked {
+        Some(!value)
+    } else {
+        None
+    }
 }
 
 /// Segmented control (§5.3): container pill SURFACE_2, selected segment
@@ -514,44 +602,89 @@ pub(super) fn segmented(
     selected: usize,
 ) -> Option<usize> {
     let font = FontId::proportional(12.0);
-    let widths: Vec<f32> = options
-        .iter()
-        .map(|o| {
-            ui.painter()
-                .layout_no_wrap(o.to_string(), font.clone(), TEXT)
-                .size()
-                .x
-                + 16.0
-        })
-        .collect();
-    let total: f32 = widths.iter().sum();
+    let widths = segment_widths(ui, options);
+    let total = segmented_width(ui, options);
     let h = 24.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total, h), Sense::hover());
     let painter = ui.painter().clone();
     painter.rect_filled(rect, CornerRadius::same(6), SURFACE_2);
-    let mut x = rect.min.x;
+    let segs = segment_rects(rect, &widths);
+    // The selected pill: inset inside the container so a SURFACE_2 ring
+    // always frames it (flush, it merged into a hovered SURFACE_4 row at the
+    // container's ends), and it SLIDES to a new pick instead of jumping.
+    // Animated relative to the container, so scrolling never drags it.
+    if let Some(sel) = segs.get(selected) {
+        let ctx = ui.ctx();
+        let id = ui.id().with((id_salt, "pill"));
+        let x = ctx.animate_value_with_time(id.with("x"), sel.min.x - rect.min.x, HOVER_T);
+        let w = ctx.animate_value_with_time(id.with("w"), sel.width(), HOVER_T);
+        let pill = Rect::from_min_size(Pos2::new(rect.min.x + x, sel.min.y), Vec2::new(w, sel.height()));
+        painter.rect_filled(pill, CornerRadius::same(4), SURFACE_4);
+    }
     let mut picked = None;
-    for (i, (opt, w)) in options.iter().zip(&widths).enumerate() {
-        let seg = Rect::from_min_max(Pos2::new(x, rect.min.y), Pos2::new(x + w, rect.max.y));
-        let resp = ui
-            .interact(seg, ui.id().with((id_salt, i)), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
+    for (i, (opt, seg)) in options.iter().zip(&segs).enumerate() {
+        let mut resp = ui.interact(*seg, ui.id().with((id_salt, i)), Sense::click());
+        // The current pick is a no-op click: no hand over it.
+        if i != selected {
+            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        }
+        let hov = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("hov"), resp.hovered() && i != selected, HOVER_T);
         let col = if i == selected {
-            painter.rect_filled(seg, CornerRadius::same(6), SURFACE_4);
             TEXT
-        } else if resp.hovered() {
-            painter.rect_filled(seg, CornerRadius::same(6), OV_HOVER);
-            TEXT_SECONDARY
         } else {
-            TEXT_MUTED
+            if hov > 0.0 {
+                painter.rect_filled(*seg, CornerRadius::same(4), OV_HOVER.gamma_multiply(hov));
+            }
+            lerp_col(TEXT_MUTED, TEXT_SECONDARY, hov)
         };
         painter.text(seg.center(), Align2::CENTER_CENTER, opt, font.clone(), col);
         if resp.clicked() && i != selected {
             picked = Some(i);
         }
-        x += w;
     }
     picked
+}
+
+/// Gap between the segmented container's edge and its segments.
+const SEG_INSET: f32 = 2.0;
+
+/// Each segment's width: its 12px label plus 8px a side.
+fn segment_widths(ui: &egui::Ui, options: &[&str]) -> Vec<f32> {
+    options
+        .iter()
+        .map(|o| {
+            ui.painter()
+                .layout_no_wrap(o.to_string(), FontId::proportional(12.0), TEXT)
+                .size()
+                .x
+                + 16.0
+        })
+        .collect()
+}
+
+/// The whole segmented control's width — what a `setting_row` reserves for
+/// it, so the sub-copy wraps against the control's real edge (a guessed
+/// reserve left "exactly." orphaned on its own line under a 138px control
+/// that had 160px set aside).
+fn segmented_width(ui: &egui::Ui, options: &[&str]) -> f32 {
+    segment_widths(ui, options).iter().sum::<f32>() + 2.0 * SEG_INSET
+}
+
+/// Segment rects inside a segmented control's container: inset by
+/// `SEG_INSET` on every side, laid edge to edge at the given widths.
+fn segment_rects(container: Rect, widths: &[f32]) -> Vec<Rect> {
+    let inner = container.shrink(SEG_INSET);
+    let mut x = inner.min.x;
+    widths
+        .iter()
+        .map(|w| {
+            let r = Rect::from_min_max(Pos2::new(x, inner.min.y), Pos2::new(x + w, inner.max.y));
+            x += w;
+            r
+        })
+        .collect()
 }
 
 /// Per-host/lane verdict row (§5.4): indented, monospace identity, verdict
@@ -560,12 +693,21 @@ pub(super) fn segmented(
 pub(super) fn host_row(ui: &mut egui::Ui, host: &str, installs: bool) -> bool {
     let avail = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail, 26.0), Sense::hover());
-    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    // Pointer-in-rect, not `resp.hovered()`: the ✕ below is clickable and
+    // drawn over this hover-only row, and egui un-hovers the row the moment
+    // the pointer reaches it — which hid the ✕, re-hovered the row, showed
+    // the ✕ again: a frame-rate strobe that could swallow the click.
+    let row_hovered = ui.rect_contains_pointer(rect);
+    let t = ui.ctx().animate_bool_with_time(resp.id, row_hovered, HOVER_T);
     let painter = ui.painter();
     if t > 0.0 {
-        painter.rect_filled(rect, CornerRadius::same(5), OV_HOVER.gamma_multiply(t));
+        painter.rect_filled(rect, CornerRadius::same(6), OV_HOVER.gamma_multiply(t));
     }
+    let row_id = resp.id;
     let name = middle_ellipsize(host, 36);
+    if name != host {
+        resp.on_hover_text(host);
+    }
     let ng = painter.layout_no_wrap(name, FontId::monospace(12.0), TEXT_SECONDARY);
     let nx = rect.min.x + 22.0;
     painter.galley(
@@ -587,16 +729,24 @@ pub(super) fn host_row(ui: &mut egui::Ui, host: &str, installs: bool) -> bool {
     );
     // Hover-reveal ✕ (sidebar-row grammar): forget = ask again next use.
     let mut forget = false;
-    if resp.hovered() {
+    if row_hovered {
         let xr = Rect::from_center_size(
             Pos2::new(rect.max.x - 18.0, rect.center().y),
-            Vec2::splat(16.0),
+            Vec2::splat(18.0),
         );
         let xresp = ui
-            .interact(xr, resp.id.with("forget"), Sense::click())
+            .interact(xr, row_id.with("forget"), Sense::click())
             .on_hover_text("Forget \u{2014} ask again on next use")
             .on_hover_cursor(CursorIcon::PointingHand);
-        let col = if xresp.hovered() { DANGER } else { TEXT_MUTED };
+        // Fades in with the row fill (it used to pop in at full strength on
+        // the first hovered frame), then warms to DANGER over a danger wash.
+        let xt = ui
+            .ctx()
+            .animate_bool_with_time(xresp.id, xresp.hovered(), HOVER_T);
+        if xt > 0.0 {
+            painter.rect_filled(xr, CornerRadius::same(4), danger_wash(xt));
+        }
+        let col = lerp_col(TEXT_MUTED, DANGER, xt).gamma_multiply(t);
         draw_icon(
             painter,
             Rect::from_center_size(xr.center(), Vec2::splat(12.0)),
@@ -610,56 +760,185 @@ pub(super) fn host_row(ui: &mut egui::Ui, host: &str, installs: bool) -> bool {
 
 /// Ghost text button that arms into a danger confirm (G8: two-click with the
 /// armed state VISIBLE — the relabeled button IS the state).
-fn danger_ghost_button(ui: &mut egui::Ui, label: &str, armed: bool) -> egui::Response {
-    let color = if armed { DANGER } else { TEXT_MUTED };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(13.0), color);
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(galley.size().x + 24.0, 30.0),
-        Sense::click(),
-    );
-    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+///
+/// `rest_label` is the unarmed label: the button keeps ITS width while
+/// armed, so the shorter armed label never shrinks the target out from
+/// under the pointer between the two clicks.
+fn danger_ghost_button(ui: &mut egui::Ui, label: &str, rest_label: &str, armed: bool) -> egui::Response {
+    let font = FontId::proportional(13.0);
+    let label_w = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.to_string(), font.clone(), TEXT_MUTED)
+            .size()
+            .x
+    };
+    // 10px a side, placed flush at the row edge: the label lands on the
+    // page's 10px text column (it sat 6px right of every row label above),
+    // and the hover wash spans like a row's hover fill does.
+    let w = label_w(label).max(label_w(rest_label)) + 20.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
     let painter = ui.painter();
-    if t > 0.0 {
-        painter.rect_filled(rect, CornerRadius::same(8), danger_wash(t));
+    let wash = armed_wash(armed, t);
+    if wash > 0.0 {
+        painter.rect_filled(rect, CornerRadius::same(6), danger_wash(wash));
     }
     let col = if armed {
-        DANGER
+        lerp_col(DANGER, DANGER_HOVER, t)
     } else {
         lerp_col(TEXT_MUTED, DANGER_HOVER, t)
     };
     painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
+        Pos2::new(rect.min.x + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
         label,
-        FontId::proportional(13.0),
+        font,
         col,
     );
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// Danger-wash strength for a two-click confirm: an ARMED button keeps a
+/// visible wash at rest (the armed state must not depend on the pointer
+/// staying put), hover takes it to full.
+fn armed_wash(armed: bool, hover_t: f32) -> f32 {
+    if armed {
+        hover_t.max(0.45)
+    } else {
+        hover_t
+    }
+}
+
 /// Small right-sized ghost button (row controls): label-sized, quiet hover
 /// fill, 24px tall — the dialog-footer ghost shrunk to row scale.
+///
+/// A DANGER-colored button (an armed two-click confirm: "Click again to
+/// restore", lifecycle's "Click again to delete everything") keeps the
+/// danger grammar — a red wash even at rest (the armed state reads without
+/// the pointer on it), DANGER_HOVER text on hover — instead of washing out
+/// toward TEXT like a neutral row button.
 pub(super) fn row_ghost_button(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), FontId::proportional(12.0), color);
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(galley.size().x + 18.0, 24.0), Sense::click());
-    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
     let painter = ui.painter();
-    if t > 0.0 {
-        painter.rect_filled(rect, CornerRadius::same(6), SURFACE_4.gamma_multiply(t));
+    let danger = color == DANGER;
+    if danger {
+        painter.rect_filled(rect, CornerRadius::same(6), danger_wash(armed_wash(true, t)));
+    } else if t > 0.0 {
+        // CONTROL_HOVER, not SURFACE_4: these buttons sit inside rows whose
+        // own hover fill IS SURFACE_4 — a SURFACE_4 hover vanished into it.
+        painter.rect_filled(rect, CornerRadius::same(6), CONTROL_HOVER.gamma_multiply(t));
     }
+    let text_col = if danger {
+        lerp_col(DANGER, DANGER_HOVER, t)
+    } else {
+        lerp_col(color, TEXT, t * 0.6)
+    };
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
         FontId::proportional(12.0),
-        lerp_col(color, TEXT, t * 0.6),
+        text_col,
     );
     resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// `row_ghost_button`'s disabled twin: same footprint, TEXT_FAINT, no hover
+/// fill, no click — a visible control whose verb can't run right now (never
+/// a live-looking button that does nothing).
+fn row_ghost_button_disabled(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.0), TEXT_FAINT);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 18.0, 24.0), Sense::hover());
+    ui.painter().galley(
+        rect.center() - galley.size() / 2.0,
+        galley,
+        TEXT_FAINT,
+    );
+    resp
+}
+
+/// The font-size clamp `App::font_step` applies (mod.rs) — the stepper's
+/// ends render disabled here instead of clicking into a silent no-op.
+const FONT_MIN: f32 = 8.0;
+const FONT_MAX: f32 = 28.0;
+
+/// 22px row-scale stepper button (font size ±): a SURFACE_4 → CONTROL_HOVER
+/// fill on hover (it sits inside a hovered SURFACE_4 row, so the step must
+/// clear it). Disabled: TEXT_FAINT glyph, no fill, no click.
+fn stepper_button(ui: &mut egui::Ui, icon: Icon, enabled: bool) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), sense);
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id, enabled && resp.hovered(), HOVER_T);
+    let painter = ui.painter();
+    if t > 0.0 {
+        painter.rect_filled(rect, CornerRadius::same(6), CONTROL_HOVER.gamma_multiply(t));
+    }
+    let col = if enabled {
+        lerp_col(TEXT_SECONDARY, TEXT, t)
+    } else {
+        TEXT_FAINT
+    };
+    draw_icon(painter, rect.shrink(5.5), icon, col);
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Whether a scroll view hides content (above, below) — half a point of
+/// slack so float drift at either end never shows a phantom cue.
+pub(super) fn scroll_overflow(offset_y: f32, view_h: f32, content_h: f32) -> (bool, bool) {
+    (offset_y > 0.5, offset_y + view_h < content_h - 0.5)
+}
+
+/// Height of the overflow cue at a scroll view's clipped edge.
+const SCROLL_FADE_H: f32 = 18.0;
+
+/// Overflow cue for the settings scroll view: the card's own fill
+/// (SURFACE_3, the modal window_fill) fading in over the edge that hides
+/// more rows. A background shift, never a rule (seamless doctrine) — the
+/// dialog shows well under half its sections at once, and a cut-off row
+/// with nothing below it read as the end of the page. Fades with HOVER_T as
+/// an edge starts or stops hiding content.
+fn paint_scroll_fades(ui: &egui::Ui, view: Rect, above: bool, below: bool) {
+    let ctx = ui.ctx();
+    let id = ui.id().with("tc-set-scroll-fade");
+    let ta = ctx.animate_bool_with_time(id.with("above"), above, HOVER_T);
+    let tb = ctx.animate_bool_with_time(id.with("below"), below, HOVER_T);
+    let painter = ui.painter();
+    let fade = |top: f32, opaque_top: bool, t: f32| {
+        if t <= 0.0 {
+            return;
+        }
+        let r = Rect::from_min_size(Pos2::new(view.min.x, top), Vec2::new(view.width(), SCROLL_FADE_H));
+        let solid = SURFACE_3.gamma_multiply(t);
+        let (ct, cb) = if opaque_top {
+            (solid, Color32::TRANSPARENT)
+        } else {
+            (Color32::TRANSPARENT, solid)
+        };
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(r.left_top(), ct);
+        mesh.colored_vertex(r.right_top(), ct);
+        mesh.colored_vertex(r.left_bottom(), cb);
+        mesh.colored_vertex(r.right_bottom(), cb);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 3, 2);
+        painter.add(mesh);
+    };
+    fade(view.min.y, true, ta);
+    fade(view.max.y - SCROLL_FADE_H, false, tb);
 }
 
 /// Read-only About row: label column left (TEXT_SECONDARY 12px), value
@@ -748,7 +1027,7 @@ impl App {
                 });
             });
             ui.add_space(2.0);
-            egui::ScrollArea::vertical()
+            let out = egui::ScrollArea::vertical()
                 .max_height(max_h)
                 .show(ui, |ui| {
                     self.settings_appearance(ui);
@@ -758,6 +1037,9 @@ impl App {
                     self.settings_about(ui, &mut st);
                     ui.add_space(10.0);
                 });
+            let (above, below) =
+                scroll_overflow(out.state.offset.y, out.inner_rect.height(), out.content_size.y);
+            paint_scroll_fades(ui, out.inner_rect, above, below);
         });
         if mr.should_close() {
             keep = false;
@@ -779,7 +1061,7 @@ impl App {
 
         // Font size: the footer stepper's twin — same single entry point
         // (App::font_step: clamp 8–28, debounced save, perf tracking).
-        let px = self.prefs.font_size as i32;
+        let size = self.prefs.font_size;
         let mut delta = 0.0f32;
         setting_row(
             ui,
@@ -787,15 +1069,24 @@ impl App {
             Some("Ctrl + scroll wheel zooms too."),
             96.0,
             |ui| {
-                if footer_glyph(ui, Icon::Plus).on_hover_text("Larger").clicked() {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if stepper_button(ui, Icon::Plus, size < FONT_MAX)
+                    .on_hover_text("Larger")
+                    .clicked()
+                {
                     delta = 1.0;
                 }
-                ui.label(
-                    RichText::new(format!("{px}px"))
-                        .size(12.0)
-                        .color(TEXT_SECONDARY),
+                // Fixed-width value slot: "9px" → "10px" must not shift the
+                // minus button under the pointer mid-click-run.
+                let (vr, _) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::hover());
+                ui.painter().text(
+                    vr.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{}px", size as i32),
+                    FontId::proportional(12.0),
+                    TEXT_SECONDARY,
                 );
-                if footer_glyph(ui, Icon::Minus)
+                if stepper_button(ui, Icon::Minus, size > FONT_MIN)
                     .on_hover_text("Smaller")
                     .clicked()
                 {
@@ -811,8 +1102,10 @@ impl App {
         // Sidebar row density (the footer toggle's canonical twin).
         let sel = usize::from(self.prefs.compact);
         let mut pick = None;
-        setting_row(ui, "Sidebar rows", None, 170.0, |ui| {
-            pick = segmented(ui, "tc-set-density", &["Comfortable", "Compact"], sel);
+        const DENSITY: [&str; 2] = ["Comfortable", "Compact"];
+        let w = segmented_width(ui, &DENSITY);
+        setting_row(ui, "Sidebar rows", None, w, |ui| {
+            pick = segmented(ui, "tc-set-density", &DENSITY, sel);
             pick.is_some()
         });
         if let Some(i) = pick {
@@ -874,7 +1167,7 @@ impl App {
             ui.label(
                 RichText::new("\u{2248} 0.4 MB per 1,000 lines per busy terminal.")
                     .size(11.0)
-                    .color(TEXT_FAINT),
+                    .color(TEXT_MUTED),
             );
         });
         ui.add_space(6.0);
@@ -937,7 +1230,7 @@ impl App {
             ui,
             "Claude session tracker on SSH hosts",
             Some("Installs a small hook on the remote host so Claude Code sessions restore exactly."),
-            160.0,
+            segmented_width(ui, &["Ask", "Always", "Never"]),
             |ui| {
                 pick = segmented(ui, "tc-set-claude-all", &["Ask", "Always", "Never"], sel);
                 pick.is_some()
@@ -979,7 +1272,7 @@ impl App {
             ui,
             "Codex session tracking (this PC & WSL)",
             Some("Records Codex session ids so sessions restore exactly across close and reboot."),
-            140.0,
+            segmented_width(ui, &["Ask", "On", "Off"]),
             |ui| {
                 pick = segmented(ui, "tc-set-codex-local", &["Ask", "On", "Off"], sel);
                 pick.is_some()
@@ -1024,9 +1317,9 @@ impl App {
         let mut pick = None;
         setting_row(
             ui,
-            "Codex tracker on SSH hosts",
+            "Codex session tracker on SSH hosts",
             Some("Installs a small hook on the remote host so Codex sessions restore exactly."),
-            160.0,
+            segmented_width(ui, &["Ask", "Always", "Never"]),
             |ui| {
                 pick = segmented(ui, "tc-set-codex-all", &["Ask", "Always", "Never"], sel);
                 pick.is_some()
@@ -1059,14 +1352,10 @@ impl App {
         // state is the relabeled button itself; disarms after 3s untouched).
         ui.add_space(6.0);
         let armed = st.reset_armed.is_some();
-        let label = if armed {
-            "Click again to reset"
-        } else {
-            "Reset all consent choices"
-        };
+        const RESET_REST: &str = "Reset all consent choices";
+        let label = if armed { "Click again to reset" } else { RESET_REST };
         ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            if danger_ghost_button(ui, label, armed).clicked() {
+            if danger_ghost_button(ui, label, RESET_REST, armed).clicked() {
                 if armed {
                     st.reset_armed = None;
                     reset_all_consents(
@@ -1093,15 +1382,22 @@ impl App {
         // Unsupported — the status line says so quietly, never an error.
         let state = self.updates.state();
         let status = update_status_text(&state);
+        let sub_col = match &status {
+            Some((_, false)) => TEXT_SECONDARY,
+            _ => TEXT_MUTED,
+        };
         let mut check = false;
-        setting_row(
+        setting_row_tinted(
             ui,
             &format!("Pulse v{}", env!("CARGO_PKG_VERSION")),
             status.as_ref().map(|(s, _)| s.as_str()),
+            sub_col,
             96.0,
             |ui| {
-                if row_ghost_button(ui, "Check now", TEXT_SECONDARY).clicked() {
-                    check = true;
+                if check_now_enabled(&state) {
+                    check = row_ghost_button(ui, "Check now", TEXT_SECONDARY).clicked();
+                } else {
+                    row_ghost_button_disabled(ui, "Check now");
                 }
                 false
             },
@@ -1197,14 +1493,30 @@ impl App {
         for (i, b) in st.backups.iter().enumerate() {
             let avail = ui.available_width();
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail, 28.0), Sense::hover());
-            let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+            // Pointer-in-rect (as setting_row): the row keeps its fill while
+            // the pointer is on its Restore button.
+            let t = ui
+                .ctx()
+                .animate_bool_with_time(resp.id, ui.rect_contains_pointer(rect), HOVER_T);
             let painter = ui.painter();
             if t > 0.0 {
                 painter.rect_filled(rect, CornerRadius::same(6), SURFACE_4.gamma_multiply(t));
             }
             let x = rect.min.x + 10.0;
-            let shown = if b.ts.is_empty() { &b.label } else { &b.ts };
-            let g = painter.layout_no_wrap(shown.clone(), FontId::monospace(12.0), TEXT);
+            // The text lane stops short of the button lane: an unrecognized
+            // (user-made) dir name is middle-ellipsized, full name on hover,
+            // and clipped as a backstop — it never paints under "Restore".
+            let lane = Rect::from_min_max(rect.min, Pos2::new(rect.max.x - 180.0, rect.max.y));
+            let painter = painter.with_clip_rect(lane);
+            let shown = if b.ts.is_empty() {
+                middle_ellipsize(&b.label, 44)
+            } else {
+                b.ts.clone()
+            };
+            if b.ts.is_empty() && shown != b.label {
+                resp.on_hover_text(&b.label);
+            }
+            let g = painter.layout_no_wrap(shown, FontId::monospace(12.0), TEXT);
             painter.galley(Pos2::new(x, rect.center().y - g.size().y / 2.0), g.clone(), TEXT);
             if !b.ts.is_empty() {
                 painter.text(
@@ -1218,7 +1530,7 @@ impl App {
             let armed = st.restore_armed.is_some_and(|(ai, _)| ai == i);
             let brect = Rect::from_min_max(
                 Pos2::new(rect.max.x - 170.0, rect.min.y),
-                Pos2::new(rect.max.x - 6.0, rect.max.y),
+                Pos2::new(rect.max.x - 10.0, rect.max.y),
             );
             let mut bui = ui.new_child(
                 UiBuilder::new()
@@ -1297,7 +1609,7 @@ impl App {
         let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
         about_row(ui, "Daemon", |ui| {
             ui.label(
-                RichText::new(if connected { "connected" } else { "unreachable" })
+                RichText::new(if connected { "Connected" } else { "Unreachable" })
                     .size(12.0)
                     .color(TEXT),
             );
@@ -1308,7 +1620,7 @@ impl App {
 
         about_row(ui, "Starts with Windows", |ui| {
             let (text, col) = match st.autostart {
-                AutostartUi::SandboxNa => ("dev sandbox \u{2014} n/a", TEXT_MUTED),
+                AutostartUi::SandboxNa => ("Dev sandbox \u{2014} n/a", TEXT_MUTED),
                 AutostartUi::Status(AutostartStatus::Registered) => ("Registered", TEXT_MUTED),
                 AutostartUi::Status(AutostartStatus::NotRegistered) => {
                     ("Not registered", ATTENTION)
@@ -1325,11 +1637,19 @@ impl App {
         about_row(ui, "Data folder", |ui| {
             open_dir = row_ghost_button(ui, "Open", TEXT_SECONDARY).clicked();
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(middle_ellipsize(&data_dir.display().to_string(), 42))
+            // The path is supporting detail (the Open button is the verb):
+            // TEXT_SECONDARY, full path on hover when ellipsized.
+            let full = data_dir.display().to_string();
+            let shown = middle_ellipsize(&full, 42);
+            let truncated = shown != full;
+            let resp = ui.label(
+                RichText::new(shown)
                     .font(FontId::monospace(11.0))
-                    .color(TEXT),
+                    .color(TEXT_SECONDARY),
             );
+            if truncated {
+                resp.on_hover_text(full);
+            }
         });
         if open_dir {
             self.open_support_path(&data_dir, "data folder");
@@ -1569,6 +1889,78 @@ mod tests {
             update_status_text(&UpdateUiState::Applying { stage: "Backing up\u{2026}".into() })
                 .unwrap();
         assert_eq!(s, "Backing up\u{2026}");
+    }
+
+    /// "Check now" is live only when a check could actually start: never a
+    /// live-looking dead click.
+    #[test]
+    fn check_now_enabled_table() {
+        assert!(!check_now_enabled(&UpdateUiState::Unsupported));
+        assert!(!check_now_enabled(&UpdateUiState::Checking));
+        assert!(!check_now_enabled(&UpdateUiState::Downloading { percent: 10 }));
+        assert!(!check_now_enabled(&UpdateUiState::Applying { stage: "x".into() }));
+        assert!(check_now_enabled(&UpdateUiState::Idle));
+        assert!(check_now_enabled(&UpdateUiState::UpToDate));
+        assert!(check_now_enabled(&UpdateUiState::CheckFailed), "a failed check can be retried");
+        assert!(check_now_enabled(&UpdateUiState::Available { version: "0.2.0".into() }));
+        assert!(check_now_enabled(&UpdateUiState::Ready { version: "0.2.0".into() }));
+    }
+
+    /// Toggle rows: the switch's own flip wins, a row click flips the
+    /// stored value, and one click never flips twice.
+    #[test]
+    fn toggle_row_result_table() {
+        // Switch clicked (it already flipped `on`): report its value.
+        assert_eq!(toggle_row_result(false, true, true, false), Some(true));
+        assert_eq!(toggle_row_result(true, false, true, false), Some(false));
+        // Row clicked elsewhere: flip the stored value.
+        assert_eq!(toggle_row_result(false, false, false, true), Some(true));
+        assert_eq!(toggle_row_result(true, true, false, true), Some(false));
+        // Both reported in one frame (never expected, egui gives the click
+        // to the top widget): the switch's single flip stands, no double.
+        assert_eq!(toggle_row_result(false, true, true, true), Some(true));
+        // Nothing clicked.
+        assert_eq!(toggle_row_result(true, true, false, false), None);
+    }
+
+    /// An armed two-click confirm keeps a visible wash with the pointer
+    /// gone; hover still takes it to full; unarmed rests clean.
+    #[test]
+    fn armed_wash_table() {
+        assert!(armed_wash(true, 0.0) > 0.3, "armed reads at rest");
+        assert_eq!(armed_wash(true, 1.0), 1.0);
+        assert_eq!(armed_wash(false, 0.0), 0.0);
+        assert_eq!(armed_wash(false, 0.5), 0.5);
+    }
+
+    /// The overflow cue shows only on an edge that actually hides rows.
+    #[test]
+    fn scroll_overflow_table() {
+        assert_eq!(scroll_overflow(0.0, 400.0, 1100.0), (false, true), "top of a long page");
+        assert_eq!(scroll_overflow(300.0, 400.0, 1100.0), (true, true), "middle");
+        assert_eq!(scroll_overflow(700.0, 400.0, 1100.0), (true, false), "bottom");
+        assert_eq!(scroll_overflow(0.0, 400.0, 400.0), (false, false), "fits");
+        // Float drift at the very ends never shows a phantom cue.
+        assert!(!scroll_overflow(0.2, 400.0, 1100.0).0);
+        assert!(!scroll_overflow(699.8, 400.0, 1100.0).1);
+    }
+
+    /// Segments sit INSIDE the container with a ring on every side (the
+    /// selected pill can never touch the container's edge and merge into a
+    /// hovered row), laid edge to edge at their widths.
+    #[test]
+    fn segment_rects_inset_and_contiguous() {
+        let container = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(4.0 + 30.0 + 50.0, 24.0));
+        let segs = segment_rects(container, &[30.0, 50.0]);
+        assert_eq!(segs.len(), 2);
+        let inner = container.shrink(SEG_INSET);
+        assert_eq!(segs[0].min, inner.min);
+        assert_eq!(segs[1].max, inner.max, "segments fill the inner track exactly");
+        assert_eq!(segs[0].max.x, segs[1].min.x, "no gap, no overlap");
+        for s in &segs {
+            assert!(s.min.y > container.min.y && s.max.y < container.max.y);
+        }
+        assert!(segs[0].min.x > container.min.x && segs[1].max.x < container.max.x);
     }
 
     /// The stub provider: Unsupported, check is a no-op, restore refuses
