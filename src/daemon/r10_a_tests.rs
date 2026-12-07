@@ -152,7 +152,7 @@ fn the_hooks_never_trip_set_u() {
             assert!(!body.contains(bare), "{what}: `{bare}` aborts a `set -u` shell when unset");
         }
     }
-    assert!(bash.contains("[ -n \"${COMP_LINE-}\" ] && return"), "the DEBUG trap's completion check");
+    assert!(bash.contains("[ -z \"${COMP_LINE-}\" ]"), "the DEBUG trap's completion check");
 }
 
 /// Our own base64, decoded (the bytes the remote shell evaluates).
