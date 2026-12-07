@@ -1827,6 +1827,7 @@ impl TermBackend {
             }
             return None;
         }
+        let (old_cols, old_rows) = (self.size.cols, self.size.rows);
         self.size = GridSize {
             cols,
             rows,
@@ -1847,10 +1848,22 @@ impl TermBackend {
         // prompt_end from alt coordinates and leak garbage past alt-exit.
         // C2 resizes under alt on every strip collapse, so this is now a
         // systematic path, not a drag-resize corner.
-        let clean_prompt = !self.term.mode().contains(TermMode::ALT_SCREEN)
-            && self.cursor_at_prompt_end();
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let clean_prompt = !alt && self.cursor_at_prompt_end();
         let pre = self.pre_resize_ordinals();
         let pre_covers = self.pre_resize_cover_ordinals();
+        // r2-07: a rows-only GROW keeps content on its lines (conhost
+        // parity, below) — but alacritty's `Term::resize` rotates the
+        // selection down by the rows it pulls from scrollback, and the
+        // conhost undo pushes those rows back WITHOUT rotating it back:
+        // every maximize / taller drag / strip collapse slid the highlight
+        // and the copied text off the text it was made on. Content lines
+        // are unchanged by that path, so the pre-resize selection is exact
+        // there. (A column change reflows, and alacritty drops the
+        // selection itself; a rows shrink rotates correctly.)
+        let keep_selection = (cols == old_cols && rows > old_rows)
+            .then(|| self.term.selection.clone())
+            .flatten();
         // Row GROWTH runs with alacritty's history-pull UNDONE
         // (serialize::resize_conhost — ONE implementation shared with the
         // daemon mirror and the restore/dead-attach scratch parses): alacritty
@@ -1868,6 +1881,9 @@ impl TermBackend {
             cols as usize,
             rows as usize,
         );
+        if keep_selection.is_some() {
+            self.term.selection = keep_selection;
+        }
         self.apply_resize_ordinals(pre);
         // Presentational covers ride the SAME ordinal remap as anchors (the
         // resize-drops-covers smoking gun: the user resizes constantly, and
@@ -1879,7 +1895,19 @@ impl TermBackend {
         // — the genuinely un-remappable drop to the honest raw row.
         self.apply_resize_cover_ordinals(pre_covers);
         let cur = self.term.grid().cursor.point;
+        let h = self.term.grid().history_size();
         if let Some(bf) = self.block_feed.as_mut() {
+            // r2-07: everything history-relative above (anchors, covers,
+            // prompt_end) is now in POST-resize coordinates — re-baseline
+            // the scroll tracker unconditionally. `apply_resize_ordinals`
+            // only did so when anchors existed, so with none (a fresh
+            // shell, a cold-attach seed, spacers only) the rows the resize
+            // itself pushed into history were shifted AGAIN on the next
+            // feed. Under alt the active grid is the alt one; the alt-exit
+            // resync in `track_scroll` owns the baseline there.
+            if !alt {
+                bf.last_history = h;
+            }
             bf.prompt_end = clean_prompt.then_some((cur.line.0, cur.column.0));
             // A prompt-render window can't survive a reflow (the incoming
             // row is unmappable mid-render) — drop, the ~15ms flash is
@@ -3332,6 +3360,80 @@ mod tests {
             row_text(&b, cur.line.0 - 1),
             "fill29",
             "the previous output still sits directly above the prompt"
+        );
+    }
+
+    /// r2-07: a resize re-baselines the history tracker even when there are
+    /// NO anchors to remap. Rows pushed into history by the resize were
+    /// already accounted for (prompt_end re-derived from the post-resize
+    /// cursor, covers remapped by ordinal); a stale `last_history` made the
+    /// NEXT feed shift them all a second time — the clean prompt went
+    /// "dirty" (or vanished) on the first byte after a window shrink, and
+    /// spacers slid onto the wrong rows. Fresh shells (no command run yet)
+    /// and cold-attach seeds hit this on every shrink.
+    #[test]
+    fn resize_rebaselines_history_without_anchors() {
+        let mut b = bhist(80, 10, 200);
+        for i in 0..8 {
+            b.advance_live(format!("fill{i}\r\n").as_bytes());
+        }
+        // An empty-Enter at a bare prompt mints a spacer (no exec ⇒ no
+        // anchor), then the fresh prompt is captured clean.
+        b.advance_live(&prompt_frame(1));
+        let mut d = b"\r\n".to_vec();
+        d.extend(prompt_frame(2));
+        b.advance_live(&d);
+        assert!(anchors(&b).is_empty(), "premise: no anchors to remap");
+        assert!(b.cursor_at_prompt_end(), "premise: clean prompt");
+        let spacer_row = b.cursor_line() - 1;
+        assert_eq!(
+            b.healthy_covers().iter().map(|c| c.line).collect::<Vec<_>>(),
+            vec![spacer_row],
+            "premise: the superseded prompt is a spacer"
+        );
+        let h0 = b.history_size();
+        // Shrink 10 → 4 rows: the cursor sits at the bottom, so rows move
+        // into history during the resize itself.
+        b.resize_to(egui::vec2(80.0 * 8.0, 4.0 * 16.0), egui::vec2(8.0, 16.0));
+        assert!(b.history_size() > h0, "premise: the resize grew history");
+        assert!(b.cursor_at_prompt_end(), "clean prompt survives the resize");
+        // The next byte that moves nothing (an SGR reset) must not shift
+        // the already-remapped coordinates again.
+        b.advance_live(b"\x1b[0m");
+        assert!(
+            b.cursor_at_prompt_end(),
+            "the first feed after a resize must not shift prompt_end twice"
+        );
+        assert_eq!(
+            b.healthy_covers().iter().map(|c| c.line).collect::<Vec<_>>(),
+            vec![b.cursor_line() - 1],
+            "the spacer stays on the superseded prompt row"
+        );
+    }
+
+    /// r2-07: a rows-GROW keeps a live selection on its text. alacritty's
+    /// `Term::resize` rotates the selection down by the rows it pulls out
+    /// of scrollback; the conhost-parity grow then pushes those rows back
+    /// (content stays put) without rotating the selection back, so every
+    /// maximize / taller drag / strip collapse slid the highlight — and
+    /// the copied text — down by up to the growth.
+    #[test]
+    fn rows_grow_keeps_selection_on_its_text() {
+        let mut b = bhist(80, 10, 200);
+        for i in 0..30 {
+            b.advance_live(format!("fill{i}\r\n").as_bytes());
+        }
+        b.advance_live(b"PS> ");
+        // Select the whole "fill27" row (screen row 7 of 10).
+        let row = (0..10).find(|&l| row_text(&b, l) == "fill27").unwrap();
+        b.start_selection(SelectionType::Lines, 0.0, row as f32 * 16.0 + 1.0);
+        assert_eq!(b.selection_text().as_deref(), Some("fill27"), "premise");
+        b.resize_to(egui::vec2(80.0 * 8.0, 24.0 * 16.0), egui::vec2(8.0, 16.0));
+        assert_eq!(row_text(&b, row), "fill27", "premise: content stayed put");
+        assert_eq!(
+            b.selection_text().as_deref(),
+            Some("fill27"),
+            "the selection still names the text it was made on"
         );
     }
 

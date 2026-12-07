@@ -3277,7 +3277,7 @@ impl App {
                             fp.last_activity = Instant::now();
                         }
                     }
-                    let selected = self.selected;
+                    let selected = self.shown_terminal();
                     let counters = if let Some(backend) = self.terms.get_mut(&id) {
                         // Live path: parse + block-scan + offset-count (P2).
                         // Replay stays advance() — a reconstruction contains
@@ -4089,7 +4089,12 @@ impl App {
     /// disarms further latching until user input (Bug A ack, `step_attention`);
     /// a newly-latched terminal flashes the taskbar once while unfocused (V-D).
     fn update_activity(&mut self, ctx: &egui::Context, focused: bool) {
-        let selected = self.selected;
+        // r2-07: the terminal the user can actually SEE. On the dashboard
+        // the selected terminal is only a card like every other — treating
+        // it as viewed acked its amber and swallowed its unread dot every
+        // frame, so the one terminal the user had just left never alerted
+        // on the very screen built to watch them all.
+        let selected = self.shown_terminal();
         let mut flash = false;
         // ONE fleet pass, in cached sidebar order: latch updates first, then
         // the per-terminal verdict feeds the frame's aggregates (any_working,
@@ -4255,6 +4260,14 @@ impl App {
         }
     }
 
+    /// The selected terminal while its grid is on screen (the Terminal
+    /// view), else None — the dashboard shows it only as one card among the
+    /// rest. The attention/unread machine's "is the user looking at it".
+    fn shown_terminal(&self) -> Option<Uuid> {
+        self.selected
+            .filter(|_| self.central_view == CentralView::Terminal)
+    }
+
     /// Select a terminal: clear its unread/burst signals, leave any dashboard,
     /// and drop the scrollback search (matches don't carry across terminals).
     fn select_terminal(&mut self, id: Uuid) {
@@ -4277,7 +4290,13 @@ impl App {
         // edge — the delete paths (apply_snapshot prune, delete-modal
         // neighbor hop) lose the backend anyway, and the auto-select
         // fallback has no previous terminal.
-        if let Some(prev) = self.selected.filter(|&p| p != id) {
+        //
+        // r2-07: only a terminal that was ON SCREEN is acked here. From the
+        // dashboard the previous selection was already re-based when the
+        // dashboard opened (`enter_dashboard`); re-basing again now would
+        // bake the output it produced unseen behind the dashboard into
+        // "what the user saw" and swallow its pending unread verdict.
+        if let Some(prev) = self.shown_terminal().filter(|&p| p != id) {
             if let (Some(backend), Some(st)) =
                 (self.terms.get(&prev), self.activity.get_mut(&prev))
             {
@@ -5759,6 +5778,17 @@ impl App {
 
     /// Open the card dashboard scoped to `folder` (None = all terminals, V-C).
     fn enter_dashboard(&mut self, folder: Option<Uuid>) {
+        // r2-07: opening the dashboard takes the shown terminal off screen —
+        // the same deselection edge as `select_terminal` (synchronous, for
+        // the same reason): capture what the user last saw, so output it
+        // produces behind the dashboard is judged against that.
+        if let Some(prev) = self.shown_terminal() {
+            if let (Some(backend), Some(st)) =
+                (self.terms.get(&prev), self.activity.get_mut(&prev))
+            {
+                unread_rebase_on_deselect(st, backend);
+            }
+        }
         self.central_view = CentralView::Dashboard(folder);
         self.search = None;
     }
@@ -9237,5 +9267,144 @@ mod tests {
         assert_eq!(search_count_text(false, 0, 0), "0/0");
         assert_eq!(search_count_text(false, 1, 24), "1/24");
         assert_eq!(search_count_text(false, 24, 24), "24/24");
+    }
+
+    // ─────────── r2-07: the real reducer (drain_ipc + update_activity) ───────────
+
+    fn reducer_app() -> (App, crate::gui::ipc::TestPeer, egui::Context) {
+        let ctx = egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let updates = Box::new(crate::gui::VelopackUpdateProvider::for_restore_test(
+            crate::gui::daemon_gate::tests::temp_dir("r2-07-app-updates"),
+            tx,
+        ));
+        let mut app = App::assemble(&ctx, Prefs::default(), None, None, updates);
+        let (client, peer) = crate::gui::ipc::IpcClient::for_test(4242, crate::protocol::PROTO);
+        app.ipc = Some(client);
+        (app, peer, ctx)
+    }
+
+    fn shell_meta(id: Uuid, order: i64) -> TerminalMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": "t", "folder": null, "kind": "Shell",
+            "program": "pwsh.exe", "args": [], "cwd": "C:\\",
+            "last_cols": 80, "last_rows": 24, "order": order
+        }))
+        .unwrap()
+    }
+
+    /// Two attached shells, each answered with a Replay + StreamPos, and
+    /// the post-attach suppression window already over (so live output
+    /// queues real unread verdicts and may arm CLI episodes).
+    fn two_attached() -> (App, crate::gui::ipc::TestPeer, egui::Context, Uuid, Uuid) {
+        let (mut app, peer, ctx) = reducer_app();
+        let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![shell_meta(x, 0), shell_meta(y, 1)], ..Default::default() },
+        });
+        for id in [x, y] {
+            peer.deliver(D2C::Replay { id, bytes: b"PS C:\\> \r\n".to_vec() });
+            peer.deliver(D2C::StreamPos { id, off: 0 });
+        }
+        for _ in 0..6 {
+            app.drain_ipc(&ctx);
+        }
+        assert!(app.terms.contains_key(&x) && app.terms.contains_key(&y), "premise: both attached");
+        for id in [x, y] {
+            app.activity.get_mut(&id).unwrap().cli_suppress_until = Instant::now();
+        }
+        (app, peer, ctx, x, y)
+    }
+
+    /// Ages a terminal's last output past the unread settle window.
+    fn settle(app: &mut App, id: Uuid) {
+        let st = app.activity.get_mut(&id).unwrap();
+        st.last_output = Instant::now() - UNREAD_SETTLE - Duration::from_millis(10);
+    }
+
+    /// r2-07 (attention on the dashboard): the selected terminal behind the
+    /// dashboard is one card among the rest, NOT "viewed". It used to count
+    /// as viewed every frame — its bell/prompt amber was acked (and the
+    /// latch disarmed) the frame it fired, and its output never queued an
+    /// unread verdict — so the terminal the user had just left was the one
+    /// that could never alert on the screen built to watch them all.
+    #[test]
+    fn the_dashboard_never_acks_the_selected_terminal() {
+        let (mut app, peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        // Control: on screen, a bell is acked at once (viewed).
+        peer.deliver(D2C::Output { id: x, bytes: b"\x07".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&x].needs_you, "control: a shown terminal is viewed");
+        app.rearm_attention(x); // the user typed something
+
+        app.enter_dashboard(None);
+        assert_eq!(app.selected, Some(x), "premise: still selected behind the dashboard");
+        peer.deliver(D2C::Output { id: x, bytes: b"\x07build done\r\n2 warnings\r\n3 errors\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert!(
+            app.activity[&x].needs_you,
+            "a bell behind the dashboard latches amber on the card"
+        );
+        settle(&mut app, x);
+        app.update_activity(&ctx, true);
+        assert!(app.unread.contains(&x), "output behind the dashboard marks unread");
+        assert!(app.activity[&x].needs_you, "still waiting while unseen");
+
+        // Back to the terminal (the dashboard's Back): now it IS viewed.
+        app.central_view = CentralView::Terminal;
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&x].needs_you, "viewing acks the amber");
+        assert!(!app.unread.contains(&x), "viewing clears the dot");
+    }
+
+    /// r2-07: leaving the dashboard for ANOTHER terminal must not re-base
+    /// the previously selected one — its output landed unseen behind the
+    /// dashboard, and a re-base at that click baked it into "what the user
+    /// saw" and swallowed the pending unread verdict.
+    #[test]
+    fn picking_a_card_keeps_the_unseen_verdict_of_the_old_selection() {
+        let (mut app, peer, ctx, x, y) = two_attached();
+        app.select_terminal(x);
+        app.update_activity(&ctx, true);
+        app.enter_dashboard(None);
+        peer.deliver(D2C::Output { id: x, bytes: b"step 1 ok\r\nstep 2 ok\r\nstep 3 FAILED\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true); // not settled yet
+        assert!(!app.unread.contains(&x), "premise: not settled yet");
+        app.select_terminal(y); // a card click
+        settle(&mut app, x);
+        app.update_activity(&ctx, true);
+        assert!(
+            app.unread.contains(&x),
+            "output the user never saw still marks after picking another card"
+        );
+    }
+
+    /// r2-07: opening the dashboard is a deselection edge — what the user
+    /// watched stream in on the terminal is acked there, so later chrome
+    /// drift behind the dashboard (one status row) is judged against it and
+    /// never marks; without the capture it was judged against the attach
+    /// baseline and everything the user had already read lit the dot.
+    #[test]
+    fn opening_the_dashboard_acks_what_was_on_screen() {
+        let (mut app, peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        // Watched on screen: many rows of output.
+        peer.deliver(D2C::Output { id: x, bytes: b"line a\r\nline b\r\nline c\r\nline d\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        app.enter_dashboard(None);
+        // Behind the dashboard: a single status-row repaint (chrome).
+        peer.deliver(D2C::Output { id: x, bytes: b"\x1b[1;1H\x1b[2Kstatus 12s".to_vec() });
+        app.drain_ipc(&ctx);
+        settle(&mut app, x);
+        app.update_activity(&ctx, true);
+        assert!(
+            !app.unread.contains(&x),
+            "output already read on screen never marks once the dashboard opens"
+        );
     }
 }
