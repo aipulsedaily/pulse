@@ -24,7 +24,8 @@ use crate::win32_input::ModeScanner;
 /// Scrollback depth of every GUI grid — shared between `TermBackend::new`'s
 /// Term config and the block-anchor saturation check (once the ring is full,
 /// history_size() stops growing while rows still evict, so anchor tracking
-/// goes blind and must drop out rather than drift).
+/// goes blind and must drop out rather than drift; r2-07: a live feed frees
+/// its oldest rows before that can happen — `parse_metered`).
 const GUI_SCROLLBACK: usize = 10_000;
 
 /// Max superseded-prompt spacer rows tracked per backend (P3 "more lines"
@@ -259,6 +260,141 @@ pub struct BlockFeed {
     /// same frame the fresh prompt renders (the stale-lane bug where
     /// `cd`'s new cwd waited for an unrelated Snapshot broadcast).
     live_cwd: Option<String>,
+    /// r2-07: the upper-bound meter that keeps the ring short of saturation
+    /// (see `TermBackend::parse_metered`).
+    meter: ScrollMeter,
+    /// Bound of bytes parsed while a DECSET-2026 sync block was pending —
+    /// vte holds them back, so the rows they will push are still owed and
+    /// land all at once at the ESU (or the `pump_sync` flush).
+    sync_debt: usize,
+}
+
+/// r2-07: an UPPER BOUND on how many rows parsing a byte stream can push
+/// into scrollback, byte by byte (escape state carried across chunks). A
+/// line feed (LF/VT/FF, IND, NEL) pushes at most one; printed text wraps at
+/// most once per `cols` cells after the cursor was last repositioned (each
+/// reposition — CUP and friends, HT, DECRC — may park it on the last column,
+/// so it counts one up front); the bulk scrollers (SU, ED, DL, REP) push at
+/// most a screenful. Over-counting is safe (an earlier, larger trim);
+/// under-counting can only end in the old honest saturation fallback.
+#[derive(Clone, Copy, Default, Debug)]
+struct ScrollMeter {
+    state: MeterState,
+    /// Cells printed since the last counted wrap or reposition.
+    cells: usize,
+    /// False until the first counted reposition: the column the stream
+    /// started at is unknown, so the first printed cell counts a wrap.
+    primed: bool,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum MeterState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    /// OSC / DCS / SOS / PM / APC payload, up to BEL or ST.
+    Str,
+    /// ESC seen inside a string: `\` ends it, anything else is a new escape.
+    StrEsc,
+}
+
+impl ScrollMeter {
+    fn reposition(&mut self) -> usize {
+        self.cells = 0;
+        self.primed = true;
+        1
+    }
+
+    /// The bound this byte adds.
+    fn step(&mut self, b: u8, cols: usize, rows: usize) -> usize {
+        let cols = cols.max(1);
+        match self.state {
+            MeterState::Ground => match b {
+                0x1b => {
+                    self.state = MeterState::Esc;
+                    0
+                }
+                b'\n' | 0x0b | 0x0c => 1,
+                b'\t' => self.reposition(),
+                0x00..=0x1f | 0x7f | 0x80..=0xbf => 0,
+                _ => {
+                    // A UTF-8 lead of a 3/4-byte sequence may be a wide cell.
+                    let w = if b >= 0xe0 { 2 } else { 1 };
+                    if !self.primed {
+                        self.primed = true;
+                        self.cells = w;
+                        return 1;
+                    }
+                    self.cells += w;
+                    if self.cells >= cols {
+                        self.cells -= cols;
+                        1
+                    } else {
+                        0
+                    }
+                }
+            },
+            MeterState::Esc => {
+                self.state = MeterState::Ground;
+                match b {
+                    b'[' => {
+                        self.state = MeterState::Csi;
+                        0
+                    }
+                    b']' | b'P' | b'X' | b'^' | b'_' => {
+                        self.state = MeterState::Str;
+                        0
+                    }
+                    // Intermediates (`ESC ( B`, `ESC # 8`): the final follows.
+                    0x20..=0x2f | 0x1b => {
+                        self.state = MeterState::Esc;
+                        0
+                    }
+                    b'D' | b'E' => 1,
+                    b'8' => self.reposition(),
+                    _ => 0,
+                }
+            }
+            MeterState::Csi => match b {
+                0x40..=0x7e => {
+                    self.state = MeterState::Ground;
+                    match b {
+                        b'S' | b'J' | b'M' | b'b' => rows.max(1),
+                        b'H' | b'f' | b'G' | b'`' | b'C' | b'a' | b'D' | b'A' | b'B' | b'e'
+                        | b'd' | b'E' | b'F' | b'I' | b'Z' | b'u' => self.reposition(),
+                        _ => 0,
+                    }
+                }
+                0x1b => {
+                    self.state = MeterState::Esc;
+                    0
+                }
+                0x18 | 0x1a => {
+                    self.state = MeterState::Ground;
+                    0
+                }
+                _ => 0,
+            },
+            MeterState::Str => {
+                match b {
+                    0x07 | 0x18 | 0x1a => self.state = MeterState::Ground,
+                    0x1b => self.state = MeterState::StrEsc,
+                    _ => {}
+                }
+                0
+            }
+            MeterState::StrEsc => {
+                if b == b'\\' {
+                    self.state = MeterState::Ground;
+                    0
+                } else {
+                    self.state = MeterState::Esc;
+                    self.step(b, cols, rows)
+                }
+            }
+        }
+    }
 }
 
 /// One presentational cover row (P3). `cmd == None` ⇒ blank spacer;
@@ -363,6 +499,8 @@ impl BlockFeed {
             replay_base_history: history,
             replay_size: (0, 0),
             live_cwd: None,
+            meter: ScrollMeter::default(),
+            sync_debt: 0,
         }
     }
 }
@@ -768,7 +906,7 @@ impl TermBackend {
         let mut done = 0usize;
         for ev in events {
             let end = ev.offset_in_chunk; // byte AFTER the OSC terminator
-            self.parser.advance(&mut self.term, &bytes[done..end]);
+            self.parse_metered(&bytes[done..end]);
             done = end;
             self.track_scroll(); // shift anchors before reading the cursor
             // Feed-time event counters (P3): bumped BEFORE the sync-pending
@@ -818,9 +956,97 @@ impl TermBackend {
                 | HookVerb::Holder { .. } => {}
             }
         }
-        self.parser.advance(&mut self.term, &bytes[done..]);
+        self.parse_metered(&bytes[done..]);
         self.track_scroll();
         self.prune_stale_covers();
+    }
+
+    /// r2-07: parse a live-feed slice WITHOUT letting the scrollback ring
+    /// saturate. A full ring makes scrolling unobservable (history_size()
+    /// pins at the cap while rows still rotate), and every anchor, cover
+    /// and prompt end went `stale` for the rest of the attach — after ~10k
+    /// lines of a log, a bot or a build, the composer could no longer cover
+    /// that terminal's prompt until the GUI restarted. Instead the slice is
+    /// parsed in pieces whose scroll bound (`ScrollMeter`) fits the room
+    /// left in the ring, and when it doesn't fit the OLDEST rows are freed
+    /// first (`make_room`) — they renumber nothing, so everything tracked
+    /// stays exact. Far from the cap this is one piece and one pass of a
+    /// byte counter; at the cap a trim of ~512 rows every ~512 lines.
+    /// Stale feeds parse plainly (nothing left to keep exact).
+    fn parse_metered(&mut self, bytes: &[u8]) {
+        if self.block_feed.as_ref().is_none_or(|f| f.stale) {
+            self.parser.advance(&mut self.term, bytes);
+            return;
+        }
+        let (cols, rows) = (self.size.cols as usize, self.size.rows as usize);
+        let mut i = 0;
+        while i < bytes.len() {
+            let h = self.term.grid().history_size();
+            let bf = self.block_feed.as_mut().unwrap();
+            let room = self
+                .history_cap
+                .saturating_sub(h + 1)
+                .saturating_sub(bf.sync_debt);
+            let start = i;
+            let mut used = 0usize;
+            let mut meter = bf.meter;
+            let mut need = 0usize;
+            while i < bytes.len() {
+                let before = meter;
+                let u = meter.step(bytes[i], cols, rows);
+                if used + u > room {
+                    meter = before;
+                    need = u;
+                    break;
+                }
+                used += u;
+                i += 1;
+            }
+            bf.meter = meter;
+            if i == start {
+                // Even the next byte may push more rows than are left.
+                if !self.make_room(need) {
+                    // Cannot (a sync block owes more than half the ring):
+                    // parse the rest as before — a saturation degrades
+                    // honestly through `track_scroll`.
+                    let bf = self.block_feed.as_mut().unwrap();
+                    for &b in &bytes[i..] {
+                        bf.meter.step(b, cols, rows);
+                    }
+                    self.parser.advance(&mut self.term, &bytes[i..]);
+                    return;
+                }
+                continue;
+            }
+            self.parser.advance(&mut self.term, &bytes[start..i]);
+            let pending = self.parser.sync_timeout().sync_timeout().is_some();
+            let bf = self.block_feed.as_mut().unwrap();
+            bf.sync_debt = if pending { bf.sync_debt + used } else { 0 };
+        }
+    }
+
+    /// r2-07: free the oldest scrollback so that `need` more rows (plus any
+    /// sync debt) fit, leaving at least a headroom's worth of room so trims
+    /// stay rare. Refuses (false) when that would cost more than half the
+    /// ring — a pathological burst then saturates honestly instead of
+    /// wiping the user's scrollback — or when the feed is already stale.
+    fn make_room(&mut self, need: usize) -> bool {
+        // Bring every tracked coordinate up to the grid as parsed so far.
+        self.track_scroll();
+        let cap = self.history_cap;
+        let rows = self.size.rows as usize;
+        let Some(bf) = self.block_feed.as_ref() else { return false };
+        if bf.stale {
+            return false;
+        }
+        let headroom = (cap / 16).clamp(rows + 2, 512.max(rows + 2));
+        let want = need.saturating_add(bf.sync_debt).max(headroom);
+        let keep = cap.saturating_sub(1).saturating_sub(want);
+        if keep < cap / 2 {
+            return false;
+        }
+        self.drop_oldest_history(keep, cap);
+        true
     }
 
     /// Feed-time stale-cover prune (F2): covers strictly BELOW the cursor
@@ -1663,7 +1889,20 @@ impl TermBackend {
     pub fn pump_sync(&mut self) -> Option<std::time::Instant> {
         let deadline = self.parser.sync_timeout().sync_timeout()?;
         if std::time::Instant::now() >= deadline {
+            // r2-07: the held-back rows land now — make room for what the
+            // sync block owes first (see `parse_metered`).
+            let owed = self
+                .block_feed
+                .as_ref()
+                .filter(|f| !f.stale)
+                .map_or(0, |f| f.sync_debt);
+            if owed > 0 && self.history_size() + 1 + owed > self.history_cap {
+                self.make_room(0);
+            }
             self.parser.stop_sync(&mut self.term);
+            if let Some(bf) = self.block_feed.as_mut() {
+                bf.sync_debt = 0;
+            }
             // Deferred bytes just hit the grid: change-detectors keyed on
             // feed_gen (activity rescan) must observe this flush too.
             self.feed_gen = self.feed_gen.wrapping_add(1);
@@ -1984,6 +2223,10 @@ impl TermBackend {
             if !alt {
                 bf.last_history = h;
             }
+            // The cursor's column relative to the wrap edge is unknown at
+            // the new width: the scroll meter re-primes (counts one up front).
+            bf.meter.primed = false;
+            bf.meter.cells = 0;
             bf.prompt_end = clean_prompt.then_some((cur.line.0, cur.column.0));
             // A prompt-render window can't survive a reflow (the incoming
             // row is unmappable mid-render) — drop, the ~15ms flash is
@@ -3042,14 +3285,15 @@ mod tests {
             -h,
             "anchor shifted by exactly the history delta"
         );
-        // Scroll past what the ring can track: the anchor must disappear
-        // (never drift) — saturation clears + marks stale.
+        // Scroll past the ring: the anchor's row is freed and the anchor
+        // with it (never drift). r2-07: the oldest rows are freed before
+        // the ring fills, so the feed itself stays live.
         for i in 0..120 {
             b.advance_live(format!("m{i}\r\n").as_bytes());
         }
         let f = b.block_feed.as_ref().unwrap();
         assert!(f.anchors.is_empty(), "anchor survived past the ring");
-        assert!(f.stale);
+        assert!(!f.stale, "r2-07: no saturation, the feed stays live");
     }
 
     /// r2-M1: the idle shrink truly frees history rows and clears every
@@ -3263,12 +3507,121 @@ mod tests {
         data.extend(exec_hook("cmd"));
         b.advance_live(&data);
         assert_eq!(anchors(&b).len(), 1);
-        for i in 0..80 {
-            b.advance_live(format!("s{i}\r\n").as_bytes());
-        }
+        // r2-07: ordinary output past the ring no longer saturates it (the
+        // oldest rows are freed first). What still can: one DECSET-2026
+        // block owing more rows than half the ring — vte holds it back and
+        // applies it in one go at the ESU.
+        b.advance_live(&sync_burst("s", 80));
+        b.advance_live(b"\x1b[?2026l");
         let f = b.block_feed.as_ref().unwrap();
         assert!(f.stale, "saturated ring must set stale");
         assert!(f.anchors.is_empty());
+    }
+
+    /// `n` lines inside an OPEN DECSET-2026 sync block (the caller sends the
+    /// ESU): vte holds them back and applies them in one go.
+    fn sync_burst(tag: &str, n: usize) -> Vec<u8> {
+        let mut v = b"\x1b[?2026h".to_vec();
+        for i in 0..n {
+            v.extend_from_slice(format!("{tag}{i}\r\n").as_bytes());
+        }
+        v
+    }
+
+    /// r2-07 (Neon 07 #1): output past the scrollback ring used to
+    /// saturate it, and saturation staled the whole feed for the rest of the
+    /// attach — after ~10k lines of a log, a bot or a build the composer
+    /// could never again cover that terminal's prompt, history covers and
+    /// block anchors stopped forming, typeahead reclaim was gone. The oldest
+    /// rows are now freed before the ring fills, and every tracked
+    /// coordinate stays exact through it.
+    #[test]
+    fn long_stream_past_the_ring_keeps_everything_live() {
+        let mut b = bhist(40, 5, 100);
+        let mut data = b"PS C:\\> early\r\n".to_vec();
+        data.extend(exec_hook("early"));
+        b.advance_live(&data);
+        // Line by line, then in big colored chunks with wrapped lines.
+        for i in 0..400 {
+            b.advance_live(format!("tick {i}\r\n").as_bytes());
+        }
+        for round in 0..4 {
+            let mut chunk = Vec::new();
+            for i in 0..120 {
+                chunk.extend_from_slice(format!("\x1b[32m{round}:{i}\x1b[0m {}\r\n", "w".repeat(i % 90)).as_bytes());
+            }
+            b.advance_live(&chunk);
+        }
+        let f = b.block_feed.as_ref().unwrap();
+        assert!(!f.stale, "the feed is still live after ~5x the ring");
+        assert!(b.history_size() < 100, "the ring never filled");
+        assert!(f.anchors.is_empty(), "the early anchor's row was freed with it");
+
+        // A command run now anchors and covers exactly on its text, through
+        // further trims.
+        b.advance_live(&prompt_frame(1));
+        b.advance_live(b"late");
+        let row = b.cursor_line();
+        b.add_history_cover(row, 8, None, "late".into());
+        let mut data = b"\r\n".to_vec();
+        data.extend(exec_hook("late"));
+        b.advance_live(&data);
+        for i in 0..60 {
+            b.advance_live(format!("out {i}\r\n").as_bytes());
+        }
+        assert!(!b.block_feed.as_ref().unwrap().stale);
+        let a = *anchors(&b).last().expect("the late command anchored");
+        assert_eq!(row_text(&b, a.line), "PS C:\\> late", "the anchor sits on its command row");
+        let covers = b.healthy_covers();
+        assert_eq!(covers.len(), 1, "the history cover survived the trims");
+        assert_eq!(covers[0].line, a.line, "…on the same row");
+        // And the next prompt is captured clean: the composer can cover it.
+        b.advance_live(&prompt_frame(2));
+        assert!(b.cursor_at_prompt_end(), "a clean prompt after the long stream");
+    }
+
+    /// r2-07: the scroll meter is an UPPER bound on the rows a stream
+    /// pushes into scrollback, across every way text scrolls: line feeds,
+    /// wrapping (from any column, wide cells), screen clears, SU, a cursor
+    /// parked on the last column, tabs — and escapes split across chunks.
+    #[test]
+    fn scroll_meter_bounds_real_scrolling() {
+        let (cols, rows) = (40usize, 5usize);
+        let fill: Vec<u8> = (0..5).flat_map(|i| format!("row{i}\r\n").into_bytes()).collect();
+        let cases: Vec<Vec<u8>> = vec![
+            b"a\r\n".repeat(50),
+            "x".repeat(1000).into_bytes(),
+            b"\x1b[5;40Hab\x1b[5;40Hcd\x1b[5;40Hef".repeat(20),
+            [fill.clone(), b"\x1b[2J".repeat(5)].concat(),
+            [fill.clone(), b"\x1b[10S".to_vec()].concat(),
+            // Rows painted by cursor addressing (no line feeds), then
+            // cleared / scrolled off in bulk.
+            b"\x1b[1;1Hx\x1b[5;1Hy\x1b[2J".repeat(10),
+            b"\x1b[1;1Hx\x1b[5;1Hy\x1b[5S".repeat(10),
+            "\u{65e5}\u{672c}\u{8a9e}".repeat(100).into_bytes(),
+            b"\tx".repeat(200),
+            [fill.clone(), b"\x1b]0;title\x07\x1b[1;31mred\x1b[0m\r\n".repeat(30)].concat(),
+            [fill, b"\x1bD\x1bE".repeat(20)].concat(),
+        ];
+        for (k, case) in cases.iter().enumerate() {
+            for split in [0usize, 1, 2, 3] {
+                let mut b = TermBackend::new_with_history(
+                    GridSize { cols: cols as u16, rows: rows as u16, cell_width: 8.0, cell_height: 16.0 },
+                    10_000,
+                );
+                let mut m = ScrollMeter::default();
+                let at = (split * case.len() / 4).min(case.len());
+                let mut bound = 0;
+                for part in [&case[..at], &case[at..]] {
+                    for &x in part {
+                        bound += m.step(x, cols, rows);
+                    }
+                    b.advance(part);
+                }
+                let grew = b.history_size();
+                assert!(grew <= bound, "case {k} split {split}: grew {grew} > bound {bound}");
+            }
+        }
     }
 
     #[test]
@@ -3449,12 +3802,12 @@ mod tests {
             None,
             "a dirty prompt_end is dropped on resize"
         );
-        // Saturation clears it too (drop-don't-drift).
+        // Saturation clears it too (drop-don't-drift) — r2-07: only a sync
+        // block owing more than half the ring still saturates.
         b.advance_live(PROMPT_END);
         assert!(b.block_feed.as_ref().unwrap().prompt_end.is_some());
-        for i in 0..260 {
-            b.advance_live(format!("s{i}\r\n").as_bytes());
-        }
+        b.advance_live(&sync_burst("s", 260));
+        b.advance_live(b"\x1b[?2026l");
         let f = b.block_feed.as_ref().unwrap();
         assert!(f.stale);
         assert_eq!(f.prompt_end, None);
@@ -3759,10 +4112,10 @@ mod tests {
         assert_eq!(mid.len(), 1, "cover shifted with content, still verified");
         assert_eq!(mid[0].cmd.as_deref(), Some("ls"));
         assert!(mid[0].line < 0, "the submitted row scrolled into history");
-        // Saturate the ring: covers drop (drop-don't-drift, stale).
-        for i in 0..60 {
-            b.advance_live(format!("\r\ns{i}").as_bytes());
-        }
+        // Saturate the ring: covers drop (drop-don't-drift, stale). r2-07:
+        // only a sync block owing more than half the ring still saturates.
+        b.advance_live(&sync_burst("s", 60));
+        b.advance_live(b"\x1b[?2026l");
         assert!(b.healthy_covers().is_empty(), "saturation clears covers");
     }
 
@@ -4364,12 +4717,12 @@ mod tests {
         b.advance_live(&prompt_frame(1)); // prompt_end on row 2
         b.advance_live(b"\x1b[1;1H"); // cursor to row 0
         assert_eq!(b.reclaim_text(), Reclaim::Unavailable);
-        // Stale feed (saturated ring).
+        // Stale feed (saturated ring — r2-07: by a sync block owing more
+        // than half of it; plain output frees the oldest rows instead).
         let mut b = bhist(80, 5, 40);
         b.advance_live(&prompt_frame(1));
-        for i in 0..60 {
-            b.advance_live(format!("s{i}\r\n").as_bytes());
-        }
+        b.advance_live(&sync_burst("s", 60));
+        b.advance_live(b"\x1b[?2026l");
         assert!(b.block_feed.as_ref().unwrap().stale);
         assert_eq!(b.reclaim_text(), Reclaim::Unavailable);
     }
