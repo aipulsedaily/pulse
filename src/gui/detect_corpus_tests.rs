@@ -870,14 +870,14 @@ fn corpus_composer_gating() {
             shown(&v),
             Dest::Editor,
             s.dest(),
-            Some("B07-sync-prompt-capture"),
+            None,
         );
         l.eq(
             "sync-wrapped pwsh prompt, one chunk: prompt end",
             shown(&v),
             true,
             s.b.cursor_at_prompt_end(),
-            Some("B07-sync-prompt-capture"),
+            None,
         );
     }
     {
@@ -896,7 +896,7 @@ fn corpus_composer_gating() {
             format!("{} | {}", shown(&a), shown(&b)),
             true,
             s.b.cursor_at_prompt_end(),
-            Some("B07-sync-prompt-capture"),
+            None,
         );
     }
 
@@ -906,8 +906,10 @@ fn corpus_composer_gating() {
         let mut v = b"\r\n".to_vec();
         v.extend(pre_hook(1, "/home/ubuntu/bot"));
         v.extend_from_slice(b"\x1b]133;A\x07ubuntu@vps-trader ~/bot % \x1b]133;B\x07");
-        // RPROMPT painted at the right margin, cursor restored.
-        v.extend_from_slice(b"\x1b7\x1b[150G[main] 12:00\x1b8");
+        // RPROMPT painted flush to the right margin (12 cells ending on column
+        // 160 of 160, ZLE_RPROMPT_INDENT=0; r2-07: 150G overflowed the row by
+        // one cell, a wrap zsh never produces), cursor restored.
+        v.extend_from_slice(b"\x1b7\x1b[149G[main] 12:00\x1b8");
         s.out(&v);
         s.st.on_raw_input(s.now);
         s.out(b"git st");
@@ -916,7 +918,7 @@ fn corpus_composer_gating() {
             format!("{} then raw `git st`", shown(&v)),
             super::term_backend::Reclaim::Text("git st".into()),
             s.b.reclaim_text(),
-            Some("B01-rprompt-reclaim"),
+            None,
         );
     }
 

@@ -267,6 +267,20 @@ pub struct BlockFeed {
     /// vte holds them back, so the rows they will push are still owed and
     /// land all at once at the ESU (or the `pump_sync` flush).
     sync_debt: usize,
+    /// r2-07: captures whose hook landed inside a pending sync block,
+    /// waiting for the block to be applied (`settle_deferred`).
+    deferred: Vec<Capture>,
+    /// r2-07: decoration painted to the RIGHT of the cursor while it sat at
+    /// the prompt end with an empty input buffer — zsh's RPROMPT, a right
+    /// prompt segment — as the cells (column, char), keyed by the prompt end
+    /// they were recorded against (any later prompt-end change or shift
+    /// invalidates them). It cannot be typed input, so `reclaim_text` looks
+    /// past it.
+    prompt_tail: Option<((i32, usize), Vec<(usize, char)>)>,
+    /// Local input was sent since the current prompt end was captured. The
+    /// tail is recorded only before that: once the user has typed, the
+    /// cursor can sit at the prompt end with INPUT to its right (Home).
+    input_since_prompt_end: bool,
 }
 
 /// r2-07: an UPPER BOUND on how many rows parsing a byte stream can push
@@ -501,6 +515,9 @@ impl BlockFeed {
             live_cwd: None,
             meter: ScrollMeter::default(),
             sync_debt: 0,
+            deferred: Vec::new(),
+            prompt_tail: None,
+            input_since_prompt_end: false,
         }
     }
 }
@@ -569,6 +586,75 @@ pub struct TermBackend {
     /// a selection while this is set — see `clear_live_selection_on_output`.
     /// Written by the view every frame from its own drag latch.
     pub selection_held: bool,
+}
+
+/// One feed-time grid capture a hook asks for (r2-07: deferrable across a
+/// DECSET-2026 block — see `TermBackend::settle_deferred`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Capture {
+    /// Exec, with its absolute journal offset.
+    Exec(u64),
+    Pre,
+    PromptStart,
+    PromptEnd,
+}
+
+/// r2-07: true when parsing `b` can neither move the cursor nor change a
+/// cell: only complete SGR sequences, DEC private mode flips (except the
+/// screen-switching, cursor-homing and cursor-restoring ones), and OSC /
+/// DCS-style strings. Anything else — text, C0 controls, every other
+/// escape, an incomplete sequence — is not.
+fn slice_is_inert(b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != 0x1b {
+            return false;
+        }
+        match b.get(i + 1) {
+            Some(b'[') => {
+                let mut j = i + 2;
+                while j < b.len() && (0x20..=0x3f).contains(&b[j]) {
+                    j += 1;
+                }
+                let Some(&fin) = b.get(j) else { return false };
+                let params = &b[i + 2..j];
+                let ok = match fin {
+                    b'm' => true,
+                    b'h' | b'l' => {
+                        params.first() == Some(&b'?')
+                            && !params[1..].split(|&c| c == b';').any(|p| {
+                                matches!(p, b"3" | b"6" | b"47" | b"1047" | b"1048" | b"1049")
+                            })
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+                i = j + 1;
+            }
+            Some(b']' | b'P' | b'_' | b'^' | b'X') => {
+                let mut j = i + 2;
+                loop {
+                    match b.get(j) {
+                        None => return false,
+                        Some(0x07) => {
+                            j += 1;
+                            break;
+                        }
+                        Some(0x1b) if b.get(j + 1) == Some(&b'\\') => {
+                            j += 2;
+                            break;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                i = j;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// The first `feed_gen` of a new backend: 2^32 apart per backend, so no two
@@ -784,6 +870,31 @@ impl TermBackend {
         }
         self.drain_events();
         self.clear_live_selection_on_output();
+        self.note_prompt_tail();
+    }
+
+    /// r2-07: while the cursor sits exactly at the prompt end (input buffer
+    /// empty), whatever is painted right of it on the prompt row is prompt
+    /// decoration, not input — record it for `reclaim_text` (see
+    /// `BlockFeed::prompt_tail`). Re-recorded at every clean feed, so it
+    /// always describes the CURRENT prompt's decoration.
+    fn note_prompt_tail(&mut self) {
+        if self.term.mode().contains(TermMode::ALT_SCREEN)
+            || !self.cursor_at_prompt_end()
+            || self.block_feed.as_ref().is_none_or(|f| f.input_since_prompt_end)
+        {
+            return;
+        }
+        let cur = self.term.grid().cursor.point;
+        let cols = self.size.cols as usize;
+        let row = &self.term.grid()[Line(cur.line.0)];
+        let cells: Vec<(usize, char)> = (cur.column.0..cols)
+            .map(|c| (c, row[Column(c)].c))
+            .filter(|&(_, ch)| ch != ' ' && ch != '\0')
+            .collect();
+        if let Some(bf) = self.block_feed.as_mut() {
+            bf.prompt_tail = Some(((cur.line.0, cur.column.0), cells));
+        }
     }
 
     /// Commit the pending prompt-end upgrade: the live cursor cell IS the
@@ -837,6 +948,7 @@ impl TermBackend {
     pub fn note_input(&mut self) {
         if let Some(bf) = self.block_feed.as_mut() {
             bf.pending_prompt_end = false;
+            bf.input_since_prompt_end = true;
         }
     }
 
@@ -907,6 +1019,7 @@ impl TermBackend {
         for ev in events {
             let end = ev.offset_in_chunk; // byte AFTER the OSC terminator
             self.parse_metered(&bytes[done..end]);
+            self.settle_deferred(&bytes[done..end]);
             done = end;
             self.track_scroll(); // shift anchors before reading the cursor
             // Feed-time event counters (P3): bumped BEFORE the sync-pending
@@ -933,32 +1046,71 @@ impl TermBackend {
                     _ => {}
                 }
             }
-            // Skip capture while a DECSET-2026 sync block is pending: the
-            // grid hasn't applied these bytes yet, so the cursor would lie.
-            // (Hooks inside sync blocks don't happen at real prompts; safe
-            // to leave such a block unanchored.)
-            if self.parser.sync_timeout().sync_timeout().is_some() {
-                continue;
-            }
-            match ev.verb {
-                HookVerb::Exec { .. } => {
-                    if let Some(b) = base {
-                        self.capture_exec(b + end as u64);
-                    }
-                }
-                HookVerb::Pre { .. } => self.capture_pre(),
-                HookVerb::PromptStart => self.capture_prompt_start(),
-                HookVerb::PromptEnd => self.capture_prompt_end(),
+            let cap = match ev.verb {
+                HookVerb::Exec { .. } => base.map(|b| Capture::Exec(b + end as u64)),
+                HookVerb::Pre { .. } => Some(Capture::Pre),
+                HookVerb::PromptStart => Some(Capture::PromptStart),
+                HookVerb::PromptEnd => Some(Capture::PromptEnd),
                 // remote-completion: side-channel data; it anchors nothing.
                 HookVerb::Init { .. }
                 | HookVerb::Beacon { .. }
                 | HookVerb::Comp { .. }
-                | HookVerb::Holder { .. } => {}
+                | HookVerb::Holder { .. } => None,
+            };
+            let Some(cap) = cap else { continue };
+            // A DECSET-2026 sync block is pending: the grid hasn't applied
+            // these bytes yet, so the cursor would lie. r2-07: the capture
+            // is DEFERRED instead of dropped — if nothing but inert bytes
+            // (SGR, mode flips, OSCs, the ESU itself) separates it from the
+            // block's end, the grid right after the ESU is exactly the grid
+            // at the hook and the capture runs then (`settle_deferred`). A
+            // sync-wrapped prompt frame (`BSU … PS> 133;B ESU`) used to
+            // never capture its prompt end, so it never armed.
+            if self.parser.sync_timeout().sync_timeout().is_some() {
+                self.block_feed.as_mut().unwrap().deferred.push(cap);
+                continue;
             }
+            self.run_capture(cap);
         }
         self.parse_metered(&bytes[done..]);
+        self.settle_deferred(&bytes[done..]);
         self.track_scroll();
         self.prune_stale_covers();
+    }
+
+    fn run_capture(&mut self, cap: Capture) {
+        match cap {
+            Capture::Exec(off) => self.capture_exec(off),
+            Capture::Pre => self.capture_pre(),
+            Capture::PromptStart => self.capture_prompt_start(),
+            Capture::PromptEnd => self.capture_prompt_end(),
+        }
+    }
+
+    /// r2-07: decide the captures deferred under a sync block, given the
+    /// slice just parsed after them. Anything that can move the cursor or
+    /// change a cell (`slice_is_inert` false) means the post-ESU grid is no
+    /// longer the grid at those hooks: they are dropped — exactly the old
+    /// behaviour, drop-don't-drift. Inert bytes keep them waiting; once the
+    /// block has been applied (ESU in this slice, or the `pump_sync` flush)
+    /// they run, in stream order, against the now-current grid.
+    fn settle_deferred(&mut self, slice: &[u8]) {
+        let Some(bf) = self.block_feed.as_mut() else { return };
+        if bf.deferred.is_empty() {
+            return;
+        }
+        if !slice_is_inert(slice) {
+            bf.deferred.clear();
+            return;
+        }
+        if self.parser.sync_timeout().sync_timeout().is_some() {
+            return; // still held back: keep waiting
+        }
+        self.track_scroll();
+        let caps = std::mem::take(&mut self.block_feed.as_mut().unwrap().deferred);
+        for cap in caps {
+            self.run_capture(cap);
+        }
     }
 
     /// r2-07: parse a live-feed slice WITHOUT letting the scrollback ring
@@ -1263,6 +1415,8 @@ impl TermBackend {
                 // above); a trusted capture is left final. On non-racing
                 // machines this is a no-op — the capture was already correct.
                 bf.pending_prompt_end = suspicious;
+                // A fresh prompt: nothing typed at it yet.
+                bf.input_since_prompt_end = false;
             }
         }
     }
@@ -1686,8 +1840,11 @@ impl TermBackend {
                 // L6 belt: a cold-attach seed is authoritative — never let a
                 // stray outstanding upgrade clobber it at the next quiet gap.
                 bf.pending_prompt_end = false;
+                bf.input_since_prompt_end = false;
             }
         }
+        // The replayed row's decoration is already on screen.
+        self.note_prompt_tail();
     }
 
     /// Reclaimable typed input at the current prompt, or why not (P4 §2.3).
@@ -1711,7 +1868,11 @@ impl TermBackend {
         if self.term.mode().contains(TermMode::ALT_SCREEN) {
             return Reclaim::Unavailable;
         }
-        extract_input(&self.term, pe)
+        let tail: &[(usize, char)] = match &bf.prompt_tail {
+            Some((at, cells)) if *at == pe => cells,
+            _ => &[],
+        };
+        extract_input(&self.term, pe, tail)
     }
 
     /// D2C::StreamPos: create the feed lazily; scanning stays off until a
@@ -1910,6 +2071,8 @@ impl TermBackend {
             // anchors/covers/prompt_end shift must observe it NOW, not at the
             // next feed, or they paint one-frame-stale rows.
             self.track_scroll();
+            // r2-07: hooks deferred inside the flushed block run now.
+            self.settle_deferred(&[]);
             self.prune_stale_covers();
             self.drain_events();
             self.clear_live_selection_on_output();
@@ -2812,7 +2975,19 @@ const RECLAIM_ROW_CAP: i32 = 64;
 /// caret is real text (Home/arrows) ⇒ refuse. Customized prediction colors
 /// without either attribute fail toward refusal — convenience lost, never
 /// wrong text.
-pub fn extract_input<L: EventListener>(term: &Term<L>, prompt_end: (i32, usize)) -> Reclaim {
+///
+/// r2-07: `tail` lists the cells (column, char) that were painted right of
+/// the cursor while it sat at the prompt end with an EMPTY input buffer —
+/// prompt decoration such as zsh's RPROMPT (`[main] 12:00` at the right
+/// margin), never input. On the prompt row such a cell, still showing the
+/// same char, no longer reads as text past the caret: raw-typed `git st`
+/// under an RPROMPT used to refuse as `CursorMidLine`, and the composer then
+/// cleared the user's text instead of reclaiming it.
+pub fn extract_input<L: EventListener>(
+    term: &Term<L>,
+    prompt_end: (i32, usize),
+    tail: &[(usize, char)],
+) -> Reclaim {
     let grid = term.grid();
     let cur = grid.cursor.point;
     let (pl, pc) = prompt_end;
@@ -2855,11 +3030,14 @@ pub fn extract_input<L: EventListener>(term: &Term<L>, prompt_end: (i32, usize))
     }
     {
         let row = &grid[Line(cur.line.0)];
+        // The decoration was recorded on the prompt row only.
+        let tail = if cur.line.0 == pl { tail } else { &[] };
         for c in cur.column.0..cols {
             let cell = &row[Column(c)];
             if cell.c != ' '
                 && cell.c != '\0'
                 && !cell.flags.intersects(Flags::DIM | Flags::ITALIC)
+                && !tail.contains(&(c, cell.c))
             {
                 return Reclaim::CursorMidLine;
             }
@@ -3727,6 +3905,88 @@ mod tests {
         // Shell-echo backspaces (BS SP BS) erase it again.
         b.advance_live(b"\x08 \x08\x08 \x08\x08 \x08");
         assert!(b.cursor_at_prompt_end());
+    }
+
+    /// r2-07 (corpus B07): a prompt frame wrapped in DECSET 2026 captures
+    /// its prompt end once the block is applied — in one chunk, or with the
+    /// ESU in a later chunk, or at the `pump_sync` timeout flush. A capture
+    /// followed (inside the block) by anything that moves the cursor is
+    /// dropped, never applied against the moved cursor.
+    #[test]
+    fn sync_wrapped_prompt_captures_only_when_exact() {
+        let prompt = || {
+            let mut v = hook("pre", r#"{"e":0,"n":1,"d":"C:"}"#);
+            v.extend_from_slice(b"PS C:\\> ");
+            v.extend_from_slice(PROMPT_END);
+            v
+        };
+        // One chunk.
+        let mut b = bhist(80, 24, 100);
+        let mut v = b"\x1b[?2026h".to_vec();
+        v.extend(prompt());
+        v.extend_from_slice(b"\x1b[?2026l");
+        b.advance_live(&v);
+        assert_eq!(b.block_feed.as_ref().unwrap().prompt_end, Some((0, 8)));
+        assert!(b.cursor_at_prompt_end());
+        // ESU (behind an SGR reset) in a later chunk.
+        let mut b = bhist(80, 24, 100);
+        let mut v = b"\x1b[?2026h".to_vec();
+        v.extend(prompt());
+        b.advance_live(&v);
+        assert_eq!(b.block_feed.as_ref().unwrap().prompt_end, None, "held back: not yet");
+        b.advance_live(b"\x1b[0m\x1b[?2026l");
+        assert!(b.cursor_at_prompt_end(), "captured at the ESU");
+        // Never closed: the timeout flush applies it.
+        let mut b = bhist(80, 24, 100);
+        let mut v = b"\x1b[?2026h".to_vec();
+        v.extend(prompt());
+        b.advance_live(&v);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(b.pump_sync().is_none(), "the stuck block flushed");
+        assert!(b.cursor_at_prompt_end(), "captured at the flush");
+        // Text after the 133;B inside the block: the post-ESU cursor is NOT
+        // the prompt end — the capture is dropped.
+        let mut b = bhist(80, 24, 100);
+        let mut v = b"\x1b[?2026h".to_vec();
+        v.extend(prompt());
+        v.extend_from_slice(b"typed\x1b[?2026l");
+        b.advance_live(&v);
+        assert_eq!(
+            b.block_feed.as_ref().unwrap().prompt_end,
+            None,
+            "a moved cursor never becomes the prompt end"
+        );
+    }
+
+    /// r2-07 (corpus B01-rprompt-reclaim): decoration painted right of the
+    /// cursor at a clean prompt (zsh RPROMPT) is not input, so raw-typed
+    /// text stays reclaimable; text right of the caret that the USER put
+    /// there (typed, then Home/Right) still refuses.
+    #[test]
+    fn rprompt_tail_is_not_input_but_typed_text_is() {
+        let rprompt_prompt = |b: &mut TermBackend| {
+            let mut v = hook("pre", r#"{"e":0,"n":1,"d":"/home/u"}"#);
+            v.extend_from_slice(b"u@h ~ % ");
+            v.extend_from_slice(PROMPT_END);
+            // Flush to the right margin: 12 cells ending on column 80.
+            v.extend_from_slice(b"\x1b7\x1b[69G[main] 12:00\x1b8");
+            b.advance_live(&v);
+        };
+        let mut b = bhist(80, 24, 100);
+        rprompt_prompt(&mut b);
+        b.note_input();
+        b.advance_live(b"git st");
+        assert_eq!(b.reclaim_text(), Reclaim::Text("git st".into()));
+
+        // Typed "abc", Home, Right: the caret sits after "a" with the user's
+        // "bc" to its right — that is input, never decoration.
+        let mut b = bhist(80, 24, 100);
+        rprompt_prompt(&mut b);
+        b.note_input();
+        b.advance_live(b"abc\x1b[3D"); // echo, then Home
+        b.note_input();
+        b.advance_live(b"\x1b[C"); // Right
+        assert_eq!(b.reclaim_text(), Reclaim::CursorMidLine);
     }
 
     /// r2-07: a 133;B parsed on the ALT screen never becomes the primary
