@@ -418,6 +418,7 @@ fn cmd_prompt_backend() -> TermBackend {
 /// - `open_block` stayed masked, so Enter typed during `ping -t` passed
 ///   `can_submit` and was written INTO the running program;
 /// - the DEMOTE clock dropped the editor after 750ms anyway.
+///
 /// Now the submission opens the busy span itself, as pwsh's exec hook does:
 /// Enter queues, the editor holds, and the next prompt re-latches.
 #[test]
@@ -713,9 +714,37 @@ fn leading_glyph_prompts_refuse_typed_text_and_menus() {
         "\u{276f} fix the trading bot",
         "######",
         "Uploading model.bin  100 %",
+        "Password >",
+        "Enter PIN for 'yubikey' >",
     ] {
         assert!(!looks_like_shell_prompt(p, 0), "{p:?} is not a clean prompt");
     }
+}
+
+/// ⌨ "send keyboard to the terminal" folds the queue back into the visible
+/// draft: a line queued for a program the editor did not recognise must
+/// never auto-run as a shell command at the next prompt.
+#[test]
+fn handing_the_keyboard_to_the_terminal_folds_the_queue() {
+    let (mut b, mut st) = armed();
+    let t = run(&mut st, &mut b, "./ask.sh");
+    let recs = [open("./ask.sh")];
+    st.tick(&b, &recs, true, false, false, settled(t));
+    assert_eq!(st.mode, ComposerMode::Compose);
+    st.draft = "yes".into();
+    st.queue_draft();
+    st.toggle_keyboard_owner();
+    assert!(matches!(st.mode, ComposerMode::Raw(_)));
+    assert!(!st.buffering(), "nothing left queued for the shell");
+    assert_eq!(st.draft, "yes", "the line is visible, waiting for a deliberate Enter");
+    // The script ends; the fresh prompt re-arms and fires NOTHING.
+    let mut d = b"\r\n".to_vec();
+    d.extend(hook("pre", r#"{"e":0,"n":2,"d":"/home/u"}"#));
+    d.extend_from_slice(b"u@box:~$ \x1b]133;B\x07");
+    let t2 = out(&mut st, &mut b, &d);
+    st.tick(&b, &[], true, true, false, t2);
+    assert_eq!(st.mode, ComposerMode::Compose);
+    assert!(st.pump_pending(&b, None, Some("~"), t2).is_none());
 }
 
 /// Esc (or a grid key) out of an Editor override must stay out: the

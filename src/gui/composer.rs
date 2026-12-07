@@ -451,6 +451,16 @@ pub(crate) fn looks_like_shell_prompt(prefix: &str, col_gap: usize) -> bool {
     if repl_prompt_shape(t, col_gap) {
         return false;
     }
+    // r2-01: a credential question is never a shell prompt, whatever its
+    // last character (`Password > `, `Enter PIN for 'token' >`): arming the
+    // editor there would show the secret as plaintext.
+    let lower = t.to_ascii_lowercase();
+    if ["password", "passphrase", "passcode", " pin"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        return false;
+    }
     // Leading-glyph prompts (oh-my-zsh robbyrussell `➜  ~`, pure/starship
     // multiline tails start the row with the glyph and may END with a dir).
     if leading_glyph_prompt(t) {
@@ -2395,11 +2405,14 @@ impl ComposerState {
     /// Two things it deliberately does NOT do:
     ///   - it never calls `activate()`, so no clear chord is ever sent into a
     ///     running program (`activate` ships `^C` at a dirty prompt);
-    ///   - it never folds or flushes the queue. Queued submissions keep their
-    ///     destination (the shell, at the next provably-clean prompt —
-    ///     `pump_pending` refuses to dispatch outside Compose, so nothing can
-    ///     blind-fire into the running program while the keyboard is away),
-    ///     and the visible draft survives both directions untouched.
+    ///   - it never flushes the queue, and the visible draft survives both
+    ///     directions untouched. r2-01: handing the keyboard TO the terminal
+    ///     folds queued submissions back into that draft. They used to keep
+    ///     their shell destination, so a line queued for a program the editor
+    ///     failed to recognise (an answer, a REPL statement) auto-ran as a
+    ///     COMMAND at the next prompt after the user had already typed it
+    ///     into the program by hand. Now it waits, visible, for a deliberate
+    ///     Enter.
     ///
     /// Callers must gate on `kbd_toggle_available` — the hard raw states and
     /// the pre-shell ssh-auth conversation keep the slot inert.
@@ -2408,6 +2421,7 @@ impl ComposerState {
             ComposerMode::Compose => {
                 self.input_override = Some(InputOverride::Terminal);
                 self.search_close_quiet();
+                self.fold_pending_into_draft();
                 self.mode = ComposerMode::Raw(RawReason::UserRaw);
                 // Same episode bookkeeping as `blur_to_grid`: without it the
                 // gate would auto-re-arm next frame and fight for focus.
@@ -6675,10 +6689,15 @@ pub fn show(
                         ui.ctx().request_repaint_after(d);
                     }
                 }
+                // r2-01: a REPL (`python3`, `psql`, `node`) gets the same honest
+                // lane. It is waiting for the user, not working: a pulsing dot
+                // and a counting timer told the wrong story there too.
                 LaneContent::Busy
                     if open_rec.is_some()
                         && (heur_episode
-                            || open_rec.is_some_and(|r| nested_shell_cmd(&r.cmd))) =>
+                            || open_rec.is_some_and(|r| {
+                                nested_shell_cmd(&r.cmd) || repl_cmd(&r.cmd)
+                            })) =>
                 {
                     // Bug D: the open block is a NESTED SHELL episode
                     // (`sudo su`, `su`, plain `bash`, …) — no hooks exist in
@@ -6727,8 +6746,12 @@ pub fn show(
                             lp.text(
                                 Pos2::new(label_x + 6.0 + cw, strip_rect.center().y),
                                 Align2::LEFT_CENTER,
-                                "\u{2014} no Pulse integration in this shell; \
-                                 typing goes to the terminal",
+                                if repl_cmd(&rec.cmd) {
+                                    "\u{2014} typing goes to the program"
+                                } else {
+                                    "\u{2014} no Pulse integration in this shell; \
+                                     typing goes to the terminal"
+                                },
                                 FontId::proportional(12.0),
                                 super::TEXT_FAINT,
                             );
@@ -12055,7 +12078,8 @@ mod tests {
 
     /// The hatch is reversible in BOTH directions and survives the states
     /// that used to have no way back: an open block and a live CLI session.
-    /// The draft and the queue keep their destinations across each switch,
+    /// The draft survives each switch (r2-01: the queue folds into it on the
+    /// way to the terminal),
     /// and nothing is ever written to the PTY by the toggle itself.
     #[test]
     fn keyboard_override_is_reversible_and_lossless() {
@@ -12082,8 +12106,12 @@ mod tests {
         st.toggle_keyboard_owner();
         assert_eq!(st.mode, ComposerMode::Raw(RawReason::UserRaw));
         assert_eq!(st.input_override(), Some(InputOverride::Terminal));
-        assert_eq!(st.draft, "half typed", "the draft survives the switch");
-        assert_eq!(st.pending.len(), 1, "the queue keeps its destination");
+        // r2-01 (deliberate change): the queued line folds into the visible
+        // draft instead of keeping its shell destination. It was queued while
+        // a program owned the keys; auto-running it as a command at the
+        // next prompt is exactly the misfire the corpus pins.
+        assert_eq!(st.draft, "y\nhalf typed", "nothing is lost: it is all visible");
+        assert!(st.pending.is_empty(), "nothing waits to auto-fire at the shell");
         st.tick(&b, &recs, true, true, false, now);
         assert!(
             matches!(st.mode, ComposerMode::Raw(_)),
@@ -12095,8 +12123,7 @@ mod tests {
         st.toggle_keyboard_owner();
         assert_eq!(st.mode, ComposerMode::Compose);
         assert_eq!(st.input_override(), Some(InputOverride::Editor));
-        assert_eq!(st.draft, "half typed");
-        assert_eq!(st.pending.len(), 1);
+        assert_eq!(st.draft, "y\nhalf typed");
         // …and it SURVIVES the tick, where a naive retake re-hits the
         // open-block rejection at the gate and is stepped straight back down.
         st.tick(&b, &recs, true, true, false, now);
