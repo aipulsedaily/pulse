@@ -317,7 +317,12 @@ impl App {
             let cli_session = self.state.terminal(id).is_some_and(|t| {
                 matches!(t.kind, crate::state::TermKind::Claude { .. })
                     || t.inner_cli.is_some()
-            });
+            })
+                // r2-03 wiring: an agent reporting its own status (OSC 7501)
+                // IS a live CLI session even where attribution missed it (an
+                // alias, `npx`, a nested shell the hooks never reached). The
+                // gate still needs an open block / exec span to act on it.
+                || self.terms.get(&id).is_some_and(|b| b.agent_status().is_some());
             let wake = match (
                 self.composers.get_mut(&id),
                 self.terms.get(&id),

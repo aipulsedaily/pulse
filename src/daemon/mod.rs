@@ -23,6 +23,8 @@ use reconnect::Reconnect;
 mod nesthook;
 pub(crate) mod persist;
 pub(crate) mod pipelane;
+// r2-03 wiring: OSC 7501 agent program status (query answer + report parse).
+pub(crate) mod program_status;
 use nesthook::{NestHook, NestState};
 mod reestablish;
 use reestablish::Reestablish;

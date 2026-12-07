@@ -19,6 +19,7 @@ use std::sync::mpsc;
 
 use super::theme::TerminalTheme;
 use crate::daemon::blocks::{BlockScanner, HookVerb};
+use crate::daemon::program_status::{self, AgentState, AgentStatus, Osc7501, Report};
 use crate::win32_input::ModeScanner;
 
 /// Scrollback depth of every GUI grid — shared between `TermBackend::new`'s
@@ -426,7 +427,24 @@ pub struct TermBackend {
     /// stale at worst (the Copy event is processed before this frame's
     /// render).
     pub cur_blank_line: Option<i32>,
+    /// r2-03: the agent CLI's OWN status (OSC 7501 program status — see
+    /// `daemon::program_status`), as last reported on this stream. Read it
+    /// through `agent_status`, which ages out a `Working` the stream has
+    /// stopped backing.
+    agent: Option<AgentStatus>,
+    status_scan: program_status::Scanner,
+    /// End offset (in the chunk being fed) of the last shell PROMPT hook
+    /// (`pre` / 133;A) the block scan saw — a prompt means the foreground
+    /// program is gone, so a status reported before it is over.
+    prompt_hook_at: Option<usize>,
 }
+
+/// r2-03: a reported `Working` with no output at all for this long is a
+/// status its program can no longer be backing (killed, link dropped
+/// without a `state=clear`). Claude repaints its spinner/timer at least
+/// once a second for the whole of a turn, so a real turn never gets near
+/// it; the waiting states are quiet by nature and never age.
+pub const AGENT_WORKING_STALE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The single Term::Config constructor — `Term::set_options` replaces the
 /// WHOLE config, so every custom field must live here or a runtime history
@@ -484,6 +502,9 @@ impl TermBackend {
             last_output_at: None,
             feed_gen: 0,
             cur_blank_line: None,
+            agent: None,
+            status_scan: program_status::Scanner::new(),
+            prompt_hook_at: None,
         }
     }
 
@@ -556,7 +577,9 @@ impl TermBackend {
         if let Some(on) = self.mode_scan.feed(bytes) {
             self.win32_input = on;
         }
+        let reports = self.status_scan.feed(bytes);
         self.parser.advance(&mut self.term, bytes);
+        self.apply_agent_reports(reports, None);
         self.drain_events();
     }
 
@@ -582,10 +605,14 @@ impl TermBackend {
         if let Some(on) = self.mode_scan.feed(bytes) {
             self.win32_input = on;
         }
+        let reports = self.status_scan.feed(bytes);
+        self.prompt_hook_at = None;
         match &self.block_feed {
             None => self.parser.advance(&mut self.term, bytes),
             Some(_) => self.advance_scanned(bytes),
         }
+        let prompt_at = self.prompt_hook_at.take();
+        self.apply_agent_reports(reports, prompt_at);
         self.drain_events();
         self.clear_live_selection_on_output();
     }
@@ -711,6 +738,7 @@ impl TermBackend {
                 let bf = self.block_feed.as_mut().unwrap();
                 match &ev.verb {
                     HookVerb::Pre { cwd, .. } => {
+                        self.prompt_hook_at = Some(end);
                         bf.pre_seen += 1;
                         bf.hook_ord += 1;
                         bf.pre_ord = bf.hook_ord;
@@ -720,6 +748,7 @@ impl TermBackend {
                             bf.live_cwd = Some(cwd.clone());
                         }
                     }
+                    HookVerb::PromptStart => self.prompt_hook_at = Some(end),
                     HookVerb::Exec { .. } => {
                         bf.exec_seen += 1;
                         bf.hook_ord += 1;
@@ -1644,15 +1673,66 @@ impl TermBackend {
         out
     }
 
+    /// r2-03: fold one chunk's OSC 7501 reports into the agent status, in
+    /// stream order: a root report sets it, `state=clear` (the CLI exiting)
+    /// clears it, sub-agent entries are not the session's state. A shell
+    /// prompt hook AFTER the last report (`prompt_at`) means the reporting
+    /// program is gone without having said so (killed, crashed) — cleared.
+    fn apply_agent_reports(&mut self, reports: Vec<(usize, Osc7501)>, prompt_at: Option<usize>) {
+        let mut last = None;
+        for (off, ev) in reports {
+            let Osc7501::Report(body) = ev else { continue };
+            match program_status::parse_report(&body) {
+                Some(Report::Root(st)) => self.agent = Some(st),
+                Some(Report::Clear) => self.agent = None,
+                Some(Report::Child) | None => continue,
+            }
+            last = Some(off);
+        }
+        if prompt_at.is_some_and(|p| last.is_none_or(|l| p > l)) {
+            self.agent = None;
+        }
+    }
+
+    /// r2-03: the agent CLI's own status (claude's OSC 7501 report), or None
+    /// when no agent is reporting on this terminal. A `Working` report that
+    /// no output has backed for `AGENT_WORKING_STALE` is dropped (see there);
+    /// the waiting states are quiet by nature and stand until the agent
+    /// changes them, exits, or a shell prompt returns.
+    pub fn agent_status(&self) -> Option<&AgentStatus> {
+        self.agent_status_at(std::time::Instant::now())
+    }
+
+    fn agent_status_at(&self, now: std::time::Instant) -> Option<&AgentStatus> {
+        let st = self.agent.as_ref()?;
+        if st.state == AgentState::Working
+            && self
+                .last_output_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= AGENT_WORKING_STALE)
+        {
+            return None;
+        }
+        Some(st)
+    }
+
     /// Conservative, high-precision check for an interactive prompt that is
     /// waiting on the user (V-A NeedsYou). The signature table is deliberately
     /// tiny — a false positive ("needs you" when it doesn't) is worse than a
     /// miss, so only Claude Code's permission-prompt phrasing is matched.
     ///
+    /// r2-03: when the agent reports its own status (OSC 7501) that is the
+    /// verdict, both ways — blocked / done / error need the user, working and
+    /// idle do not, whatever the grid happens to show ("Do you want …" in
+    /// claude's own prose while it works is not a prompt). The phrase scan is
+    /// the fallback for agents that do not report.
+    ///
     /// Allocation-free (UX HIGH-3): the caller runs this across the whole
     /// terminal fleet, so it walks cells directly instead of building per-row
     /// Strings; same semantics as matching against `preview_lines(8)`.
     pub fn looks_like_prompt(&self) -> bool {
+        if let Some(st) = self.agent_status() {
+            return st.needs_user();
+        }
         const SIGS: &[&str] = &["Do you want", "\u{276f} 1. Yes"];
         let title = self.title.as_deref().unwrap_or("");
         if SIGS.iter().any(|s| title.contains(s)) {
@@ -2642,6 +2722,96 @@ mod tests {
         // Title signature still matches.
         b.title = Some("Do you want to proceed?".into());
         assert!(b.looks_like_prompt());
+    }
+
+    fn status(body: &str) -> Vec<u8> {
+        format!("\x1b]7501;{body}\x07").into_bytes()
+    }
+
+    /// r2-03: claude's own OSC 7501 report drives the agent status — set by
+    /// the id-less root report, untouched by sub-agent entries, cleared by
+    /// `state=clear` (its exit) — even split mid-sequence across frames.
+    #[test]
+    fn agent_status_follows_the_reports() {
+        let mut b = TermBackend::new(GridSize::default());
+        assert!(b.agent_status().is_none(), "no agent until one reports");
+        // claude's first report: clear, then the root.
+        let mut first = status("state=clear");
+        first.extend(status("state=working:app=claude-code:progress=10"));
+        let (a, z) = first.split_at(first.len() - 7);
+        b.advance_live(a);
+        b.advance_live(z);
+        let st = b.agent_status().expect("working");
+        assert_eq!(st.state, AgentState::Working);
+        assert_eq!(st.app.as_deref(), Some("claude-code"));
+        // A sub-agent entry is not the session's state.
+        b.advance_live(&status("id=task1:state=blocked:kind=question"));
+        assert_eq!(b.agent_status().unwrap().state, AgentState::Working);
+        b.advance_live(&status("state=blocked:app=claude-code:kind=permission"));
+        let st = b.agent_status().unwrap();
+        assert_eq!((st.state, st.kind), (AgentState::Blocked, Some(program_status::BlockKind::Permission)));
+        b.advance_live(&status("state=clear"));
+        assert!(b.agent_status().is_none(), "exit clears");
+    }
+
+    /// r2-03: with a live report, NeedsYou is the agent's verdict both ways:
+    /// blocked / done / error need the user; working and idle do not, even
+    /// with permission-prompt phrasing on the grid (claude's own prose). No
+    /// report ⇒ the phrase scan, unchanged.
+    #[test]
+    fn agent_status_is_the_needs_you_verdict() {
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance_live(b"Do you want me to also update the docs?\r\n");
+        assert!(b.looks_like_prompt(), "fallback: the phrase scan");
+        b.advance_live(&status("state=working:app=claude-code"));
+        assert!(!b.looks_like_prompt(), "working: the phrase on screen is prose");
+        for (s, want) in [
+            ("blocked:kind=permission", true),
+            ("blocked:kind=question", true),
+            ("done", true),
+            ("error", true),
+            ("idle", false),
+            ("working", false),
+        ] {
+            b.advance_live(&status(&format!("state={s}:app=claude-code")));
+            assert_eq!(b.looks_like_prompt(), want, "{s}");
+        }
+        b.advance_live(&status("state=clear"));
+        assert!(b.looks_like_prompt(), "after exit: the phrase scan again");
+    }
+
+    /// r2-03: a status the stream stopped backing does not outlive its
+    /// program — a shell prompt hook after it clears it (claude killed with
+    /// no `state=clear`), a report AFTER the prompt in the same chunk
+    /// stands, and a `Working` with no output for AGENT_WORKING_STALE ages
+    /// out (the waiting states never age: they are quiet by nature).
+    #[test]
+    fn agent_status_ends_with_its_program() {
+        let mut b = bhist(80, 24, 100);
+        b.advance_live(&status("state=done:app=claude-code"));
+        assert!(b.agent_status().is_some());
+        b.advance_live(&hook("pre", r#"{"e":137,"n":1,"d":"/root"}"#));
+        assert!(b.agent_status().is_none(), "the shell is back: the agent is gone");
+        let mut chunk = hook("pre", r#"{"e":0,"n":2,"d":"/root"}"#);
+        chunk.extend(status("state=idle:app=claude-code"));
+        b.advance_live(&chunk);
+        assert!(b.agent_status().is_some(), "a report after the prompt stands");
+        let mut chunk = status("state=working:app=claude-code");
+        chunk.extend(b"\x1b]133;A\x07");
+        b.advance_live(&chunk);
+        assert!(b.agent_status().is_none(), "133;A after the report ends it");
+
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance_live(&status("state=working:app=claude-code"));
+        let t = b.last_output_at.unwrap();
+        assert!(b.agent_status_at(t + AGENT_WORKING_STALE / 2).is_some());
+        assert!(b.agent_status_at(t + AGENT_WORKING_STALE).is_none(), "stale working");
+        b.advance_live(&status("state=blocked:app=claude-code"));
+        let t = b.last_output_at.unwrap();
+        assert!(
+            b.agent_status_at(t + AGENT_WORKING_STALE * 100).is_some(),
+            "waiting states never age"
+        );
     }
 
     #[test]

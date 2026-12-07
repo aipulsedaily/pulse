@@ -1053,6 +1053,9 @@ pub fn spawn_with(
                 let mut osc = OscScanner::new(ns);
                 let mut win32_scan = crate::win32_input::ModeScanner::new();
                 let mut block_scan = super::blocks::BlockScanner::new();
+                // r2-03 wiring: OSC 7501 capability probe (claude's program
+                // status). Answered only when asked, in stream order.
+                let mut status_scan = super::program_status::Scanner::new();
                 // Rate gate: never wait below GATE bytes per WINDOW (typing
                 // stays immediate); during a proven flood accumulate ACCUM
                 // per batch. BATCH_CAP bounds memory and journal-lock holds.
@@ -1132,6 +1135,11 @@ pub fn spawn_with(
                     // same output burst, and on_block_event substitutes the
                     // pre's empty cwd payload from Session.osc_cwd — the
                     // scanner must have seen this batch's 9;9 by then.
+                    // r2-03 wiring: replies for any OSC 7501 probe in this
+                    // batch; written ahead of the parser's own (DA1) replies
+                    // below, which is the order the asker requires.
+                    let status_replies =
+                        super::program_status::replies_for(&mut status_scan, &batch);
                     super::perf::time(&super::perf::SCAN_NS, || {
                         osc.feed(&batch, &reader_osc);
                         // vte also ignores private mode 9001 — track
@@ -1272,7 +1280,14 @@ pub fn spawn_with(
                     #[cfg(test)]
                     super::testpoint::hit_for("ingest-batch-done", id);
                     super::perf::time(&super::perf::RESPOND_NS, || {
-                        respond_to_queries(id, &event_rx, &ingest_term, &ingest_writer);
+                        // r2-03 wiring: `_with` = the 7501 replies first.
+                        respond_to_queries_with(
+                            id,
+                            &status_replies,
+                            &event_rx,
+                            &ingest_term,
+                            &ingest_writer,
+                        );
                     });
                 }
             }));
@@ -1357,7 +1372,23 @@ pub(super) fn respond_to_queries(
     term: &Arc<FairMutex<Term<EventProxy>>>,
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
 ) {
-    let mut reply = Vec::new();
+    respond_to_queries_with(id, &[], events, term, writer);
+}
+
+/// r2-03 wiring: `respond_to_queries` with `pre` — replies the raw-byte
+/// scanners produced for this batch (OSC 7501, `program_status`) — leading
+/// the parser's own, in the SAME single write. Leading is the stream order:
+/// claude asks 7501 before the DA1 it uses as its barrier, and a 7501 reply
+/// landing after the DA1 answer reads as "unsupported". Empty `pre` is
+/// byte-identical to the old behaviour.
+pub(super) fn respond_to_queries_with(
+    id: uuid::Uuid,
+    pre: &[u8],
+    events: &mpsc::Receiver<Event>,
+    term: &Arc<FairMutex<Term<EventProxy>>>,
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+) {
+    let mut reply = pre.to_vec();
     while let Ok(event) = events.try_recv() {
         match event {
             Event::PtyWrite(s) => reply.extend_from_slice(s.as_bytes()),

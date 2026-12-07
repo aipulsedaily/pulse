@@ -920,6 +920,13 @@ struct ActivityState {
     /// deselection-edge capture skip the O(rows×cols) digest when nothing
     /// was consumed since the baseline was taken.
     unread_base_gen: u64,
+    /// r2-03 wiring: the backend's agent status (OSC 7501, claude's own
+    /// report), sampled each `update_activity` pass so the meta-only
+    /// `activity_for` path sees it too. `agent_live`: an agent is reporting
+    /// (a CLI, attributed or not). `agent_working`: it says a turn is
+    /// running — Working without guessing from output gaps.
+    agent_live: bool,
+    agent_working: bool,
 }
 
 impl ActivityState {
@@ -941,6 +948,8 @@ impl ActivityState {
             unread_adopt: false,
             unread_base: None,
             unread_base_gen: u64::MAX,
+            agent_live: false,
+            agent_working: false,
         }
     }
 }
@@ -1035,17 +1044,30 @@ fn activity_for(meta: Option<&TerminalMeta>, sig: Option<&ActivityState>) -> Act
         matches!(t.kind, crate::state::TermKind::Claude { .. }) || t.inner_cli.is_some()
     });
     match sig {
+        // r2-03 wiring: `agent_quiet` / `cli_stream && !agent_live` — see
+        // update_activity (the two paths must not drift).
         Some(s) => derive_activity(
             dead,
             asleep,
             s.needs_you,
-            s.last_output.elapsed(),
-            is_cli,
-            s.cli_stream,
+            agent_quiet(s),
+            is_cli || s.agent_live,
+            s.cli_stream && !s.agent_live,
         ),
         None if asleep => Activity::Asleep,
         None if dead => Activity::Dead,
         None => Activity::Idle,
+    }
+}
+
+/// r2-03 wiring: the quiet time `derive_activity` sees. An agent that
+/// REPORTS a running turn (OSC 7501 `working`) is Working however long its
+/// output pauses; everything else keeps the output clock.
+fn agent_quiet(s: &ActivityState) -> Duration {
+    if s.agent_working {
+        Duration::ZERO
+    } else {
+        s.last_output.elapsed()
     }
 }
 
@@ -4130,10 +4152,16 @@ impl App {
                 self.attention_flashed.remove(&id);
                 continue;
             }
+            // r2-03 wiring: the agent's own OSC 7501 status, sampled once.
+            let agent = backend.agent_status().map(|a| a.state);
+            st.agent_live = agent.is_some();
+            st.agent_working = agent == Some(crate::daemon::program_status::AgentState::Working);
             // task #22 CLI attention: claude-kind terminals and shells whose
-            // tracker reports a known inner CLI.
+            // tracker reports a known inner CLI — and (r2-03) any terminal
+            // whose agent reports its own status, attributed or not.
             let is_cli = matches!(t.kind, crate::state::TermKind::Claude { .. })
-                || t.inner_cli.is_some();
+                || t.inner_cli.is_some()
+                || st.agent_live;
             let was = st.needs_you;
             // Drain the bell unconditionally (it must not pile up while
             // disarmed); step_attention decides whether it latches.
@@ -4151,7 +4179,10 @@ impl App {
             let viewing = selected == Some(id) && focused;
             let sig = st.prompt_sig;
             let quiet = st.last_output.elapsed();
-            step_attention(st, bell, sig, is_cli, quiet, viewing);
+            // r2-03 wiring: a reporting agent's done/blocked arrive as `sig`
+            // (looks_like_prompt); the output-quiet guess is only the
+            // fallback for CLIs that do not report.
+            step_attention(st, bell, sig, is_cli && !st.agent_live, quiet, viewing);
             if st.needs_you && !was && !focused && !self.attention_flashed.contains(&id) {
                 flash = true;
                 self.attention_flashed.insert(id);
@@ -4205,9 +4236,9 @@ impl App {
                 t.status == TermStatus::Dead,
                 false, // asleep handled above
                 st.needs_you,
-                st.last_output.elapsed(),
+                agent_quiet(st), // r2-03 wiring
                 is_cli,
-                st.cli_stream,
+                st.cli_stream && !st.agent_live, // r2-03 wiring
             ) {
                 Activity::Working => any_working = true,
                 Activity::NeedsYou => waiting.push(id),
@@ -8968,6 +8999,25 @@ mod tests {
         assert_eq!(
             activity_for(fleet.iter().find(|x| x.id == ghost), acts.get(&ghost)),
             Activity::Idle,
+        );
+
+        // r2-03 wiring: an agent REPORTING a running turn (OSC 7501
+        // `working`) is Working through any output pause — a plain shell
+        // terminal, no inner_cli (attribution missed it). A reporting agent
+        // in a waiting state does not get the output-gap CLI bridge.
+        let mut working = sig(false, 20_000, false);
+        working.agent_live = true;
+        working.agent_working = true;
+        assert_eq!(activity_for(Some(&fleet[1]), Some(&working)), Activity::Working);
+        let mut done = sig(false, 1_500, true);
+        done.agent_live = true;
+        assert_eq!(activity_for(Some(&fleet[1]), Some(&done)), Activity::Idle);
+        let mut plain = sig(false, 1_500, true);
+        plain.agent_live = false;
+        assert_eq!(
+            activity_for(Some(&fleet[4]), Some(&plain)),
+            Activity::Working,
+            "control: a non-reporting CLI keeps the bridge"
         );
     }
 
