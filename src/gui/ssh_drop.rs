@@ -413,6 +413,11 @@ impl Uploads {
         Some(toast)
     }
 
+    /// The RUNNING job with this id, if any (a queued one is not running).
+    pub fn running_job(&self, job_id: u64) -> Option<&Running> {
+        self.running.values().find(|r| r.job_id == job_id)
+    }
+
     /// Toast ✕ (T15). A running job: flag + kill the child; the worker wakes,
     /// cleans up its unverified names and sends `Cancelled`. A queued job is
     /// removed directly — its toast id is returned for the immediate

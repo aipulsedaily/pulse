@@ -2158,6 +2158,17 @@ fn paint_check(p: &Painter, c: Pos2, col: Color32) {
     p.line_segment([b, d], s);
 }
 
+/// The folder popup's on-screen rect while it is open. It can hang above
+/// the palette (a list filtered to a row or two), so the overlay's
+/// press-outside-closes check must exempt it, or picking a folder there
+/// closed the whole launcher.
+pub(super) fn folder_menu_rect(ctx: &egui::Context, st: &LauncherState) -> Option<Rect> {
+    if !st.folder_menu {
+        return None;
+    }
+    ctx.memory(|m| m.area_rect(Id::new("launcher_folder_menu")))
+}
+
 /// Footer folder-target popup: "(no folder)", every folder, "New folder…".
 /// Manual Area so the styling is exactly the strokeless panel grammar (§14.8).
 fn folder_menu(

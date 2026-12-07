@@ -595,7 +595,7 @@ impl App {
             // + never shift under the pointer as 9px becomes 10px.
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if footer_glyph(ui, Icon::Minus)
+                if footer_glyph_enabled(ui, Icon::Minus, self.prefs.font_size > FONT_MIN)
                     .on_hover_text("Smaller font")
                     .clicked()
                 {
@@ -609,7 +609,7 @@ impl App {
                     FontId::proportional(11.0),
                     TEXT_MUTED,
                 );
-                if footer_glyph(ui, Icon::Plus)
+                if footer_glyph_enabled(ui, Icon::Plus, self.prefs.font_size < FONT_MAX)
                     .on_hover_text("Larger font")
                     .clicked()
                 {
@@ -824,11 +824,11 @@ impl App {
             self.paint_drag_feedback(ui);
         }
 
-        // Only once the daemon has said so (a first snapshot bumped
-        // state_gen past its initial 1): before that, "empty" is just "not
-        // loaded yet", and the button flashed for a frame or two on every
-        // cold launch.
-        if self.state_gen > 1 && self.state.terminals.is_empty() && self.state.folders.is_empty() {
+        // Only once the daemon has said so (its first snapshot applied —
+        // the same latch as the central empty state): before that, "empty"
+        // is just "not loaded yet", and the button flashed for a frame or
+        // two on every cold launch.
+        if self.first_snapshot_applied && self.state.terminals.is_empty() && self.state.folders.is_empty() {
             // §6.1: one clickable, zero prose — the button focuses the
             // embedded launcher's query in the central panel.
             ui.add_space(12.0);

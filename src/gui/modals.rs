@@ -1042,6 +1042,11 @@ impl App {
             // function ever sees a modal-less frame — it popped in at full
             // opacity.
             ctx.animate_bool_with_time(Id::new("tc-dialog-fade"), false, 0.0);
+            // Typing resumes in the armed composer without a click (unless
+            // an action just opened the next dialog).
+            if self.modal.is_none() {
+                self.refocus_composer();
+            }
         }
     }
 }

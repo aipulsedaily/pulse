@@ -1960,6 +1960,41 @@ impl ComposerState {
         self.recall = None; // an edit-equivalent: any recall walk resets
     }
 
+    /// Menu Paste / middle-click paste while armed: the clipboard text lands
+    /// exactly where Ctrl+V would put it — over the editor's selection, else
+    /// at its caret, with no separator space (file drops keep
+    /// `insert_dropped_text`'s append). Normalized like Ctrl+V; one undo
+    /// step; the caret ends after the pasted text. Over an open Ctrl-R
+    /// overlay the overlay closes first (like a drop) and the text joins the
+    /// real draft at its end — the overlay's caret was the query's.
+    pub fn insert_at_caret(&mut self, ctx: &egui::Context, terminal_id: Uuid, s: &str) {
+        let s = normalize_paste_text(s);
+        let id = Id::new(("composer", terminal_id));
+        let was_searching = self.search_active();
+        self.search_close_quiet();
+        let n = self.draft.chars().count();
+        // A pending caret_to_end means the stored caret predates the last
+        // programmatic draft change: the end is where the caret is going.
+        let (a, b) = match egui::text_edit::TextEditState::load(ctx, id)
+            .and_then(|st| st.cursor.char_range())
+            .filter(|_| !was_searching && !self.caret_to_end)
+        {
+            Some(r) => {
+                let (p, q) = (r.primary.index.0.min(n), r.secondary.index.0.min(n));
+                (p.min(q), p.max(q))
+            }
+            None => (n, n),
+        };
+        push_undo_point(ctx, id, &self.draft);
+        let byte = |c: usize| self.draft.char_indices().nth(c).map_or(self.draft.len(), |(i, _)| i);
+        let (ba, bb) = (byte(a), byte(b));
+        self.draft.replace_range(ba..bb, &s);
+        self.caret_to_end = false;
+        set_caret_chars(ctx, id, a + s.chars().count());
+        self.recall = None; // an edit-equivalent: any recall walk resets
+        self.clear_tab();
+    }
+
     /// Cross-session history insert (P4 §3.4): replace the visible draft
     /// with `cmd`, stashing any displaced draft in the recall slot so
     /// ArrowDown-past-newest restores it (the P3 recall gesture — one
@@ -5598,7 +5633,7 @@ pub fn show(
             // on last frame's list (what the user actually saw). Depth by
             // shadow + background, selection by fill shift — no strokes.
             if searching && !overlay_open {
-                let hits = search_results(recs, &state.draft, SEARCH_MAX);
+                let hits = search_results_cached(ui.ctx(), ed_id, recs, &state.draft, SEARCH_MAX);
                 state.search_clamp(hits.len());
                 let sel = state.search.as_ref().map(|s| s.sel).unwrap_or(0);
                 let mut clicked: Option<String> = None;
@@ -6735,6 +6770,60 @@ mod tests {
         // A displaced recall stash dies like on any edit.
         st.recall = Some((RecallSrc::History, "old".into()));
         st.insert_dropped_text("x");
+        assert!(st.recall.is_none());
+    }
+
+    /// Menu Paste / middle-click paste land like Ctrl+V: at the caret, over
+    /// a selection, no separator space, caret after the text, one undo step
+    /// — unlike a file drop's append.
+    #[test]
+    fn insert_at_caret_pastes_where_ctrl_v_would() {
+        use egui::text::{CCursor, CCursorRange};
+        let ctx = egui::Context::default();
+        let tid = Uuid::nil();
+        let id = Id::new(("composer", tid));
+        let caret = |ctx: &egui::Context| {
+            egui::text_edit::TextEditState::load(ctx, id)
+                .and_then(|s| s.cursor.char_range())
+                .map(|r| (r.secondary.index.0, r.primary.index.0))
+        };
+        let place = |ctx: &egui::Context, a: usize, b: usize| {
+            let mut s = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+            s.cursor
+                .set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+            s.store(ctx, id);
+        };
+        // Mid-word caret: inserted verbatim, no space, caret after it.
+        let mut st = ComposerState { draft: "gitstatus".into(), ..Default::default() };
+        place(&ctx, 3, 3);
+        st.insert_at_caret(&ctx, tid, " ");
+        assert_eq!(st.draft, "git status");
+        assert_eq!(caret(&ctx), Some((4, 4)));
+        // A selection (either direction) is replaced; multi-byte safe.
+        st.draft = "echo héllo wörld".into();
+        place(&ctx, 16, 11);
+        st.insert_at_caret(&ctx, tid, "there\r\n");
+        assert_eq!(st.draft, "echo héllo there", "normalized like Ctrl+V");
+        assert_eq!(caret(&ctx), Some((16, 16)));
+        assert!(!st.caret_to_end);
+        // One undo step back to the text before the paste.
+        let mut undoer = egui::text_edit::TextEditState::load(&ctx, id).unwrap().undoer();
+        let undone = undoer
+            .undo(&(CCursorRange::one(CCursor::new(16)), st.draft.clone()))
+            .map(|(_, t)| t.clone());
+        assert_eq!(undone.as_deref(), Some("echo héllo wörld"));
+        // No edit state yet / a pending caret_to_end: the end.
+        let ctx2 = egui::Context::default();
+        st.draft = "ls".into();
+        st.insert_at_caret(&ctx2, tid, " -la");
+        assert_eq!(st.draft, "ls -la");
+        st.caret_to_end = true;
+        place(&ctx2, 0, 0);
+        st.insert_at_caret(&ctx2, tid, "!");
+        assert_eq!(st.draft, "ls -la!");
+        // An edit: any recall walk resets.
+        st.recall = Some((RecallSrc::History, "old".into()));
+        st.insert_at_caret(&ctx2, tid, "x");
         assert!(st.recall.is_none());
     }
 

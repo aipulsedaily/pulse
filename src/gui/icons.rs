@@ -457,15 +457,29 @@ pub(super) fn caption_button(ui: &mut egui::Ui, rect: Rect, icon: Icon, danger: 
 /// no hover fill — a 14px glyph shifting one grey step was hard to confirm
 /// under the pointer).
 pub(super) fn footer_glyph(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
+    footer_glyph_enabled(ui, icon, true)
+}
+
+/// `footer_glyph` with a disabled form: TEXT_FAINT, no hover pill, no hand,
+/// never clicks (the font stepper at its ends — a live-looking glyph that
+/// silently does nothing reads as broken). The tooltip still shows.
+pub(super) fn footer_glyph_enabled(ui: &mut egui::Ui, icon: Icon, enabled: bool) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), sense);
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id, enabled && resp.hovered(), HOVER_T);
     if t > 0.0 {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(4), OV_HOVER.gamma_multiply(t));
     }
-    let col = lerp_col(TEXT_MUTED, TEXT_SECONDARY, t);
+    let col = if enabled { lerp_col(TEXT_MUTED, TEXT_SECONDARY, t) } else { TEXT_FAINT };
     draw_icon(ui.painter(), rect.shrink(2.0), icon, col);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 /// Small right-anchored pill showing an unread burst count (V-B). `amber` tints

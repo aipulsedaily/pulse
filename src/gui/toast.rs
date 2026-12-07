@@ -352,7 +352,9 @@ impl Toasts {
                             close_glyph(p, xc, 3.5, col.gamma_multiply(shown));
                         }
                         let x = x.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let x = if kind == ToastKind::Progress {
+                        // A Progress toast already cancelling (action None)
+                        // is only dismissed by its ✕ — no "Cancel" promise.
+                        let x = if kind == ToastKind::Progress && has_action {
                             x.on_hover_text("Cancel upload")
                         } else {
                             x

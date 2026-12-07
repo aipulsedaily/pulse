@@ -360,6 +360,37 @@ impl App {
                     ui.ctx().memory_mut(|m| m.request_focus(ed_id));
                 }
             }
+            // Shift+PageUp/PageDown page the scrollback while the composer
+            // holds the keyboard too — the grid's own convention (term_view),
+            // which only a focused grid saw, so you could not scroll back
+            // while typing. The editor has no use for them; full-screen
+            // apps (alt screen) keep theirs.
+            if comp_active && comp_had_focus && win_focused && !overlay_open {
+                if let Some(b) = self.terms.get_mut(&id) {
+                    if !b.mode().contains(TermMode::ALT_SCREEN) {
+                        let pages = ui.input_mut(|i| {
+                            let mut pages = 0i32;
+                            i.events.retain(|e| match e {
+                                egui::Event::Key { key, pressed, modifiers, .. }
+                                    if modifiers.shift_only()
+                                        && matches!(key, egui::Key::PageUp | egui::Key::PageDown) =>
+                                {
+                                    if *pressed {
+                                        pages += if *key == egui::Key::PageUp { 1 } else { -1 };
+                                    }
+                                    false
+                                }
+                                _ => true,
+                            });
+                            pages
+                        });
+                        if pages != 0 {
+                            let rows = b.size.rows as i32;
+                            b.scroll(pages * rows, &mut Vec::new());
+                        }
+                    }
+                }
+            }
             // A released SubmitHold whose command is grid-verified becomes a
             // PERMANENT history cover (the flicker fix): the submitted row
             // keeps `❯ cmd` styling instead of ever reverting to raw `PS …>`.
@@ -440,6 +471,12 @@ impl App {
         // widget on that one 22px corner (which is also what stops the same
         // click reaching the CLI as a mouse report).
         let cli_collapsed = collapsed_lane == Some(composer::LaneContent::CliSession);
+        // The drop family, resolved before the search borrow below locks
+        // `self` for method calls (only while an OS drag hovers).
+        let hover_fam = ui
+            .ctx()
+            .input(|i| !i.raw.hovered_files.is_empty())
+            .then(|| self.drop_family_of(id));
         let (sre, curm) = match &mut self.search {
             Some(s) => (
                 s.regex.as_mut(),
@@ -493,11 +530,7 @@ impl App {
                 )
             });
             if hover_n > 0 {
-                let fam = self
-                    .state
-                    .terminal(id)
-                    .map(|t| drop::drop_family(&shell_family(&t.kind, &t.program, &t.args)))
-                    .unwrap_or(drop::DropFamily::Other);
+                let fam = hover_fam.unwrap_or(drop::DropFamily::Other);
                 Some(drop::hover_label(
                     &fam,
                     comp_active,
@@ -752,7 +785,7 @@ impl App {
         // (one gate, no bypass surface).
         if middle_paste {
             if let Some(text) = clipboard_text() {
-                self.route_paste(id, &text);
+                self.route_paste(ui.ctx(), id, &text);
             }
         }
         // QOL §5: a raw grid paste tripped the safety gate — nothing was
@@ -809,7 +842,7 @@ impl App {
                     }
                     if ui.add_enabled(gates.paste, egui::Button::new("Paste")).clicked() {
                         if let Some(text) = clipboard_text() {
-                            self.route_paste(id, &text);
+                            self.route_paste(ui.ctx(), id, &text);
                         }
                         ui.close();
                     }
@@ -1078,6 +1111,14 @@ impl App {
     /// first thing a new user sees. Terminals-exist-but-none-selected (rare
     /// transient): the old icon + text, button opens the launcher.
     pub(super) fn empty_state(&mut self, ui: &mut egui::Ui) {
+        // Cold start (polish-10's latch): until the daemon's first snapshot
+        // lands, an empty state is "not known yet" — paint nothing rather
+        // than flash "Start a terminal" (and run the embedded launcher's
+        // session scan) for the moment before the terminals arrive. A daemon
+        // that never answers says so in its floating banner pill.
+        if !self.first_snapshot_applied {
+            return;
+        }
         if self.state.terminals.is_empty() {
             if !self.launcher.as_ref().is_some_and(|l| l.embedded) {
                 self.launcher = Some(self.fresh_launcher(None, true));
@@ -1111,7 +1152,7 @@ impl App {
                     width: w,
                     // Never negative on a short window (banners up, min
                     // height): the list keeps a usable few rows.
-                    max_h: (body.height() - 60.0).max(80.0),
+                    max_h: (body.height() - 74.0).max(80.0),
                 };
                 let mut child = ui.new_child(
                     UiBuilder::new()
@@ -1283,7 +1324,10 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(12.0);
-                if ids.is_empty() {
+                // Cold start: before the first snapshot an empty list means
+                // "not known yet" — no "No terminals yet" flash (polish-10's
+                // latch, the same gate as the welcome card and the sidebar).
+                if ids.is_empty() && self.first_snapshot_applied {
                     // The same grammar as the no-selection empty state: icon,
                     // title, one line, and the visible way forward (mouse-
                     // first — the old bare sentence was a dead end).

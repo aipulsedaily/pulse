@@ -231,6 +231,10 @@ const SURFACE_3: Color32 = Color32::from_rgb(0x22, 0x26, 0x34); // modal fill/pr
 /// de-stroke pass left those hovers painting SURFACE_3-on-SURFACE_3 —
 /// invisible; hover must always read as a fill shift (never a stroke).
 const SURFACE_4: Color32 = Color32::from_rgb(0x2C, 0x31, 0x41);
+/// A control's own hover fill when it already rests inside a hovered
+/// SURFACE_4 row (settings toggles, steppers, row buttons): one clear step
+/// above it.
+const CONTROL_HOVER: Color32 = Color32::from_rgb(0x39, 0x3F, 0x52);
 
 // Overlays (D5)
 const OV_HOVER: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
@@ -243,6 +247,10 @@ const TITLEBAR_H: f32 = 36.0;
 /// The one hover-fade duration (rows, icon buttons, glyphs, captions):
 /// chrome that appears at one rate everywhere reads as one surface.
 const HOVER_T: f32 = 0.12;
+/// The terminal font-size range: ont_step's clamp, and where the
+/// sidebar and settings steppers render their ends disabled.
+const FONT_MIN: f32 = 8.0;
+const FONT_MAX: f32 = 28.0;
 /// Pixels the inline scrollback-search cluster consumes when open (field +
 /// count + 3 icon buttons); pre-reserved out of the name/cwd text budget.
 const SEARCH_CLUSTER_W: f32 = 330.0;
@@ -2288,7 +2296,7 @@ impl App {
     /// settings row / demo knob) — the single entry point so every caller
     /// gets identical prefs/persist/perf treatment.
     fn font_step(&mut self, delta: f32) {
-        let new = (self.prefs.font_size + delta).clamp(8.0, 28.0);
+        let new = (self.prefs.font_size + delta).clamp(FONT_MIN, FONT_MAX);
         if new == self.prefs.font_size {
             return;
         }
@@ -2491,6 +2499,26 @@ impl App {
         })
     }
 
+    /// Terminal `id`'s drop family. A default-distro WSL terminal (`wsl`,
+    /// no `-d`) gets its distro from its composer's family, resolved once
+    /// at composer creation (`family_complete`, no per-frame registry read),
+    /// so `\\wsl.localhost\<default>\…` drops translate instead of reading
+    /// "path not reachable from WSL".
+    fn drop_family_of(&self, id: Uuid) -> drop::DropFamily {
+        let Some(t) = self.state.terminal(id) else {
+            return drop::DropFamily::Other;
+        };
+        match drop::drop_family(&shell_family(&t.kind, &t.program, &t.args)) {
+            drop::DropFamily::Wsl { distro: None } => drop::DropFamily::Wsl {
+                distro: self.composers.get(&id).and_then(|c| match &c.fam {
+                    complete::Family::Wsl { distro } => distro.clone(),
+                    _ => None,
+                }),
+            },
+            f => f,
+        }
+    }
+
     /// Tab completion (#24): the terminal's completion family (path
     /// namespace + quoting rules), derived like `family_is_cmd` and stamped
     /// on the composer at creation. Owns the distro for WSL posix↔local
@@ -2558,7 +2586,7 @@ impl App {
         let Some(id) = self.selected else { return };
         let Some(t) = self.state.terminal(id) else { return };
         let running = presented_status(t.status, t.asleep) == PresentedStatus::Running;
-        let fam = drop::drop_family(&shell_family(&t.kind, &t.program, &t.args));
+        let fam = self.drop_family_of(id);
         let compose = self
             .composers
             .get(&id)
@@ -2583,7 +2611,7 @@ impl App {
                 let (files, refused) = ssh_drop::preflight_partition(paths);
                 if !refused.is_empty() {
                     let title = if files.is_empty() && refused.len() == 1 {
-                        "nothing to upload".to_string()
+                        "Nothing to upload".to_string()
                     } else {
                         format!(
                             "{} of {} won't upload",
@@ -2654,7 +2682,7 @@ impl App {
     /// QOL §3.2/§6.1: menu Paste + middle-click paste — the gated route
     /// (P4: one gate, no bypass surface). Compose ⇒ draft (structurally
     /// safe: multi-line buffers visibly); raw ⇒ the §5 gate, then the PTY.
-    fn route_paste(&mut self, id: Uuid, text: &str) {
+    fn route_paste(&mut self, ctx: &egui::Context, id: Uuid, text: &str) {
         if self.presented(id) != PresentedStatus::Running {
             return; // dim states / sleep inv. 5 — input never wakes
         }
@@ -2662,21 +2690,27 @@ impl App {
             .composers
             .get(&id)
             .is_some_and(|c| c.mode == ComposerMode::Compose);
-        if !compose {
-            let bracketed = self
-                .terms
-                .get(&id)
-                .is_some_and(|b| b.mode().contains(TermMode::BRACKETED_PASTE));
-            if term_view::paste_needs_confirm(text, bracketed, self.prefs.paste_warn) {
-                self.modal = Some(Modal::ConfirmPaste {
-                    id,
-                    text: text.to_string(),
-                    dont_warn: false,
-                });
-                return;
+        if compose {
+            // A paste lands where Ctrl+V would: at the caret / over the
+            // selection (a drop's append-with-space is for file paths).
+            if let Some(st) = self.composers.get_mut(&id) {
+                st.insert_at_caret(ctx, id, text);
             }
+            return;
         }
-        self.insert_text_routed(id, text);
+        let bracketed = self
+            .terms
+            .get(&id)
+            .is_some_and(|b| b.mode().contains(TermMode::BRACKETED_PASTE));
+        if term_view::paste_needs_confirm(text, bracketed, self.prefs.paste_warn) {
+            self.modal = Some(Modal::ConfirmPaste {
+                id,
+                text: text.to_string(),
+                dont_warn: false,
+            });
+            return;
+        }
+        self.send_paste(id, text);
     }
 
     /// Ship paste-semantics bytes to the PTY, encoding decided AT SEND TIME
@@ -2698,6 +2732,10 @@ impl App {
 
     // ───────────────────── ssh-drop (#26): upload → paste ─────────────────────
 
+    /// The title prefix of an upload toast whose job waits behind another
+    /// on the same terminal; `start_next_upload` strips exactly this.
+    const QUEUED_PREFIX: &str = "Queued \u{2014} ";
+
     /// Queue a consented (or consent-exempt) drop batch (§6.2): one job, one
     /// sticky Progress toast whose ✕ cancels. Sequential per terminal (T13 —
     /// paste order == drop order), parallel across terminals.
@@ -2715,12 +2753,12 @@ impl App {
             .collect();
         let n = names.len();
         let mut title = if n == 1 {
-            format!("uploading {} to {host}\u{2026}", names[0])
+            format!("Uploading {} to {host}\u{2026}", names[0])
         } else {
-            format!("uploading {n} files to {host}\u{2026}")
+            format!("Uploading {n} files to {host}\u{2026}")
         };
         if self.uploads.busy(id) {
-            title = format!("queued \u{2014} {title}");
+            title = format!("{}{title}", Self::QUEUED_PREFIX);
         }
         let mut detail: Vec<String> = names.iter().take(4).cloned().collect();
         if n > 4 {
@@ -2804,7 +2842,6 @@ impl App {
                             format!("{} of {} uploaded to {}", ok.len(), total, host);
                         let detail: Vec<String> = failed
                             .iter()
-                            .take(5)
                             .map(|(name, err)| ssh_drop::file_err_line(name, err, &host))
                             .collect();
                         self.toasts.update(job.toast, |t| {
@@ -2862,7 +2899,7 @@ impl App {
     fn cancelled_toast(&mut self, id: toast::ToastId) {
         self.toasts.update(id, |t| {
             t.kind = toast::ToastKind::Info;
-            t.title = "upload cancelled".into();
+            t.title = "Upload cancelled".into();
             t.detail = vec!["nothing was pasted".into()];
             t.ttl = Some(Duration::from_secs(5));
             t.action = None;
@@ -2887,7 +2924,7 @@ impl App {
             ctx.copy_text(text);
             self.toasts.push(toast::Toast {
                 kind: toast::ToastKind::Info,
-                title: "uploaded \u{2014} terminal closed".into(),
+                title: "Uploaded \u{2014} terminal closed".into(),
                 detail: vec!["remote paths copied to clipboard".into()],
                 ttl: Some(Duration::from_secs(5)),
                 action: None,
@@ -2899,7 +2936,7 @@ impl App {
     fn start_next_upload(&mut self, terminal: Uuid) {
         if let Some(tid) = self.uploads.start_next(terminal) {
             self.toasts.update(tid, |t| {
-                if let Some(rest) = t.title.strip_prefix("queued \u{2014} ") {
+                if let Some(rest) = t.title.strip_prefix(Self::QUEUED_PREFIX) {
                     t.title = rest.to_string();
                 }
             });
@@ -2923,13 +2960,24 @@ impl App {
         {
             anchor.max.y -= composer::STRIP_H;
         }
-        let interactive = self.modal.is_none();
+        // Not under a dialog or the Settings page (an egui Modal of its own).
+        let interactive = self.modal.is_none() && self.settings.is_none();
         match self.toasts.show(ctx, anchor, interactive) {
             Some(toast::ToastAction::CancelUpload(job)) => {
                 // A queued job dies right here (no worker to speak for it);
                 // a running one is killed and its worker reports Cancelled.
+                let running = self.uploads.running_job(job).map(|r| (r.toast, r.host.clone()));
                 if let Some(tid) = self.uploads.cancel(job) {
                     self.cancelled_toast(tid);
+                } else if let Some((tid, host)) = running {
+                    // The worker's cleanup connection can take seconds:
+                    // answer the click at once (the spinner keeps turning),
+                    // and the Cancelled event lands "Upload cancelled".
+                    self.toasts.update(tid, |t| {
+                        t.title = format!("Cancelling upload to {host}\u{2026}");
+                        t.detail.clear();
+                        t.action = None;
+                    });
                 }
             }
             None => {}
@@ -6782,6 +6830,13 @@ impl App {
     /// popup's exact Esc contract, §8).
     fn close_launcher(&mut self) {
         self.launcher = None;
+        self.refocus_composer();
+    }
+
+    /// An overlay (launcher, dialog, settings) just closed: hand the
+    /// keyboard back to the shown terminal's armed composer, so typing
+    /// resumes where it was without a click.
+    fn refocus_composer(&mut self) {
         if let Some(id) = self.selected {
             if let Some(st) = self.composers.get_mut(&id) {
                 if st.mode == ComposerMode::Compose {
@@ -6860,11 +6915,16 @@ impl App {
             // button) closes it — press origin, so drags out don't re-toggle.
             let prect = aresp.response.rect;
             let btn = self.launcher_btn_rect;
+            // The footer's folder popup may hang above the palette: a press
+            // on it is inside the launcher.
+            let menu = launcher::folder_menu_rect(ctx, &st);
             if keys_enabled
                 && ctx.input(|i| {
                     i.pointer.primary_pressed()
                         && i.pointer.press_origin().is_some_and(|p| {
-                            !prect.contains(p) && !btn.is_some_and(|b| b.contains(p))
+                            !prect.contains(p)
+                                && !btn.is_some_and(|b| b.contains(p))
+                                && !menu.is_some_and(|m| m.contains(p))
                         })
                 })
             {
@@ -7051,6 +7111,7 @@ impl eframe::App for App {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
             if self.settings.is_some() {
                 self.settings = None;
+                self.refocus_composer();
             } else {
                 self.open_settings();
             }
@@ -7546,7 +7607,17 @@ fn style(ctx: &egui::Context) {
     v.extreme_bg_color = Color32::from_rgb(0x0E, 0x10, 0x16); // inputs (D29)
     v.faint_bg_color = SURFACE_2;
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(124, 131, 255, 77); // accent@30 (D11)
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    // Zero width, not Stroke::NONE: egui draws a focused TextEdit's frame with
+    // this stroke (a 1px hairline ring — doctrine rule 1), so the width goes;
+    // but it ALSO recolours selected glyphs and selected-chip labels with the
+    // stroke's colour, and NONE's transparent colour would make selected text
+    // vanish. Focus stays visible through the caret and the input fill;
+    // selected text stays TEXT on the accent wash (ACCENT on ACCENT@30 was
+    // near-invisible).
+    v.selection.stroke = Stroke::new(0.0, TEXT);
+    // Every caret in the app is the composer's: a 2px ACCENT beam (egui's
+    // default is an off-palette light blue).
+    v.text_cursor.stroke = Stroke::new(2.0, ACCENT);
     v.hyperlink_color = ACCENT;
 
     let radius = CornerRadius::same(8);

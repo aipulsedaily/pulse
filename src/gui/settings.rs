@@ -528,10 +528,6 @@ fn setting_row_impl(
     (changed, row_clicked)
 }
 
-/// A control's own hover fill when it already rests inside a hovered
-/// SURFACE_4 row: one clear step above it.
-const CONTROL_HOVER: Color32 = Color32::from_rgb(0x39, 0x3F, 0x52);
-
 /// 34×18 toggle pill (§5.2): track lerps SURFACE_2 → ACCENT, 14px thumb
 /// slides, no strokes. Click toggles; the response reports `changed()`.
 ///
@@ -865,11 +861,6 @@ fn row_ghost_button_disabled(ui: &mut egui::Ui, label: &str) -> egui::Response {
     resp
 }
 
-/// The font-size clamp `App::font_step` applies (mod.rs) — the stepper's
-/// ends render disabled here instead of clicking into a silent no-op.
-const FONT_MIN: f32 = 8.0;
-const FONT_MAX: f32 = 28.0;
-
 /// 22px row-scale stepper button (font size ±): a SURFACE_4 → CONTROL_HOVER
 /// fill on hover (it sits inside a hovered SURFACE_4 row, so the step must
 /// clear it). Disabled: TEXT_FAINT glyph, no fill, no click.
@@ -1002,7 +993,13 @@ impl App {
             .map(|r| r.height())
             .unwrap_or_else(|| ctx.content_rect().height())
             * 0.72;
-        let mr = egui::Modal::new(Id::new("tc-settings")).show(ctx, |ui| {
+        // The dialogs' card radius (window_corner_radius, 12): egui's
+        // default Modal frame is Frame::popup's 6, so Settings was the one
+        // squarer card. The 6px margin stays — the rows carry their own
+        // 10px text inset.
+        let style = ctx.global_style();
+        let frame = egui::Frame::popup(&style).corner_radius(style.visuals.window_corner_radius);
+        let mr = egui::Modal::new(Id::new("tc-settings")).frame(frame).show(ctx, |ui| {
             let t = ui
                 .ctx()
                 .animate_bool_with_time(Id::new("tc-settings-fade"), true, 0.12);
@@ -1053,6 +1050,7 @@ impl App {
             self.settings = Some(st);
         } else {
             ctx.animate_bool_with_time(Id::new("tc-settings-fade"), false, 0.0);
+            self.refocus_composer();
         }
     }
 
