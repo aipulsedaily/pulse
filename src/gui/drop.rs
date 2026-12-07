@@ -130,13 +130,24 @@ pub fn translate_wsl(path: &str, distro: Option<&str>) -> Option<String> {
     let lower = path.to_ascii_lowercase();
     let dl = d.to_ascii_lowercase();
     for prefix in [
-        format!("\\\\wsl.localhost\\{dl}\\"),
-        format!("\\\\wsl$\\{dl}\\"),
+        format!("\\\\wsl.localhost\\{dl}"),
+        format!("\\\\wsl$\\{dl}"),
     ] {
-        if lower.starts_with(&prefix) {
-            let rest = &path[prefix.len()..];
-            return Some(format!("/{}", rest.replace('\\', "/")));
+        if !lower.starts_with(&prefix) {
+            continue;
         }
+        // ASCII lowercasing keeps byte offsets, so the original-case rest
+        // starts at the same index. It must be the distro's root or a path
+        // under it (`\\wsl$\Ubuntu-24.04` is not inside `Ubuntu`).
+        let rest = &path[prefix.len()..];
+        if !(rest.is_empty() || rest.starts_with('\\')) {
+            continue;
+        }
+        // The distro root itself is `/`; a dropped folder's trailing
+        // separator is tidied exactly as the drive form's is.
+        let posix = rest.replace('\\', "/");
+        let t = posix.trim_end_matches('/');
+        return Some(if t.is_empty() { "/".into() } else { t.to_string() });
     }
     None
 }
@@ -191,13 +202,25 @@ pub fn hover_label(
             .iter()
             .filter(|p| translate_wsl(&p.to_string_lossy(), distro.as_deref()).is_some())
             .count();
+        // Nothing translates: the drop inserts nothing, and says so plainly
+        // (it used to read "0 of 1 translate to /mnt/…").
+        if !paths.is_empty() && translatable == 0 {
+            return if paths.len() == 1 {
+                "path not reachable from WSL".into()
+            } else {
+                format!("none of {} paths reachable from WSL", paths.len())
+            };
+        }
         if !paths.is_empty() && translatable < paths.len() {
             return format!("{translatable} of {} translate to /mnt/\u{2026}", paths.len());
         }
+        // Same verb and count as every other family: an armed composer is
+        // "add to command", the PTY is "insert".
+        let verb = if compose { "add to command" } else { "insert" };
         return if n > 1 {
-            "insert as /mnt/\u{2026} paths".into()
+            format!("{verb} {n} paths as /mnt/\u{2026}")
         } else {
-            "insert as /mnt/\u{2026} path".into()
+            format!("{verb} as /mnt/\u{2026} path")
         };
     }
     if compose {
@@ -304,6 +327,20 @@ mod tests {
     }
 
     #[test]
+    fn wsl_unc_roots_and_trailing_separators_are_tidy() {
+        // A dropped folder's trailing separator is trimmed, as for C:\x\.
+        assert_eq!(
+            translate_wsl(r"\\wsl$\Ubuntu\home\z\", Some("Ubuntu")).unwrap(),
+            "/home/z"
+        );
+        // The distro root itself, with or without the trailing separator.
+        assert_eq!(translate_wsl(r"\\wsl$\Ubuntu", Some("Ubuntu")).unwrap(), "/");
+        assert_eq!(translate_wsl(r"\\wsl.localhost\Ubuntu\", Some("ubuntu")).unwrap(), "/");
+        // A distro whose name merely STARTS with this one's is another distro.
+        assert_eq!(translate_wsl(r"\\wsl$\Ubuntu-24.04\tmp\f", Some("Ubuntu")), None);
+    }
+
+    #[test]
     fn wsl_quote_wraps_translated_path_with_posix_quotes() {
         assert_eq!(
             quote_path(Path::new(r"C:\it's\a b.png"), &wsl(Some("Ubuntu"))).unwrap(),
@@ -384,7 +421,24 @@ mod tests {
         assert_eq!(hover_label(&DropFamily::Other, false, true, &two, 2), "insert 2 paths");
         assert_eq!(
             hover_label(&wsl(Some("U")), false, true, &two, 2),
-            "insert as /mnt/\u{2026} paths"
+            "insert 2 paths as /mnt/\u{2026}"
+        );
+        assert_eq!(
+            hover_label(&wsl(Some("U")), false, true, &one, 1),
+            "insert as /mnt/\u{2026} path"
+        );
+        // An armed composer: the WSL label speaks the composer's verb too.
+        assert_eq!(
+            hover_label(&wsl(Some("U")), true, true, &two, 2),
+            "add to command 2 paths as /mnt/\u{2026}"
+        );
+        // Nothing translates: say so, never "0 of 1".
+        let unc = vec![PathBuf::from(r"\\server\a.png")];
+        let uncs = vec![PathBuf::from(r"\\server\a.png"), PathBuf::from(r"\\server\b.png")];
+        assert_eq!(hover_label(&wsl(Some("U")), false, true, &unc, 1), "path not reachable from WSL");
+        assert_eq!(
+            hover_label(&wsl(Some("U")), false, true, &uncs, 2),
+            "none of 2 paths reachable from WSL"
         );
         assert_eq!(
             hover_label(&wsl(Some("U")), false, true, &mixed, 2),
