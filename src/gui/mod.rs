@@ -177,6 +177,8 @@ mod modals;
 /// Hover-peek for the collapsed rail: pure state machine + flyout overlay.
 mod rail_peek;
 mod settings;
+/// DEV-ONLY: screenshot staging for scripts/polish-shots.ps1 (sandbox only).
+mod shot_stage;
 mod sidebar;
 /// #34: Velopack update engine + sidebar update surface + backups.
 mod update;
@@ -1755,6 +1757,9 @@ pub struct App {
     modal: Option<Modal>,
     /// Sandbox verification: the session list was opened (see `apply_snapshot`).
     sandbox_sessions_opened: bool,
+    /// DEV-ONLY screenshot staging (`shot_stage`): None unless both
+    /// PULSE_SHOT_STAGE and TC_DATA_DIR are set.
+    shot: Option<shot_stage::ShotStage>,
     /// R14-E: per terminal, the latest discard event (`discard_news`) of the
     /// daemon run it came from. None until the first snapshot (seeded
     /// silently: a count from before this GUI is not news).
@@ -2239,6 +2244,7 @@ impl App {
             search: None,
             modal: None,
             sandbox_sessions_opened: false,
+            shot: shot_stage::ShotStage::from_env(),
             undelivered_seen: None,
             deleting: HashSet::new(),
             awaited: HashMap::new(),
@@ -6949,6 +6955,12 @@ impl eframe::App for App {
         self.uploads.shutdown();
     }
 
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(sh) = self.shot.as_mut() {
+            shot_stage::raw_input(sh, raw_input);
+        }
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // Opaque app background (no window transparency). A maximized undecorated
         // window's ~8px work-area overhang shows this fill, and the content is
@@ -7085,6 +7097,9 @@ impl eframe::App for App {
         }
         if self.diag_open_launcher.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.shot_stage_frame(&ctx) {
+            return; // DEV-ONLY staging: its forced scale lands next frame
         }
 
         // Keep pulsing dots animating without input while anything is Working
@@ -7761,7 +7776,7 @@ pub fn run() -> anyhow::Result<()> {
         log::info!("[perf] gui start pid={}", std::process::id());
     }
 
-    let mut viewport = egui::ViewportBuilder::default()
+    let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([800.0, 500.0])
         .with_title("Pulse")
@@ -7772,6 +7787,7 @@ pub fn run() -> anyhow::Result<()> {
         // with proper soak testing.
         .with_decorations(false)
         .with_resizable(true);
+    let mut viewport = shot_stage::viewport(viewport);
     // #34 phase 2: the app mark on the taskbar / alt-tab / window corner.
     if let Some(icon) = app_window_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
