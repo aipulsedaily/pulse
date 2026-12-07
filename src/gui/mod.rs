@@ -38,6 +38,10 @@ mod r14_e_tests;
 mod r15_e_tests;
 #[cfg(test)]
 mod r16_e_tests;
+// r2-05: the detection corpus (every shell/TUI/REPL/prompt state through
+// the real detectors; known-bug ratchet).
+#[cfg(test)]
+mod detect_corpus_tests;
 /// Public within the crate: the launcher_claude_cwd probe composes its
 /// Claude-kind create through the REAL `claude_dir_spec` path.
 pub mod launcher;
