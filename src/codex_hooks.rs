@@ -534,8 +534,10 @@ ev="${1:-SessionStart}"
 in=$(cat 2>/dev/null || true)
 sid=$(printf '%s' "$in" | sed -n 's/.*"session_id"[^"]*"\([^"]*\)".*/\1/p' | head -n 1)
 src=$(printf '%s' "$in" | sed -n 's/.*"source"[^"]*"\([^"]*\)".*/\1/p' | head -n 1)
+cwd=$(printf '%s' "$in" | sed -n 's/.*"cwd"[^"]*"\([^"]*\)".*/\1/p' | head -n 1)
+cwdhex=$(printf '%s' "$cwd" | od -An -v -tx1 2>/dev/null | tr -d ' \t\r\n')
 [ -n "$sid" ] || exit 0
-{ printf '\033]7717;tcbeacon;codex;%s;%s;%s\007' "$ev" "${src:-unknown}" "$sid" > /dev/tty; } 2>/dev/null || true
+{ printf '\033]7717;tcbeacon;codex;%s;%s;%s;%s\007' "$ev" "${src:-unknown}" "$sid" "$cwdhex" > /dev/tty; } 2>/dev/null || true
 exit 0
 "#;
 
@@ -1010,7 +1012,12 @@ trusted_hash = \"sha256:deadbeef\"
     fn beacon_script_shape() {
         assert!(BEACON_SCRIPT.starts_with("#!/bin/sh\n"));
         assert!(!BEACON_SCRIPT.contains('\r'), "LF only");
-        assert!(BEACON_SCRIPT.contains(r"printf '\033]7717;tcbeacon;codex;%s;%s;%s\007'"));
+        // r2-03 (Neon 03 #14): the v2 cwd leg, like claude's — the nested
+        // re-establish needs a witnessed `cli_cwd`, and inside an unhooked
+        // `sudo su` the beacon is the only witness there is.
+        assert!(BEACON_SCRIPT.contains(r"printf '\033]7717;tcbeacon;codex;%s;%s;%s;%s\007'"));
+        assert!(BEACON_SCRIPT.contains(r#"sed -n 's/.*"cwd"[^"]*"\([^"]*\)".*/\1/p'"#));
+        assert!(BEACON_SCRIPT.contains(r"od -An -v -tx1 2>/dev/null | tr -d ' \t\r\n'"));
         assert!(BEACON_SCRIPT.contains("> /dev/tty"));
         assert!(BEACON_SCRIPT.trim_end().ends_with("exit 0"));
     }

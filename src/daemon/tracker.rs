@@ -92,12 +92,20 @@ const MTIME_TIE_GAP: Duration = Duration::from_secs(5);
 const NODE_RT: &[&str] = &["node"];
 const NODE_BUN_RT: &[&str] = &["node", "bun"];
 const PY_RT: &[&str] = &["python", "python3"];
+/// r2-03: node/bun plus the package runners a typed line starts with.
+const CARRIER_RT: &[&str] = &["node", "bun", "npx", "bunx", "pnpx"];
 
 const ADAPTERS: &[Adapter] = &[
     // ── Claude: pinned-id path, unchanged. ──
+    // r2-03 (Neon 03 #2): claude and codex also run under a node/bun
+    // carrier — an npm install (`claude.cmd` → `node …\@anthropic-ai\
+    // claude-code\cli.js`, `@openai\codex\bin\codex.js`) and `npx` / `bunx`
+    // (the TEXT path, where argv[0] is the launcher). The native installs
+    // still match by stem. The needles are package path components, so a
+    // stray `node claude.js` script does not read as claude.
     Adapter {
         key: "claude",
-        matcher: Match::ExeStem(&["claude"]),
+        matcher: Match::Either { stems: &["claude"], runtimes: CARRIER_RT, needle: "claude-code" },
         enabled: true,
         extract: claude_extract,
         restore: |t| t.map(|t| format!("claude --resume {t}")),
@@ -105,7 +113,7 @@ const ADAPTERS: &[Adapter] = &[
     // ── Enabled, exact-id verified. ──
     Adapter {
         key: "codex",
-        matcher: Match::ExeStem(&["codex"]),
+        matcher: Match::Either { stems: &["codex"], runtimes: CARRIER_RT, needle: "codex" },
         enabled: true,
         extract: codex_extract,
         restore: |t| t.map(|t| format!("codex resume {t}")),
@@ -382,11 +390,17 @@ pub fn analyze(
 /// classifier in this file (`analyze_cmdline`, `strip_env_prefix`,
 /// `nested_shell_argv`, `crosses_to_posix`) so they can never drift on what
 /// a command word names.
+///
+/// r2-03 (Neon 03 #15): lowercased BEFORE the suffix strip — `CLAUDE.EXE`,
+/// `SSH.EXE` (cmd.exe and Windows paths keep whatever case the user typed)
+/// used to keep their `.EXE` and match nothing; npm's `.cmd` / `.bat` shims
+/// (`claude.cmd` typed in cmd.exe) name the tool the same way.
 fn cmd_stem(word: &str) -> String {
-    word.rsplit(['/', '\\'])
-        .next()
-        .map(|c| c.strip_suffix(".exe").unwrap_or(c).to_ascii_lowercase())
-        .unwrap_or_default()
+    let c = word.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+    [".exe", ".cmd", ".bat"]
+        .iter()
+        .find_map(|x| c.strip_suffix(x))
+        .map_or_else(|| c.clone(), str::to_string)
 }
 
 /// env-prefix-cli: is this token a POSIX ENVIRONMENT ASSIGNMENT —
@@ -541,9 +555,8 @@ pub fn analyze_cmdline_with_cd(cmd: &str, cwd: &Path) -> Option<InnerCli> {
         return Some(cli);
     }
     let (target, tail) = cd_head_tail(cmd)?;
-    let target = target.trim_matches(|c| c == '\'' || c == '"');
     let dir = if target.starts_with('/') {
-        Path::new(target).to_path_buf()
+        Path::new(&target).to_path_buf()
     } else {
         cwd.to_path_buf()
     };
@@ -555,21 +568,30 @@ pub fn analyze_cmdline_with_cd(cmd: &str, cwd: &Path) -> Option<InnerCli> {
 /// The `cd '<dir>' && <rest>` split, shared by `analyze_cmdline_with_cd` and
 /// `witnessed_launch_line`: the replay normaliser must recognise EXACTLY the
 /// head the classifier does, or a replayed step would re-record its own `cd`
-/// and grow one more `cd '<dir>' &&` per reconnect. Returns the raw,
-/// still-quoted cd target and the trimmed tail. `cd a b` is not a cd we
+/// and grow one more `cd '<dir>' &&` per reconnect. Returns the
+/// unquoted cd target and the trimmed tail. `cd a b` is not a cd we
 /// understand; a `;`-chain is deliberately NOT split — `&&` is the shape
 /// whose tail is guaranteed to have run.
-fn cd_head_tail(cmd: &str) -> Option<(&str, &str)> {
+///
+/// r2-03 (Neon 03 #7): the head is split QUOTE-AWARE (`split_cmdline`), so
+/// the returned target is already unquoted. The whitespace split it replaces
+/// read `cd '/srv/my bot'` as three words and refused it: no attribution of
+/// the resume line Pulse itself types for any directory with a space, and a
+/// replay normaliser that could not strip its own head. (A `&&` INSIDE the
+/// quoted dir still splits first; such a head is unbalanced, and
+/// `split_cmdline` then reads it as more than one word only by accident —
+/// the two-word check below refuses everything else.)
+fn cd_head_tail(cmd: &str) -> Option<(String, &str)> {
     let (head, tail) = cmd.split_once("&&")?;
-    let mut hw = head.split_whitespace();
-    if hw.next()? != "cd" {
+    let words = split_cmdline(head);
+    let [cd, target] = words.as_slice() else {
+        // `cd` alone, `cd a b`: not a cd we understand.
+        return None;
+    };
+    if cd != "cd" {
         return None;
     }
-    let target = hw.next().unwrap_or_default();
-    if hw.next().is_some() {
-        return None;
-    }
-    Some((target, tail.trim()))
+    Some((target.clone(), tail.trim()))
 }
 
 /// Bug D / F1: does this command spawn a NESTED INTERACTIVE SHELL? The
@@ -675,9 +697,13 @@ fn nested_shell_argv(argv: &[&str]) -> bool {
     match stem.as_str() {
         // su/login: non-flag operands are USERNAMES (`su - root`) — still an
         // interactive shell; only an explicit -c command makes it finite.
-        "su" | "login" => !argv[1..]
-            .iter()
-            .any(|a| *a == "-c" || a.starts_with("--command")),
+        // r2-03 (Neon 03 #16): a clustered short `c` (`su -lc 'cmd'`,
+        // `su -pc …`) is the same finite command as `-c`.
+        "su" | "login" => !argv[1..].iter().any(|a| {
+            *a == "-c"
+                || a.starts_with("--command")
+                || (a.len() > 1 && a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
+        }),
         // Shells: interactive unless a -c command or a script/stdin operand
         // follows (`bash -l` yes; `bash -c …` / `bash script.sh` / `bash -`
         // no). A flag-value miss (`bash --rcfile x`) reads x as an operand
@@ -688,20 +714,60 @@ fn nested_shell_argv(argv: &[&str]) -> bool {
         // sudo: -i/-s mean "give me a shell" outright; otherwise skip sudo's
         // own flags (value-consuming ones eat their operand) and classify
         // the wrapped command. Bare `sudo` prints usage — false.
+        //
+        // r2-03 (Neon 03 #16): `-i`/`-s` WITH a command (`sudo -i whoami`,
+        // `sudo -s ls`) runs that command through the target shell and
+        // returns — finite, so the hook injection must not arm (it would
+        // type its payload at whatever runs next). With a command the
+        // verdict is the command's own (`sudo -i bash` is still a shell).
+        // Short clusters are read letter by letter (`-iu deploy`, `-Eu
+        // root bash`: the value letter eats the rest or the next word) and
+        // the long value flags consume their operand (`--user root`).
         "sudo" => {
+            const SHORT_VAL: &str = "ugUhpCDRTrtB";
+            const LONG_VAL: &[&str] = &[
+                "--user", "--group", "--other-user", "--host", "--prompt", "--close-from",
+                "--chdir", "--role", "--type", "--command-timeout",
+            ];
+            let mut shell = false;
             let mut i = 1;
-            while i < argv.len() {
-                match argv[i] {
-                    "-i" | "--login" | "-s" | "--shell" => return true,
-                    // Value-consuming short flags (sudo 1.9 table).
-                    "-u" | "-g" | "-U" | "-h" | "-p" | "-C" | "-D" | "-R" | "-T" | "-r"
-                    | "-t" | "-B" => i += 2,
-                    "--" => return nested_shell_argv(&argv[i + 1..]),
-                    a if a.starts_with('-') => i += 1, // -E, -H, -n, --user=x, -uroot
-                    _ => return nested_shell_argv(&argv[i..]),
+            let rest = loop {
+                let Some(a) = argv.get(i) else { break &argv[argv.len()..] };
+                if *a == "--" {
+                    break &argv[i + 1..];
                 }
+                if let Some(long) = a.strip_prefix("--") {
+                    let name = long.split('=').next().unwrap_or(long);
+                    if name == "login" || name == "shell" {
+                        shell = true;
+                    }
+                    let takes = LONG_VAL.contains(&&a[..2 + name.len()]) && !long.contains('=');
+                    i += if takes { 2 } else { 1 };
+                    continue;
+                }
+                let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) else {
+                    break &argv[i..]; // the command
+                };
+                let mut skip = 1;
+                for (k, ch) in cluster.char_indices() {
+                    if ch == 'i' || ch == 's' {
+                        shell = true;
+                    }
+                    if SHORT_VAL.contains(ch) {
+                        // `-uroot` carries its value; `-u root` takes the next word.
+                        if k + ch.len_utf8() == cluster.len() {
+                            skip = 2;
+                        }
+                        break;
+                    }
+                }
+                i += skip;
+            };
+            if rest.is_empty() {
+                shell
+            } else {
+                nested_shell_argv(rest)
             }
-            false
         }
         // typed-ssh-nested. The grammar lives in `state` next to
         // `ssh_destination`/`wsl_family` — the classifiers that decide the
@@ -1299,7 +1365,26 @@ pub fn nested_resume_step(chain: &NestedChain, cli: Option<&InnerCli>) -> Option
             // string "--resume", so every shape it knows (`--resume=<id>`,
             // `--session-id`, a resume subcommand) counts and no line can
             // end up carrying the flag twice.
-            if re.resume_token.is_some() {
+            if let Some(argv_token) = re.resume_token.as_deref() {
+                // r2-03 (Neon 03 #8): the line's own id goes stale the moment
+                // the user switches conversation inside the TUI (`/resume`,
+                // `/clear`) — exactly what argv cannot see. When the CLI has
+                // since REPORTED the session it is in, that id replaces the
+                // line's, in place (flags and env prefix untouched). Only a
+                // charset-safe, self-reported token, and only when the old
+                // id appears exactly once as a whole word — anything less
+                // replays the line as typed.
+                let line = cli
+                    .resume_token
+                    .as_deref()
+                    .filter(|t| {
+                        cli.token_self_reported
+                            && *t != argv_token
+                            && safe_resume_token(t)
+                            && token_is_resume_operand(&line, argv_token)
+                    })
+                    .and_then(|t| replace_whole_word_once(&line, argv_token, t))
+                    .unwrap_or(line);
                 return Some(NestedFinalStep {
                     cmd: format!("cd {q} && {line}"),
                     resumes: true,
@@ -1338,6 +1423,38 @@ pub fn nested_resume_step(chain: &NestedChain, cli: Option<&InnerCli>) -> Option
         cmd: format!("cd {q} && {resume}"),
         resumes: true,
     })
+}
+
+/// r2-03: `line` with the single whole-word occurrence of `old` replaced by
+/// `new` — a "word" boundary being whitespace, `=` (`--resume=<id>`) or
+/// the line's ends. None when `old` is absent, appears more than once, or
+/// only inside a longer word: the caller then keeps the line as typed.
+fn replace_whole_word_once(line: &str, old: &str, new: &str) -> Option<String> {
+    if old.is_empty() {
+        return None;
+    }
+    let boundary = |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || c == '=');
+    let hits: Vec<usize> = line
+        .match_indices(old)
+        .map(|(i, _)| i)
+        .filter(|&i| {
+            boundary(line[..i].chars().next_back()) && boundary(line[i + old.len()..].chars().next())
+        })
+        .collect();
+    let [at] = hits.as_slice() else { return None };
+    Some(format!("{}{new}{}", &line[..*at], &line[*at + old.len()..]))
+}
+
+/// r2-03: is the single occurrence of `token` in `line` the operand of a
+/// RESUME (`--resume <t>`, `--resume=<t>`, `-r <t>`, `resume <t>`)? Only
+/// there may a reported session replace it: `--session-id <t>` CREATES a
+/// session under that id, and swapping in an existing one would make the
+/// replay fail where the original line at least started.
+fn token_is_resume_operand(line: &str, token: &str) -> bool {
+    let Some(at) = line.find(token) else { return false };
+    let head = line[..at].trim_end_matches('=').trim_end();
+    let word = head.rsplit(char::is_whitespace).next().unwrap_or(head);
+    matches!(word, "--resume" | "-r" | "resume")
 }
 
 /// Nested-cli-resume: the hint pushed when an armed FULL sequence stops
@@ -1479,17 +1596,18 @@ fn split_cmdline(cmd: &str) -> Vec<String> {
 }
 
 /// Parse a claude command line for an explicit session id.
+/// r2-03 (Neon 03 #17): `-r` is claude's own short form of `--resume`.
 pub fn parse_claude_session(argv: &[String]) -> Option<Uuid> {
     let mut it = argv.iter();
     while let Some(arg) = it.next() {
-        for pfx in ["--resume=", "--session-id="] {
+        for pfx in ["--resume=", "--session-id=", "-r="] {
             if let Some(v) = arg.strip_prefix(pfx) {
                 if let Ok(u) = Uuid::parse_str(v.trim_matches('"')) {
                     return Some(u);
                 }
             }
         }
-        if arg == "--resume" || arg == "--session-id" {
+        if arg == "--resume" || arg == "--session-id" || arg == "-r" {
             if let Some(v) = it.next() {
                 if let Ok(u) = Uuid::parse_str(v.trim_matches('"')) {
                     return Some(u);
@@ -1604,10 +1722,15 @@ fn claude_extract(
         .join(".claude")
         .join("projects")
         .join(claude_project_dir_name(cwd));
+    claude_correlate_in(&dir, start_ft)
+}
 
+/// The correlation half of `claude_extract`, over an injected project dir
+/// (testable without a real `~/.claude`).
+fn claude_correlate_in(dir: &Path, start_ft: Option<u64>) -> (Option<String>, CliConfidence) {
     // (uuid, birth, mtime) for each session journal.
     let mut cands: Vec<(Uuid, Option<SystemTime>, SystemTime)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
         for entry in rd.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -1649,6 +1772,16 @@ fn claude_extract(
 
     // Fall back to the most-recently-written journal (the active session).
     cands.sort_by_key(|c| std::cmp::Reverse(c.2));
+    // r2-03 (Neon 03 #9): "most recent" must still be written by THIS
+    // process — a journal untouched since before it started belongs to an
+    // earlier, finished conversation. A fresh claude that has not been sent
+    // anything yet writes no journal, and used to be pinned (Correlated) to
+    // yesterday's, which a restore then resumed. Abstain instead.
+    if let Some(start) = start_ft.map(filetime_to_systemtime) {
+        if cands[0].2 + MTIME_TIE_GAP < start {
+            return (None, CliConfidence::Ambiguous);
+        }
+    }
     if cands.len() == 1 {
         return (Some(cands[0].0.to_string()), CliConfidence::Correlated);
     }
@@ -2558,18 +2691,25 @@ mod tests {
         );
         assert!(!step.resumes);
 
-        // 3. The witnessed line ALREADY names a session ⇒ verbatim, never a
-        //    second flag — whichever provenance the identity carries, and
-        //    even when its own token differs.
+        // 3. The witnessed line ALREADY names a session ⇒ never a second
+        //    flag, whichever provenance the identity carries. Verbatim —
+        //    except (r2-03, Neon 03 #8) a RESUME operand the CLI has since
+        //    reported moving away from (an in-TUI `/resume`, a fork on
+        //    resume): the reported id replaces it in place. `--session-id`
+        //    creates a session, so it is never swapped.
         let other = Uuid::new_v4().to_string();
-        for cli in [beacon_cli("claude", &other), nested_cli("claude", Some(&other))] {
-            for launch in [
-                format!("claude --resume {u}"),
-                format!("claude --resume={u}"),
-                format!("IS_SANDBOX=1 claude --session-id {u} --dangerously-skip-permissions"),
+        for (cli, swaps) in [
+            (beacon_cli("claude", &other), true),
+            (nested_cli("claude", Some(&other)), false),
+        ] {
+            for (launch, resume_flag) in [
+                (format!("claude --resume {u}"), true),
+                (format!("claude --resume={u}"), true),
+                (format!("IS_SANDBOX=1 claude --session-id {u} --dangerously-skip-permissions"), false),
             ] {
                 let step = nested_resume_step(&bare(&launch), Some(&cli)).unwrap();
-                assert_eq!(step.cmd, format!("cd '/srv/app' && {launch}"));
+                let want = if swaps && resume_flag { launch.replace(&u, &other) } else { launch.clone() };
+                assert_eq!(step.cmd, format!("cd '/srv/app' && {want}"));
                 assert!(step.resumes, "{launch:?}");
                 assert_eq!(step.cmd.matches("--resume").count() + step.cmd.matches("--session-id").count(), 1);
             }
@@ -3635,5 +3775,190 @@ mod tests {
             );
         }
         assert!(restore_trailing("goose", Some("sess_1")).is_some());
+    }
+
+    // ───────────────────────── r2-03 ─────────────────────────
+
+    /// r2-03 (Neon 03 #2): claude and codex launched through a node/bun
+    /// carrier or a package runner are the same CLI — on the process path
+    /// (`node …\@anthropic-ai\claude-code\cli.js`, the npm `claude.cmd`
+    /// shim's child) and on the typed path (`npx @anthropic-ai/claude-code`).
+    /// A node script that merely mentions the word is not.
+    #[test]
+    fn carried_claude_and_codex_are_attributed() {
+        let a = |argv: &[&str]| -> Option<&'static str> {
+            let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            let stem = exe_stem(&argv[0]);
+            ADAPTERS
+                .iter()
+                .filter(|a| a.enabled)
+                .find(|ad| ad.matcher.matches(&stem, &argv))
+                .map(|ad| ad.key)
+        };
+        assert_eq!(
+            a(&[r"C:\Program Files\nodejs\node.exe", r"C:\Users\u\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js", "--resume", "x"]),
+            Some("claude")
+        );
+        assert_eq!(a(&["/usr/bin/bun", "/home/u/.bun/install/global/node_modules/@anthropic-ai/claude-code/cli.js"]), Some("claude"));
+        assert_eq!(
+            a(&[r"C:\Program Files\nodejs\node.exe", r"C:\Users\u\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js", "resume", "x"]),
+            Some("codex")
+        );
+        assert_eq!(a(&["node", "claude.js"]), None, "a script named claude is not claude-code");
+        assert_eq!(a(&["node", "server.js"]), None);
+        assert_eq!(a(&[r"C:\Users\u\.local\bin\claude.exe"]), Some("claude"), "native: unchanged");
+
+        let cwd = Path::new("/srv/app");
+        let typed = |c: &str| analyze_cmdline(c, cwd).map(|i| i.adapter);
+        assert_eq!(typed("npx @anthropic-ai/claude-code").as_deref(), Some("claude"));
+        assert_eq!(typed("IS_SANDBOX=1 npx -y @anthropic-ai/claude-code --dangerously-skip-permissions").as_deref(), Some("claude"));
+        assert_eq!(typed("bunx @openai/codex").as_deref(), Some("codex"));
+        assert_eq!(typed("npx prettier --write .").as_deref(), None);
+        // The npm shim as typed in cmd.exe, and an upper-case native exe
+        // (Neon 03 #15: `.EXE` was stripped before lowercasing, so it stayed).
+        assert_eq!(typed("claude.cmd --resume 5f0c4a1e-1b2c-4d3e-8f9a-0b1c2d3e4f5a").as_deref(), Some("claude"));
+        assert_eq!(typed("/mnt/c/Users/u/.local/bin/CLAUDE.EXE").as_deref(), Some("claude"));
+        assert!(nested_shell_cmd(r"C:\Windows\System32\OpenSSH\SSH.EXE dev@box"));
+        assert!(crosses_to_posix(r"C:\Windows\System32\OpenSSH\SSH.EXE dev@box"));
+    }
+
+    /// r2-03 (Neon 03 #17): `-r` is claude's short `--resume`.
+    #[test]
+    fn claude_short_resume_flag_is_explicit() {
+        let sid = "5f0c4a1e-1b2c-4d3e-8f9a-0b1c2d3e4f5a";
+        let cli = analyze_cmdline(&format!("claude -r {sid}"), Path::new("/")).unwrap();
+        assert_eq!(cli.resume_token.as_deref(), Some(sid));
+        assert_eq!(cli.confidence, CliConfidence::Explicit);
+        let cli = analyze_cmdline(&format!("claude -r={sid}"), Path::new("/")).unwrap();
+        assert_eq!(cli.resume_token.as_deref(), Some(sid));
+        // `-r` with no id is the interactive picker: no token.
+        let cli = analyze_cmdline("claude -r", Path::new("/")).unwrap();
+        assert_eq!(cli.resume_token, None);
+    }
+
+    /// r2-03 (Neon 03 #7): the `cd '<dir>' &&` head Pulse itself types is
+    /// recognised for a directory WITH SPACES (and a quote inside), by the
+    /// classifier and the replay normaliser alike — so a reconnect neither
+    /// loses the attribution nor stacks another `cd` on every replay.
+    #[test]
+    fn cd_head_with_spaces_is_understood() {
+        let line = "cd '/srv/my bot' && IS_SANDBOX=1 claude --dangerously-skip-permissions";
+        let cli = analyze_cmdline_with_cd(line, Path::new("/root")).expect("attributed");
+        assert_eq!(cli.adapter, "claude");
+        assert_eq!(cli.cwd, PathBuf::from("/srv/my bot"));
+        assert_eq!(
+            witnessed_launch_line(line).as_deref(),
+            Some("IS_SANDBOX=1 claude --dangerously-skip-permissions"),
+            "the head strips, so a replay cannot grow another one"
+        );
+        let q = super::super::bootstrap::sh_single_quote("/srv/it's here");
+        let cli = analyze_cmdline_with_cd(&format!("cd {q} && claude"), Path::new("/")).unwrap();
+        assert_eq!(cli.cwd, PathBuf::from("/srv/it's here"));
+        // Still refused: not a plain `cd <dir>` head.
+        assert!(analyze_cmdline_with_cd("cd a b && claude", Path::new("/")).is_none());
+        assert!(analyze_cmdline_with_cd("cd && claude", Path::new("/")).is_none());
+    }
+
+    /// r2-03 (Neon 03 #16): `sudo -i <cmd>` / `sudo -s <cmd>` run a command
+    /// and return, so they are not nested shells (the hook injection would
+    /// type into whatever runs next); value flags in clusters and long form
+    /// consume their operand; `su -lc` is `su -c`.
+    #[test]
+    fn sudo_and_su_finite_forms() {
+        for finite in [
+            "sudo -i whoami",
+            "sudo -s ls -la",
+            "sudo --login systemctl status x",
+            "su -lc 'whoami'",
+            "su -pc id",
+            "sudo -iu deploy whoami",
+        ] {
+            assert!(!nested_shell_cmd(finite), "{finite}");
+        }
+        for shell in [
+            "sudo -i",
+            "sudo -s",
+            "sudo -iu deploy",
+            "sudo -i bash",
+            "sudo --user root bash",
+            "sudo --user=root -i",
+            "sudo -Eu root bash",
+            "sudo -uroot su -",
+            "sudo --chdir /srv su",
+            "su -l",
+            "su - deploy",
+            "sudo su",
+        ] {
+            assert!(nested_shell_cmd(shell), "{shell}");
+        }
+    }
+
+    /// r2-03 (Neon 03 #8): a witnessed `--resume <A>` line replays the
+    /// session the CLI last REPORTED (B, after an in-TUI `/resume`) — the id
+    /// swapped in place, flags and env prefix kept. Argv provenance (no
+    /// report) and unsafe tokens keep the line exactly as typed.
+    #[test]
+    fn nested_replay_follows_a_reported_session_switch() {
+        let a = "5f0c4a1e-1b2c-4d3e-8f9a-0b1c2d3e4f5a";
+        let b = "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c3d";
+        let mut ch = chain(&["sudo su"], Some("/srv/app"));
+        ch.launch_cmd = Some(format!("IS_SANDBOX=1 claude --dangerously-skip-permissions --resume {a}"));
+        let mut cli = nested_cli("claude", Some(b));
+        cli.token_self_reported = true;
+        let step = nested_resume_step(&ch, Some(&cli)).unwrap();
+        assert_eq!(
+            step.cmd,
+            format!("cd '/srv/app' && IS_SANDBOX=1 claude --dangerously-skip-permissions --resume {b}")
+        );
+        assert!(step.resumes);
+        // `--resume=<A>` form.
+        ch.launch_cmd = Some(format!("claude --resume={a}"));
+        assert_eq!(nested_resume_step(&ch, Some(&cli)).unwrap().cmd, format!("cd '/srv/app' && claude --resume={b}"));
+        // Argv provenance: the line as typed.
+        cli.token_self_reported = false;
+        ch.launch_cmd = Some(format!("claude --resume {a}"));
+        assert_eq!(nested_resume_step(&ch, Some(&cli)).unwrap().cmd, format!("cd '/srv/app' && claude --resume {a}"));
+        assert_eq!(replace_whole_word_once("x A yA A", "A", "B"), None, "twice: ambiguous");
+        assert_eq!(replace_whole_word_once("x yA", "A", "B"), None, "inside a word");
+        assert_eq!(replace_whole_word_once("--r=A z", "A", "B").as_deref(), Some("--r=B z"));
+    }
+
+    /// r2-03 (Neon 03 #9): the newest-journal fallback only names a journal
+    /// THIS process has written — a fresh claude (nothing sent yet, so no
+    /// journal of its own) next to yesterday's transcript abstains instead of
+    /// being pinned to it. Control: written after the start ⇒ correlated.
+    #[test]
+    fn claude_mtime_fallback_needs_a_write_by_this_process() {
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join(format!("tc_r203_mtime_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = Uuid::new_v4();
+        let path = dir.join(format!("{old}.jsonl"));
+        std::fs::write(&path, b"x").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(86_400)).unwrap();
+        drop(f);
+        // Process start "now", as a FILETIME. The journal was BORN just now
+        // too (the test wrote it), so place the start 2 minutes later to keep
+        // it outside the birth window: only the mtime rule is exercised.
+        let ft = |t: SystemTime| {
+            (t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() + 11_644_473_600)
+                * 10_000_000
+        };
+        let start = ft(SystemTime::now() + Duration::from_secs(120));
+        assert_eq!(
+            claude_correlate_in(&dir, Some(start)),
+            (None, CliConfidence::Ambiguous),
+            "yesterday's transcript is not this fresh claude's"
+        );
+        // No start time known: the old fallback stands.
+        assert_eq!(claude_correlate_in(&dir, None).0, Some(old.to_string()));
+        // Written by the process (mtime after its start): correlated.
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(180)).unwrap();
+        drop(f);
+        assert_eq!(claude_correlate_in(&dir, Some(start)).0, Some(old.to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
