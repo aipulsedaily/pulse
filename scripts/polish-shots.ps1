@@ -115,17 +115,30 @@ $data = Join-Path $root 'data'
 # folder that is not ours), the sandbox's own folder is used instead.
 $work = Join-Path $env:SystemDrive 'pulse-shots'
 $ownWork = $false
-if (Test-Path -LiteralPath $work) { $work = Join-Path $root 'work' } else { $ownWork = $true }
+# A folder this rig made carries a marker; one left behind by an aborted run
+# is reclaimed (and deleted again at the end). Anything else is not ours.
+$workMark = Join-Path $work '.pulse-shots-rig'
+if (-not (Test-Path -LiteralPath $work)) { $ownWork = $true }
+elseif (Test-Path -LiteralPath $workMark) { $ownWork = $true }
+else { $work = Join-Path $root 'work' }
 $live = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Pulse')).TrimEnd('\')
 if ([IO.Path]::GetFullPath($data).TrimEnd('\') -ieq $live) { throw "Refusing: sandbox data dir is the live Pulse folder." }
 New-Item -ItemType Directory -Force $bin, $data, $work | Out-Null
+if ($ownWork) { [IO.File]::WriteAllText($workMark, 'polish-shots work folder; safe to delete') }
 Copy-Item -LiteralPath $Exe (Join-Path $bin 'pulse.exe')
 Copy-Item -LiteralPath $Ctl (Join-Path $bin 'pulse-ctl.exe')
 $sbExe = Join-Path $bin 'pulse.exe'
 $sbCtl = Join-Path $bin 'pulse-ctl.exe'
 $log = Join-Path $Out 'rig.log'
 Set-Content -LiteralPath $log -Value "polish-shots $(Get-Date -Format s)  exe=$Exe  hooks=$hooks  scales=$($scales -join ',')" -Encoding ASCII
-function Log([string]$m) { Write-Host $m; Add-Content -LiteralPath $log -Value $m -Encoding ASCII }
+# Never throws: a reader holding rig.log (e.g. a `tail -f` without write
+# sharing) must not abort the run half-way, before its clean-up.
+function Log([string]$m) {
+    Write-Host $m
+    for ($i = 0; $i -lt 5; $i++) {
+        try { [IO.File]::AppendAllText($log, $m + "`r`n", [Text.Encoding]::ASCII); return } catch { Start-Sleep -Milliseconds 100 }
+    }
+}
 
 # Everything this script starts inherits ONLY sandbox-pointing variables.
 $stageVars = @('PULSE_SHOT_STAGE', 'TC_DIAG_START_VIEW', 'TC_DIAG_OPEN_LAUNCHER_MS', 'TC_DIAG_LAUNCHER_QUERY', 'TC_DIAG_RAIL_PEEK', 'TC_DIAG_ASSUME_FOCUS')
@@ -497,10 +510,14 @@ function Seed-Content([double]$s) {
     # duplicate in the scrollback and block anchors - covers, exit chips -
     # are lost. Pulse resizes only the SHOWN terminal, so the shots that
     # change the grid - rail, narrow - show 'dev' instead.)
-    $warm = @{ id = 'warm-up'; stage = 'rest'; select = 'build-box' }
-    $null = Start-Gui $warm $s $Width
-    Start-Sleep -Seconds 1
-    Stop-Gui
+    # The same for every other terminal shot at the standard size (the
+    # round-2 question lane on 'deploy', the busy editor on 'prod-bot-1').
+    foreach ($wt in @('build-box', 'prod-bot-1', 'deploy')) {
+        $warm = @{ id = 'warm-up'; stage = 'rest'; select = $wt }
+        $null = Start-Gui $warm $s $Width
+        Start-Sleep -Seconds 1
+        Stop-Gui
+    }
     $script:seeded = $true
     Run-In 'build-box' 'Get-ChildItem'
     Run-In 'build-box' '.\scripts\build.ps1 -Release'
@@ -533,6 +550,8 @@ $Shots = @(
     @{ id = 'composer-search'; group = 'Composer'; title = 'Composer: Ctrl-R search open'; stage = 'search'; select = 'build-box'; hook = $true; how = 'hook: search_begin + query'; crops = @(@{ name = 'strip'; x = 0; y = -420; w = 4000; h = 420 }) },
     @{ id = 'composer-ghost'; group = 'Composer'; title = 'Composer: history ghost suggestion'; stage = 'ghost'; select = 'build-box'; hook = $true; how = 'hook: a third of a past command typed'; crops = @($stripCrop) },
     @{ id = 'composer-complete'; group = 'Composer'; title = 'Composer: Tab completion applied'; stage = 'complete'; select = 'build-box'; hook = $true; how = 'hook: cd + 2 letters, then one real Tab'; crops = @($stripCrop) },
+    @{ id = 'question-lane'; group = 'Composer'; title = 'Interactive prompt: a [y/N] question'; stage = 'rest'; select = 'deploy'; how = 'deploy waits at Read-Host [y/N] (round-2 prompt detection)'; crops = @($stripCrop) },
+    @{ id = 'busy-editor'; group = 'Composer'; title = 'Composer while a command runs'; stage = 'rest'; select = 'prod-bot-1'; how = 'prod-bot-1 runs a health-watch loop (round-2 busy editor)'; crops = @($stripCrop) },
     @{ id = 'history-popup'; group = 'Composer'; title = 'History popup'; stage = 'history'; select = 'build-box'; hook = $true; how = 'hook: popup opened'; crops = @(@{ name = 'popup'; x = 240; y = -560; w = ($Width - 240); h = 560 }) },
     @{ id = 'find-bar'; group = 'Terminal'; title = 'Scrollback search (find bar) with matches'; stage = 'find'; select = 'build-box'; hook = $true; how = 'hook: open_search + query "error"' },
     @{ id = 'blocks-panel'; group = 'Terminal'; title = 'Blocks panel'; stage = 'blocks'; select = 'build-box'; hook = $true; how = 'hook: panel opened' },
