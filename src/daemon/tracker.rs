@@ -182,11 +182,16 @@ const ADAPTERS: &[Adapter] = &[
         extract: cline_extract,
         restore: |t| t.map(|t| format!("cline --id {t}")),
     },
+    // r2-03 (Neon 03 #12): gemini is DETECTED — so a running gemini is a
+    // CLI session (composer stand-down, CLI attention, the nested replay of
+    // its witnessed launch line) — but never auto-resumed: `gemini_extract`
+    // is Ambiguous by construction, and `cli_wants_resume` refuses that.
+    // The local process is a node carrier (`gemini.cmd` → node); a typed
+    // line (WSL / ssh) starts with `gemini` itself.
     Adapter {
         key: "gemini",
-        // Real name only shows up in argv (node carrier).
-        matcher: Match::RuntimeArgv { runtimes: NODE_RT, needle: "gemini" },
-        enabled: false,
+        matcher: Match::Either { stems: &["gemini"], runtimes: CARRIER_RT, needle: "gemini" },
+        enabled: true,
         extract: gemini_extract,
         restore: |_| Some("gemini --resume".into()),
     },
@@ -2052,9 +2057,11 @@ fn gemini_extract(
     _cwd: &Path,
     _start_ft: Option<u64>,
 ) -> (Option<String>, CliConfidence) {
-    // No exact-id resume exists; restore is `gemini --resume` = continue the
-    // last session in this cwd, which is exactly what one gemini per dir means.
-    (None, CliConfidence::Correlated)
+    // r2-03: detection only. There is no exact-id resume to verify, and
+    // "continue the last session in this cwd" is a guess the moment two
+    // geminis share a directory — Ambiguous keeps every auto-resume lane
+    // (`cli_wants_resume`) closed while the attribution itself stands.
+    (None, CliConfidence::Ambiguous)
 }
 
 fn aider_extract(
@@ -3960,5 +3967,20 @@ mod tests {
         drop(f);
         assert_eq!(claude_correlate_in(&dir, Some(start)).0, Some(old.to_string()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// r2-03 (Neon 03 #12): gemini is attributed — typed (`gemini`, WSL /
+    /// ssh), and as the node carrier of a local npm install — but its
+    /// identity never asks for an auto-resume.
+    #[test]
+    fn gemini_is_detected_but_never_auto_resumed() {
+        let cli = analyze_cmdline("gemini --yolo", Path::new("/srv")).expect("typed gemini");
+        assert_eq!(cli.adapter, "gemini");
+        assert!(!cli_wants_resume(&cli), "detection only");
+        let argv = s(&[r"C:\Program Files\nodejs\node.exe", r"C:\Users\u\AppData\Roaming\npm\node_modules\@google\gemini-cli\dist\index.js"]);
+        let ad = ADAPTERS.iter().find(|a| a.key == "gemini").unwrap();
+        assert!(ad.enabled && ad.matcher.matches("node", &argv));
+        let (tok, conf) = (ad.extract)(&argv, Path::new("C:\\p"), None);
+        assert_eq!((tok, conf), (None, CliConfidence::Ambiguous));
     }
 }
