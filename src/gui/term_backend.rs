@@ -2271,6 +2271,30 @@ impl TermBackend {
                 }
             }
         }
+        let skip = skip_newest.map(|s| s.lines().next().unwrap_or("").trim());
+        // The newest command's echo with no cover over it (an exited
+        // terminal whose restored rows were never anchored — its last row is
+        // `PS C:\…> exit`): `<prompt><cmd>`, where the header names `cmd` and
+        // what precedes it ends like a prompt. Only below the newest cover,
+        // only the newest such row, only that command.
+        if let Some(cmd) = skip.filter(|c| !c.is_empty() && !alt) {
+            for l in (0..rows).rev() {
+                match &pres[idx(l)] {
+                    Pres::Cover(_) => break,
+                    Pres::Raw => {
+                        let t = self.row_text_from(l, 0);
+                        let echo = t.strip_suffix(cmd).is_some_and(|head| {
+                            head.trim_end().ends_with(['>', '$', '#', '%', '\u{276f}'])
+                        });
+                        if echo {
+                            pres[idx(l)] = Pres::Drop;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         // Wrapped continuations of a covered / dropped row go with it.
         let mut swallow = false;
         for l in lo..rows {
@@ -2281,7 +2305,6 @@ impl TermBackend {
             let wraps = grid[Line(l)][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
             swallow = wraps && !matches!(pres[i], Pres::Raw);
         }
-        let skip = skip_newest.map(|s| s.lines().next().unwrap_or("").trim());
         let mut out: Vec<PreviewRow> = Vec::new();
         for l in (0..rows).rev() {
             if out.len() >= max {
@@ -6116,6 +6139,25 @@ mod tests {
         b.advance_live(&d);
         let rows = b.dashboard_preview(1, None, None);
         assert_eq!(rows, vec![PreviewRow::Text(vec![("ls -la  editor text".into(), None)])]);
+    }
+
+    /// An exited terminal whose last command echo was never covered (no
+    /// anchor for it): the header names the command, so `PS C:\> exit` is
+    /// the newest command row and goes — the prompt with it. Output that
+    /// merely ends with the command's text stays.
+    #[test]
+    fn dashboard_preview_drops_an_uncovered_echo_of_the_newest_command() {
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance(b"said exit\r\nPS C:\\> exit\r\n");
+        assert_eq!(texts(&b.dashboard_preview(5, None, Some("exit"))), vec!["said exit"]);
+        assert_eq!(
+            texts(&b.dashboard_preview(5, None, None)),
+            vec!["said exit", "PS C:\\> exit"],
+            "without the header's command nothing is guessed"
+        );
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance(b"we said exit\r\n");
+        assert_eq!(texts(&b.dashboard_preview(5, None, Some("exit"))), vec!["we said exit"]);
     }
 
     /// `max` keeps the NEWEST presented rows; dropped rows never count.

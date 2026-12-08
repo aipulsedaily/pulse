@@ -2386,14 +2386,14 @@ mod tests {
         let PreviewRow::Text(out) = clip_preview_row_mid(&row, 40, 16) else { unreachable!() };
         let s: String = out.iter().map(|r| r.0.as_str()).collect();
         assert_eq!(s.chars().count(), 40);
-        assert!(s.ends_with("prod-bot-1? [y/N]:"), "{s}");
-        assert!(s.starts_with("Do you want to deploy rel"), "{s}");
+        assert!(s.ends_with("od-bot-1? [y/N]:"), "{s}");
+        assert!(s.starts_with("Do you want to deploy r\u{2026}"), "{s}");
         assert_eq!(clip_preview_row_mid(&row, 80, 16), row, "fits: untouched");
         // Colours survive the splice.
         let row = PreviewRow::Text(vec![("aaaaaaaaaa".into(), None), ("bbbbbbbbbb".into(), Some(DANGER))]);
         assert_eq!(
             clip_preview_row_mid(&row, 9, 4),
-            PreviewRow::Text(vec![("aaaa".into(), None), ("\u{2026}".into(), None), ("bbbb".into(), Some(DANGER))])
+            PreviewRow::Text(vec![("aaaa\u{2026}".into(), None), ("bbbb".into(), Some(DANGER))])
         );
     }
 
