@@ -6249,23 +6249,23 @@ impl App {
                 // real toggle — a second click on the all-terminals view
                 // goes back to the terminal, like the dashboard's own Back.
                 let in_all_dashboard = self.central_view == CentralView::Dashboard(None);
-                rui.set_opacity(tool_opacity(reveal, matches!(self.central_view, CentralView::Dashboard(_))));
+                let on_dashboard = matches!(self.central_view, CentralView::Dashboard(_));
+                rui.set_opacity(tool_opacity(reveal, on_dashboard));
                 // r3-09 (Neon 09 #6): no dashboard of nothing — with zero
                 // terminals the embedded launcher is the whole screen.
                 // (Kept while ON the dashboard: it is the way back.)
-                let on_dashboard = matches!(self.central_view, CentralView::Dashboard(_));
                 if (!self.state.terminals.is_empty() || on_dashboard)
                     && active_icon_button(
-                    &mut rui,
-                    Icon::Grid,
-                    matches!(self.central_view, CentralView::Dashboard(_)),
-                    if in_all_dashboard && self.selected.is_some() {
-                        "Back to the terminal"
-                    } else {
-                        "Dashboard \u{2014} all terminals"
-                    },
-                )
-                .clicked()
+                        &mut rui,
+                        Icon::Grid,
+                        on_dashboard,
+                        if in_all_dashboard && self.selected.is_some() {
+                            "Back to the terminal"
+                        } else {
+                            "Dashboard \u{2014} all terminals"
+                        },
+                    )
+                    .clicked()
                 {
                     if in_all_dashboard && self.selected.is_some() {
                         self.leave_dashboard();
