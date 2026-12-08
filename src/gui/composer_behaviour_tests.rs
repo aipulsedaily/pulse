@@ -832,3 +832,67 @@ fn search_results_cache_hits_and_invalidates() {
     let d = search_results_cached(&ctx, id, &recs, "git", SEARCH_MAX);
     assert_eq!(d[0].cmd, "git c", "history change recomputes");
 }
+
+// ── r3-02: input honesty through the real show() ─────────────────────────
+
+/// While the link to Pulse's background service is down nothing typed can
+/// reach the terminal: Enter neither runs, queues nor clears the draft. It
+/// used to "submit" into the void, and the command vanished from the
+/// editor. When the link is back the same Enter runs it.
+#[test]
+fn enter_is_inert_while_the_link_is_down() {
+    let mut r = Rig::new(&[]);
+    r.typed("ls");
+    r.st.link_down = true;
+    let o = r.press(Key::Enter, Modifiers::NONE);
+    assert!(o.write.is_empty(), "nothing is sent");
+    assert_eq!(r.st.draft, "ls", "the draft is kept exactly");
+    assert!(!r.st.buffering(), "nothing was queued to fire on reconnect");
+    r.st.link_down = false;
+    let o = r.press(Key::Enter, Modifiers::NONE);
+    assert!(!o.write.is_empty(), "the link is back: Enter runs it");
+    assert_eq!(r.st.draft, "");
+}
+
+/// (Neon 02 #12) Ctrl+C a beat after Enter, before the exec hook lands, is
+/// aimed at the command just submitted. It was swallowed by both Ctrl+C
+/// arms. Now it interrupts, and a queued line folds into the draft instead
+/// of being destroyed.
+#[test]
+fn ctrl_c_inside_the_window_interrupts_and_folds_the_queue() {
+    let mut r = Rig::new(&[]);
+    r.typed("sleep 10");
+    r.press(Key::Enter, Modifiers::NONE);
+    assert!(r.st.post_submit.is_some(), "premise: window open, no exec yet");
+    r.typed("ls");
+    r.press(Key::Enter, Modifiers::NONE);
+    assert_eq!(r.st.queued_lines(), vec![(0, "ls")], "premise: queued");
+    r.typed("next");
+    let o = r.frame(vec![egui::Event::Copy]);
+    assert!(!o.write.is_empty(), "the interrupt reached the command");
+    assert!(r.st.pending.is_empty() && !r.st.buffering());
+    assert_eq!(r.st.draft, "ls\nnext", "the queue folded, nothing lost");
+}
+
+/// Esc over a blank draft takes the newest queued line back into the editor
+/// (the undo of the Enter that queued it), so it will not run on its own.
+/// The next Esc blurs as always.
+#[test]
+fn esc_takes_the_newest_queued_line_back() {
+    let mut r = Rig::new(&[]);
+    // A command is running (its exec hook): the queue waits for its prompt.
+    let hex: String = r#"{"c":"make"}"#.bytes().map(|b| format!("{b:02x}")).collect();
+    r.b.advance_live(format!("make\x1b]7717;0;exec;{hex}\x07\r\n").as_bytes());
+    r.st.on_stream_events(r.b.hook_counters(), Instant::now());
+    r.st.draft = "cargo build".into();
+    r.st.queue_draft_at(Instant::now());
+    r.st.draft = "cargo test".into();
+    r.st.queue_draft_at(Instant::now());
+    let o = r.press(Key::Escape, Modifiers::NONE);
+    assert!(o.write.is_empty());
+    assert_eq!(r.st.draft, "cargo test", "the newest line is back in the editor");
+    assert_eq!(r.st.queued_lines(), vec![(0, "cargo build")]);
+    assert_eq!(r.st.mode, ComposerMode::Compose, "this Esc did not leave the editor");
+    r.press(Key::Escape, Modifiers::NONE);
+    assert_eq!(r.st.mode, ComposerMode::Raw(RawReason::UserRaw), "the next Esc blurs");
+}
