@@ -129,7 +129,7 @@ pub(super) fn start_restore(backup: PathBuf, data_dir: PathBuf, on_blocked: Box<
         verify_backup_parses(&backup)?;
         let _quiesced = crate::gui::daemon_gate::quiesce_with(&data_dir, crate::gui::daemon_gate::QUIESCE_GATE_WAIT, &*on_blocked).map_err(|e| {
             log::warn!("restore: {e:#}");
-            "the daemon didn't stop — nothing was changed".to_string()
+            "the Pulse service didn't stop — nothing was changed".to_string()
         })?;
         copy_backup_into(&backup, &data_dir)
     };
@@ -545,7 +545,7 @@ fn apply(um: &UpdateManager, shared: &Arc<Mutex<EngineShared>>, ctx: &egui::Cont
         Ok(h) => h,
         Err(e) => {
             log::warn!("update: {e:#}");
-            push_msg(shared, ctx, true, "Couldn't stop the daemon — update cancelled", "sessions are untouched".into());
+            push_msg(shared, ctx, true, "Couldn't stop the Pulse service — update cancelled", "sessions are untouched".into());
             set_state(shared, ctx, UpdateUiState::Ready { version });
             return;
         }
@@ -880,7 +880,7 @@ impl App {
                 self.update_health_due = None;
                 self.toasts.push(toast::Toast {
                     kind: toast::ToastKind::Error,
-                    title: "Daemon didn't come back after the update".into(),
+                    title: "The Pulse service didn't come back after the update".into(),
                     detail: vec!["Your layout backup is in Settings \u{2192} Backups.".into()],
                     ttl: None,
                     action: None,

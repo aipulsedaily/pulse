@@ -392,7 +392,7 @@ impl eframe::App for UninstallUi {
         let (title, sub) = match phase {
             UnPhase::Working => (
                 "Uninstalling Pulse\u{2026}".to_string(),
-                "Stopping the background daemon and removing the app.".to_string(),
+                "Stopping the Pulse service and removing the app.".to_string(),
             ),
             UnPhase::Failed => (
                 "Couldn't finish uninstalling".to_string(),
