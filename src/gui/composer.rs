@@ -13439,8 +13439,10 @@ mod tests {
         assert_eq!(st.mode, ComposerMode::Compose, "fresh latch re-arms AutoArm");
     }
 
-    /// The live-row geometry: the cursor row (pinned at the grid bottom) and
-    /// the row above count, rows higher up and a scrolled-back view do not.
+    /// The live-row geometry: the cursor row (pinned at the grid bottom)
+    /// counts; the row above only when it is the question an empty cursor
+    /// row waits under (r3-04, r3-02's request: a click on a bot's newest
+    /// log line is reading, not answering); scrollback never does.
     #[test]
     fn live_rows_geometry() {
         use crate::gui::prompt_detect::live_rows_contain;
@@ -13450,8 +13452,17 @@ mod tests {
         let card = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 6.0 * 16.0 + 24.0));
         let bottom = card.max.y - super::super::term_view::PAD_B;
         assert!(live_rows_contain(&b, card, bottom - 8.0), "the cursor row");
-        assert!(live_rows_contain(&b, card, bottom - 24.0), "one row above");
+        assert!(!live_rows_contain(&b, card, bottom - 24.0), "the output row above it");
         assert!(!live_rows_contain(&b, card, bottom - 60.0), "scrollback rows");
+        // A bot's newest log line above its empty cursor row: not live.
+        let (_, mut bot, _) = busy_compose("python3 bot.py", t0);
+        bot.advance_live(b"[12:00:01] filled 0.5 BTC @ 97123\r\n");
+        assert!(live_rows_contain(&bot, card, bottom - 8.0), "the cursor row");
+        assert!(!live_rows_contain(&bot, card, bottom - 24.0), "the log line is for reading");
+        // `echo "Continue? [y/N]"; read ans`: the question row counts.
+        let (_, mut ask, _) = busy_compose("./ask.sh", t0);
+        ask.advance_live(b"Continue? [y/N]\r\n");
+        assert!(live_rows_contain(&ask, card, bottom - 24.0), "the question above");
     }
 
     /// The lane's quick answer through the REAL show() path (headless egui):

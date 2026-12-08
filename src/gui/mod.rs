@@ -4402,6 +4402,7 @@ impl App {
                 st.agent_live,
             );
             // Nothing on the cursor row ⇒ nothing to gate (the common case).
+            let asked_before = st.asking;
             st.asking = None;
             if st.ask_class.is_some() {
                 let now = Instant::now();
@@ -4413,6 +4414,14 @@ impl App {
                     }
                     prompt_detect::Verdict::None => {}
                 }
+            }
+            // r3-04 (r3-02's request, its Neon #15): a question appearing,
+            // changing or going away repaints at once — the lane's quick
+            // answers for a second prompt in a row stayed hidden until some
+            // unrelated repaint, because this pass runs in `logic()` and an
+            // idle terminal schedules no frame of its own.
+            if st.asking != asked_before {
+                ctx.request_repaint();
             }
             // r3-04 (Neon #11): a hooked shell back at its OWN prompt runs
             // nothing, so nothing in it is asking. The phrase scan's eight
@@ -10198,6 +10207,24 @@ mod tests {
         app.update_activity(&ctx, true);
         assert!(app.asking(y).is_none());
         assert_ne!(app.term_state_of(y), attention::TermState::NeedsYou);
+    }
+
+    /// r3-04 (r3-02's request, its Neon #15): a question that lands while
+    /// nothing else is drawing asks for the frame that shows it (the lane's
+    /// quick answers for a second prompt in a row waited for an unrelated
+    /// repaint).
+    #[test]
+    fn a_new_question_repaints() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        s1_run_in_background(&mut app, &peer, &ctx, y, "./release.sh", "\r\nShip it? [y/N] ");
+        std::thread::sleep(prompt_detect::SHAPE_QUIET + Duration::from_millis(30));
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        assert!(!ctx.has_requested_repaint(), "premise: nothing pending");
+        app.update_activity(&ctx, true);
+        assert!(app.asking(y).is_some(), "premise: the question is seen");
+        assert!(ctx.has_requested_repaint(), "the frame that shows it is asked for");
     }
 
     /// r3-04 (Neon #11): a question answered with a bare Enter (no echo)

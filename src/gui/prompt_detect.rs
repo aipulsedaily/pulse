@@ -275,14 +275,18 @@ pub(crate) fn probe(backend: &TermBackend) -> CursorProbe {
     }
 }
 
-/// Does screen-y `y` fall on the LIVE rows of the grid: the row above the
-/// cursor (tolerance for the content shift's sub-cell remainder) down to the
-/// card's bottom edge? `card` is the grid widget's whole rect. term_view
-/// pins the last meaningful row (the cursor, or text printed below it) to
-/// the bottom edge of the padded grid on the primary screen, so the cursor
-/// row sits `rows_below + 1` cells above it. Scrolled back, nothing is live.
-/// Approximate by one row in either direction, by design: it only decides
-/// whether a click means "answer the program" or "look at the output".
+/// Does screen-y `y` fall on the LIVE rows of the grid: the cursor row down
+/// to the card's bottom edge? `card` is the grid widget's whole rect.
+/// term_view pins the last meaningful row (the cursor, or text printed below
+/// it) to the bottom edge of the padded grid on the primary screen (the
+/// sub-cell remainder is parked at the TOP), so the cursor row sits
+/// `rows_below + 1` cells above it. Scrolled back, nothing is live.
+///
+/// r3-04 (r3-02's request): the row above the cursor counts only when it
+/// is the question an empty cursor row is waiting under (`echo "Continue?
+/// [y/N]"; read ans`). It used to count always, so a click on a running
+/// bot's newest log line — to select or read it — handed the keyboard to
+/// the bot.
 pub(crate) fn live_rows_contain(backend: &TermBackend, card: egui::Rect, y: f32) -> bool {
     let grid = backend.term.grid();
     if grid.display_offset() != 0 {
@@ -300,7 +304,25 @@ pub(crate) fn live_rows_contain(backend: &TermBackend, card: egui::Rect, y: f32)
     }
     let bottom = card.max.y - super::term_view::PAD_B;
     let cursor_top = bottom - (last - cur + 1) as f32 * cell_h;
-    y >= cursor_top - cell_h && y <= card.max.y
+    let cols = backend.size.cols as usize;
+    let question_above = backend.cursor_col() == 0
+        && grid[Line(cur)].line_length().0 == 0
+        && cur > -(backend.history_size() as i32)
+        && {
+            let row = &grid[Line(cur - 1)];
+            let text: String = (0..cols)
+                .map(|c| &row[Column(c)])
+                .filter(|cell| {
+                    !cell
+                        .flags
+                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                })
+                .map(|cell| if cell.c == '\0' { ' ' } else { cell.c })
+                .collect();
+            classify_row(text.trim_end(), 0).is_some()
+        };
+    let top = if question_above { cursor_top - cell_h } else { cursor_top };
+    y >= top && y <= card.max.y
 }
 
 /// The unmistakable arrow-key menu hints of the JS/Go prompt libraries.
