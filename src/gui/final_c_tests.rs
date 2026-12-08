@@ -81,6 +81,31 @@ fn a_restart_marks_the_stopped_tab_until_its_next_command() {
     assert_eq!(app.stopped_by_restart(y), None, "a new command clears the mark");
 }
 
+/// The History popup's caret clears the magnifier (`Q|search` welded them)
+/// and the query stays on a grid column, at least Ctrl-R's two cells in.
+#[test]
+fn history_query_clears_the_magnifier_on_a_grid_column() {
+    for cell_w in [6.6_f32, 7.8, 9.0, 12.0, 16.0] {
+        let lane_x = 100.0;
+        let qx = hist_query_x(lane_x, cell_w);
+        let glass_r = lane_x + cell_w * 0.5 + 1.0 + 6.0;
+        assert!(qx - glass_r >= 6.0, "caret {qx} vs glass {glass_r} at cell {cell_w}");
+        let cells = (qx - lane_x) / cell_w;
+        assert!((cells - cells.round()).abs() < 1e-3 && cells >= 2.0, "{cells} cells");
+    }
+    // At 13px (cell ~7.8) two cells were the old, welded column.
+    assert!(hist_query_x(0.0, 7.8) > 2.0 * 7.8);
+}
+
+/// The launcher card casts a shadow that reaches past its SIDES (spread +
+/// a wide blur), dark enough to read over a near-black terminal.
+#[test]
+fn the_launcher_floats_on_a_perceptible_shadow() {
+    let s = LAUNCHER_SHADOW;
+    assert!(s.spread > 0 && s.blur >= 36, "{s:?}");
+    assert!(s.color.a() >= 180, "{s:?}");
+}
+
 /// Nothing running: the restart line keeps the plain copy.
 #[test]
 fn a_quiet_restart_keeps_the_plain_line() {

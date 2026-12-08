@@ -25,8 +25,10 @@ const BODY_LINE_H: f32 = 19.0;
 /// The scrim behind every BLOCKING overlay — the dialogs, Settings and the
 /// first-run welcome card (r3-08: three judges found Settings and Welcome
 /// floating over full-brightness terminal output; the dialogs' egui-default
-/// 39% dim barely read on the near-black terminal). ~55% black.
-pub(super) const MODAL_SCRIM_ALPHA: u8 = 140;
+/// 39% dim barely read on the near-black terminal). ~70% black (final-c:
+/// at ~55% the bright output behind a dialog kept its contrast and the
+/// scrim read as absent on black).
+pub(super) const MODAL_SCRIM_ALPHA: u8 = 180;
 /// The lighter scrim for NON-blocking palettes (the launcher): it quiets
 /// the output behind without reading as a modal. ~28% black.
 pub(super) const LIGHT_SCRIM_ALPHA: u8 = 72;
@@ -1320,7 +1322,7 @@ mod tests {
         });
         let rects: Vec<String> = shapes.iter().filter_map(|s| match &s.shape { egui::Shape::Rect(r) => Some(format!("{:?} {:?}", r.rect, r.fill)), _ => None }).collect();
         assert!(scrim, "no full-window scrim of the modal token: {rects:?}");
-        const { assert!(MODAL_SCRIM_ALPHA >= 128, "a scrim that reads on a near-black terminal") };
+        const { assert!(MODAL_SCRIM_ALPHA >= 176, "a scrim that reads on a near-black terminal") };
         const { assert!(LIGHT_SCRIM_ALPHA < MODAL_SCRIM_ALPHA) };
         assert_eq!(modal_scrim(0.0).a(), 0, "fades in from nothing");
     }

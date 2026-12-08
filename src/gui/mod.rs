@@ -1479,12 +1479,19 @@ fn hist_is_noise(cmd: &str) -> bool {
 /// status leads only when it says something (failed, or still running);
 /// the terminal name is dimmed when that terminal is gone. `max_w` caps the
 /// whole line (the terminal name is cut first).
-fn hist_meta_job(e: &history::HistEntry, max_w: f32) -> egui::text::LayoutJob {
+/// `waiting`: the entry's terminal is asking a question now (S1 NeedsYou) —
+/// its open command reads "waiting" in amber, as the sidebar says, never
+/// "running".
+fn hist_meta_job(e: &history::HistEntry, max_w: f32, waiting: bool) -> egui::text::LayoutJob {
     let f = FontId::proportional(11.0);
     let fmt = |c: Color32| egui::text::TextFormat::simple(f.clone(), c);
     let sep = " \u{00b7} ";
     let mut job = egui::text::LayoutJob::default();
-    if e.open {
+    if e.open && waiting {
+        let s = attention::TermState::NeedsYou;
+        job.append(s.word(), 0.0, fmt(s.colour()));
+        job.append(sep, 0.0, fmt(TEXT_MUTED));
+    } else if e.open {
         job.append("running", 0.0, fmt(ACCENT));
         job.append(sep, 0.0, fmt(TEXT_MUTED));
     } else if let Some(code) = e.exit.filter(|&x| x != 0) {
@@ -1518,6 +1525,30 @@ enum CentralView {
     Terminal,
     /// A card dashboard scoped to one folder, or all terminals when `None`.
     Dashboard(Option<Uuid>),
+}
+
+/// final-c: the launcher card's depth — a soft shadow that reaches past
+/// its sides (spread + a wide blur), so the output it floats over dims
+/// toward its edges instead of being hard-cut (the round-3 card read as
+/// flat: 28pt of blur and no spread vanished on the near-black terminal).
+const LAUNCHER_SHADOW: egui::epaint::Shadow = egui::epaint::Shadow {
+    offset: [0, 8],
+    blur: 40,
+    spread: 4,
+    color: Color32::from_black_alpha(190),
+};
+
+/// final-c: the History popup's query column — the first grid column (two
+/// cells in at least, Ctrl-R's) whose caret clears the magnifier painted in
+/// cell 0 by 6pt (two cells left the caret welded to the glass: `Q|search`).
+pub(crate) fn hist_query_x(lane_x: f32, cell_w: f32) -> f32 {
+    // The 12pt magnifier's right edge (centered at half a cell + 1).
+    let glass_r = lane_x + cell_w * 0.5 + 1.0 + 6.0;
+    let mut cells = 2.0;
+    while lane_x + cells * cell_w < glass_r + 6.0 {
+        cells += 1.0;
+    }
+    lane_x + cells * cell_w
 }
 
 /// S2/S4 (r3 integration): the top padding that drops a bottom-anchored
@@ -5701,7 +5732,7 @@ impl App {
                             launcher::paint_placeholder(
                                 ui.painter(),
                                 te.rect,
-                                "Filter commands",
+                                "Filter commands\u{2026}",
                                 FontId::proportional(12.0),
                             );
                         }
@@ -5898,6 +5929,8 @@ impl App {
                             // before the right side. Rows without an anchor
                             // dim (the honest degraded mode).
                             let cmd_col = if anchor_line.is_some() { TEXT } else { TEXT_MUTED };
+                            // INTEGRATOR(display_cmd): mask with
+                            // display::display_cmd before display.
                             let galley = p.layout_no_wrap(
                                 r.cmd.replace(['\r', '\n'], " "),
                                 FontId::monospace(12.0),
@@ -6115,6 +6148,15 @@ impl App {
         let inner_w = (pop_r - pop_l - 8.0).max(80.0);
         // Whole rows that fit between the titlebar and the query row.
         let room = strip_rect.min.y - 6.0 - 8.0 - pitch - 4.0 - (ctx.content_rect().min.y + 48.0);
+        // final-c (S1): the terminals asking a question now — their open
+        // command's meta says "waiting", as the sidebar does.
+        let waiting: HashSet<Uuid> = self
+            .state
+            .terminals
+            .iter()
+            .filter(|t| self.term_state(t) == attention::TermState::NeedsYou)
+            .map(|t| t.id)
+            .collect();
 
         {
             let Some(popup) = self.history.as_mut() else { return };
@@ -6169,7 +6211,7 @@ impl App {
                                 if popup.entries.is_empty() {
                                     "No commands yet \u{2014} hooked terminals record their history here"
                                 } else {
-                                    "no matches"
+                                    "No matches"
                                 },
                                 FontId::proportional(11.0),
                                 TEXT_MUTED,
@@ -6257,7 +6299,11 @@ impl App {
                                     }
                                     left - 8.0
                                 } else {
-                                    let mg = p.layout_job(hist_meta_job(e, rect.width() * 0.45));
+                                    let mg = p.layout_job(hist_meta_job(
+                                        e,
+                                        rect.width() * 0.45,
+                                        waiting.contains(&e.term),
+                                    ));
                                     let mx = rect.max.x - 8.0 - mg.size().x;
                                     p.galley(
                                         Pos2::new(mx, rect.center().y - mg.size().y / 2.0),
@@ -6270,6 +6316,9 @@ impl App {
                                 // matched characters in the accent, clipped
                                 // before the right side (indices stay true;
                                 // an ellipsis would shift the highlight).
+                                // INTEGRATOR(display_cmd): mask with
+                                // display::display_cmd before display (and
+                                // compute the match spans on the masked text).
                                 let cmd_one = e.cmd.replace(['\r', '\n'], " ");
                                 let spans = launcher::match_spans(&cmd_one, query);
                                 let g = p.layout_job(launcher::highlight_job(
@@ -6326,9 +6375,11 @@ impl App {
                             cg,
                             TEXT_MUTED,
                         );
+                        // final-c: on a grid column clear of the glass.
+                        let qx = hist_query_x(lane_x, cell_w);
                         let te_rect = Rect::from_min_max(
-                            Pos2::new(lane_x + 2.0 * cell_w, qr.min.y),
-                            Pos2::new((count_x - 12.0).max(lane_x + 2.0 * cell_w + 40.0), qr.max.y),
+                            Pos2::new(qx, qr.min.y),
+                            Pos2::new((count_x - 12.0).max(qx + 40.0), qr.max.y),
                         );
                         let mut tui = ui.new_child(
                             egui::UiBuilder::new()
@@ -6350,7 +6401,7 @@ impl App {
                             launcher::paint_placeholder(
                                 ui.painter(),
                                 te.rect,
-                                "search history across all terminals",
+                                "Search history\u{2026}",
                                 font.clone(),
                             );
                         }
@@ -7772,12 +7823,7 @@ impl App {
                 egui::Frame::new()
                     .fill(SURFACE)
                     .corner_radius(CornerRadius::same(10))
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 6],
-                        blur: 28,
-                        spread: 0,
-                        color: Color32::from_black_alpha(150),
-                    })
+                    .shadow(LAUNCHER_SHADOW)
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| launcher::view(ui, &mut st, &vc))
                     .inner
@@ -10808,8 +10854,15 @@ mod tests {
             })
             .collect();
         let idx = history::build_index(&[(Uuid::new_v4(), "build-box".into(), false, &recs)]);
-        let t = hist_meta_job(&idx[0], 1000.0).text;
+        let t = hist_meta_job(&idx[0], 1000.0, false).text;
         assert!(t.starts_with("\u{2715} 2 \u{b7} build-box \u{d7}3 \u{b7} "), "{t}");
+        // final-c (S1): an open command in a tab that is asking reads
+        // "waiting" in amber, never "running".
+        let open = history::build_index(&[(Uuid::new_v4(), "deploy".into(), false, &[rec(0, None, None)])]);
+        let j = hist_meta_job(&open[0], 1000.0, true);
+        assert!(j.text.starts_with("waiting \u{b7} deploy"), "{}", j.text);
+        assert_eq!(j.sections[0].format.color, ATTENTION);
+        assert!(hist_meta_job(&open[0], 1000.0, false).text.starts_with("running \u{b7} "));
     }
 
     /// r2-07 Neon #14 (integrated): the blocks panel and the history popup

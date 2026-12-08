@@ -177,8 +177,24 @@ const SEL_OVERLAY: Color32 = Color32::from_rgba_premultiplied(31, 33, 64, 64);
 // ACCENT (0x7C,0x83,0xFF) premultiplied at a=90 / a=170. The old values had
 // blue ABOVE alpha (103 > 90, 197 > 170) — not valid premultiplied colour,
 // so the blend ADDED light: an over-bright blue glow behind the matches.
-const SEARCH_HL: Color32 = Color32::from_rgba_premultiplied(44, 46, 90, 90);
+// final-c: the OTHER matches are a neutral wash (white at ~20%), not a
+// faint accent — an indigo tint under red `error:` text read as muddy
+// red-on-pink. Every matched glyph renders in TEXT (`search_glyph`), so a
+// match stays readable whatever its ANSI colour; the current one keeps the
+// accent.
+const SEARCH_HL: Color32 = Color32::from_rgba_premultiplied(52, 52, 52, 52);
 const SEARCH_CURRENT: Color32 = Color32::from_rgba_premultiplied(83, 87, 170, 170);
+
+/// final-c (pure): a matched cell's glyph colour — the default text colour
+/// on either search wash (ANSI red/blue on a tinted fill lost its contrast);
+/// every other cell keeps its own.
+fn search_glyph(fg: Color32, hit: bool) -> Color32 {
+    if hit {
+        TEXT
+    } else {
+        fg
+    }
+}
 
 // Block chrome (P2, restyled for the seamless doctrine): NO lines at rest —
 // success is completely quiet (the absence of red IS the success state) and
@@ -2456,10 +2472,12 @@ fn render(
                 }
                 // Search hits (V4) in the fill rows too — they used to show
                 // only once scrolled into the live screen.
+                let mut fg = fg;
                 if let Some(ms) = search_by_line.get(&line_idx) {
                     let p = GridPoint::new(GridLine(line_idx), GridColumn(c));
                     let cur = current_match.as_ref().is_some_and(|m| m.contains(&p));
                     if cur || ms.iter().any(|m| m.contains(&p)) {
+                        fg = search_glyph(fg, true);
                         search_shapes.push(Shape::Rect(RectShape::filled(
                             Rect::from_min_max(Pos2::new(x, y), Pos2::new(x_next, px(y + cell_h))),
                             CornerRadius::ZERO,
@@ -2555,6 +2573,7 @@ fn render(
 
         // Search highlight run (V4): current match is stronger. Per-line
         // buckets keep this O(matches on this line) per cell (UX MEDIUM-4).
+        let mut search_hit = false;
         if !search_matches.is_empty() {
             let cur = current_match.as_ref().is_some_and(|m| m.contains(&point));
             let hit = cur
@@ -2562,6 +2581,7 @@ fn render(
                     .get(&point.line.0)
                     .is_some_and(|ms| ms.iter().any(|m| m.contains(&point)));
             if hit {
+                search_hit = true;
                 let col = if cur { SEARCH_CURRENT } else { SEARCH_HL };
                 push_cell_run(&mut search_run, search_shapes, x, x_next, y, y_next, col);
             } else {
@@ -2571,7 +2591,7 @@ fn render(
 
         // Cursor.
         let is_cursor = cursor_visible && point == cursor.point;
-        let mut glyph_fg = fg;
+        let mut glyph_fg = search_glyph(fg, search_hit);
         if is_cursor {
             let cur_col = backend.theme.get_color(Color::Named(NamedColor::Cursor));
             // Glide the cursor rect toward its target cell (V6) — or snap
@@ -3590,6 +3610,18 @@ mod tests {
             let [r, g, b, a] = c.to_array();
             assert!(r <= a && g <= a && b <= a, "{c:?}");
         }
+    }
+
+    /// final-c: the non-current find matches are a NEUTRAL wash (no hue to
+    /// fight red or blue text), and a matched glyph renders in TEXT, never
+    /// its ANSI colour (red `error:` on a tinted fill went muddy).
+    #[test]
+    fn find_matches_stay_readable() {
+        let [r, g, b, a] = SEARCH_HL.to_array();
+        assert!(r == g && g == b && a > 0, "neutral: {SEARCH_HL:?}");
+        let red = Color32::from_rgb(0xE0, 0x6C, 0x75);
+        assert_eq!(search_glyph(red, true), TEXT);
+        assert_eq!(search_glyph(red, false), red, "unmatched cells keep their colour");
     }
 
     /// R4-F2: the AltGr-synthesis polarity table. `true` must cover exactly

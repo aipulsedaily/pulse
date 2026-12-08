@@ -1697,10 +1697,12 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
             .max_rect(te_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
+    // final-c: one placeholder voice — sentence case, like "Type a
+    // command…", "Search history…", "Filter commands…".
     let hint = if vc.width < 380.0 {
-        "type to filter\u{2026}"
+        "Type to filter\u{2026}"
     } else {
-        "type to filter \u{2014} shells, folders, paths, sessions"
+        "Type to filter \u{2014} shells, folders, paths, sessions"
     };
     let te = tui.add(
         egui::TextEdit::singleline(&mut st.query)
