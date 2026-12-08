@@ -408,6 +408,9 @@ impl App {
     /// S5: healthy is chrome, so it shows only with the rest of the footer
     /// (`chrome_t`); unreachable is a signal and always shows.
     fn daemon_dot(&self, ui: &egui::Ui, c: Pos2, resp: egui::Response, chrome_t: f32) {
+        // INTEGRATION (r3-09 653b929): `let connected = !self.disconnected();`
+        // (the one link-down truth; it also keeps the dot quiet during the
+        // very first connect).
         let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
         let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
         let col = if connected {
@@ -419,9 +422,10 @@ impl App {
             ui.painter().circle_filled(c, 4.0, col);
         }
         resp.on_hover_text(if connected {
-            "Daemon connected"
+            "Connected to the Pulse service"
         } else {
-            "Daemon unreachable"
+            // r3-09's banner wording (`DOWN_LINE`): no "daemon".
+            "Lost connection to the Pulse service \u{2014} reconnecting\u{2026}"
         });
     }
 
