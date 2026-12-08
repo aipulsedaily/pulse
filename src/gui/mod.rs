@@ -178,6 +178,7 @@ pub(crate) fn undelivered_toast(n: u64, name: &str, reason: &str) -> toast::Toas
 // their `super::` paths.
 /// r3-04 (S1): the one attention and state model every surface reads.
 pub(crate) mod attention;
+pub(crate) mod display;
 mod central;
 mod consent;
 mod icons;
@@ -8213,25 +8214,6 @@ fn middle_ellipsize(s: &str, max: usize) -> String {
     out
 }
 
-/// Uppercase section header (D20): 11px muted, 22px tall, 12px above / 4
-/// below. Color is caller-chosen (Bug B: the UNGROUPED header revealed
-/// mid-drag whispers at TEXT_FAINT); returns the header rect so it can
-/// register as a drop band.
-fn section_header_col(ui: &mut egui::Ui, label: &str, col: Color32) -> Rect {
-    ui.add_space(12.0);
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
-    ui.painter().text(
-        Pos2::new(rect.min.x + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label.to_uppercase(),
-        FontId::proportional(11.0),
-        col,
-    );
-    ui.add_space(4.0);
-    rect
-}
-
 /// Escape regex metacharacters so a search query matches as literal text (V4).
 fn regex_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
@@ -11128,5 +11110,33 @@ mod tests {
         peer.deliver(D2C::Blocks { id: x, epoch: 1, full: true, recs: vec![rec(1, 0), rec(0, 5)] });
         app.drain_ipc(&ctx);
         assert_eq!(app.term_state_of(x), attention::TermState::Idle, "the next success clears it");
+    }
+
+    /// Final-B: a quiet bot whose command is still running reads Busy (a
+    /// steady accent dot), never the idle grey; its exit makes it Idle.
+    #[test]
+    fn a_quiet_running_command_reads_busy() {
+        let (mut app, peer, ctx, x, _y) = s1_live();
+        app.select_terminal(x);
+        let rec = |end: Option<u64>| BlockRec {
+            epoch: 1,
+            n: 1,
+            cmd: "python3 bot.py".into(),
+            cwd: None,
+            exit: end.map(|_| 0),
+            started_ms: 0,
+            ended_ms: end,
+            start_off: 0,
+            end_off: end,
+            truncated: false,
+            shell: 0,
+        };
+        peer.deliver(D2C::Blocks { id: x, epoch: 1, full: true, recs: vec![rec(None)] });
+        app.drain_ipc(&ctx);
+        app.activity.get_mut(&x).unwrap().last_output = Instant::now() - Duration::from_secs(30);
+        assert_eq!(app.term_state_of(x), attention::TermState::Busy);
+        peer.deliver(D2C::Blocks { id: x, epoch: 1, full: true, recs: vec![rec(Some(9))] });
+        app.drain_ipc(&ctx);
+        assert_eq!(app.term_state_of(x), attention::TermState::Idle, "exited: idle");
     }
 }

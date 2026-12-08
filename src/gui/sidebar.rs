@@ -412,11 +412,7 @@ impl App {
         // during the very first connect, and counts a half-open socket).
         let connected = !self.disconnected();
         let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
-        let col = if connected {
-            SUCCESS.gamma_multiply((0.45 + 0.55 * t) * chrome_t)
-        } else {
-            DANGER
-        };
+        let col = daemon_dot_colour(connected, t, chrome_t);
         if col.a() > 0 {
             ui.painter().circle_filled(c, 4.0, col);
         }
@@ -856,8 +852,7 @@ impl App {
         );
         if !rows.loose.is_empty() || (term_drag && !rows.folders.is_empty()) {
             if !rows.folders.is_empty() {
-                let col = if rows.loose.is_empty() { TEXT_FAINT } else { TEXT_MUTED };
-                let hdr = section_header_col(ui, "UNGROUPED", col);
+                let hdr = ungrouped_header(ui, rows.loose.len());
                 if term_drag {
                     self.drop_rows.push(DropRow::LooseZone { rect: hdr });
                 }
@@ -1251,29 +1246,22 @@ impl App {
         let tag = if needs_you { None } else { tag_color(t.color_tag) };
         if sel_t > 0.0 {
             painter.rect_filled(rect, CornerRadius::same(6), sel_fill);
-            // 2px accent vertical bar at the left, inset 3px, rounded
-            // (D19/D38) — one more pixel in beside a 3px color tag, so the
-            // two bars read as two marks instead of welding into one
-            // two-tone stripe (the 2px NeedsYou bar already clears it).
-            // Inset 6px top and bottom: well clear of the fill's 6px
-            // corners (at 4px its ends met the curve and read as square
-            // ticks), the rail's own proportion.
-            let bx = rect.min.x + if tag.is_some() { 4.0 } else { 3.0 };
+        }
+        // Final-B: ONE signal bar slot (2px, inset 3px; one more beside a
+        // 3px color tag; 6px clear of the fill's corners). Waiting paints it
+        // amber, replacing the selection's indigo (the selected fill still
+        // says "selected"): the two used to sit side by side as a `||`.
+        if let Some((col, bx)) = signal_bar(needs_you, sel_t, tag.is_some()) {
+            let bx = rect.min.x + bx;
             let bar = Rect::from_min_max(
                 Pos2::new(bx, rect.min.y + SEL_BAR_INSET),
                 Pos2::new(bx + 2.0, rect.max.y - SEL_BAR_INSET),
             );
-            painter.rect_filled(bar, CornerRadius::same(1), ACCENT.gamma_multiply(sel_t));
+            painter.rect_filled(bar, CornerRadius::same(1), col);
         }
-        // NeedsYou: a faint amber indicator bar hugging the very left edge
-        // (V-A) — the signal wins the edge over a color tag while latched.
-        if needs_you {
-            let bar = Rect::from_min_max(
-                Pos2::new(rect.min.x, rect.min.y + SEL_BAR_INSET),
-                Pos2::new(rect.min.x + 2.0, rect.max.y - SEL_BAR_INSET),
-            );
-            painter.rect_filled(bar, CornerRadius::same(1), ATTENTION.gamma_multiply(0.55));
-        } else if let Some(col) = tag {
+        // The color tag (task #22) keeps the very edge; waiting hides it
+        // while latched (the signal wins the row's edge).
+        if let Some(col) = tag {
             // Color tag (task #22): 3px identity bar, selection-bar grammar.
             // Untagged rows are pixel-identical to before the feature.
             let bar = Rect::from_min_max(
@@ -1427,6 +1415,8 @@ impl App {
                         now_ms,
                         quiet_secs,
                         title: title.as_deref(),
+                        // INTEGRATOR(stopped_by_restart): self.stopped_by_restart(t.id)
+                        stopped: None,
                     })
                 }
             };
@@ -1852,6 +1842,55 @@ impl App {
 }
 
 
+/// Final-B: the Ungrouped header in the folder rows' own template (a 30px
+/// row, the name semibold 13 at the folder names' x, the count right in
+/// 11px muted); it used to be an all-caps 11px label of its own grammar.
+/// Not a folder: no chevron, no menu. Empty (shown only as a drag's drop
+/// band), its name is faint.
+fn ungrouped_header(ui: &mut egui::Ui, count: usize) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+    let p = ui.painter();
+    let (name, total) = ungrouped_words(count);
+    let y = rect.center().y;
+    let name_col = if count == 0 { TEXT_FAINT } else { TEXT };
+    p.text(Pos2::new(rect.min.x + 24.0, y), Align2::LEFT_CENTER, name, semibold(13.0), name_col);
+    if let Some(n) = total {
+        p.text(Pos2::new(rect.max.x - 8.0, y), Align2::RIGHT_CENTER, n, FontId::proportional(11.0), TEXT_MUTED);
+    }
+    rect
+}
+
+/// Final-B (pure): the Ungrouped header's words: sentence case like the
+/// dashboard's `Ungrouped 2`, and the total a folder row shows.
+pub(super) fn ungrouped_words(count: usize) -> (&'static str, Option<String>) {
+    ("Ungrouped", (count > 0).then(|| count.to_string()))
+}
+
+/// Final-B (pure): the row's one signal bar (its colour and x offset), or
+/// none. Waiting (amber) replaces the selection (indigo, at the
+/// selection's fade); the two never both paint.
+pub(super) fn signal_bar(needs_you: bool, sel_t: f32, tagged: bool) -> Option<(Color32, f32)> {
+    let x = if tagged { 4.0 } else { 3.0 };
+    if needs_you {
+        Some((ATTENTION, x))
+    } else if sel_t > 0.0 {
+        Some((ACCENT.gamma_multiply(sel_t), x))
+    } else {
+        None
+    }
+}
+
+/// Final-B (pure): the footer's service dot. Healthy is quiet chrome in
+/// TEXT_MUTED (no status dot is ever green, S1), shown with the footer and
+/// lifting under the pointer; unreachable is a signal, full DANGER.
+pub(super) fn daemon_dot_colour(connected: bool, hover_t: f32, chrome_t: f32) -> Color32 {
+    if connected {
+        TEXT_MUTED.gamma_multiply((0.6 + 0.4 * hover_t) * chrome_t)
+    } else {
+        DANGER
+    }
+}
+
 /// What a row's block mirror says: the command running now (and since when,
 /// unix ms), or — none running — the newest command's failure.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1889,7 +1928,9 @@ impl App {
 /// program's own name instead of its path (`.\scripts\deploy.ps1` →
 /// `deploy.ps1`), runs of whitespace collapsed.
 pub(super) fn short_cmd(cmd: &str) -> String {
-    let line = cmd.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    // Final-B: a secret never reaches the row (`API_SECRET=••• bot.py`).
+    let shown = super::display::display_cmd(cmd);
+    let line = shown.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     // The program token: a quoted path may hold spaces.
     let (first, rest) = match line.chars().next() {
         Some(q @ ('"' | '\'')) => match line[1..].find(q) {
@@ -1908,24 +1949,7 @@ pub(super) fn short_cmd(cmd: &str) -> String {
     out
 }
 
-/// Compact duration: `42s`, `12m`, `2h 5m`, `3d`.
-pub(super) fn span_label(secs: u64) -> String {
-    match secs {
-        0..=59 => format!("{secs}s"),
-        60..=3599 => format!("{}m", secs / 60),
-        3600..=86_399 => {
-            let m = (secs % 3600) / 60;
-            if m == 0 {
-                format!("{}h", secs / 3600)
-            } else {
-                format!("{}h {m}m", secs / 3600)
-            }
-        }
-        _ => format!("{}d", secs / 86_400),
-    }
-}
-
-/// Seconds until `span_label(secs)` next changes (repaint scheduling).
+/// Seconds until `display::span(secs)` next changes (repaint scheduling).
 pub(super) fn span_next_tick(secs: u64) -> u64 {
     match secs {
         0..=59 => 1,
@@ -1951,20 +1975,24 @@ pub(super) struct SubFacts<'a> {
     pub now_ms: u64,
     pub quiet_secs: u64,
     pub title: Option<&'a str>,
+    /// The command the last service restart stopped here (final-C's
+    /// `App::stopped_by_restart`), until a new command starts.
+    pub stopped: Option<&'a str>,
 }
 
 /// Pure: the live-terminal second line. (Asleep/exited/remote-persistence
 /// rows keep their own fixed words; see `terminal_row`.)
 ///
 /// - waiting  → `waiting` (amber) · the command that asks
-/// - failed   → `exit 101` (red) · the command that failed
+/// - failed   → `✕ 101` (red) · the command that failed
+/// - stopped by the service restart (quiet) → `stopped by restart` · it
 /// - a command running (busy or quiet) → the command · elapsed
 /// - running, no hooks → the program's title, else `running`
 /// - idle     → `idle` (under a minute), `idle 4m` — or the title, `idle 4m`
 /// - disconnected → `disconnected`
 pub(super) fn sub_line(f: &SubFacts) -> SubLine {
     let open = f.blocks.open.as_ref();
-    let elapsed = |started: u64| span_label(f.now_ms.saturating_sub(started) / 1000);
+    let elapsed = |started: u64| super::display::span(f.now_ms.saturating_sub(started) / 1000);
     let title = f.title.filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string());
     let line = |lead: Option<(String, TermState)>, body: String, tail: Option<String>| SubLine { lead, body, tail };
     match f.state {
@@ -1976,18 +2004,23 @@ pub(super) fn sub_line(f: &SubFacts) -> SubLine {
         ),
         TermState::Failed => {
             let (code, cmd) = f.blocks.last_failed.clone().unwrap_or((1, String::new()));
-            line(Some((format!("exit {code}"), TermState::Failed)), short_cmd(&cmd), None)
+            line(Some((super::display::exit_mark(code), TermState::Failed)), short_cmd(&cmd), None)
         }
+        TermState::Idle if f.stopped.is_some() => line(
+            Some(("stopped by restart".into(), TermState::Idle)),
+            f.stopped.map(short_cmd).unwrap_or_default(),
+            None,
+        ),
         _ if open.is_some() => {
             let (cmd, started) = open.expect("checked");
             line(None, short_cmd(cmd), Some(elapsed(*started)))
         }
-        TermState::Running => line(None, title.unwrap_or_else(|| "running".into()), None),
+        TermState::Running | TermState::Busy => line(None, title.unwrap_or_else(|| "running".into()), None),
         _ => {
             let idle = if f.quiet_secs < 60 {
                 "idle".to_string()
             } else {
-                format!("idle {}", span_label(f.quiet_secs))
+                format!("idle {}", super::display::span(f.quiet_secs))
             };
             match title {
                 Some(t) => line(None, t, (f.quiet_secs >= 60).then_some(idle)),
@@ -2241,7 +2274,7 @@ mod row_vocabulary {
     }
 
     fn facts<'a>(state: TermState, blocks: &'a RowBlocks, quiet: u64, title: Option<&'a str>) -> SubFacts<'a> {
-        SubFacts { state, blocks, now_ms: 1_042_000, quiet_secs: quiet, title }
+        SubFacts { state, blocks, now_ms: 1_042_000, quiet_secs: quiet, title, stopped: None }
     }
 
     fn text(l: &SubLine) -> String {
@@ -2274,7 +2307,7 @@ mod row_vocabulary {
     fn a_running_command_names_itself_and_its_elapsed_time() {
         let b = RowBlocks { open: Some((r".\scripts\watch-health.ps1 -Interval 1".into(), 1_000_000)), last_failed: None };
         // Busy or momentarily quiet, it is the same running command.
-        for st in [TermState::Running, TermState::Idle] {
+        for st in [TermState::Running, TermState::Busy, TermState::Idle] {
             assert_eq!(text(&sub_line(&facts(st, &b, 0, None))), "watch-health.ps1 -Interval 1 \u{b7} 42s");
         }
         // No hooks (ssh, a TUI): the title, else the plain word.
@@ -2291,7 +2324,7 @@ mod row_vocabulary {
         assert_eq!(l.body, "deploy.ps1");
         let f = RowBlocks { open: None, last_failed: Some((101, r".\scripts\test.ps1".into())) };
         let l = sub_line(&facts(TermState::Failed, &f, 30, None));
-        assert_eq!(l.lead, Some(("exit 101".into(), TermState::Failed)));
+        assert_eq!(l.lead, Some(("\u{2715} 101".into(), TermState::Failed)));
         assert_eq!(l.body, "test.ps1");
         assert_eq!(TermState::Failed.colour(), DANGER);
         assert_eq!(TermState::NeedsYou.colour(), ATTENTION);
@@ -2326,11 +2359,11 @@ mod row_vocabulary {
 
     #[test]
     fn spans_are_compact_and_tick_on_their_boundary() {
-        assert_eq!(span_label(42), "42s");
-        assert_eq!(span_label(125), "2m");
-        assert_eq!(span_label(3600), "1h");
-        assert_eq!(span_label(3600 + 5 * 60 + 9), "1h 5m");
-        assert_eq!(span_label(3 * 86_400 + 7), "3d");
+        assert_eq!(super::display::span(42), "42s");
+        assert_eq!(super::display::span(125), "2m");
+        assert_eq!(super::display::span(3600), "1h");
+        assert_eq!(super::display::span(3600 + 5 * 60 + 9), "1h 5m");
+        assert_eq!(super::display::span(3 * 86_400 + 7), "3d");
         assert_eq!(span_next_tick(42), 1);
         assert_eq!(span_next_tick(125), 55);
     }
@@ -2410,6 +2443,52 @@ mod row_vocabulary {
         assert_eq!(scroll_fade_strengths(400.0, 900.0, 500.0), (1.0, 0.0), "at the end");
         let (t, b) = scroll_fade_strengths(4.0, 900.0, 500.0);
         assert!(t > 0.0 && t < 1.0 && b == 1.0, "ramps in, no pop");
+    }
+
+    /// Final-B: one bar slot. A selected waiting row paints ONE amber bar
+    /// (no indigo beside it), at the same x as a selected row's indigo.
+    #[test]
+    fn waiting_and_selected_share_one_bar_slot() {
+        let (c, x) = signal_bar(true, 1.0, false).expect("waiting shows");
+        assert_eq!(c, ATTENTION);
+        let (c2, x2) = signal_bar(false, 1.0, false).expect("selected shows");
+        assert_eq!(c2, ACCENT);
+        assert_eq!(x, x2, "one x column");
+        assert_eq!(signal_bar(true, 0.0, false).map(|b| b.0), Some(ATTENTION));
+        assert_eq!(signal_bar(false, 0.0, true), None);
+        assert_eq!(signal_bar(true, 1.0, true).map(|b| b.1), Some(4.0), "clears a tag");
+    }
+
+    /// Final-B: the healthy footer dot is chrome grey, never green.
+    #[test]
+    fn healthy_footer_dot_is_not_green() {
+        for t in [0.0, 0.5, 1.0] {
+            let c = daemon_dot_colour(true, t, 1.0);
+            assert_ne!(c, SUCCESS);
+            assert!(c.g() <= c.r().max(c.b()), "no green cast: {c:?}");
+        }
+        assert_eq!(daemon_dot_colour(true, 1.0, 1.0), TEXT_MUTED, "hovered: the chrome grey itself");
+        assert_eq!(daemon_dot_colour(false, 0.0, 0.0), DANGER, "a down link always shows");
+        assert_eq!(daemon_dot_colour(true, 0.0, 0.0).a(), 0, "healthy hides with the footer");
+    }
+
+    #[test]
+    fn ungrouped_header_reads_like_a_folder() {
+        assert_eq!(ungrouped_words(2), ("Ungrouped", Some("2".into())));
+        assert_eq!(ungrouped_words(0), ("Ungrouped", None));
+    }
+
+    /// Final-B: a secret on a row's second line is masked; the stopped-by-
+    /// restart line names what stopped.
+    #[test]
+    fn the_row_masks_secrets_and_names_a_stopped_command() {
+        let b = RowBlocks { open: Some(("API_SECRET=abc123 python3 bot.py".into(), 1_000_000)), last_failed: None };
+        let l = sub_line(&facts(TermState::Busy, &b, 0, None));
+        assert_eq!(l.body, "API_SECRET=\u{2022}\u{2022}\u{2022} python3 bot.py");
+        let none = RowBlocks::default();
+        let mut f = facts(TermState::Idle, &none, 300, None);
+        f.stopped = Some(r".\scripts\watch-health.ps1");
+        assert_eq!(text(&sub_line(&f)), "stopped by restart \u{b7} watch-health.ps1");
     }
 
     #[test]

@@ -51,8 +51,7 @@ pub(super) fn asking_chip(p: Option<&prompt_detect::Prompt>) -> &'static str {
         Some(prompt_detect::PromptKind::Secret) => "password",
         Some(prompt_detect::PromptKind::HostKey) => "host key",
         Some(prompt_detect::PromptKind::AnyKey) => "press a key",
-        Some(_) => "asking",
-        None => TermState::NeedsYou.word(),
+        Some(_) | None => TermState::NeedsYou.word(),
     }
 }
 
@@ -1156,7 +1155,10 @@ impl App {
                         Some((_, cmd)) => {
                             // One line: a multi-line command's `\n` made a
                             // tall menu row that read as several items.
-                            format!("Rerun last: {}", middle_ellipsize(&one_line(cmd), 32))
+                            format!(
+                                "Rerun last: {}",
+                                middle_ellipsize(&one_line(&super::display::display_cmd(cmd)), 32)
+                            )
                         }
                         None => "Rerun last".to_string(),
                     };
@@ -1744,7 +1746,8 @@ impl App {
             .blocks
             .get(&id)
             .and_then(|b| b.recs.last())
-            .map(|r| one_line(&r.cmd))
+            // Final-B: a secret never reaches the card (or its tooltip).
+            .map(|r| one_line(&super::display::display_cmd(&r.cmd)))
             .filter(|c| !c.is_empty());
         // A shell that never set a title leaves the program path — noise
         // (`informative_title`); a title that only repeats the meta line
@@ -1935,7 +1938,7 @@ impl App {
                 .and_then(|r| failure_code(r.end_off.is_some(), r.exit))
                 .map(|code| {
                     let txt = if (-99..=999).contains(&code) {
-                        format!("\u{2715} {code}")
+                        super::display::exit_mark(code)
                     } else {
                         "\u{2715}".to_string()
                     };
@@ -2454,7 +2457,7 @@ mod tests {
             asking_chip(p("Are you sure you want to continue connecting (yes/no)? ").as_ref()),
             "host key"
         );
-        assert_eq!(asking_chip(p("Do you want to continue? [Y/n] ").as_ref()), "asking");
+        assert_eq!(asking_chip(p("Do you want to continue? [Y/n] ").as_ref()), "waiting");
         assert_eq!(asking_chip(None), "waiting");
     }
 
