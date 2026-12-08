@@ -40,6 +40,8 @@ mod r15_e_tests;
 mod r16_e_tests;
 #[cfg(test)]
 mod r3_09_tests;
+#[cfg(test)]
+mod final_c_tests;
 // r2-05: the detection corpus (every shell/TUI/REPL/prompt state through
 // the real detectors; known-bug ratchet).
 #[cfg(test)]
@@ -269,10 +271,8 @@ const FONT_MAX: f32 = 28.0;
 /// Pixels the inline scrollback-search cluster consumes when open (field +
 /// count + 3 icon buttons); pre-reserved out of the name/cwd text budget.
 const SEARCH_CLUSTER_W: f32 = 330.0;
-/// Drag-region goal: the free middle of the bar must stay a generous drag
-/// handle (frameless window — dragging is load-bearing).
-const DRAG_FRACTION: f32 = 0.40;
-/// Hard drag floor below typical window widths.
+/// The drag floor: the free middle of the bar the name/cwd never take
+/// (frameless window — dragging is load-bearing).
 const MIN_DRAG_PX: f32 = 120.0;
 /// The terminal name never ellipsizes below this (readability floor).
 const MIN_NAME_PX: f32 = 90.0;
@@ -1480,12 +1480,19 @@ fn hist_is_noise(cmd: &str) -> bool {
 /// status leads only when it says something (failed, or still running);
 /// the terminal name is dimmed when that terminal is gone. `max_w` caps the
 /// whole line (the terminal name is cut first).
-fn hist_meta_job(e: &history::HistEntry, max_w: f32) -> egui::text::LayoutJob {
+/// `waiting`: the entry's terminal is asking a question now (S1 NeedsYou) —
+/// its open command reads "waiting" in amber, as the sidebar says, never
+/// "running".
+fn hist_meta_job(e: &history::HistEntry, max_w: f32, waiting: bool) -> egui::text::LayoutJob {
     let f = FontId::proportional(11.0);
     let fmt = |c: Color32| egui::text::TextFormat::simple(f.clone(), c);
     let sep = " \u{00b7} ";
     let mut job = egui::text::LayoutJob::default();
-    if e.open {
+    if e.open && waiting {
+        let s = attention::TermState::NeedsYou;
+        job.append(s.word(), 0.0, fmt(s.colour()));
+        job.append(sep, 0.0, fmt(TEXT_MUTED));
+    } else if e.open {
         job.append("running", 0.0, fmt(ACCENT));
         job.append(sep, 0.0, fmt(TEXT_MUTED));
     } else if let Some(code) = e.exit.filter(|&x| x != 0) {
@@ -1519,6 +1526,30 @@ enum CentralView {
     Terminal,
     /// A card dashboard scoped to one folder, or all terminals when `None`.
     Dashboard(Option<Uuid>),
+}
+
+/// final-c: the launcher card's depth — a soft shadow that reaches past
+/// its sides (spread + a wide blur), so the output it floats over dims
+/// toward its edges instead of being hard-cut (the round-3 card read as
+/// flat: 28pt of blur and no spread vanished on the near-black terminal).
+const LAUNCHER_SHADOW: egui::epaint::Shadow = egui::epaint::Shadow {
+    offset: [0, 8],
+    blur: 40,
+    spread: 4,
+    color: Color32::from_black_alpha(190),
+};
+
+/// final-c: the History popup's query column — the first grid column (two
+/// cells in at least, Ctrl-R's) whose caret clears the magnifier painted in
+/// cell 0 by 6pt (two cells left the caret welded to the glass: `Q|search`).
+pub(crate) fn hist_query_x(lane_x: f32, cell_w: f32) -> f32 {
+    // The 12pt magnifier's right edge (centered at half a cell + 1).
+    let glass_r = lane_x + cell_w * 0.5 + 1.0 + 6.0;
+    let mut cells = 2.0;
+    while lane_x + cells * cell_w < glass_r + 6.0 {
+        cells += 1.0;
+    }
+    lane_x + cells * cell_w
 }
 
 /// S2/S4 (r3 integration): the top padding that drops a bottom-anchored
@@ -2061,6 +2092,10 @@ pub struct App {
     /// Terminals we have already flashed the taskbar for while unfocused, so a
     /// single NeedsYou event fires RequestUserAttention exactly once (V-D).
     attention_flashed: HashSet<Uuid>,
+    /// final-c: terminals whose running command the last service restart
+    /// stopped (`restart_casualties`), until a newer command starts there
+    /// or the terminal goes away. Read via `App::stopped_by_restart`.
+    stopped_by_restart: HashMap<Uuid, StoppedByRestart>,
     /// Snapshot generation: bumped whenever `self.state` is replaced —
     /// `apply_snapshot` is the ONLY mutation site for state.terminals /
     /// state.folders. Keys the sidebar row cache below.
@@ -2337,6 +2372,57 @@ pub(crate) fn back_line(no_terminals: bool) -> &'static str {
     }
 }
 
+/// final-c: a terminal whose running command a service restart stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoppedByRestart {
+    /// The stopped program's short name (`prompt_detect::asker`: no path,
+    /// no env assignments, no arguments, so nothing secret rides along).
+    pub(crate) name: String,
+    /// The stopped record's start offset: a record starting after it is a
+    /// new command, and the mark clears.
+    pub(crate) start_off: u64,
+}
+
+/// final-c (pure): the restart notice when the restart stopped programs,
+/// naming them instead of claiming everything was restored. `None` when
+/// nothing was stopped (the plain `back_line` stands).
+pub(crate) fn stopped_line(names: &[&str]) -> Option<String> {
+    const SHOWN: usize = 3;
+    let n = names.len();
+    if n == 0 {
+        return None;
+    }
+    let mut list = names.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
+    if n > SHOWN {
+        list.push_str(&format!(" and {} more", n - SHOWN));
+    }
+    let head = if n == 1 {
+        "1 program was stopped by the restart".to_string()
+    } else {
+        format!("{n} programs were stopped by the restart")
+    };
+    Some(format!("Reconnected \u{2014} {head}: {list}"))
+}
+
+/// final-c (pure): what a service restart stopped in one terminal: its
+/// open (still running) record, unless the restart does not stop it (an
+/// asleep terminal, a held remote session whose holder keeps the program
+/// running, or an agent CLI the restore resumes via `inner_cli`).
+pub(crate) fn restart_casualty(t: &TerminalMeta, recs: &[BlockRec]) -> Option<StoppedByRestart> {
+    if t.asleep || t.inner_cli.is_some() || t.persist.as_ref().is_some_and(|p| p.held) {
+        return None;
+    }
+    let open = recs.last().filter(|r| r.end_off.is_none())?;
+    let name = prompt_detect::asker(&open.cmd)?;
+    Some(StoppedByRestart { name, start_off: open.start_off })
+}
+
+/// final-c (pure): does this Blocks list hold a command newer than the one
+/// the restart stopped? Then the "stopped by restart" mark is history.
+fn newer_command_started(recs: &[BlockRec], stopped: &StoppedByRestart) -> bool {
+    recs.last().is_some_and(|r| r.start_off > stopped.start_off)
+}
+
 /// How long a transient notice (R8a restart, block copy) stays up.
 const NOTICE_TTL: Duration = Duration::from_secs(6);
 /// How long a daemon error (R4) stays up unless dismissed.
@@ -2588,6 +2674,7 @@ impl App {
             unread: HashSet::new(),
             activity: HashMap::new(),
             attention_flashed: HashSet::new(),
+            stopped_by_restart: HashMap::new(),
             // Starts at 1 against the cache's gen 0, so the first frame
             // builds rows even before the first Snapshot lands.
             state_gen: 1,
@@ -3429,6 +3516,33 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 
+    /// final-c: on a service restart, mark every terminal whose running
+    /// command it stopped and return the honest restart notice.
+    fn mark_restart_casualties(&mut self) -> String {
+        self.stopped_by_restart.clear();
+        for t in &self.state.terminals {
+            let recs = self.blocks.get(&t.id).map_or(&[][..], |b| &b.recs[..]);
+            if let Some(s) = restart_casualty(t, recs) {
+                self.stopped_by_restart.insert(t.id, s);
+            }
+        }
+        let names: Vec<&str> = self
+            .state
+            .terminals
+            .iter()
+            .filter_map(|t| self.stopped_by_restart.get(&t.id))
+            .map(|s| s.name.as_str())
+            .collect();
+        stopped_line(&names).unwrap_or_else(|| back_line(self.state.terminals.is_empty()).into())
+    }
+
+    /// final-c: the program a service restart stopped in this terminal
+    /// (its short name), until a newer command starts there. The sidebar
+    /// shows "stopped by restart" from it.
+    pub(crate) fn stopped_by_restart(&self, id: Uuid) -> Option<&str> {
+        self.stopped_by_restart.get(&id).map(|s| s.name.as_str())
+    }
+
     /// The result of a connect (see `reconnect_if_needed`).
     fn apply_connect(&mut self, ctx: &egui::Context, res: anyhow::Result<ipc::IpcClient>) {
         self.last_connect = Instant::now();
@@ -3445,10 +3559,10 @@ impl App {
                 // were restored from journals (R8a).
                 if let Some(prev) = self.last_daemon_pid {
                     if prev != client.pid {
-                        self.notice = Some((
-                            back_line(self.state.terminals.is_empty()).into(),
-                            Instant::now(),
-                        ));
+                        // final-c: read what was running BEFORE the clears
+                        // below drop the old connection's blocks.
+                        let line = self.mark_restart_casualties();
+                        self.notice = Some((line, Instant::now()));
                     }
                 }
                 self.last_daemon_pid = Some(client.pid);
@@ -3799,6 +3913,15 @@ impl App {
                         }
                     }
                     list.dirty = true;
+                    // final-c: a newer command in a tab the restart stopped
+                    // ends its "stopped by restart" mark.
+                    if self
+                        .stopped_by_restart
+                        .get(&id)
+                        .is_some_and(|s| newer_command_started(&list.recs, s))
+                    {
+                        self.stopped_by_restart.remove(&id);
+                    }
                     // History-index invalidation (P4 D11): one integer bump
                     // per Blocks frame — the popup rebuilds lazily on drift.
                     self.blocks_stamp = self.blocks_stamp.wrapping_add(1);
@@ -4272,6 +4395,7 @@ impl App {
         // for the GUI's lifetime.
         self.activity.retain(|id, _| ids.contains(id));
         self.attention_flashed.retain(|id| ids.contains(id));
+        self.stopped_by_restart.retain(|id, _| ids.contains(id));
         // r2-07: the same leak class for the remote-completion listings.
         self.comp_cache.retain(|id, _| ids.contains(id));
         // r4 perf-gui L3: a snapshot can change a terminal's program/args/
@@ -5609,7 +5733,7 @@ impl App {
                             launcher::paint_placeholder(
                                 ui.painter(),
                                 te.rect,
-                                "Filter commands",
+                                "Filter commands\u{2026}",
                                 FontId::proportional(12.0),
                             );
                         }
@@ -5806,6 +5930,8 @@ impl App {
                             // before the right side. Rows without an anchor
                             // dim (the honest degraded mode).
                             let cmd_col = if anchor_line.is_some() { TEXT } else { TEXT_MUTED };
+                            // INTEGRATOR(display_cmd): mask with
+                            // display::display_cmd before display.
                             let galley = p.layout_no_wrap(
                                 r.cmd.replace(['\r', '\n'], " "),
                                 FontId::monospace(12.0),
@@ -6023,6 +6149,15 @@ impl App {
         let inner_w = (pop_r - pop_l - 8.0).max(80.0);
         // Whole rows that fit between the titlebar and the query row.
         let room = strip_rect.min.y - 6.0 - 8.0 - pitch - 4.0 - (ctx.content_rect().min.y + 48.0);
+        // final-c (S1): the terminals asking a question now — their open
+        // command's meta says "waiting", as the sidebar does.
+        let waiting: HashSet<Uuid> = self
+            .state
+            .terminals
+            .iter()
+            .filter(|t| self.term_state(t) == attention::TermState::NeedsYou)
+            .map(|t| t.id)
+            .collect();
 
         {
             let Some(popup) = self.history.as_mut() else { return };
@@ -6077,7 +6212,7 @@ impl App {
                                 if popup.entries.is_empty() {
                                     "No commands yet \u{2014} hooked terminals record their history here"
                                 } else {
-                                    "no matches"
+                                    "No matches"
                                 },
                                 FontId::proportional(11.0),
                                 TEXT_MUTED,
@@ -6165,7 +6300,11 @@ impl App {
                                     }
                                     left - 8.0
                                 } else {
-                                    let mg = p.layout_job(hist_meta_job(e, rect.width() * 0.45));
+                                    let mg = p.layout_job(hist_meta_job(
+                                        e,
+                                        rect.width() * 0.45,
+                                        waiting.contains(&e.term),
+                                    ));
                                     let mx = rect.max.x - 8.0 - mg.size().x;
                                     p.galley(
                                         Pos2::new(mx, rect.center().y - mg.size().y / 2.0),
@@ -6178,6 +6317,9 @@ impl App {
                                 // matched characters in the accent, clipped
                                 // before the right side (indices stay true;
                                 // an ellipsis would shift the highlight).
+                                // INTEGRATOR(display_cmd): mask with
+                                // display::display_cmd before display (and
+                                // compute the match spans on the masked text).
                                 let cmd_one = e.cmd.replace(['\r', '\n'], " ");
                                 let spans = launcher::match_spans(&cmd_one, query);
                                 let g = p.layout_job(launcher::highlight_job(
@@ -6234,9 +6376,11 @@ impl App {
                             cg,
                             TEXT_MUTED,
                         );
+                        // final-c: on a grid column clear of the glass.
+                        let qx = hist_query_x(lane_x, cell_w);
                         let te_rect = Rect::from_min_max(
-                            Pos2::new(lane_x + 2.0 * cell_w, qr.min.y),
-                            Pos2::new((count_x - 12.0).max(lane_x + 2.0 * cell_w + 40.0), qr.max.y),
+                            Pos2::new(qx, qr.min.y),
+                            Pos2::new((count_x - 12.0).max(qx + 40.0), qr.max.y),
                         );
                         let mut tui = ui.new_child(
                             egui::UiBuilder::new()
@@ -6258,7 +6402,7 @@ impl App {
                             launcher::paint_placeholder(
                                 ui.painter(),
                                 te.rect,
-                                "search history across all terminals",
+                                "Search history\u{2026}",
                                 font.clone(),
                             );
                         }
@@ -6784,7 +6928,16 @@ impl App {
                     // r3-04 (S1): the sidebar's state, the sidebar's dot —
                     // never a green "running" beside a grey idle row.
                     let (r, dot_resp) = lui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    dot_resp.on_hover_text(self.state_words(id));
+                    // final-c: a tab whose program the restart stopped
+                    // says so (until its next command), not just "Idle".
+                    let words = match self.stopped_by_restart(id) {
+                        Some(name) if !matches!(
+                            self.term_state_of(id),
+                            attention::TermState::Running | attention::TermState::NeedsYou
+                        ) => format!("Stopped by restart: {name}"),
+                        _ => self.state_words(id),
+                    };
+                    dot_resp.on_hover_text(words);
                     attention::paint_state_dot(
                         lui.painter(),
                         r.center(),
@@ -6805,7 +6958,9 @@ impl App {
                     // r3-09: the UI face beside the name (a mono 11px path
                     // next to a proportional title read as two fonts).
                     let cwd_font = FontId::proportional(12.0);
-                    let cwd_full = middle_ellipsize(cwd, 52);
+                    // final-c: the pixel budget below decides the cut; the
+                    // char cap only bounds a pathological path.
+                    let cwd_full = middle_ellipsize(cwd, 160);
                     let name_g = lui.painter().layout_no_wrap(
                         name.clone(),
                         name_font.clone(),
@@ -6816,13 +6971,11 @@ impl App {
                         cwd_font.clone(),
                         TEXT_MUTED,
                     );
-                    // r3-09 (Neon 09 #13, judge opus-3 #27): with the search
-                    // open its field already holds the bar's middle, so only
-                    // the hard drag floor is reserved beside it (the 40% goal
-                    // ON TOP of the 330px search hid the cwd on any window).
-                    let drag_bar_w = if self.search.is_some() { 0.0 } else { rect.width() };
+                    // final-c: only the hard drag floor is reserved, search
+                    // open or not (the 40% goal cut the cwd short beside
+                    // ~600px of empty bar, yet showed it whole with Find open).
                     let (name_px, cwd_px) =
-                        bar_text_budget(drag_bar_w, span, name_g.size().x, cwd_g.size().x);
+                        bar_text_budget(span, name_g.size().x, cwd_g.size().x);
                     let show_cwd = cwd_px > 0.0;
                     let name_txt =
                         ellipsize_to_px(lui.painter(), name, &name_font, name_px);
@@ -6887,7 +7040,7 @@ impl App {
                     // cwd (and an open search) toward the right cluster.
                     if show_cwd && !renaming_bar {
                         lui.add_space(4.0);
-                        let cwd_txt = ellipsize_to_px(lui.painter(), &cwd_full, &cwd_font, cwd_px);
+                        let cwd_txt = ellipsize_path_to_px(lui.painter(), &cwd_full, &cwd_font, cwd_px);
                         lui.label(RichText::new(cwd_txt).font(cwd_font).color(TEXT_MUTED));
                     }
 
@@ -7680,12 +7833,7 @@ impl App {
                 egui::Frame::new()
                     .fill(SURFACE)
                     .corner_radius(CornerRadius::same(10))
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 6],
-                        blur: 28,
-                        spread: 0,
-                        color: Color32::from_black_alpha(150),
-                    })
+                    .shadow(LAUNCHER_SHADOW)
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| launcher::view(ui, &mut st, &vc))
                     .inner
@@ -8141,45 +8289,71 @@ fn menu_item_style(ui: &mut egui::Ui) {
     }
 }
 
-/// Middle-ellipsize a string to at most `max` chars, keeping head and tail (D26).
 /// Pure truncation budget for the merged bar's identity cluster (task #21,
-/// unit-tested): given the bar width, the pixel span from the name's left
-/// edge to the right cluster, and the natural name/cwd widths, returns
-/// (pixels the name may render in, pixels the cwd may render in — 0 hides
-/// it; less than `cwd_w` middle-ellipsizes it).
+/// unit-tested): given the pixel span from the name's left edge to the
+/// right cluster (the real right cluster is already outside it) and the
+/// natural name/cwd widths, returns (pixels the name may render in, pixels
+/// the cwd may render in — 0 hides it; less than `cwd_w` shortens it).
 ///
-/// Narrow-window order (r3-09): the name middle-ellipsizes first (down to
-/// MIN_NAME_PX), then the cwd middle-ellipsizes (down to MIN_CWD_PX), then
-/// the drag region's DRAG_FRACTION goal gives way to its MIN_DRAG_PX hard
-/// floor, and only then does the cwd hide. (It used to hide as soon as the
-/// 40% goal no longer fit beside a full cwd: a 900px window showed a bare
-/// name over ~330px of empty bar.)
-fn bar_text_budget(bar_w: f32, span: f32, name_w: f32, cwd_w: f32) -> (f32, f32) {
-    let fit = |avail: f32| -> Option<(f32, f32)> {
-        if avail <= 0.0 {
-            return None;
-        }
-        if name_w + NAME_CWD_GAP + cwd_w <= avail {
-            return Some((name_w, cwd_w));
-        }
-        let name_min = name_w.min(MIN_NAME_PX);
-        let name_room = avail - NAME_CWD_GAP - cwd_w;
-        if name_room >= name_min {
-            return Some((name_room, cwd_w));
-        }
-        let cwd_room = avail - NAME_CWD_GAP - name_min;
-        (cwd_room >= MIN_CWD_PX.min(cwd_w)).then_some((name_min, cwd_room))
-    };
-    let goal = (bar_w * DRAG_FRACTION).max(MIN_DRAG_PX);
-    if let Some(b) = fit(span - goal).or_else(|| fit(span - MIN_DRAG_PX)) {
-        return b;
-    }
-    // The cwd hides; the name keeps its floor inside the hard drag floor.
+/// Only the hard drag floor (MIN_DRAG_PX) is reserved beside the text
+/// (final-c: a 40%-of-the-window drag goal cut the cwd short beside ~600px
+/// of empty bar). Narrow-window order (r3-09): the name middle-ellipsizes
+/// first (down to MIN_NAME_PX), then the cwd shortens (down to MIN_CWD_PX),
+/// and only then does the cwd hide.
+fn bar_text_budget(span: f32, name_w: f32, cwd_w: f32) -> (f32, f32) {
     let avail = span - MIN_DRAG_PX;
     if avail <= 0.0 {
         return (0.0, 0.0);
     }
+    if name_w + NAME_CWD_GAP + cwd_w <= avail {
+        return (name_w, cwd_w);
+    }
+    let name_min = name_w.min(MIN_NAME_PX);
+    let name_room = avail - NAME_CWD_GAP - cwd_w;
+    if name_room >= name_min {
+        return (name_room, cwd_w);
+    }
+    let cwd_room = avail - NAME_CWD_GAP - name_min;
+    if cwd_room >= MIN_CWD_PX.min(cwd_w) {
+        return (name_min, cwd_room);
+    }
+    // The cwd hides; the name keeps the rest inside the drag floor.
     (name_w.min(avail), 0.0)
+}
+
+/// final-c (pure): shorten a path to `budget` (as `width` measures it),
+/// keeping its LAST segment whole — `C:\pulse…\api-server`, never
+/// `C:\pul…server` — by cutting the head. `None` when even `…\last` does
+/// not fit, or the path has no separator (the caller middle-ellipsizes).
+fn fit_path(s: &str, budget: f32, width: impl Fn(&str) -> f32) -> Option<String> {
+    if width(s) <= budget {
+        return Some(s.to_string());
+    }
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    let sep = trimmed.rfind(['\\', '/'])?;
+    let (head, tail) = s.split_at(sep);
+    let head: Vec<char> = head.chars().collect();
+    let mut keep = head.len();
+    while keep > 0 {
+        keep -= 1;
+        let cand: String = head[..keep]
+            .iter()
+            .copied()
+            .chain(['\u{2026}'])
+            .chain(tail.chars())
+            .collect();
+        if width(&cand) <= budget {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// final-c: the titlebar cwd within `budget` pixels — the last folder
+/// whole (`fit_path`), else a plain middle ellipsis.
+fn ellipsize_path_to_px(painter: &egui::Painter, s: &str, font: &FontId, budget: f32) -> String {
+    let width = |t: &str| painter.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
+    fit_path(s, budget, width).unwrap_or_else(|| ellipsize_to_px(painter, s, font, budget))
 }
 
 /// Middle-ellipsize `s` until it lays out within `budget` pixels (the merged
@@ -9439,46 +9613,63 @@ mod tests {
     #[test]
     fn bar_truncation_name_ellipsizes_first_cwd_hides_last() {
         // Roomy: both render untouched.
-        assert_eq!(bar_text_budget(1440.0, 970.0, 150.0, 200.0), (150.0, 200.0));
+        assert_eq!(bar_text_budget(970.0, 150.0, 200.0), (150.0, 200.0));
         // Tighter: the name gives way (>= MIN_NAME_PX) while the cwd stays.
-        let (w, cwd) = bar_text_budget(1000.0, 700.0, 150.0, 200.0);
+        let (w, cwd) = bar_text_budget(440.0, 150.0, 200.0);
         assert_eq!(cwd, 200.0, "cwd stays whole while the name can still shrink");
         assert!((MIN_NAME_PX..150.0).contains(&w), "name shrinks to {w}");
-        // Tighter still: the name sits at its floor and the cwd ellipsizes.
-        let (w, cwd) = bar_text_budget(1000.0, 640.0, 150.0, 200.0);
+        // Tighter still: the name sits at its floor and the cwd shortens.
+        let (w, cwd) = bar_text_budget(380.0, 150.0, 200.0);
         assert!((w - MIN_NAME_PX).abs() < f32::EPSILON, "name at its floor: {w}");
-        assert!((MIN_CWD_PX..200.0).contains(&cwd), "cwd ellipsizes, never hides here: {cwd}");
-        // r3-09: the round-2 narrow window (900px, ~330px from the name to
-        // the right cluster, a short name): the cwd SHOWS (it hid there),
-        // whole, and the hard drag floor is kept.
-        let (w, cwd) = bar_text_budget(900.0, 330.0, 30.0, 170.0);
+        assert!((MIN_CWD_PX..200.0).contains(&cwd), "cwd shortens, never hides here: {cwd}");
+        // r3-09: the round-2 narrow window (~330px from the name to the
+        // right cluster, a short name): the cwd shows whole, and the hard
+        // drag floor is kept.
+        let (w, cwd) = bar_text_budget(330.0, 30.0, 170.0);
         assert_eq!((w, cwd), (30.0, 170.0), "narrow: name and cwd both shown");
         assert!(330.0 - w - NAME_CWD_GAP - cwd >= MIN_DRAG_PX, "the drag floor holds");
-        // Minimum window: name keeps its floor, the cwd ellipsized to fit.
-        let (w, cwd) = bar_text_budget(800.0, 330.0, 150.0, 200.0);
+        // Minimum window: name keeps its floor, the cwd shortened to fit.
+        let (w, cwd) = bar_text_budget(330.0, 150.0, 200.0);
         assert!((w - MIN_NAME_PX).abs() < f32::EPSILON);
         assert!(cwd >= MIN_CWD_PX && w + NAME_CWD_GAP + cwd <= 330.0 - MIN_DRAG_PX + 0.01, "{cwd}");
         // No room for even a short cwd: it hides; the name keeps the rest.
-        let (w, cwd) = bar_text_budget(800.0, 250.0, 150.0, 200.0);
+        let (w, cwd) = bar_text_budget(250.0, 150.0, 200.0);
         assert_eq!(cwd, 0.0, "cwd hides last");
         assert!((w - 130.0).abs() < f32::EPSILON, "name gets the span minus the drag floor: {w}");
         // Degenerate span never goes negative.
-        assert_eq!(bar_text_budget(800.0, 100.0, 150.0, 200.0), (0.0, 0.0));
+        assert_eq!(bar_text_budget(100.0, 150.0, 200.0), (0.0, 0.0));
     }
 
-    /// The drag region keeps >= DRAG_FRACTION of the bar at typical sizes:
-    /// whatever the budget grants, the leftover span (the free middle the
-    /// drag handle owns) stays above the reservation.
+    /// final-c: whatever the budget grants, the drag floor stays free, and
+    /// at typical widths the name and cwd both render whole (the round-3
+    /// bar cut `C:\pulse-sho…8\api-server` beside ~600px of empty bar).
     #[test]
-    fn bar_drag_region_reserved_at_typical_widths() {
-        for (bar_w, span) in [(1200.0, 760.0), (1440.0, 970.0), (1920.0, 1400.0)] {
-            let (w, cwd) = bar_text_budget(bar_w, span, 180.0, 260.0);
-            let used = w + if cwd > 0.0 { NAME_CWD_GAP + cwd } else { 0.0 };
-            assert!(
-                span - used >= bar_w * DRAG_FRACTION,
-                "drag region shrank below 40% at bar_w={bar_w}: span={span} used={used}"
-            );
+    fn bar_text_whole_when_it_fits_beside_the_drag_floor() {
+        for span in [570.0, 760.0, 970.0, 1400.0] {
+            let (w, cwd) = bar_text_budget(span, 180.0, 260.0);
+            assert_eq!((w, cwd), (180.0, 260.0), "whole at span={span}");
+            assert!(span - (w + NAME_CWD_GAP + cwd) >= MIN_DRAG_PX, "drag floor at span={span}");
         }
+    }
+
+    /// final-c: a shortened path keeps its last folder whole, cutting the
+    /// head instead (`C:\pulse…\api-server`); with no room even for
+    /// `…\last` it defers to the plain middle ellipsis (None).
+    #[test]
+    fn titlebar_path_keeps_its_last_segment() {
+        let w = |s: &str| s.chars().count() as f32;
+        let p = r"C:\pulse-shots-62588\api-server";
+        assert_eq!(fit_path(p, 100.0, w).as_deref(), Some(p), "fits: untouched");
+        let cut = fit_path(p, 20.0, w).unwrap();
+        assert!(cut.ends_with(r"\api-server"), "{cut}");
+        assert!(cut.starts_with(r"C:\pu") && cut.contains('\u{2026}'), "{cut}");
+        assert!(w(&cut) <= 20.0, "{cut}");
+        assert_eq!(fit_path(p, 12.0, w).as_deref(), Some("\u{2026}\\api-server"));
+        assert_eq!(fit_path(p, 8.0, w), None, "the last segment alone does not fit");
+        assert_eq!(fit_path("api-server-long-name", 8.0, w), None, "no separator");
+        // A trailing separator is not the last segment.
+        let cut = fit_path("/home/alice/projects/", 14.0, w).unwrap();
+        assert!(cut.ends_with("/projects/"), "{cut}");
     }
 
     fn rec(start_off: u64, end_off: Option<u64>, exit: Option<i64>) -> BlockRec {
@@ -10194,7 +10385,7 @@ mod tests {
         m
     }
 
-    fn shell_meta(id: Uuid, order: i64) -> TerminalMeta {
+    pub(super) fn shell_meta(id: Uuid, order: i64) -> TerminalMeta {
         serde_json::from_value(serde_json::json!({
             "id": id, "name": "t", "folder": null, "kind": "Shell",
             "program": "pwsh.exe", "args": [], "cwd": "C:\\",
@@ -10206,7 +10397,7 @@ mod tests {
     /// Two attached shells, each answered with a Replay + StreamPos, and
     /// the post-attach suppression window already over (so live output
     /// queues real unread verdicts and may arm CLI episodes).
-    fn two_attached() -> (App, crate::gui::ipc::TestPeer, egui::Context, Uuid, Uuid) {
+    pub(super) fn two_attached() -> (App, crate::gui::ipc::TestPeer, egui::Context, Uuid, Uuid) {
         let (mut app, peer, ctx) = reducer_app();
         let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
         peer.deliver(D2C::Snapshot {
@@ -10654,8 +10845,15 @@ mod tests {
             })
             .collect();
         let idx = history::build_index(&[(Uuid::new_v4(), "build-box".into(), false, &recs)]);
-        let t = hist_meta_job(&idx[0], 1000.0).text;
+        let t = hist_meta_job(&idx[0], 1000.0, false).text;
         assert!(t.starts_with("\u{2715} 2 \u{b7} build-box \u{d7}3 \u{b7} "), "{t}");
+        // final-c (S1): an open command in a tab that is asking reads
+        // "waiting" in amber, never "running".
+        let open = history::build_index(&[(Uuid::new_v4(), "deploy".into(), false, &[rec(0, None, None)])]);
+        let j = hist_meta_job(&open[0], 1000.0, true);
+        assert!(j.text.starts_with("waiting \u{b7} deploy"), "{}", j.text);
+        assert_eq!(j.sections[0].format.color, ATTENTION);
+        assert!(hist_meta_job(&open[0], 1000.0, false).text.starts_with("running \u{b7} "));
     }
 
     /// r2-07 Neon #14 (integrated): the blocks panel and the history popup

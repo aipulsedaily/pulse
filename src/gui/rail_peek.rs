@@ -334,7 +334,9 @@ pub(super) fn visible_rect(rail: Rect, width_t: f32) -> Rect {
 /// Each is `(offset from the edge, opacity)` stops; `edge_occlusion` pins
 /// how much of a glyph survives next to the edge.
 const FADE_STOPS: [(f32, f32); 3] = [(0.0, 0.92), (10.0, 0.55), (26.0, 0.0)];
-const SHADOW_STOPS: [(f32, f32); 3] = [(0.0, 0.45), (8.0, 0.16), (30.0, 0.0)];
+// final-c: a wider, deeper shadow (40pt, 0.55 at the edge): at 30pt / 0.45
+// it vanished into the near-black terminal and the edge read as a cut.
+const SHADOW_STOPS: [(f32, f32); 3] = [(0.0, 0.55), (12.0, 0.24), (40.0, 0.0)];
 
 fn strip(painter: &egui::Painter, x0: f32, y0: f32, y1: f32, rgb: Color32, stops: &[(f32, f32)], k: f32) {
     let mut mesh = egui::Mesh::default();
@@ -483,7 +485,10 @@ mod tests {
             assert!(o + 1e-6 >= prev, "falloff not monotonic at {}", i as f32 * 0.5);
             prev = o;
         }
-        assert_eq!(edge_occlusion(30.0), 1.0);
+        // final-c: the shadow reaches 40pt (a perceptible depth cue on a
+        // near-black terminal): still shading at 30pt, where it used to end.
+        assert!(edge_occlusion(30.0) < 0.95, "{}", edge_occlusion(30.0));
+        assert_eq!(edge_occlusion(40.0), 1.0);
         assert_eq!(edge_occlusion(80.0), 1.0);
     }
 

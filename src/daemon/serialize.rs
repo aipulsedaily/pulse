@@ -220,6 +220,14 @@ impl Preface {
             .extend_from_slice(format!("\x1b[0m\x1b[90m{text}\x1b[0m\r\n").as_bytes());
     }
 
+    /// final-c: the preface's final content line renders exactly `prompt`
+    /// (`tail_last_prompt_text`) — the rendered proof that licenses
+    /// `truncate_trailing_prompt` when the byte proof cannot (a resize
+    /// repaint after the prompt).
+    pub fn ends_at_prompt(&self, prompt: &str) -> bool {
+        !prompt.is_empty() && self.last_line_plain.trim() == prompt.trim()
+    }
+
     /// Respawn-seam continuity (the "bare `PS C:\>` under the replayed
     /// scrollback" field bug, second half of the respawn-banner fix): drop
     /// the dead session's trailing BARE prompt line at PREFACE BUILD time.
@@ -269,6 +277,74 @@ impl Preface {
         self.last_block_start = self.bytes.len();
         self.last_line_plain = String::new();
     }
+}
+
+/// final-c (banner-back's stale prompt): the text the dead session's LAST
+/// prompt rendered — the bytes between its final OSC 133;A and the 133;B
+/// after it, escapes stripped, the prompt's last line, trimmed. `None`
+/// without both marks or with nothing printable between them.
+///
+/// The rendered half of the trailing-prompt proof: a ConPTY resize repaint
+/// (any window resize, sidebar toggle, a GUI attaching at another size) or
+/// a typed-then-erased line puts printable bytes after the final 133;B, so
+/// `tail_ends_at_bare_prompt` refuses — yet the dead screen's final line
+/// still renders exactly this prompt and nothing else. When the preface's
+/// final line equals it (`Preface::ends_at_prompt`), the line is the bare
+/// prompt by rendered truth: typed text, output or a TUI frame would make
+/// the line differ.
+pub fn tail_last_prompt_text(tail: &[u8]) -> Option<String> {
+    let b = memchr::memmem::rfind(tail, b"\x1b]133;B")?;
+    let a = memchr::memmem::rfind(&tail[..b], b"\x1b]133;A")?;
+    let mut i = a + b"\x1b]133;A".len();
+    // Step past the 133;A OSC's own terminator (and any parameters).
+    loop {
+        match tail.get(i) {
+            Some(0x07) => {
+                i += 1;
+                break;
+            }
+            Some(0x1b) if tail.get(i + 1) == Some(&b'\\') => {
+                i += 2;
+                break;
+            }
+            Some(_) if i < b => i += 1,
+            _ => return None,
+        }
+    }
+    // Escapes stripped (CSI to its final byte, OSC to BEL/ST, ESC + one);
+    // this file is shared with pulse-hold, which has no `crate::strip`.
+    let seg = &tail[i.min(b)..b];
+    let mut plain = Vec::with_capacity(seg.len());
+    let mut k = 0;
+    while k < seg.len() {
+        if seg[k] != 0x1b {
+            if seg[k] != 0x07 {
+                plain.push(seg[k]);
+            }
+            k += 1;
+            continue;
+        }
+        match seg.get(k + 1) {
+            Some(b'[') => {
+                k += 2;
+                while k < seg.len() && !(0x40..=0x7e).contains(&seg[k]) {
+                    k += 1;
+                }
+                k += 1;
+            }
+            Some(b']') => {
+                k += 2;
+                while k < seg.len() && seg[k] != 0x07 && !(seg[k] == 0x1b && seg.get(k + 1) == Some(&b'\\')) {
+                    k += 1;
+                }
+                k += if seg.get(k) == Some(&0x07) { 1 } else { 2 };
+            }
+            _ => k += 2,
+        }
+    }
+    let text = String::from_utf8_lossy(&plain);
+    let last = text.split(['\r', '\n']).rfind(|l| !l.trim().is_empty())?;
+    Some(last.trim().to_string())
 }
 
 /// Byte proof that a dead session's journal tail ends at an EMPTY prompt:
@@ -2737,6 +2813,53 @@ mod tests {
         let before = pre2.bytes.clone();
         pre2.truncate_trailing_prompt();
         assert_eq!(pre2.bytes, before, "non-sigil last line kept");
+    }
+
+    /// final-c (banner-back's two prompts): a ConPTY resize repaint after
+    /// the final prompt (printables after 133;B) defeats the byte proof, but
+    /// the final line still renders exactly the last prompt — the rendered
+    /// proof drops it. Visible typed text keeps it; so does a last line that
+    /// is real output.
+    #[test]
+    fn preface_drops_a_repainted_bare_prompt() {
+        let prompt = b"\x1b]133;A\x07\x1b[32mPS C:\\api>\x1b[0m \x1b]133;B\x07";
+        let mut raw = b"PS C:\\api> .\\test.ps1\r\nerror: test failed\r\n".to_vec();
+        raw.extend_from_slice(prompt);
+        // The repaint: home, every row reprinted as printables.
+        let mut repainted = raw.clone();
+        repainted.extend_from_slice(
+            b"\x1b[H\x1b[?25lPS C:\\api> .\\test.ps1\x1b[K\r\nerror: test failed\x1b[K\r\nPS C:\\api> \x1b[K\x1b[?25h",
+        );
+        assert!(!tail_ends_at_bare_prompt(&repainted), "premise: the byte proof refuses");
+        assert_eq!(tail_last_prompt_text(&repainted).as_deref(), Some("PS C:\\api>"));
+        let (mut pre, _) = preface_with_alt_fix(&repainted, 80, 24);
+        assert!(pre.ends_at_prompt("PS C:\\api>"));
+        pre.truncate_trailing_prompt();
+        let lines = plain_lines(&pre.bytes);
+        assert!(!lines.iter().any(|l| l.trim() == "PS C:\\api>"), "stale prompt dropped: {lines:?}");
+        assert!(lines.iter().any(|l| l.trim() == "error: test failed"), "output kept: {lines:?}");
+
+        // Typed-then-erased (Tab completion the composer cleared): bare.
+        let mut erased = raw.clone();
+        erased.extend_from_slice(b"cd sc\x08\x08\x08\x08\x08     \x08\x08\x08\x08\x08");
+        let (pre, _) = preface_with_alt_fix(&erased, 80, 24);
+        assert!(pre.ends_at_prompt(&tail_last_prompt_text(&erased).unwrap()));
+
+        // Visible typed text: not the bare prompt, nothing dropped.
+        let mut typed = raw.clone();
+        typed.extend_from_slice(b"git sta");
+        let (pre, _) = preface_with_alt_fix(&typed, 80, 24);
+        assert!(!pre.ends_at_prompt(&tail_last_prompt_text(&typed).unwrap()));
+
+        // A command ran after the prompt and its output is last: kept.
+        let mut ran = raw.clone();
+        ran.extend_from_slice(b"ls\r\nfile.txt\r\n");
+        let (pre, _) = preface_with_alt_fix(&ran, 80, 24);
+        assert!(!pre.ends_at_prompt(&tail_last_prompt_text(&ran).unwrap()));
+
+        // No marks: no rendered proof either.
+        assert_eq!(tail_last_prompt_text(b"PS C:\\> "), None);
+        assert_eq!(tail_last_prompt_text(b"\x1b]133;A\x07\x1b]133;B\x07"), None, "empty prompt");
     }
 
     /// Respawn-seam fix, gap half (the "~3-row void above Pulse's prompt

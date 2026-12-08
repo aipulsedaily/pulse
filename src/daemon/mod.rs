@@ -3597,7 +3597,13 @@ impl Core {
                 // stacked above the composer (field screenshots, pre- AND
                 // post-banner-fix). Journal untouched; typed-but-unrun text
                 // after the prompt fails the byte test and keeps everything.
-                if serialize::tail_ends_at_bare_prompt(&tail) {
+                // final-c: or by rendered proof — the final line renders
+                // exactly the last prompt (a resize repaint after it defeats
+                // the byte test; banner-back's stale `PS …>` row).
+                if serialize::tail_ends_at_bare_prompt(&tail)
+                    || serialize::tail_last_prompt_text(&tail)
+                        .is_some_and(|p| preface.ends_at_prompt(&p))
+                {
                     preface.truncate_trailing_prompt();
                 }
                 if let Some(t0) = pre_t0 {

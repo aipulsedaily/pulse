@@ -177,8 +177,24 @@ const SEL_OVERLAY: Color32 = Color32::from_rgba_premultiplied(31, 33, 64, 64);
 // ACCENT (0x7C,0x83,0xFF) premultiplied at a=90 / a=170. The old values had
 // blue ABOVE alpha (103 > 90, 197 > 170) — not valid premultiplied colour,
 // so the blend ADDED light: an over-bright blue glow behind the matches.
-const SEARCH_HL: Color32 = Color32::from_rgba_premultiplied(44, 46, 90, 90);
+// final-c: the OTHER matches are a neutral wash (white at ~20%), not a
+// faint accent — an indigo tint under red `error:` text read as muddy
+// red-on-pink. Every matched glyph renders in TEXT (`search_glyph`), so a
+// match stays readable whatever its ANSI colour; the current one keeps the
+// accent.
+const SEARCH_HL: Color32 = Color32::from_rgba_premultiplied(52, 52, 52, 52);
 const SEARCH_CURRENT: Color32 = Color32::from_rgba_premultiplied(83, 87, 170, 170);
+
+/// final-c (pure): a matched cell's glyph colour — the default text colour
+/// on either search wash (ANSI red/blue on a tinted fill lost its contrast);
+/// every other cell keeps its own.
+fn search_glyph(fg: Color32, hit: bool) -> Color32 {
+    if hit {
+        TEXT
+    } else {
+        fg
+    }
+}
 
 // Block chrome (P2, restyled for the seamless doctrine): NO lines at rest —
 // success is completely quiet (the absence of red IS the success state) and
@@ -748,6 +764,46 @@ pub fn fmt_duration(ms: u64) -> String {
 /// row, and it self-heals once the successor anchor or 133;B lands.
 fn failure_end_bound(end_line: Option<i32>, next: Option<i32>) -> Option<i32> {
     end_line.or(next)
+}
+
+/// final-c (pure): pull a failed block's stripe end (exclusive) up over the
+/// rows below its output that are not output — blank rows, and a stale
+/// bare prompt (a row that is a prompt-shaped prefix of the block's own
+/// command row: `PS C:\x>` under `PS C:\x> .\test.ps1`). Bounded: a long
+/// run of genuinely blank output keeps the rest of its stripe.
+fn clamp_failure_end(line: i32, end: i32, cmd_row: &str, row: impl Fn(i32) -> String) -> i32 {
+    let mut e = end;
+    for _ in 0..8 {
+        if e <= line + 1 {
+            break;
+        }
+        let t = row(e - 1);
+        let t = t.trim_end();
+        let stale_prompt = t.ends_with(['>', '$', '#', '%']) && cmd_row.starts_with(t);
+        if !(t.is_empty() || stale_prompt) {
+            break;
+        }
+        e -= 1;
+    }
+    e
+}
+
+/// A grid row's text (NULs as spaces, wide spacers skipped), empty for a
+/// row outside the grid.
+fn grid_row_text(grid: &alacritty_terminal::Grid<alacritty_terminal::term::cell::Cell>, line: i32, history_top: i32) -> String {
+    if line < history_top || line >= grid.screen_lines() as i32 {
+        return String::new();
+    }
+    let row = &grid[GridLine(line)];
+    let mut s = String::new();
+    for c in 0..grid.columns() {
+        let cell = &row[GridColumn(c)];
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        s.push(if cell.c == '\0' { ' ' } else { cell.c });
+    }
+    s
 }
 
 /// Pure layout for the hover toolbar: pointer row (via `selection_point` —
@@ -2416,10 +2472,12 @@ fn render(
                 }
                 // Search hits (V4) in the fill rows too — they used to show
                 // only once scrolled into the live screen.
+                let mut fg = fg;
                 if let Some(ms) = search_by_line.get(&line_idx) {
                     let p = GridPoint::new(GridLine(line_idx), GridColumn(c));
                     let cur = current_match.as_ref().is_some_and(|m| m.contains(&p));
                     if cur || ms.iter().any(|m| m.contains(&p)) {
+                        fg = search_glyph(fg, true);
                         search_shapes.push(Shape::Rect(RectShape::filled(
                             Rect::from_min_max(Pos2::new(x, y), Pos2::new(x_next, px(y + cell_h))),
                             CornerRadius::ZERO,
@@ -2515,6 +2573,7 @@ fn render(
 
         // Search highlight run (V4): current match is stronger. Per-line
         // buckets keep this O(matches on this line) per cell (UX MEDIUM-4).
+        let mut search_hit = false;
         if !search_matches.is_empty() {
             let cur = current_match.as_ref().is_some_and(|m| m.contains(&point));
             let hit = cur
@@ -2522,6 +2581,7 @@ fn render(
                     .get(&point.line.0)
                     .is_some_and(|ms| ms.iter().any(|m| m.contains(&point)));
             if hit {
+                search_hit = true;
                 let col = if cur { SEARCH_CURRENT } else { SEARCH_HL };
                 push_cell_run(&mut search_run, search_shapes, x, x_next, y, y_next, col);
             } else {
@@ -2531,7 +2591,7 @@ fn render(
 
         // Cursor.
         let is_cursor = cursor_visible && point == cursor.point;
-        let mut glyph_fg = fg;
+        let mut glyph_fg = search_glyph(fg, search_hit);
         if is_cursor {
             let cur_col = backend.theme.get_color(Color::Named(NamedColor::Cursor));
             // Glide the cursor rect toward its target cell (V6) — or snap
@@ -2716,6 +2776,12 @@ fn render(
                         a.end_line,
                         feed.anchors.get(i + 1).map(|n| n.line),
                     ) {
+                        // final-c: the stripe ends at the block's last
+                        // output row, never over trailing blanks or a stale
+                        // bare prompt (the banner-back bleed).
+                        let row_text = |l: i32| grid_row_text(grid, l, history_top);
+                        let cmd_row = row_text(a.line);
+                        let end_bound = clamp_failure_end(a.line, end_bound, &cmd_row, row_text);
                         // 1px in at each end so back-to-back failures read
                         // as separate segments instead of one fused bar.
                         let y_end = px(origin.y + cell_h * (end_bound + off) as f32) - 1.0;
@@ -3406,6 +3472,28 @@ mod tests {
         assert_eq!(failure_end_bound(Some(3), None), Some(3), "own end, no successor");
     }
 
+    /// final-c: the failure stripe stops at the block's last output row —
+    /// not over trailing blanks, nor over a stale bare prompt left above the
+    /// live one (banner-back) — and always keeps the command row.
+    #[test]
+    fn failure_stripe_clamps_to_the_output() {
+        let rows = [
+            r"PS C:\api> .\scripts\test.ps1", // 10: the block's command row
+            "running 4 tests",                 // 11
+            "error: test failed",              // 12
+            "",                                // 13
+            r"PS C:\api>",                     // 14: the stale dead prompt
+        ];
+        let row = |l: i32| rows.get((l - 10) as usize).map_or(String::new(), |s| s.to_string());
+        assert_eq!(clamp_failure_end(10, 15, rows[0], row), 13, "ends after `error:`");
+        // Output that merely ends in '>' and is not the prompt stays.
+        let rows2 = [r"PS C:\api> make", "<html>"];
+        let row2 = |l: i32| rows2.get((l - 10) as usize).map_or(String::new(), |s| s.to_string());
+        assert_eq!(clamp_failure_end(10, 12, rows2[0], row2), 12);
+        // Nothing but blanks below: the command row keeps its stripe.
+        assert_eq!(clamp_failure_end(10, 14, rows[0], |l| if l == 10 { rows[0].into() } else { String::new() }), 11);
+    }
+
     fn grid() -> Rect {
         Rect::from_min_max(Pos2::new(12.0, 12.0), Pos2::new(812.0, 612.0))
     }
@@ -3522,6 +3610,18 @@ mod tests {
             let [r, g, b, a] = c.to_array();
             assert!(r <= a && g <= a && b <= a, "{c:?}");
         }
+    }
+
+    /// final-c: the non-current find matches are a NEUTRAL wash (no hue to
+    /// fight red or blue text), and a matched glyph renders in TEXT, never
+    /// its ANSI colour (red `error:` on a tinted fill went muddy).
+    #[test]
+    fn find_matches_stay_readable() {
+        let [r, g, b, a] = SEARCH_HL.to_array();
+        assert!(r == g && g == b && a > 0, "neutral: {SEARCH_HL:?}");
+        let red = Color32::from_rgb(0xE0, 0x6C, 0x75);
+        assert_eq!(search_glyph(red, true), TEXT);
+        assert_eq!(search_glyph(red, false), red, "unmatched cells keep their colour");
     }
 
     /// R4-F2: the AltGr-synthesis polarity table. `true` must cover exactly
