@@ -444,6 +444,36 @@ pub(crate) fn detect_auth_prompt(row: &str) -> AuthPrompt {
 /// test below pins the shared implementation.
 pub(crate) use crate::daemon::tracker::nested_shell_cmd;
 
+/// final-a: does this command line usually ask for a secret right after it
+/// starts (`sudo`, `su`, `ssh`, `passwd`, `docker login`, `mysql -p`, …)?
+/// What the user types blind behind one may be that secret. Conservative
+/// both ways is fine: a miss keeps today's queue, a false hit only folds the
+/// next line into the draft instead of running it.
+pub(crate) fn credential_opener(cmd: &str) -> bool {
+    let mut words = cmd
+        .split_whitespace()
+        // `FOO=1 sudo …`: leading assignments are not the program.
+        .skip_while(|w| w.contains('=') && !w.starts_with('-'));
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let prog = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    let prog = prog.strip_suffix(".exe").unwrap_or(&prog);
+    let rest: Vec<&str> = words.collect();
+    match prog {
+        "sudo" | "su" | "doas" | "ssh" | "passwd" | "ssh-add" | "kinit" | "gpg" | "runas" => true,
+        "docker" | "podman" | "helm" => rest.first() == Some(&"login"),
+        "mysql" | "mariadb" => rest
+            .iter()
+            .any(|a| a.starts_with("-p") || a.starts_with("--password")),
+        _ => false,
+    }
+}
+
 /// Which line the honest raw-shell lane shows, read from the grid CURSOR row
 /// only (render-only, same contract as the pre-shell labels: a miss degrades
 /// to the generic line, never a wrong cover — and `Password:` text sitting
@@ -1617,6 +1647,25 @@ pub struct ComposerState {
     /// POSIX cwd cannot tell its own distro from the server in front, so
     /// this witness is what moves Tab to the remote lane there.
     pub(crate) nested_remote: bool,
+    /// final-a (cold attach): this lifetime's open block was already running
+    /// when the GUI attached (default / `on_reset`), and nothing since has
+    /// handed the keyboard to it: no live hook edge, no raw key, no yield, no
+    /// ⌨ toggle. Such a block gets the busy editor (queue) unless the screen
+    /// shows something reading the keyboard (`reader_evidence`).
+    cold: bool,
+    /// final-a: the latest dispatch was a credential opener (`sudo`, `su`,
+    /// `ssh`, …), at this instant. Lines queued within SECRET_TYPEAHEAD of it
+    /// may be the password typed blind: unless a password prompt takes them,
+    /// they never fire on their own and they paint masked.
+    cred_since: Option<Instant>,
+    /// final-a: the draft may hold a password typed ahead of a credential
+    /// opener (a suspect line folded back into it, or typed during the live
+    /// window). It paints masked until it is emptied.
+    pub(crate) draft_masked: bool,
+    /// final-a: how far the grid's content must ride up (px) so the upward
+    /// editor sits BELOW the newest output instead of over it. Written by
+    /// `show`, read by the app before the grid paints the next frame.
+    pub(crate) grid_lift: f32,
 }
 
 impl ComposerState {
@@ -1698,6 +1747,10 @@ impl Default for ComposerState {
             latch_open: None,
             dispatch_pre: 0,
             nested_remote: false,
+            cold: true,
+            cred_since: None,
+            draft_masked: false,
+            grid_lift: 0.0,
         }
     }
 }
@@ -2077,6 +2130,8 @@ impl ComposerState {
     /// observed in `tick` (echo_landed) with the 250ms cap as backstop.
     fn apply_exec_edge(&mut self, exec_seen: u64, now: Instant) {
         self.last_exec = exec_seen;
+        // final-a: a command started live, in sight: the ordinary rules.
+        self.cold = false;
         // D2: a tokened marker means integration is alive — the
         // heuristic episode (if any) is over.
         self.heur = None;
@@ -2127,6 +2182,7 @@ impl ComposerState {
     /// which is also where the manual input-ownership override expires.
     fn apply_pre_edge(&mut self, pre_seen: u64, now: Instant) {
         self.last_pre = pre_seen;
+        self.cold = false;
         self.at_prompt_since = Some(now);
         self.episode_used = false;
         self.busy_cmd = None;
@@ -2164,6 +2220,7 @@ impl ComposerState {
         }
         self.at_prompt_since = Some(now);
         self.episode_used = false;
+        self.cold = false;
         // A certified prompt is the end of any execution span: the CLI
         // exception keys off `busy_since`, so a stale one from the previous
         // lifetime must never survive a cold attach.
@@ -2191,6 +2248,9 @@ impl ComposerState {
     /// the password.
     pub fn on_reset(&mut self) {
         self.fold_pending_into_draft();
+        // final-a: whatever is open in the new world was started out of
+        // sight (an update, a restart, a reconnect).
+        self.cold = true;
         self.mode = ComposerMode::Raw(RawReason::NoPrompt);
         self.at_prompt_since = None;
         self.episode_used = false;
@@ -2334,12 +2394,39 @@ impl ComposerState {
             return;
         };
         let line = self.pending[idx].text.clone();
+        if self.queued_suspect(&self.pending[idx]) {
+            self.draft_masked = true;
+        }
         self.unqueue(idx);
         self.pending.truncate(idx);
         self.draft = line;
         self.recall = None;
         self.clear_tab();
         self.caret_to_end = true;
+    }
+
+    /// final-a: this queued line was typed within SECRET_TYPEAHEAD after a
+    /// credential opener (`sudo su⏎hunter2⏎`) and no password prompt has
+    /// taken it. When sudo does not ask (cached credentials, NOPASSWD), the
+    /// pump used to run it at the new root prompt: the password, executed
+    /// and stored in root's history. It never fires on its own.
+    pub(crate) fn queued_suspect(&self, q: &Queued) -> bool {
+        !q.text.is_empty()
+            && self.cred_since.is_some_and(|t| {
+                q.at >= t && q.at.saturating_duration_since(t) <= SECRET_TYPEAHEAD
+            })
+    }
+
+    /// final-a: the credential opener's type-ahead window is open: what is
+    /// typed into the draft now may be the password, so it paints masked.
+    pub(crate) fn cred_live(&self, now: Instant) -> bool {
+        self.cred_since
+            .is_some_and(|t| now.saturating_duration_since(t) <= SECRET_TYPEAHEAD)
+    }
+
+    /// final-a: paint the draft masked this frame.
+    pub(crate) fn mask_draft(&self, now: Instant) -> bool {
+        self.draft_masked || self.cred_live(now)
     }
 
     /// r3-02: how long until the queue goes stale and stops being allowed to
@@ -2424,6 +2511,11 @@ impl ComposerState {
         self.post_submit = None;
         if self.pending.is_empty() {
             return;
+        }
+        // final-a: a line typed blind behind a credential opener may be the
+        // password: it comes back into the draft masked.
+        if self.pending.iter().any(|q| self.queued_suspect(q)) {
+            self.draft_masked = true;
         }
         let mut lines: Vec<String> = self
             .pending
@@ -2616,6 +2708,16 @@ impl ComposerState {
             self.fold_pending_into_draft();
             return None;
         }
+        // final-a: a credential opener came back to a prompt without asking
+        // for the password typed behind it. That line folds (masked); it is
+        // never run as a command.
+        if self.pending.iter().any(|q| self.queued_suspect(q)) {
+            if trace_enabled() {
+                log::info!("[composer] type-ahead behind a credential opener met no password prompt -> folded");
+            }
+            self.fold_pending_into_draft();
+            return None;
+        }
         let text = self.pending.pop_front()?.text;
         Some(self.dispatch_submission(backend, cover_line, cwd, &text, now))
     }
@@ -2649,6 +2751,8 @@ impl ComposerState {
         // r3-02: the hidden-cursor release edge tells a program answering
         // these keys from one logging on its own.
         self.last_raw_input = Some(now);
+        // final-a: the user is typing to the program on purpose.
+        self.cold = false;
         if self.at_prompt_since.is_some() {
             self.episode_used = true;
             if trace_enabled() {
@@ -2747,6 +2851,10 @@ impl ComposerState {
             .filter(|t| now.saturating_duration_since(t.since) <= SECRET_TYPEAHEAD);
         let answers = asked.is_some()
             || reads.is_some_and(|r| !matches!(r, ProgramReads::HiddenCursorUi | ProgramReads::Mouse));
+        if secret_ahead.is_some() {
+            // final-a: the password prompt took the type-ahead.
+            self.cred_since = None;
+        }
         let since = secret_ahead.or(self.answer_since.filter(|_| answers));
         if let Some(t) = since {
             let bytes = self.take_typed_since(t);
@@ -2825,6 +2933,7 @@ impl ComposerState {
     /// `Raw(Busy)`, focus released. The episode is NOT consumed, so the next
     /// fresh prompt latch re-arms AutoArm.
     fn yield_to_program(&mut self, now: Instant) {
+        self.cold = false;
         self.search_close_quiet();
         self.fold_pending_into_draft();
         self.mode = ComposerMode::Raw(RawReason::Busy);
@@ -2910,6 +3019,27 @@ impl ComposerState {
         true
     }
 
+    /// final-a: a cold-attached open block (see `cold`) with no sign that it
+    /// reads the keyboard: the busy editor owns the keys. A nested shell, a
+    /// REPL, a mouse app and an explicit ⌨ choice keep the raw contract.
+    fn cold_queue_due(
+        &self,
+        backend: &TermBackend,
+        recs: &[BlockRec],
+        inputs: &GateInputs,
+        now: Instant,
+    ) -> bool {
+        self.cold
+            && self.input_override.is_none()
+            && inputs.open_block
+            && !inputs.mouse
+            && !self.heur_episode
+            && !recs
+                .iter()
+                .any(|r| r.end_off.is_none() && (nested_shell_cmd(&r.cmd) || repl_cmd(&r.cmd)))
+            && !Self::reader_evidence(backend, now)
+    }
+
     /// r3-02: the screen shows something waiting for the keyboard at the
     /// cursor: a question the detector reads (yielding or still in its quiet
     /// window), or a visible cursor parked right after text on its row with
@@ -2969,6 +3099,7 @@ impl ComposerState {
         match self.mode {
             ComposerMode::Compose => {
                 self.input_override = Some(InputOverride::Terminal);
+                self.cold = false;
                 self.search_close_quiet();
                 self.fold_pending_into_draft();
                 self.mode = ComposerMode::Raw(RawReason::UserRaw);
@@ -3398,6 +3529,9 @@ impl ComposerState {
             // only over a blank draft: a pump dispatch under a half-typed
             // line leaves that line the user's.
             self.typeahead = self.draft.trim().is_empty().then_some(TypedSince { since: now });
+            // final-a: a credential opener's blind type-ahead is suspect
+            // until a password prompt takes it (see `queued_suspect`).
+            self.cred_since = credential_opener(text).then_some(now);
             // r2-01: what this busy span is running, for the REPL yield.
             self.busy_cmd = Some(text.trim().to_string());
             // r2-01: cmd.exe has no exec hook, so nothing used to end its
@@ -3507,6 +3641,10 @@ impl ComposerState {
         // `show` and `history_run_allowed` read the same inputs and central
         // always ticks immediately before showing (same frame, same truth).
         self.cli_session = cli_session;
+        // final-a: an emptied draft holds no secret any more.
+        if self.draft.is_empty() {
+            self.draft_masked = false;
+        }
         // Tier-2b: the Ctrl-R overlay lives strictly inside a focused
         // Compose. Any demotion since last frame (alt flip, exit, reset,
         // Esc-blur) closes it and restores the stashed draft — the sweep
@@ -3861,6 +3999,7 @@ impl ComposerState {
                                 || self.queue_stale(self.at_prompt_since, now)
                                 || self.link_down
                                 || cursor_row_asks(backend)
+                                || self.pending.iter().any(|q| self.queued_suspect(q))
                             {
                                 self.fold_pending_into_draft();
                             }
@@ -3951,6 +4090,21 @@ impl ComposerState {
                     // announced on the strip before the click. No more
                     // visible `PS …> f^C` churn in scrollback, ever.
                     GateVerdict::ManualOnly => {}
+                    // final-a (cold attach): a command already running when
+                    // the GUI attached gets the busy editor, as a command
+                    // started from the editor does. Raw put the keys in the
+                    // bot's stdin, and its shell ran them when it exited.
+                    GateVerdict::Blocked(RawReason::Busy)
+                        if self.cold_queue_due(backend, recs, &inputs, now) =>
+                    {
+                        if trace_enabled() {
+                            log::info!("[composer] cold-attached busy block, no reader -> busy editor (queue)");
+                        }
+                        self.mode = ComposerMode::Compose;
+                        if grid_focused {
+                            self.want_focus = true;
+                        }
+                    }
                     GateVerdict::Blocked(r) => self.mode = ComposerMode::Raw(r),
                 }
             }
@@ -5689,6 +5843,14 @@ fn upward_rows(rows: usize, row_h: f32, last_top: f32, grid_rect: Rect) -> usize
     rows.clamp(1, EDITOR_MAX_ROWS).min(fit).max(1)
 }
 
+/// final-a: how far the grid's content rides up so its last row ends at the
+/// upward editor's first row top (`ed_top`) instead of under the editor.
+/// Zero while the editor fits on the strip. Snapped to physical pixels.
+pub(crate) fn upward_lift(grid_rect: Rect, ed_top: f32, ppp: f32) -> f32 {
+    let bottom = grid_rect.max.y - super::term_view::PAD_B;
+    (((bottom - ed_top) * ppp).round() / ppp).max(0.0)
+}
+
 /// r3-03 (S4): the grid row boundary at or above `y`. term_view pins the
 /// last meaningful row to the padded grid's bottom edge (outside alt
 /// screens, where the composer never grows), so the rows' edges sit at
@@ -5771,7 +5933,8 @@ fn placeholder_text(
     if link_down {
         "Reconnecting\u{2026} typing is paused"
     } else if searching {
-        "search history"
+        // final-a: one placeholder voice (sentence case, `…`).
+        "Search history\u{2026}"
     } else if frozen_ghost {
         ""
     } else if to_program {
@@ -5815,6 +5978,9 @@ struct QueueGeom<'a> {
     now: Instant,
 }
 
+/// final-a: how a suspect queued line (see `queued_suspect`) paints.
+const QUEUE_MASK: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
+
 /// At most this many queued lines show; older ones fold into a "+N more".
 const QUEUE_ROWS: usize = 4;
 
@@ -5824,7 +5990,16 @@ fn paint_queue(ui: &Ui, state: &mut ComposerState, g: &QueueGeom<'_>) {
     let lines: Vec<(usize, String)> = state
         .queued_lines()
         .into_iter()
-        .map(|(i, s)| (i, s.replace(['\r', '\n'], " ")))
+        .map(|(i, s)| {
+            // final-a: a line typed blind behind a credential opener may be
+            // the password: never painted (a fixed-width mask, not its
+            // length).
+            if state.queued_suspect(&state.pending[i]) {
+                (i, QUEUE_MASK.to_string())
+            } else {
+                (i, s.replace(['\r', '\n'], " "))
+            }
+        })
         .collect();
     if g.hidden || lines.is_empty() {
         return;
@@ -6022,6 +6197,15 @@ fn paint_prefix_tinted(
     x
 }
 
+/// final-a: the width of the lane's `❯` sigil in the terminal font — the
+/// one column every leading glyph of the strip centres on.
+fn lead_sigil_w(painter: &egui::Painter, font: &FontId) -> f32 {
+    painter
+        .layout_no_wrap("\u{276f}".into(), font.clone(), super::TEXT)
+        .size()
+        .x
+}
+
 /// Top of a `h`-tall text row centered in `row`, snapped to the physical
 /// pixel grid. EVERY text the lane paints on its row (sigil, cwd, the live
 /// editor, the frozen submit ghost) takes its top from here: unsnapped, the
@@ -6164,6 +6348,8 @@ pub fn show(
         comp_request: None,
     };
     let now = Instant::now();
+    // final-a: the grid rides up only under a grown editor (set below).
+    let prev_lift = std::mem::take(&mut state.grid_lift);
     let inputs = state.gate_inputs(backend, recs, running, now);
     // r2-04: what the history features (Up/Down recall, the ghost, Ctrl-R)
     // walk — scoped to the shell in front. Everything else (gating, the
@@ -7156,7 +7342,11 @@ pub fn show(
                 super::draw_icon(
                     &painter,
                     Rect::from_center_size(
-                        Pos2::new(lane_x + cell_w / 2.0 + 1.0, strip_rect.center().y),
+                        // final-a: on the `❯`'s centre, like every lane glyph.
+                        Pos2::new(
+                            lane_x + lead_sigil_w(&painter, &font) / 2.0,
+                            strip_rect.center().y,
+                        ),
                         Vec2::splat(12.0),
                     ),
                     super::Icon::Search,
@@ -7184,6 +7374,10 @@ pub fn show(
             // as a command would be a lie — plain TEXT, geometry-identical
             // (same simple-job shape as highlight.rs's empty branch).
             let hl_plain = searching;
+            // final-a: a draft that may hold a password typed ahead of a
+            // credential opener paints masked (one `•` per character, line
+            // breaks kept so the rows and the caret map stay true).
+            let masked = !searching && state.mask_draft(now);
             // r3-03: the upward editor's first row starts after the `❯ cwd`
             // prefix painted on it (a leading space on the first section —
             // wrapping and the caret both honour it); continuation rows start
@@ -7192,7 +7386,21 @@ pub fn show(
             let lead = if popped { (x - lane_x).max(0.0) } else { 0.0 };
             let mut hl_layouter =
                 move |lui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                    let mut job = if hl_plain {
+                    let mut job = if masked {
+                        let dots: String = buf
+                            .as_str()
+                            .chars()
+                            .map(|c| if c == '\n' { c } else { '\u{2022}' })
+                            .collect();
+                        let mut j = egui::text::LayoutJob::simple(
+                            dots,
+                            hl_font.clone(),
+                            super::TEXT,
+                            wrap_width,
+                        );
+                        j.keep_trailing_whitespace = true;
+                        j
+                    } else if hl_plain {
                         let mut j = egui::text::LayoutJob::simple(
                             buf.as_str().to_owned(),
                             hl_font.clone(),
@@ -7237,8 +7445,23 @@ pub fn show(
                 let rows = hl_layouter(ui, &state.draft, wrap_w).rows.len().max(n_lines);
                 let vis = upward_rows(rows, text_h, last_top, grid_rect);
                 let ed_top = last_top - (vis - 1) as f32 * text_h;
-                let band_top =
-                    grid_row_floor(grid_rect, backend.size.cell_height, ed_top - 2.0);
+                // final-a: the newest output rides up ABOVE the editor (a
+                // terminal pushes output up as its input line grows): the
+                // grid's content lifts so its last row ends exactly where
+                // the editor's first row starts, and the editor's rows
+                // continue the grid's row rhythm below it. Nothing is
+                // painted over. Display only — no PTY change; it drops back
+                // the frame the draft shrinks.
+                let lift = upward_lift(grid_rect, ed_top, ppp);
+                state.grid_lift = lift;
+                if (lift - prev_lift).abs() > 0.01 {
+                    ui.ctx().request_repaint();
+                }
+                let band_top = if lift > 0.0 {
+                    ed_top
+                } else {
+                    grid_row_floor(grid_rect, backend.size.cell_height, ed_top - 2.0)
+                };
                 queue_floor = Some(band_top);
                 let pop_id = Id::new(("composer_pop", terminal_id));
                 // (Neon r3 #13) Under an overlay (History popup, launcher,
@@ -7276,6 +7499,7 @@ pub fn show(
                             .show(aui, |aui| {
                                 let te = egui::TextEdit::multiline(&mut state.draft)
                                     .id(ed_id)
+                                    .password(masked)
                                     .font(font.clone())
                                     .layouter(&mut hl_layouter)
                                     .desired_rows(1)
@@ -7314,6 +7538,11 @@ pub fn show(
                 tail_w = (last_w - x).max(0.0);
                 resp
             } else {
+                // final-a: the grid painted this frame with the old lift; the
+                // next frame paints it at the new one.
+                if prev_lift > 0.0 {
+                    ui.ctx().request_repaint();
+                }
                 // The draft's row is centered on the strip exactly like the
                 // `❯ cwd` prefix and the frozen submit ghost (all three at
                 // `center - row_h/2`), so the draft shares their baseline and
@@ -7378,6 +7607,7 @@ pub fn show(
                 // history ghost right after the draft's last glyph.
                 let te = egui::TextEdit::multiline(&mut state.draft)
                     .id(ed_id)
+                    .password(masked)
                     .font(font.clone())
                     .layouter(&mut hl_layouter)
                     .desired_rows(1)
@@ -7453,6 +7683,7 @@ pub fn show(
                     && !state.tab_active()
                     && state.recall.is_none()
                     && !searching
+                    && !masked
                 {
                     if let Some(rest) =
                         history_ghost(hrecs, &state.draft, &state.tab_fam(prompt_cwd), prompt_cwd)
@@ -7515,6 +7746,11 @@ pub fn show(
             // the grid, killing the arm (Bug 1).
             if resp.has_focus() {
                 state.want_focus = false;
+            }
+            // final-a: typed while the credential window was live: it stays
+            // masked once the window closes, until the draft is emptied.
+            if masked && !state.draft.is_empty() {
+                state.draft_masked = true;
             }
 
             if submit_now {
@@ -7973,8 +8209,13 @@ pub fn show(
             // text slot holds right now (`❯ Compose`, `Retry ▸`) — on a
             // narrow window a long label stops short instead of painting
             // over the controls.
-            let icon_c = Pos2::new(lane_x + 8.0, strip_rect.center().y);
-            let label_x = lane_x + 22.0;
+            // final-a: every leading glyph (⌨, the busy dot, the lock, the
+            // spinner) centres on the `❯` the Compose lane paints at
+            // `lane_x`, and the label starts on the Compose text column
+            // (clear of the widest icon, the 16px keyboard).
+            let sigil_w = lead_sigil_w(&painter, &font);
+            let icon_c = Pos2::new(lane_x + sigil_w / 2.0, strip_rect.center().y);
+            let label_x = (lane_x + sigil_w + 8.0).max(icon_c.x + 12.0);
             let compose_w = painter
                 .layout_no_wrap(
                     "\u{276f} Compose".into(),
@@ -8316,22 +8557,23 @@ pub fn show(
                         let dur = fmt_elapsed(
                             now_ms().saturating_sub(rec.started_ms),
                         );
-                        // The elapsed time is the live part: the command
-                        // gives up characters before the timer is clipped.
-                        let dur_w = lp
-                            .layout_no_wrap(
-                                dur.clone(),
-                                FontId::proportional(11.0),
-                                super::TEXT_MUTED,
-                            )
-                            .size()
-                            .x;
                         // r3-03: the command in the TERMINAL's mono face on
                         // the lane's text baseline (the `❯ cwd` row's), then
                         // ` · elapsed` — it reads like the command line it is.
+                        // final-a: the elapsed tail is in the same mono face
+                        // on the same baseline, one cell after the command
+                        // (it was the proportional UI font, smaller and low).
                         let mono = font.clone();
                         let char_w = ui.fonts_mut(|f| f.glyph_width(&mono, 'm')).max(1.0);
-                        let fit = ((lane_right - label_x - 20.0 - dur_w) / char_w).floor();
+                        // The elapsed time is the live part: the command
+                        // gives up characters before the timer is clipped.
+                        let dg = lp.layout_no_wrap(
+                            format!("\u{b7} {dur}"),
+                            mono.clone(),
+                            super::TEXT_MUTED,
+                        );
+                        let dur_w = dg.size().x;
+                        let fit = ((lane_right - label_x - char_w - dur_w) / char_w).floor();
                         let cmd = super::middle_ellipsize(
                             &rec.cmd.replace(['\r', '\n'], " "),
                             (fit.max(8.0) as usize).min(48),
@@ -8346,7 +8588,7 @@ pub fn show(
                             g,
                             super::TEXT_SECONDARY,
                         );
-                        busy_text_end = Some(label_x + cw + 20.0 + dur_w);
+                        busy_text_end = Some(label_x + cw + char_w + dur_w);
                         // cli-strip-parity: no CLI caption here any more — an
                         // attributed CLI session no longer reaches this arm at
                         // all (`LaneContent::CliSession` above collapses the
@@ -8354,11 +8596,12 @@ pub fn show(
                         // left is the ORDINARY busy row, unchanged: a long
                         // `cargo build` keeps its pulsing dot, command and
                         // live elapsed timer exactly as before.
-                        lp.text(
-                            Pos2::new(label_x + 8.0 + cw, strip_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            format!("\u{b7} {dur}"),
-                            FontId::proportional(11.0),
+                        lp.galley(
+                            Pos2::new(
+                                label_x + cw + char_w,
+                                row_top(strip_rect, dg.size().y, painter.pixels_per_point()),
+                            ),
+                            dg,
                             super::TEXT_MUTED,
                         );
                     }
@@ -9089,7 +9332,9 @@ mod paint_tests {
             })
             .expect("the band over the rows the draft rises into");
         assert!(band.min.x <= STRIP.min.x, "covers the failure gutter");
-        let bottom = GRID.max.y - super::super::term_view::PAD_B;
+        // final-a: on a row edge of the LIFTED grid (the content rides up by
+        // `grid_lift`, so no output row is sliced or covered).
+        let bottom = GRID.max.y - super::super::term_view::PAD_B - st.grid_lift;
         let k = (bottom - band.min.y) / 16.0;
         assert!((k - k.round()).abs() < 1e-3, "band top {} is a grid row edge", band.min.y);
         assert!(band.min.y <= t.pos.y, "the band covers every draft row");
@@ -9172,7 +9417,18 @@ mod paint_tests {
         assert_eq!(placeholder_text(false, false, false, false, false), "Type a command\u{2026}");
         assert!(placeholder_text(false, false, false, true, false).starts_with("Type to queue"));
         assert!(placeholder_text(false, false, false, true, true).contains("program"));
-        assert_eq!(placeholder_text(false, true, false, true, false), "search history");
+        assert_eq!(placeholder_text(false, true, false, true, false), "Search history\u{2026}");
+        // final-a: one voice — every placeholder is sentence case.
+        for args in [
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, false, false, true),
+            (false, false, false, true, false),
+            (false, false, false, false, false),
+        ] {
+            let p = placeholder_text(args.0, args.1, args.2, args.3, args.4);
+            assert!(p.starts_with(|c: char| c.is_uppercase()), "{p:?} is sentence case");
+        }
         assert_eq!(placeholder_text(false, false, true, false, false), "");
         assert!(placeholder_text(true, true, true, true, true).starts_with("Reconnecting"));
         assert_eq!(
@@ -9371,6 +9627,97 @@ mod paint_tests {
         let row = text_shape(&shapes, "git status --short").expect("a result row");
         assert_eq!(row.pos.x, lane_x, "on the grid's text column");
         assert!(text_shape(&shapes, "C:\\Temp").is_none(), "the search cue replaces `❯ cwd`");
+    }
+
+    /// final-a (judges: "the busy lane mixes two fonts and baselines"; "the
+    /// three strip modes put their leading glyph at three x positions"):
+    /// the busy lane's `· 47s` is the command's own mono face on its
+    /// baseline, one cell after it, and the busy dot centres on the `❯`.
+    #[test]
+    fn the_busy_lane_is_one_mono_line_and_its_dot_sits_on_the_sigil() {
+        let mut bot = rec_cmd("python3 bot.py");
+        bot.end_off = None;
+        bot.started_ms = now_ms().saturating_sub(47_000);
+        let h = Harness::new(vec![bot]);
+        // The sigil's centre in the Compose lane.
+        let mut armed_st = armed(&h.b, &[]);
+        let (_, shapes) = h.frame(&mut armed_st, vec![], None);
+        let sigil = text_shape(&shapes, "\u{276f}").expect("the lane sigil");
+        let sigil_c = sigil.pos.x + sigil.galley.size().x / 2.0;
+        // The busy lane (the program kept the keys: Raw(Busy)).
+        let mut st = ComposerState {
+            mode: ComposerMode::Raw(RawReason::Busy),
+            cold: false,
+            ..Default::default()
+        };
+        let (_, shapes) = h.frame(&mut st, vec![], None);
+        let cmd = text_shape(&shapes, "python3 bot.py").expect("the command");
+        let dur = texts(&shapes)
+            .into_iter()
+            .find(|t| t.galley.text().starts_with("\u{b7} "))
+            .expect("the elapsed tail");
+        assert_eq!(dur.galley.text(), "\u{b7} 47s");
+        let font = |t: &egui::epaint::TextShape| t.galley.job.sections[0].format.font_id.clone();
+        assert_eq!(font(dur), font(cmd), "one font: the command's mono face");
+        assert_eq!(baseline(dur), baseline(cmd), "one baseline");
+        let cell = cmd.galley.size().x / "python3 bot.py".len() as f32;
+        assert!(
+            (dur.pos.x - (cmd.pos.x + cmd.galley.size().x + cell)).abs() < 0.01,
+            "one cell of space after the command"
+        );
+        let dot = shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Circle(c) if (c.radius - 3.5).abs() < 0.01 => Some(c.center),
+                _ => None,
+            })
+            .expect("the busy dot");
+        assert!((dot.x - sigil_c).abs() < 0.01, "dot {} on the sigil's centre {sigil_c}", dot.x);
+    }
+
+    /// final-a (every judge: "the 4-line editor covers `error: …`"): the
+    /// upward editor pushes the newest output up instead of painting over
+    /// it. The grid lifts so its last row ends exactly where the editor's
+    /// first row starts (the editor continues the grid's rows), the band
+    /// behind the editor starts there too (no output row under it), and a
+    /// draft that fits the strip again lifts nothing.
+    #[test]
+    fn the_upward_editor_lifts_the_output_instead_of_covering_it() {
+        let h = Harness::new(Vec::new());
+        let mut st = armed(&h.b, &h.recs);
+        h.frame(&mut st, vec![], None);
+        assert_eq!(st.grid_lift, 0.0, "a one-row draft lifts nothing");
+        let draft = "echo one\necho two\necho three\necho four";
+        st.draft = draft.into();
+        set_caret_chars(&h.ctx, ed_id(), draft.chars().count());
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = h.frame(&mut st, vec![], None).1;
+        }
+        let t = draft_shape(&shapes, draft);
+        let bottom = GRID.max.y - super::super::term_view::PAD_B;
+        assert!(st.grid_lift > 16.0, "lifted by the editor's extra rows ({})", st.grid_lift);
+        assert!(
+            (bottom - st.grid_lift - t.pos.y).abs() < 0.51,
+            "the newest output row ends at the editor's first row ({} vs {})",
+            bottom - st.grid_lift,
+            t.pos.y
+        );
+        let band = shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Rect(r)
+                    if r.fill == super::super::TERM_BG && r.rect.max.y == STRIP.min.y =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("the editor's band");
+        assert!(band.min.y >= bottom - st.grid_lift - 0.51, "the band covers no output row");
+        st.draft = "ls".into();
+        h.frame(&mut st, vec![], None);
+        assert_eq!(st.grid_lift, 0.0, "back down with the draft");
     }
 
     #[test]
