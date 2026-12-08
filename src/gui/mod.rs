@@ -183,6 +183,7 @@ pub mod lifecycle_ui;
 mod modals;
 /// Hover-peek for the collapsed rail: pure state machine + flyout overlay.
 mod rail_peek;
+mod row_list;
 mod settings;
 /// DEV-ONLY: screenshot staging for scripts/polish-shots.ps1 (sandbox only).
 mod shot_stage;
@@ -1289,6 +1290,11 @@ struct BlocksPanel {
     /// panel stops lowercasing all 500 recs at 60fps (LOW-12).
     cache_key: (String, bool, u64),
     rows: Vec<usize>,
+    /// Whole-row scroll from the top (newest first; S4, r3-07). Back to the
+    /// top when the filter or the Failures toggle changes the list.
+    scroll: row_list::RowScroll,
+    /// The open frame's focus grab is still owed (see `blocks_panel_ui`).
+    needs_focus: bool,
 }
 
 impl BlocksPanel {
@@ -1299,8 +1305,67 @@ impl BlocksPanel {
             // Impossible stamp ⇒ first frame always computes.
             cache_key: (String::new(), false, u64::MAX),
             rows: Vec::new(),
+            scroll: row_list::RowScroll::default(),
+            needs_focus: true,
         }
     }
+}
+
+/// Blocks panel geometry (r3-07): the inner margin, the ONE text column the
+/// filter's text and every command share, the row pitch, and the rows shown
+/// before the list scrolls (10 × 30 = the old 300-odd-point list, now whole
+/// rows).
+const BLK_PAD: f32 = 10.0;
+const BLK_TEXT_X: f32 = 10.0;
+const BLK_PITCH: f32 = 30.0;
+const BLK_ROWS: usize = 10;
+
+/// The Blocks panel's right edge: 8pt past the titlebar button that opens
+/// it, kept inside the content area (12pt margins); the content edge when
+/// the button has not painted.
+fn blocks_panel_right(central: Rect, btn: Option<Rect>, width: f32) -> f32 {
+    let lo = central.min.x + 12.0 + width;
+    let hi = (central.max.x - 12.0).max(lo);
+    btn.map(|b| b.max.x + 8.0).unwrap_or(hi).clamp(lo, hi)
+}
+
+/// A Blocks row's right-side meta: `✕ 101 · 26 ms · just now`. The status
+/// leads only when it says something (failed in red, still running in the
+/// accent); the absence of red is success. r3-07: the code used to sit
+/// LEFT of the command as a prefix, breaking the command column, and the
+/// duration ran into the age.
+fn block_meta_job(r: &BlockRec, ago: String) -> egui::text::LayoutJob {
+    let f = FontId::proportional(11.0);
+    let fmt = |c: Color32| egui::text::TextFormat::simple(f.clone(), c);
+    let sep = " \u{00b7} ";
+    let mut job = egui::text::LayoutJob::default();
+    match (r.end_off, r.exit) {
+        (None, _) => {
+            job.append("running\u{2026}", 0.0, fmt(ACCENT));
+            job.append(sep, 0.0, fmt(TEXT_MUTED));
+        }
+        (Some(_), Some(code)) if code != 0 => {
+            job.append(&format!("\u{2715} {code}"), 0.0, fmt(DANGER));
+            job.append(sep, 0.0, fmt(TEXT_MUTED));
+        }
+        _ => {}
+    }
+    if let Some(e) = r.ended_ms {
+        job.append(
+            &term_view::fmt_duration(e.saturating_sub(r.started_ms)),
+            0.0,
+            fmt(TEXT_MUTED),
+        );
+        job.append(sep, 0.0, fmt(TEXT_MUTED));
+    }
+    if r.truncated {
+        // Journal compaction cut this block's output; Copy output will be
+        // partial.
+        job.append("trimmed", 0.0, fmt(TEXT_FAINT));
+        job.append(sep, 0.0, fmt(TEXT_MUTED));
+    }
+    job.append(&ago, 0.0, fmt(TEXT_MUTED));
+    job
 }
 
 /// Cross-session history popup state (P4 §3.3), anchored above the composer
@@ -1319,8 +1384,9 @@ struct HistoryPopup {
     /// force O(total recs) work under the user's pointer while they read the
     /// list (LOW-13). The first build (built == u64::MAX) is never delayed.
     built_at: Instant,
-    /// A keyboard move this frame: nudge the scroll so `sel` stays visible.
-    kb_moved: bool,
+    /// Whole-row scroll, anchored at the bottom: S2 puts the newest entry
+    /// nearest the input, and S4 never shows half a row (r3-07).
+    scroll: row_list::RowScroll,
 }
 
 impl HistoryPopup {
@@ -1332,9 +1398,75 @@ impl HistoryPopup {
             entries: Vec::new(),
             built: u64::MAX, // != any stamp ⇒ first frame builds
             built_at: Instant::now(),
-            kb_moved: false,
+            scroll: row_list::RowScroll::bottom(),
         }
     }
+}
+
+/// Rows the History popup shows at most before it scrolls (S2: the same
+/// cap as the Ctrl-R overlay).
+const HIST_ROWS: usize = 8;
+
+/// History popup arrow keys (r3-07, S2). The list reads bottom-up, newest
+/// nearest the input, while `sel` indexes the hits best-first. So Up (toward
+/// older entries, visually up) is `sel + 1`, and Down is `sel - 1`. Round 2
+/// listed newest at the top, where Up meant `sel - 1`.
+fn hist_key_nav(sel: usize, n: usize, up: bool, down: bool) -> usize {
+    let mut s = sel.min(n.saturating_sub(1));
+    if up && s + 1 < n {
+        s += 1;
+    }
+    if down && s > 0 {
+        s -= 1;
+    }
+    s
+}
+
+/// Commands not worth recalling: retyping `exit` is quicker than finding
+/// it. r3-07: the dead `scratch` tab's `exit` was the popup's TOP
+/// suggestion, highlighted, the first thing Enter would insert.
+fn hist_is_noise(cmd: &str) -> bool {
+    matches!(
+        cmd.trim().to_ascii_lowercase().as_str(),
+        "exit" | "logout" | "clear" | "cls" | "exit 0"
+    )
+}
+
+/// A History row's right-side meta: `✕ 101 · build-box ×2 · 2m ago`. The
+/// status leads only when it says something (failed, or still running);
+/// the terminal name is dimmed when that terminal is gone. `max_w` caps the
+/// whole line (the terminal name is cut first).
+fn hist_meta_job(e: &history::HistEntry, max_w: f32) -> egui::text::LayoutJob {
+    let f = FontId::proportional(11.0);
+    let fmt = |c: Color32| egui::text::TextFormat::simple(f.clone(), c);
+    let sep = " \u{00b7} ";
+    let mut job = egui::text::LayoutJob::default();
+    if e.open {
+        job.append("running", 0.0, fmt(ACCENT));
+        job.append(sep, 0.0, fmt(TEXT_MUTED));
+    } else if let Some(code) = e.exit.filter(|&x| x != 0) {
+        // Wide codes (NTSTATUS -1073741510, a Ctrl+C) say nothing a bare ✕
+        // does not.
+        let txt = if (-99..=999).contains(&code) {
+            format!("\u{2715} {code}")
+        } else {
+            "\u{2715}".to_string()
+        };
+        job.append(&txt, 0.0, fmt(DANGER));
+        job.append(sep, 0.0, fmt(TEXT_MUTED));
+    }
+    job.append(
+        &middle_ellipsize(&e.term_name, 28),
+        0.0,
+        fmt(if e.term_dead { TEXT_FAINT } else { TEXT_MUTED }),
+    );
+    if e.count > 1 {
+        job.append(&format!(" \u{00d7}{}", e.count), 0.0, fmt(TEXT_MUTED));
+    }
+    job.append(sep, 0.0, fmt(TEXT_MUTED));
+    job.append(&time_ago_ms(e.last_ms), 0.0, fmt(TEXT_MUTED));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(40.0));
+    job
 }
 
 /// What the central panel is showing (V-C).
@@ -5118,9 +5250,20 @@ impl App {
         }
         // r2-07 Neon #14: a dialog above owns Esc and the keyboard.
         let yield_keys = self.dialog_owns_keys();
-        if !yield_keys && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.blocks_panel = None;
-            return;
+        // r3-07 (Neon #14): Esc peels one layer, like the launcher's: a
+        // typed filter first, then the panel, whose keyboard goes back to the
+        // composer. Consumed, so the composer under it never sees it too.
+        if !yield_keys
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            match self.blocks_panel.as_mut() {
+                Some(p) if !p.filter.is_empty() => p.filter.clear(),
+                _ => {
+                    self.blocks_panel = None;
+                    self.refocus_composer();
+                    return;
+                }
+            }
         }
         enum Act {
             CopyOut(u64),
@@ -5136,8 +5279,11 @@ impl App {
             .map(|b| -(b.term.grid().display_offset() as i32))
             .unwrap_or(0);
         let btn_rect = self.blocks_btn_rect;
-        let width = 440.0;
-        let pos = Pos2::new(central.max.x - width - 12.0, central.min.y + 4.0);
+        let width = 440.0_f32.min(central.width() - 24.0).max(260.0);
+        // r3-07 (Neon #15): the panel hangs under the titlebar button that
+        // opened it (its right edge 8pt past the button's), instead of at the
+        // window's far edge ~160pt away; clamped inside the content area.
+        let pos = Pos2::new(blocks_panel_right(central, btn_rect, width) - width, central.min.y + 4.0);
         {
             let Some(panel) = self.blocks_panel.as_mut() else { return };
             let Some(list) = self.blocks.get_mut(&id) else { return };
@@ -5176,6 +5322,10 @@ impl App {
             // change or new Blocks frames only (LOW-12).
             let key = (panel.filter.clone(), panel.failed_only, self.blocks_stamp);
             if panel.cache_key != key {
+                if panel.cache_key.0 != key.0 || panel.cache_key.1 != key.1 {
+                    // A different list: start at its newest row.
+                    panel.scroll = row_list::RowScroll::default();
+                }
                 let filter_lc = panel.filter.to_lowercase();
                 panel.rows = list
                     .recs
@@ -5210,238 +5360,298 @@ impl App {
                         spread: 0,
                         color: Color32::from_black_alpha(140),
                     })
-                    .inner_margin(Margin::same(10))
+                    .inner_margin(Margin::same(BLK_PAD as i8))
                     .show(ui, |ui| {
-                        ui.set_width(width - 20.0);
-                        ui.horizontal(|ui| {
-                            let te = ui.add(
-                                egui::TextEdit::singleline(&mut panel.filter)
-                                    .desired_width(170.0)
-                                    .hint_text("Filter commands")
-                                    .font(FontId::proportional(12.0))
-                                    .margin(Margin::symmetric(8, 5)),
+                        let inner_w = width - 2.0 * BLK_PAD;
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        // ── header: [filter ........] [● Failures 1] [^][v]
+                        // r3-07: the filter spans the header (it was a 170pt
+                        // pill in a 440pt panel), its text on the SAME
+                        // column as the commands below it.
+                        let (hrect, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, 28.0), Sense::hover());
+                        let nav_w = 2.0 * 28.0 + 4.0;
+                        let chip_font = FontId::proportional(11.0);
+                        let chip_txt = if failed_total > 0 {
+                            format!("Failures {failed_total}")
+                        } else {
+                            "Failures".into()
+                        };
+                        let cg = ui.painter().layout_no_wrap(chip_txt, chip_font, Color32::PLACEHOLDER);
+                        let dot_w = if failed_total > 0 { 10.0 } else { 0.0 };
+                        let chip_w = cg.size().x + dot_w + 20.0;
+                        let chip_rect = Rect::from_min_size(
+                            Pos2::new(hrect.max.x - nav_w - 8.0 - chip_w, hrect.center().y - 12.0),
+                            Vec2::new(chip_w, 24.0),
+                        );
+                        let well = Rect::from_min_max(
+                            hrect.min,
+                            Pos2::new(chip_rect.min.x - 8.0, hrect.max.y),
+                        );
+                        ui.painter().rect_filled(well, CornerRadius::same(6), SURFACE_2);
+                        let te_rect = Rect::from_min_max(
+                            Pos2::new(well.min.x + BLK_TEXT_X, well.min.y),
+                            Pos2::new(well.max.x - 8.0, well.max.y),
+                        );
+                        let mut tui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(te_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        let te = tui.add(
+                            egui::TextEdit::singleline(&mut panel.filter)
+                                .font(FontId::proportional(12.0))
+                                .frame(egui::Frame::NONE)
+                                .margin(Margin::ZERO)
+                                .desired_width(te_rect.width()),
+                        );
+                        if panel.filter.is_empty() {
+                            launcher::paint_placeholder(
+                                ui.painter(),
+                                te.rect,
+                                "Filter commands",
+                                FontId::proportional(12.0),
                             );
-                            if !yield_keys {
-                                te.request_focus();
-                            }
-                            let chip_label = if failed_total > 0 {
-                                format!("Failures {failed_total}")
+                        }
+                        // Take focus when nothing holds it (Neon #14; the
+                        // history popup's polish-10 rule): re-requesting it
+                        // every frame fought every other field and IME.
+                        // The first frame takes it from wherever it was (the
+                        // composer), like the history popup's open-frame
+                        // grab.
+                        if !yield_keys
+                            && !te.has_focus()
+                            && (std::mem::take(&mut panel.needs_focus)
+                                || ui.ctx().memory(|m| m.focused().is_none()))
+                        {
+                            te.request_focus();
+                        }
+                        // The Failures toggle as a CHIP (r3-07): a pill with
+                        // a red dot while there are failures, a red wash
+                        // while it filters, a lift on hover. It was bare
+                        // text that read as a counter, not a control (the
+                        // S3 Secondary/tone look; see the report).
+                        let cresp = ui
+                            .interact(chip_rect, Id::new(("blocks_fail_chip", id)), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(if panel.failed_only {
+                                "Show every command"
                             } else {
-                                "Failures".into()
-                            };
-                            if ui
-                                .selectable_label(
-                                    panel.failed_only,
-                                    RichText::new(chip_label).size(11.0),
-                                )
-                                .clicked()
-                            {
-                                panel.failed_only = !panel.failed_only;
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if nav_icon_button(
-                                    ui,
-                                    Icon::ChevronDown,
-                                    next_fail.is_some(),
-                                    "Next failed command",
-                                    "No failed commands in view history",
-                                ) {
-                                    if let Some((off, l)) = next_fail {
-                                        acts.push(Act::Jump(off, l));
-                                    }
-                                }
-                                if nav_icon_button(
-                                    ui,
-                                    Icon::ChevronUp,
-                                    prev_fail.is_some(),
-                                    "Previous failed command",
-                                    "No failed commands in view history",
-                                ) {
-                                    if let Some((off, l)) = prev_fail {
-                                        acts.push(Act::Jump(off, l));
-                                    }
-                                }
+                                "Show only failed commands"
                             });
-                        });
-                        ui.add_space(8.0);
-                        egui::ScrollArea::vertical().max_height(360.0).show_rows(
-                            ui,
-                            34.0,
-                            rows.len(),
-                            |ui, range| {
-                                for &ri in &rows[range] {
-                                    let r = &list.recs[ri];
-                                    let anchor_line = in_grid
-                                        .then(|| {
-                                            anchors
-                                                .binary_search_by_key(&r.start_off, |a| {
-                                                    a.start_off
-                                                })
-                                                .ok()
-                                                .map(|ai| anchors[ai].line)
-                                        })
-                                        .flatten();
-                                    let (rect, rowresp) = ui.allocate_exact_size(
-                                        Vec2::new(ui.available_width(), 34.0),
+                        let ht = ui.ctx().animate_bool_with_time(cresp.id, cresp.hovered(), HOVER_T);
+                        let fill = if panel.failed_only {
+                            DANGER.gamma_multiply(0.22)
+                        } else {
+                            lerp_col(SURFACE_2, SURFACE_3, ht)
+                        };
+                        ui.painter().rect_filled(chip_rect, CornerRadius::same(12), fill);
+                        let mut tx = chip_rect.min.x + 10.0;
+                        if failed_total > 0 {
+                            ui.painter().circle_filled(
+                                Pos2::new(tx + 3.0, chip_rect.center().y),
+                                3.0,
+                                DANGER,
+                            );
+                            tx += dot_w;
+                        }
+                        let ccol = if panel.failed_only {
+                            TEXT
+                        } else {
+                            lerp_col(TEXT_SECONDARY, TEXT, ht)
+                        };
+                        ui.painter().galley(
+                            Pos2::new(tx, chip_rect.center().y - cg.size().y / 2.0),
+                            cg,
+                            ccol,
+                        );
+                        if cresp.clicked() {
+                            panel.failed_only = !panel.failed_only;
+                        }
+                        let mut nui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(Rect::from_min_max(
+                                    Pos2::new(hrect.max.x - nav_w, hrect.min.y),
+                                    hrect.max,
+                                ))
+                                .layout(Layout::right_to_left(Align::Center)),
+                        );
+                        if nav_icon_button(
+                            &mut nui,
+                            Icon::ChevronDown,
+                            next_fail.is_some(),
+                            "Next failed command",
+                            "No failed commands in view history",
+                        ) {
+                            if let Some((off, l)) = next_fail {
+                                acts.push(Act::Jump(off, l));
+                            }
+                        }
+                        if nav_icon_button(
+                            &mut nui,
+                            Icon::ChevronUp,
+                            prev_fail.is_some(),
+                            "Previous failed command",
+                            "No failed commands in view history",
+                        ) {
+                            if let Some((off, l)) = prev_fail {
+                                acts.push(Act::Jump(off, l));
+                            }
+                        }
+                        ui.add_space(6.0);
+                        if rows.is_empty() {
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(inner_w, BLK_PITCH), Sense::hover());
+                            ui.painter().text(
+                                Pos2::new(r.min.x + BLK_TEXT_X, r.center().y),
+                                Align2::LEFT_CENTER,
+                                if list.recs.is_empty() {
+                                    "No commands yet"
+                                } else {
+                                    "No matching commands"
+                                },
+                                FontId::proportional(11.0),
+                                TEXT_MUTED,
+                            );
+                            return;
+                        }
+                        // S4: whole rows only, a fade where the list goes on.
+                        let n = rows.len();
+                        let spec = row_list::ListSpec {
+                            n,
+                            visible: row_list::visible_rows(n, BLK_ROWS, f32::INFINITY, BLK_PITCH),
+                            pitch: BLK_PITCH,
+                            width: inner_w,
+                            host: SURFACE,
+                        };
+                        row_list::show(ui, &mut panel.scroll, spec, |ui, d, rect| {
+                            let r = &list.recs[rows[d]];
+                            let anchor_line = in_grid
+                                .then(|| {
+                                    anchors
+                                        .binary_search_by_key(&r.start_off, |a| a.start_off)
+                                        .ok()
+                                        .map(|ai| anchors[ai].line)
+                                })
+                                .flatten();
+                            let rowresp = ui.interact(
+                                rect,
+                                ui.id().with(("blkrow_r", r.start_off)),
+                                Sense::click(),
+                            );
+                            let hovered = ui.rect_contains_pointer(rect);
+                            let p = ui.painter().clone();
+                            if hovered {
+                                p.rect_filled(rect, CornerRadius::same(6), SURFACE_2);
+                            }
+                            let failed = r.end_off.is_some() && r.exit.is_some_and(|e| e != 0);
+                            if failed {
+                                // The grid's failure gutter, in miniature:
+                                // failures scan from the left edge while the
+                                // commands keep ONE column (r3-07: the old
+                                // `✕ 101` prefix pushed failed commands 4px
+                                // right of the rest, and left a blank 36px
+                                // gutter on every other row).
+                                p.rect_filled(
+                                    Rect::from_min_max(
+                                        Pos2::new(rect.min.x + 2.0, rect.min.y + 6.0),
+                                        Pos2::new(rect.min.x + 4.0, rect.max.y - 6.0),
+                                    ),
+                                    CornerRadius::same(1),
+                                    DANGER,
+                                );
+                            }
+                            let cmd_right = if hovered {
+                                // Mini action cluster, mirroring the in-grid
+                                // toolbar.
+                                let kinds = [
+                                    (Icon::Copy, "Copy command"),
+                                    (Icon::CopyLines, "Copy output"),
+                                    (Icon::Rerun, if can_rerun { "Run again" } else { "Shell is busy" }),
+                                ];
+                                for (k, (icon, tip)) in kinds.into_iter().enumerate() {
+                                    let bx = rect.max.x - 8.0 - (3 - k) as f32 * 22.0;
+                                    let brect = Rect::from_min_size(
+                                        Pos2::new(bx, rect.center().y - 9.0),
+                                        Vec2::splat(18.0),
+                                    );
+                                    let bresp = ui.interact(
+                                        brect,
+                                        ui.id().with(("blkrow", r.start_off, k)),
                                         Sense::click(),
                                     );
-                                    let hovered = rowresp.hovered();
-                                    let p = ui.painter().clone();
-                                    if hovered {
-                                        p.rect_filled(rect, CornerRadius::same(6), SURFACE_2);
+                                    let dim = k == 2 && !can_rerun;
+                                    if bresp.hovered() && !dim {
+                                        p.rect_filled(brect, CornerRadius::same(4), OV_HOVER);
                                     }
-                                    let failed = r.end_off.is_some()
-                                        && r.exit.is_some_and(|e| e != 0);
-                                    let open = r.end_off.is_none();
-                                    // Status glyph: quiet for success — the
-                                    // absence of red IS the success state.
-                                    if open {
-                                        p.circle_filled(
-                                            Pos2::new(rect.min.x + 16.0, rect.center().y),
-                                            3.0,
-                                            ACCENT,
-                                        );
-                                    } else if failed {
-                                        p.text(
-                                            Pos2::new(rect.min.x + 8.0, rect.center().y),
-                                            Align2::LEFT_CENTER,
-                                            format!("\u{2715} {}", r.exit.unwrap_or(0)),
-                                            FontId::proportional(10.0),
-                                            DANGER,
-                                        );
-                                    } else if r.exit.is_none() {
-                                        p.text(
-                                            Pos2::new(rect.min.x + 12.0, rect.center().y),
-                                            Align2::LEFT_CENTER,
-                                            "\u{2014}",
-                                            FontId::proportional(10.0),
-                                            TEXT_FAINT,
-                                        );
-                                    }
-                                    // Command, ellipsized into its lane.
-                                    let cmd_col =
-                                        if anchor_line.is_some() { TEXT } else { TEXT_MUTED };
-                                    let cmd_one = r.cmd.replace(['\r', '\n'], " ");
-                                    let lane_w = rect.width() - 40.0 - 130.0;
-                                    let galley = p.layout_no_wrap(
-                                        cmd_one,
-                                        FontId::monospace(12.0),
-                                        cmd_col,
+                                    draw_icon(
+                                        &p,
+                                        brect.shrink(2.0),
+                                        icon,
+                                        if dim {
+                                            TEXT_FAINT
+                                        } else if bresp.hovered() {
+                                            TEXT
+                                        } else {
+                                            TEXT_SECONDARY
+                                        },
                                     );
-                                    let cp = p.with_clip_rect(Rect::from_min_max(
-                                        Pos2::new(rect.min.x + 40.0, rect.min.y),
-                                        Pos2::new(rect.min.x + 40.0 + lane_w, rect.max.y),
-                                    ));
-                                    cp.galley(
-                                        Pos2::new(
-                                            rect.min.x + 40.0,
-                                            rect.center().y - galley.size().y / 2.0,
-                                        ),
-                                        galley,
-                                        cmd_col,
-                                    );
-                                    if hovered {
-                                        // Mini action cluster, mirroring the
-                                        // in-grid toolbar.
-                                        let kinds = [
-                                            (Icon::Copy, "Copy command"),
-                                            (Icon::CopyLines, "Copy output"),
-                                            (Icon::Rerun, if can_rerun { "Run again" } else { "Shell is busy" }),
-                                        ];
-                                        for (k, (icon, tip)) in kinds.into_iter().enumerate() {
-                                            let bx = rect.max.x
-                                                - 8.0
-                                                - (3 - k) as f32 * 22.0;
-                                            let brect = Rect::from_min_size(
-                                                Pos2::new(bx, rect.center().y - 9.0),
-                                                Vec2::splat(18.0),
-                                            );
-                                            let bresp = ui.interact(
-                                                brect,
-                                                ui.id().with(("blkrow", r.start_off, k)),
-                                                Sense::click(),
-                                            );
-                                            let dim = k == 2 && !can_rerun;
-                                            if bresp.hovered() && !dim {
-                                                p.rect_filled(
-                                                    brect,
-                                                    CornerRadius::same(4),
-                                                    OV_HOVER,
-                                                );
-                                            }
-                                            draw_icon(
-                                                &p,
-                                                brect.shrink(2.0),
-                                                icon,
-                                                if dim {
-                                                    TEXT_FAINT
-                                                } else if bresp.hovered() {
-                                                    TEXT
-                                                } else {
-                                                    TEXT_SECONDARY
-                                                },
-                                            );
-                                            if bresp.on_hover_text(tip).clicked() {
-                                                match k {
-                                                    0 => ui.ctx().copy_text(r.cmd.clone()),
-                                                    1 => acts.push(Act::CopyOut(r.start_off)),
-                                                    _ if !dim => {
-                                                        acts.push(Act::Rerun(r.start_off))
-                                                    }
-                                                    _ => {}
-                                                }
-                                            }
+                                    let bresp = if dim { bresp } else { bresp.on_hover_cursor(egui::CursorIcon::PointingHand) };
+                                    if bresp.on_hover_text(tip).clicked() {
+                                        match k {
+                                            0 => ui.ctx().copy_text(r.cmd.clone()),
+                                            1 => acts.push(Act::CopyOut(r.start_off)),
+                                            _ if !dim => acts.push(Act::Rerun(r.start_off)),
+                                            _ => {}
                                         }
-                                    } else {
-                                        let dur = r
-                                            .ended_ms
-                                            .map(|e| {
-                                                term_view::fmt_duration(
-                                                    e.saturating_sub(r.started_ms),
-                                                )
-                                            })
-                                            .unwrap_or_else(|| "running\u{2026}".into());
-                                        let right =
-                                            format!("{dur} · {}", time_ago_ms(r.started_ms));
-                                        let rg = p.layout_no_wrap(
-                                            right,
-                                            FontId::proportional(10.0),
-                                            TEXT_MUTED,
-                                        );
-                                        let rx = rect.max.x - 8.0 - rg.size().x;
-                                        p.galley(
-                                            Pos2::new(
-                                                rx,
-                                                rect.center().y - rg.size().y / 2.0,
-                                            ),
-                                            rg,
-                                            TEXT_MUTED,
-                                        );
-                                        if r.truncated {
-                                            // Journal compaction cut this
-                                            // block's output; Copy output
-                                            // will be partial.
-                                            p.text(
-                                                Pos2::new(rx - 6.0, rect.center().y),
-                                                Align2::RIGHT_CENTER,
-                                                "trimmed",
-                                                FontId::proportional(10.0),
-                                                TEXT_FAINT,
-                                            );
-                                        }
-                                    }
-                                    if let Some(line) = anchor_line {
-                                        if rowresp.clicked() {
-                                            acts.push(Act::Jump(r.start_off, line));
-                                        }
-                                    } else {
-                                        rowresp.on_hover_text(
-                                            "Not in view \u{2014} ran before this window attached (or scrolled past tracking)",
-                                        );
                                     }
                                 }
-                            },
-                        );
+                                rect.max.x - 8.0 - 3.0 * 22.0 - 8.0
+                            } else {
+                                let mg = p.layout_job(block_meta_job(r, time_ago_ms(r.started_ms)));
+                                let mx = rect.max.x - 8.0 - mg.size().x;
+                                p.galley(
+                                    Pos2::new(mx, rect.center().y - mg.size().y / 2.0),
+                                    mg,
+                                    TEXT_MUTED,
+                                );
+                                mx - 12.0
+                            };
+                            // Command on the filter's text column, clipped
+                            // before the right side. Rows without an anchor
+                            // dim (the honest degraded mode).
+                            let cmd_col = if anchor_line.is_some() { TEXT } else { TEXT_MUTED };
+                            let galley = p.layout_no_wrap(
+                                r.cmd.replace(['\r', '\n'], " "),
+                                FontId::monospace(12.0),
+                                cmd_col,
+                            );
+                            p.with_clip_rect(Rect::from_min_max(
+                                rect.min,
+                                Pos2::new(cmd_right, rect.max.y),
+                            ))
+                            .galley(
+                                Pos2::new(
+                                    rect.min.x + BLK_TEXT_X,
+                                    rect.center().y - galley.size().y / 2.0,
+                                ),
+                                galley,
+                                cmd_col,
+                            );
+                            if let Some(line) = anchor_line {
+                                if rowresp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    acts.push(Act::Jump(r.start_off, line));
+                                }
+                            } else {
+                                rowresp.on_hover_text(
+                                    "Not in view \u{2014} ran before this window attached (or scrolled past tracking)",
+                                );
+                            }
+                        });
                     });
             });
             // A primary press outside the panel (and off the header toggle)
@@ -5494,14 +5704,26 @@ impl App {
         // popup (§3.5 exclusion), but guard anyway: search-Esc wins. r2-07
         // Neon #14: a dialog above owns Esc, Enter and the arrows.
         let yield_keys = self.dialog_owns_keys();
-        if !yield_keys && self.search.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.history = None;
-            if let Some(st) = self.composers.get_mut(&id) {
-                if st.mode == ComposerMode::Compose {
-                    st.want_focus = true; // focus returns to the composer
+        // r3-07 (Neon #19): a typed query is the first layer (the
+        // launcher's grammar); consumed, so nothing under the popup sees it.
+        if !yield_keys
+            && self.search.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            if let Some(h) = self.history.as_mut().filter(|h| !h.query.is_empty()) {
+                h.query.clear();
+                h.hits = history::filter(&h.entries, "");
+                h.sel = 0;
+                h.scroll = row_list::RowScroll::bottom();
+            } else {
+                self.history = None;
+                if let Some(st) = self.composers.get_mut(&id) {
+                    if st.mode == ComposerMode::Compose {
+                        st.want_focus = true; // focus returns to the composer
+                    }
                 }
+                return;
             }
-            return;
         }
 
         // Rebuild the index on stamp drift (open frame, Blocks frames while
@@ -5528,7 +5750,9 @@ impl App {
                         bl.recs.as_slice(),
                     ));
                 }
-                history::build_index(&lists)
+                let mut entries = history::build_index(&lists);
+                entries.retain(|e| !hist_is_noise(&e.cmd));
+                entries
             };
             let stamp = self.blocks_stamp;
             if let Some(h) = self.history.as_mut() {
@@ -5594,45 +5818,46 @@ impl App {
         let mut acts: Vec<HistAct> = Vec::new();
         let mut close = false;
         let btn_rect = self.history_btn_rect;
-        let width = 640.0_f32.min(strip_rect.width());
+        // S2 (r3-07, agreed with r3-03's Ctrl-R overlay): ONE shape for both
+        // history surfaces. The card spans the composer strip (its left edge
+        // 8pt before the grid's text column, its right edge 4pt inside the
+        // strip) and grows up from 6pt above it. Its rows are one line at the
+        // terminal font's row height + 6, with the command ON the grid's text
+        // column, newest nearest the input. Its query row sits at the bottom,
+        // where Ctrl-R's query lives (the strip). Round 2 had a 640pt card
+        // hung off the clock button, two-line rows, newest at the TOP and a
+        // 240pt search pill: the opposite of Ctrl-R in every respect.
+        let font = FontId::monospace(self.prefs.font_size);
+        let (row_h, cell_w) =
+            ctx.fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, 'm')));
+        let pitch = (row_h + 6.0).round();
+        let lane_x = strip_rect.min.x + term_view::PAD_L;
+        let pop_l = lane_x - 8.0;
+        let pop_r = strip_rect.max.x - 4.0;
+        let inner_w = (pop_r - pop_l - 8.0).max(80.0);
+        // Whole rows that fit between the titlebar and the query row.
+        let room = strip_rect.min.y - 6.0 - 8.0 - pitch - 4.0 - (ctx.content_rect().min.y + 48.0);
 
         {
             let Some(popup) = self.history.as_mut() else { return };
-            let kb_moved = {
-                let mut moved = false;
-                if up && popup.sel > 0 {
-                    popup.sel -= 1;
-                    moved = true;
-                }
-                if down && popup.sel + 1 < popup.hits.len() {
-                    popup.sel += 1;
-                    moved = true;
-                }
-                moved
-            };
-            popup.kb_moved = kb_moved;
+            let n = popup.hits.len();
+            let visible = row_list::visible_rows(n, HIST_ROWS, room, pitch);
+            let new_sel = hist_key_nav(popup.sel, n, up, down);
+            if new_sel != popup.sel {
+                popup.sel = new_sel;
+                // Display rows run oldest (top) to newest (bottom).
+                popup.scroll.reveal(n - 1 - new_sel, n, visible);
+            }
             if enter {
                 if let Some(&hit) = popup.hits.get(popup.sel) {
                     acts.push(HistAct::Insert(hit));
                 }
             }
 
-            // polish-10 (polish-03 #20): the popup opens over the History
-            // button that opened it — right edge on the button's — instead
-            // of at the far left of the strip; it never pokes out past the
-            // strip's left edge. No button rect (keyboard open before the
-            // strip painted it): the old left anchor.
-            let (pivot, anchor_x) = match btn_rect {
-                Some(b) => (
-                    Align2::RIGHT_BOTTOM,
-                    b.max.x.clamp(strip_rect.left() + width, strip_rect.right().max(strip_rect.left() + width)),
-                ),
-                None => (Align2::LEFT_BOTTOM, strip_rect.left()),
-            };
             let area = egui::Area::new(Id::new(("history_popup", id)))
                 .order(egui::Order::Foreground)
-                .pivot(pivot)
-                .fixed_pos(Pos2::new(anchor_x, strip_rect.top() - 6.0));
+                .pivot(Align2::LEFT_BOTTOM)
+                .fixed_pos(Pos2::new(pop_l, strip_rect.top() - 6.0));
             let aresp = area.show(ctx, |ui| {
                 // Depth by shadow + surface, never stroke (seamless doctrine).
                 egui::Frame::new()
@@ -5644,218 +5869,75 @@ impl App {
                         spread: 0,
                         color: Color32::from_black_alpha(150),
                     })
-                    .inner_margin(Margin::same(10))
+                    .inner_margin(Margin::same(4))
                     .show(ui, |ui| {
-                        ui.set_width(width - 20.0);
-                        // Header: search field + entry count.
-                        ui.horizontal(|ui| {
-                            let te = ui.add(
-                                egui::TextEdit::singleline(&mut popup.query)
-                                    // Stable id so the open-frame focus grab
-                                    // (LOW-9) can target it before this
-                                    // widget exists.
-                                    .id(Id::new(("history_query", id)))
-                                    .desired_width(240.0)
-                                    .hint_text("Search command history")
-                                    .font(FontId::proportional(12.0))
-                                    // polish-10 (polish-03 #2): a custom
-                                    // frame — the default draws the 1px
-                                    // accent focus stroke the whole time
-                                    // the popup is open.
-                                    .frame(
-                                        egui::Frame::new()
-                                            .fill(SURFACE_2)
-                                            .corner_radius(CornerRadius::same(6))
-                                            .inner_margin(Margin::symmetric(8, 5)),
-                                    ),
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        if n == 0 {
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(inner_w, pitch), Sense::hover());
+                            ui.painter().text(
+                                Pos2::new(lane_x, r.center().y),
+                                Align2::LEFT_CENTER,
+                                if popup.entries.is_empty() {
+                                    "No commands yet \u{2014} hooked terminals record their history here"
+                                } else {
+                                    "no matches"
+                                },
+                                FontId::proportional(11.0),
+                                TEXT_MUTED,
                             );
-                            // polish-10 (polish-03 #2): take focus when
-                            // nothing holds it, instead of re-requesting it
-                            // every frame (which fought any other focused
-                            // widget and disturbed IME composition).
-                            if !te.has_focus() && ui.ctx().memory(|m| m.focused().is_none()) {
-                                te.request_focus();
-                            }
-                            if te.changed() {
-                                popup.hits = history::filter(&popup.entries, &popup.query);
-                                popup.sel = 0;
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} of {}",
-                                        popup.hits.len(),
-                                        popup.entries.len()
-                                    ))
-                                    .size(10.0)
-                                    .color(TEXT_MUTED),
-                                );
-                            });
-                        });
-                        ui.add_space(6.0);
-                        if popup.entries.is_empty() {
-                            ui.add_space(18.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new(
-                                        "No commands yet \u{2014} hooked terminals record their history here",
-                                    )
-                                    .size(12.0)
-                                    .color(TEXT_FAINT),
-                                );
-                            });
-                            ui.add_space(18.0);
-                            return;
-                        }
-                        if popup.hits.is_empty() {
-                            ui.add_space(18.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new("No matches")
-                                        .size(12.0)
-                                        .color(TEXT_FAINT),
-                                );
-                            });
-                            ui.add_space(18.0);
-                            return;
-                        }
-                        const ROW_H: f32 = 44.0;
-                        // polish-10 (polish-03 #5): show_rows lays rows out
-                        // at ROW_H + item spacing (48px), so steering by 44
-                        // drifted further off the selection on every row.
-                        let row_pitch = ROW_H + ui.spacing().item_spacing.y;
-                        let mut scroll = egui::ScrollArea::vertical().max_height(420.0);
-                        if popup.kb_moved {
-                            // Keep the keyboard selection in view: show_rows
-                            // renders only visible rows, so an off-screen sel
-                            // can't scroll_to_me — steer the offset instead.
-                            let target =
-                                (popup.sel as f32 * row_pitch - 180.0).max(0.0);
-                            scroll = scroll.vertical_scroll_offset(target);
-                        }
-                        scroll.show_rows(ui, ROW_H, popup.hits.len(), |ui, range| {
-                            for ri in range {
-                                let e = &popup.entries[popup.hits[ri] as usize];
-                                let (rect, rowresp) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), ROW_H),
+                        } else {
+                            let entries = &popup.entries;
+                            let hits = &popup.hits;
+                            let query = &popup.query;
+                            let sel = popup.sel;
+                            let spec = row_list::ListSpec {
+                                n,
+                                visible,
+                                pitch,
+                                width: inner_w,
+                                host: SURFACE,
+                            };
+                            row_list::show(ui, &mut popup.scroll, spec, |ui, d, rect| {
+                                let ri = n - 1 - d;
+                                let hit = hits[ri];
+                                let e = &entries[hit as usize];
+                                let rowresp = ui.interact(
+                                    rect,
+                                    ui.id().with(("histrow", ri)),
                                     Sense::click(),
                                 );
                                 // polish-10 (polish-03 #1): containment, not
-                                // `rowresp.hovered()` — the Copy/Run buttons
-                                // are their own widgets on top of the row, so
-                                // over them the row stopped counting as
-                                // hovered, the cluster vanished under the
-                                // pointer and the click was lost.
+                                // `rowresp.hovered()`: over the Copy/Run
+                                // buttons (their own widgets) the row stops
+                                // counting as hovered, and the cluster used to
+                                // vanish under the pointer.
                                 let hovered = ui.rect_contains_pointer(rect);
                                 let p = ui.painter().clone();
-                                // Selection/hover = background shift only.
-                                if ri == popup.sel {
-                                    p.rect_filled(rect, CornerRadius::same(6), ACCENT_SUBTLE);
+                                if ri == sel {
+                                    p.rect_filled(rect, CornerRadius::same(4), SURFACE_2);
+                                } else if hovered {
+                                    p.rect_filled(rect, CornerRadius::same(4), OV_HOVER);
                                 }
-                                if hovered {
-                                    p.rect_filled(rect, CornerRadius::same(6), SURFACE_2);
-                                }
-                                let line1_y = rect.min.y + 14.0;
-                                let line2_y = rect.max.y - 12.0;
-                                // Status glyph: open ⇒ accent dot; failed ⇒
-                                // ✕ code; success/None ⇒ nothing (absence of
-                                // red IS success).
-                                if e.open {
-                                    p.circle_filled(
-                                        Pos2::new(rect.min.x + 14.0, line1_y),
-                                        3.0,
-                                        ACCENT,
-                                    );
-                                } else if e.exit.is_some_and(|x| x != 0) {
-                                    // Wide codes (e.g. NTSTATUS -1073741510,
-                                    // Ctrl+C) overflow the glyph lane into
-                                    // the command text — cap to a bare ✕.
-                                    let code = e.exit.unwrap_or(0);
-                                    let txt = if (-99..=999).contains(&code) {
-                                        format!("\u{2715} {code}")
-                                    } else {
-                                        "\u{2715}".to_string()
-                                    };
-                                    p.text(
-                                        Pos2::new(rect.min.x + 6.0, line1_y),
-                                        Align2::LEFT_CENTER,
-                                        txt,
-                                        FontId::proportional(10.0),
-                                        DANGER,
-                                    );
-                                }
-                                // Command, single-line-ified, clipped lane.
-                                let cmd_one = e.cmd.replace(['\r', '\n'], " ");
-                                let lane_r = rect.max.x - if hovered { 60.0 } else { 76.0 };
-                                let galley = p.layout_no_wrap(
-                                    cmd_one,
-                                    FontId::monospace(12.0),
-                                    TEXT,
-                                );
-                                let cp = p.with_clip_rect(Rect::from_min_max(
-                                    Pos2::new(rect.min.x + 32.0, rect.min.y),
-                                    Pos2::new(lane_r, rect.max.y),
-                                ));
-                                cp.galley(
-                                    Pos2::new(
-                                        rect.min.x + 32.0,
-                                        line1_y - galley.size().y / 2.0,
-                                    ),
-                                    galley,
-                                    TEXT,
-                                );
-                                // Line 2: terminal (dimmed when dead) · cwd,
-                                // ×N badge when deduped.
-                                let name_col =
-                                    if e.term_dead { TEXT_FAINT } else { TEXT_MUTED };
-                                let mut sub = e.term_name.clone();
-                                if let Some(cwd) = &e.cwd {
-                                    sub.push_str(" \u{00b7} ");
-                                    sub.push_str(&middle_ellipsize(
-                                        &cwd.to_string_lossy(),
-                                        36,
-                                    ));
-                                }
-                                let sg = p.layout_no_wrap(
-                                    sub,
-                                    FontId::proportional(11.0),
-                                    name_col,
-                                );
-                                let sgw = sg.size().x;
-                                // polish-10 (polish-03 #6): line 2 clips to the
-                                // same lane as the command (a long terminal
-                                // name ran under the time / action cluster).
-                                cp.galley(
-                                    Pos2::new(
-                                        rect.min.x + 32.0,
-                                        line2_y - sg.size().y / 2.0,
-                                    ),
-                                    sg,
-                                    name_col,
-                                );
-                                if e.count > 1 {
-                                    cp.text(
-                                        Pos2::new(rect.min.x + 40.0 + sgw, line2_y),
-                                        Align2::LEFT_CENTER,
-                                        format!("\u{00d7}{}", e.count),
-                                        FontId::proportional(10.0),
-                                        TEXT_MUTED,
-                                    );
-                                }
-                                if hovered {
-                                    // Hover action cluster: Copy + Run.
-                                    for (k, (icon, tip)) in [
-                                        (Icon::Copy, "Copy command"),
-                                        (Icon::Rerun, run_tip),
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
+                                let base = if ri == sel { TEXT } else { TEXT_SECONDARY };
+                                // Right side: the hover Copy/Run cluster, or
+                                // at rest the meta line, `✕ 101 · build-box ·
+                                // 2m ago` (status first, only when it says
+                                // something; the absence of red is success).
+                                let cmd_right = if hovered {
+                                    let mut left = rect.max.x;
+                                    for (k, (icon, tip)) in
+                                        [(Icon::Copy, "Copy command"), (Icon::Rerun, run_tip)]
+                                            .into_iter()
+                                            .enumerate()
                                     {
                                         let bx = rect.max.x - 8.0 - (2 - k) as f32 * 24.0;
                                         let brect = Rect::from_min_size(
                                             Pos2::new(bx, rect.center().y - 9.0),
                                             Vec2::splat(18.0),
                                         );
+                                        left = left.min(brect.min.x);
                                         let bresp = ui.interact(
                                             brect,
                                             ui.id().with(("histrow", ri, k)),
@@ -5863,11 +5945,7 @@ impl App {
                                         );
                                         let dim = k == 1 && !run_ok;
                                         if bresp.hovered() && !dim {
-                                            p.rect_filled(
-                                                brect,
-                                                CornerRadius::same(4),
-                                                OV_HOVER,
-                                            );
+                                            p.rect_filled(brect, CornerRadius::same(4), OV_HOVER);
                                         }
                                         draw_icon(
                                             &p,
@@ -5881,34 +5959,126 @@ impl App {
                                                 TEXT_SECONDARY
                                             },
                                         );
+                                        let bresp = if dim { bresp } else { bresp.on_hover_cursor(egui::CursorIcon::PointingHand) };
                                         if bresp.on_hover_text(tip).clicked() {
                                             match k {
-                                                0 => acts.push(HistAct::Copy(popup.hits[ri])),
-                                                _ if !dim => {
-                                                    acts.push(HistAct::Run(popup.hits[ri]))
-                                                }
+                                                0 => acts.push(HistAct::Copy(hit)),
+                                                _ if !dim => acts.push(HistAct::Run(hit)),
                                                 _ => {}
                                             }
                                         }
                                     }
+                                    left - 8.0
                                 } else {
-                                    // At rest: relative time, right-aligned.
-                                    p.text(
-                                        Pos2::new(rect.max.x - 8.0, line1_y),
-                                        Align2::RIGHT_CENTER,
-                                        time_ago_ms(e.last_ms),
-                                        FontId::proportional(10.0),
+                                    let mg = p.layout_job(hist_meta_job(e, rect.width() * 0.45));
+                                    let mx = rect.max.x - 8.0 - mg.size().x;
+                                    p.galley(
+                                        Pos2::new(mx, rect.center().y - mg.size().y / 2.0),
+                                        mg,
                                         TEXT_MUTED,
                                     );
+                                    mx - 12.0
+                                };
+                                // The command on the grid's text column, its
+                                // matched characters in the accent, clipped
+                                // before the right side (indices stay true;
+                                // an ellipsis would shift the highlight).
+                                let cmd_one = e.cmd.replace(['\r', '\n'], " ");
+                                let spans = launcher::match_spans(&cmd_one, query);
+                                let g = p.layout_job(launcher::highlight_job(
+                                    &cmd_one, &spans, &font, base, ACCENT,
+                                ));
+                                p.with_clip_rect(Rect::from_min_max(
+                                    rect.min,
+                                    Pos2::new(cmd_right.max(lane_x), rect.max.y),
+                                ))
+                                .galley(
+                                    Pos2::new(lane_x, rect.center().y - g.size().y / 2.0),
+                                    g,
+                                    base,
+                                );
+                                // Where it ran, on demand (it was the whole
+                                // second line of every row).
+                                let where_ = match &e.cwd {
+                                    Some(c) => format!("{} \u{00b7} {}", e.term_name, c.to_string_lossy()),
+                                    None => e.term_name.clone(),
+                                };
+                                if rowresp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(where_)
+                                    .clicked()
+                                {
+                                    acts.push(HistAct::Insert(hit));
                                 }
-                                if rowresp.clicked() {
-                                    acts.push(HistAct::Insert(popup.hits[ri]));
-                                }
-                                if popup.kb_moved && ri == popup.sel {
-                                    rowresp.scroll_to_me(Some(Align::Center));
-                                }
-                            }
-                        });
+                            });
+                        }
+                        // The query row: the search-mode cue (a magnifier on
+                        // the text column, the same one r3-03's Ctrl-R lane
+                        // shows) and the query in the terminal font two cells
+                        // in, "N of M" on the meta edge.
+                        ui.add_space(4.0);
+                        let (qr, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, pitch), Sense::hover());
+                        draw_icon(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                Pos2::new(lane_x + cell_w * 0.5 + 1.0, qr.center().y),
+                                Vec2::splat(12.0),
+                            ),
+                            Icon::Search,
+                            TEXT_MUTED,
+                        );
+                        let cg = ui.painter().layout_no_wrap(
+                            format!("{} of {}", n, popup.entries.len()),
+                            FontId::proportional(11.0),
+                            TEXT_MUTED,
+                        );
+                        let count_x = qr.max.x - 8.0 - cg.size().x;
+                        ui.painter().galley(
+                            Pos2::new(count_x, qr.center().y - cg.size().y / 2.0),
+                            cg,
+                            TEXT_MUTED,
+                        );
+                        let te_rect = Rect::from_min_max(
+                            Pos2::new(lane_x + 2.0 * cell_w, qr.min.y),
+                            Pos2::new((count_x - 12.0).max(lane_x + 2.0 * cell_w + 40.0), qr.max.y),
+                        );
+                        let mut tui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(te_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        let te = tui.add(
+                            egui::TextEdit::singleline(&mut popup.query)
+                                // Stable id so the open-frame focus grab
+                                // (LOW-9) can target it before this widget
+                                // exists.
+                                .id(Id::new(("history_query", id)))
+                                .font(font.clone())
+                                .frame(egui::Frame::NONE)
+                                .margin(Margin::ZERO)
+                                .desired_width(te_rect.width()),
+                        );
+                        if popup.query.is_empty() {
+                            launcher::paint_placeholder(
+                                ui.painter(),
+                                te.rect,
+                                "search history across all terminals",
+                                font.clone(),
+                            );
+                        }
+                        // polish-10 (polish-03 #2): take focus when nothing
+                        // holds it, instead of re-requesting it every frame
+                        // (which fought any other focused widget and
+                        // disturbed IME composition).
+                        if !te.has_focus() && ui.ctx().memory(|m| m.focused().is_none()) {
+                            te.request_focus();
+                        }
+                        if te.changed() {
+                            popup.hits = history::filter(&popup.entries, &popup.query);
+                            popup.sel = 0;
+                            popup.scroll = row_list::RowScroll::bottom();
+                        }
                     });
             });
             // Primary press outside the popup AND off the strip's History
@@ -7587,13 +7757,7 @@ fn time_ago_ms(started_ms: u64) -> String {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let s = now.saturating_sub(started_ms) / 1000;
-    match s {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{}m ago", s / 60),
-        3600..=86399 => format!("{}h ago", s / 3600),
-        _ => format!("{}d ago", s / 86400),
-    }
+    launcher::age_words(now.saturating_sub(started_ms) / 1000)
 }
 
 /// Item styling inside egui-native menus/popups (the context-menu hover fix):
@@ -9887,6 +10051,174 @@ mod tests {
         app.blocks_panel = Some(BlocksPanel::new());
         app.enter_dashboard(None);
         assert!(app.history.is_none() && app.blocks_panel.is_none());
+    }
+
+    fn key(k: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// x's history: four commands, oldest first, one of them `exit`.
+    fn seed_history(app: &mut App, x: Uuid) {
+        let recs = ["git status", "cargo build", "exit", "cargo test"]
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mut r = rec(i as u64 * 10, Some(i as u64 * 10 + 5), Some(0));
+                r.cmd = c.to_string();
+                r.started_ms = 1_000 + i as u64 * 1_000;
+                r.ended_ms = Some(r.started_ms + 1);
+                r
+            })
+            .collect();
+        app.blocks.insert(x, BlockList { recs, epoch: 1, dirty: true, failed: 0 });
+    }
+
+    /// S2 (r3-07, agreed with r3-03): the History popup has the Ctrl-R
+    /// overlay's shape. It spans the composer strip from 8pt before the
+    /// grid's text column to 4pt inside the strip's right edge, sits 6pt
+    /// above the strip, and leaves `exit` out. Round 2: a 640pt card hung
+    /// off the clock button, `exit` its top row.
+    #[test]
+    fn history_popup_spans_the_strip_like_ctrl_r() {
+        let (mut app, _peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        seed_history(&mut app, x);
+        app.history = Some(HistoryPopup::new());
+        let strip = Rect::from_min_max(Pos2::new(250.0, 860.0), Pos2::new(1440.0, 890.0));
+        for _ in 0..3 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.history_popup_ui(ui.ctx(), strip, x, None)
+            });
+        }
+        let r = ctx
+            .memory(|m| m.area_rect(Id::new(("history_popup", x))))
+            .expect("the popup painted");
+        let lane_x = strip.min.x + term_view::PAD_L;
+        assert!((r.min.x - (lane_x - 8.0)).abs() < 0.5, "left {} vs {}", r.min.x, lane_x - 8.0);
+        assert!((r.max.x - (strip.max.x - 4.0)).abs() < 0.5, "right {}", r.max.x);
+        assert!((r.max.y - (strip.min.y - 6.0)).abs() < 0.5, "bottom {}", r.max.y);
+        let h = app.history.as_ref().unwrap();
+        let cmds: Vec<&str> = h.entries.iter().map(|e| e.cmd.as_str()).collect();
+        assert_eq!(cmds, ["cargo test", "cargo build", "git status"], "no `exit`");
+    }
+
+    /// S2 (r3-07): newest nearest the input, so Up walks to OLDER commands.
+    /// Enter on open inserts the newest; Up, Enter inserts the one before
+    /// it. (Round 2's list ran newest-first from the top, where Up from the
+    /// first row went nowhere.)
+    #[test]
+    fn history_popup_up_walks_to_older_commands() {
+        assert_eq!(hist_key_nav(0, 3, true, false), 1);
+        assert_eq!(hist_key_nav(2, 3, true, false), 2, "the oldest is the top");
+        assert_eq!(hist_key_nav(1, 3, false, true), 0);
+        assert_eq!(hist_key_nav(0, 3, false, true), 0, "the newest is the bottom");
+        assert_eq!(hist_key_nav(5, 0, true, false), 0);
+
+        let (mut app, _peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        seed_history(&mut app, x);
+        app.composers.entry(x).or_default();
+        let strip = Rect::from_min_max(Pos2::new(250.0, 860.0), Pos2::new(1440.0, 890.0));
+        let run = |app: &mut App, keys: Vec<egui::Event>| {
+            let raw = egui::RawInput { events: keys, ..Default::default() };
+            let _ = ctx.run_ui(raw, |ui| app.history_popup_ui(ui.ctx(), strip, x, None));
+        };
+        app.history = Some(HistoryPopup::new());
+        run(&mut app, vec![]);
+        run(&mut app, vec![key(egui::Key::Enter)]);
+        assert_eq!(app.composers[&x].draft, "cargo test");
+        app.composers.get_mut(&x).unwrap().draft.clear();
+        app.history = Some(HistoryPopup::new());
+        run(&mut app, vec![]);
+        run(&mut app, vec![key(egui::Key::ArrowUp)]);
+        run(&mut app, vec![key(egui::Key::Enter)]);
+        assert_eq!(app.composers[&x].draft, "cargo build");
+    }
+
+    /// r3-07 (Neon #14/#19): Esc peels a typed filter/query first, then
+    /// closes; the composer gets the keyboard back.
+    #[test]
+    fn esc_clears_the_query_before_it_closes_the_popups() {
+        let (mut app, _peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        seed_history(&mut app, x);
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
+        let esc = || egui::RawInput { events: vec![key(egui::Key::Escape)], ..Default::default() };
+
+        let mut bp = BlocksPanel::new();
+        bp.filter = "cargo".into();
+        app.blocks_panel = Some(bp);
+        let _ = ctx.run_ui(esc(), |ui| app.blocks_panel_ui(ui.ctx(), area, x));
+        let bp = app.blocks_panel.as_ref().expect("first Esc keeps the panel");
+        assert!(bp.filter.is_empty(), "and clears the filter");
+        let _ = ctx.run_ui(esc(), |ui| app.blocks_panel_ui(ui.ctx(), area, x));
+        assert!(app.blocks_panel.is_none(), "second Esc closes it");
+
+        let mut hp = HistoryPopup::new();
+        hp.query = "cargo".into();
+        app.history = Some(hp);
+        let _ = ctx.run_ui(esc(), |ui| app.history_popup_ui(ui.ctx(), area, x, None));
+        let hp = app.history.as_ref().expect("first Esc keeps the popup");
+        assert!(hp.query.is_empty());
+        let _ = ctx.run_ui(esc(), |ui| app.history_popup_ui(ui.ctx(), area, x, None));
+        assert!(app.history.is_none());
+    }
+
+    /// r3-07 (Neon #15): the Blocks panel hangs under its titlebar button,
+    /// inside the content area.
+    #[test]
+    fn blocks_panel_hangs_under_its_button() {
+        let central = Rect::from_min_max(Pos2::new(240.0, 36.0), Pos2::new(1440.0, 900.0));
+        let btn = Rect::from_min_max(Pos2::new(1140.0, 4.0), Pos2::new(1168.0, 32.0));
+        assert_eq!(blocks_panel_right(central, Some(btn), 440.0), 1176.0);
+        assert_eq!(blocks_panel_right(central, None, 440.0), 1428.0, "no button: the content edge");
+        let far_left = Rect::from_min_max(Pos2::new(250.0, 4.0), Pos2::new(278.0, 32.0));
+        assert_eq!(blocks_panel_right(central, Some(far_left), 440.0), 692.0, "never past the left margin");
+    }
+
+    #[test]
+    fn history_noise_is_not_recalled() {
+        for c in ["exit", " EXIT ", "logout", "clear", "cls"] {
+            assert!(hist_is_noise(c), "{c}");
+        }
+        for c in ["exit 1", "git clear-cache", "exitcode", "cargo test"] {
+            assert!(!hist_is_noise(c), "{c}");
+        }
+    }
+
+    /// r3-07: one meta grammar on the right of both lists: status first
+    /// (only when it says something), then the facts, then the age.
+    #[test]
+    fn row_meta_reads_status_then_facts() {
+        let mut r = rec(0, Some(5), Some(101));
+        r.started_ms = 0;
+        r.ended_ms = Some(26);
+        let j = block_meta_job(&r, "just now".into());
+        assert_eq!(j.text, "\u{2715} 101 \u{b7} 26 ms \u{b7} just now");
+        assert_eq!(j.sections[0].format.color, DANGER);
+        let ok = rec(0, Some(5), Some(0));
+        assert_eq!(block_meta_job(&ok, "1m ago".into()).text, "1 ms \u{b7} 1m ago");
+        let open = rec(0, None, None);
+        let j = block_meta_job(&open, "just now".into());
+        assert_eq!(j.text, "running\u{2026} \u{b7} just now");
+        assert_eq!(j.sections[0].format.color, ACCENT);
+
+        let recs: Vec<BlockRec> = (0..3)
+            .map(|i| {
+                let mut r = rec(i * 10, Some(i * 10 + 5), Some(2));
+                r.cmd = "make".into();
+                r
+            })
+            .collect();
+        let idx = history::build_index(&[(Uuid::new_v4(), "build-box".into(), false, &recs)]);
+        let t = hist_meta_job(&idx[0], 1000.0).text;
+        assert!(t.starts_with("\u{2715} 2 \u{b7} build-box \u{d7}3 \u{b7} "), "{t}");
     }
 
     /// r2-07 Neon #14 (integrated): the blocks panel and the history popup
