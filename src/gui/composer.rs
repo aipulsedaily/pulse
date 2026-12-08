@@ -5021,9 +5021,9 @@ pub(crate) fn lane_content(
         // (a hold release / yield keeps its REVEAL quiet window).
         let revealed = match state.busy_since {
             Some(t) => now.duration_since(t) >= REVEAL,
-            None => !state
+            None => state
                 .last_activity
-                .is_some_and(|t| now.duration_since(t) < REVEAL),
+                .is_none_or(|t| now.duration_since(t) >= REVEAL),
         };
         return if revealed {
             LaneContent::Busy
@@ -7356,7 +7356,7 @@ pub fn show(
                     // an instant `ls` must not flash the queue promise.
                     busy_hold
                         && state.busy_since.is_none_or(|t| now.duration_since(t) >= REVEAL)
-                        && !state.last_activity.is_some_and(|t| now.duration_since(t) < REVEAL),
+                        && state.last_activity.is_none_or(|t| now.duration_since(t) >= REVEAL),
                     state.sends_to_program(&inputs),
                 );
                 // r3-03: in the terminal's mono face on the draft's own
@@ -9221,6 +9221,7 @@ mod paint_tests {
             QuickAnswer { label: "Yes", send: "y\r", primary: false },
             QuickAnswer { label: "No", send: "n\r", primary: true },
         ];
+        super::super::install_fonts(&ctx); // the S3 primary button's semibold
         let mut right = 0.0;
         let full = ctx.run_ui(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -15037,6 +15038,7 @@ mod tests {
         std::thread::sleep(crate::gui::prompt_detect::SHAPE_QUIET);
 
         let ctx = egui::Context::default();
+        super::super::install_fonts(&ctx); // the S3 primary button's semibold
         let strip = Rect::from_min_max(Pos2::new(0.0, 564.0), Pos2::new(800.0, 600.0));
         let grid = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 564.0));
         let frame = |st: &mut ComposerState, events: Vec<egui::Event>| {
@@ -15172,6 +15174,9 @@ mod tests {
         );
         std::thread::sleep(crate::gui::prompt_detect::SHAPE_QUIET);
         let ctx = egui::Context::default();
+        // The answers are S3 buttons: the primary's semibold family is
+        // installed by the app at startup (as here), never by a bare context.
+        super::super::install_fonts(&ctx);
         let _ = strip_frame(&ctx, &mut st, &b, &recs, vec![]);
         assert_eq!(click_answer(&ctx, &mut st, &b, &recs, 1), b"n\r", "No sends n + Enter");
     }

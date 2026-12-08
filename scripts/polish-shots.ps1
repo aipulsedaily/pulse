@@ -32,7 +32,9 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Out,
-    [double[]]$Scale = @(1.0),
+    # (r3: also accepts one comma-joined string - `powershell -File` passes
+    # `-Scale 1.0,1.5` as a single argument.)
+    [string[]]$Scale = @('1.0'),
     # pulse-ctl.exe; default: next to -Exe.
     [string]$Ctl,
     # Logical window size (points; Pulse's own default window). Physical
@@ -97,7 +99,13 @@ $hooks = $exeText.Contains('PULSE_SHOT_STAGE')
 $exeText = $null
 [GC]::Collect()
 
-$scales = @($Scale | Select-Object -Unique)
+# r3: `powershell -File` hands array parameters over as ONE string
+# ("main-rest,composer-draft"), which matched no shot id. Split every value
+# on commas (an in-process call's real arrays pass through unchanged).
+$inv0 = [Globalization.CultureInfo]::InvariantCulture
+$Scale = @($Scale | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$scales = @($Scale | ForEach-Object { [double]::Parse($_, $inv0) } | Select-Object -Unique)
+if ($Only) { $Only = @($Only | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 if (-not $hooks) {
     $dropped = @($scales | Where-Object { $_ -ne 1.0 })
     if ($dropped.Count -gt 0) { Write-Host "No staging hook in this build: scale $($dropped -join ', ') needs it; capturing 1.0 only." }
@@ -110,17 +118,20 @@ $root = Join-Path $env:TEMP ('pulse-shots-' + [guid]::NewGuid().ToString('N').Su
 $bin = Join-Path $root 'bin'
 $data = Join-Path $root 'data'
 # The seeded shells' working folder shows in every prompt and composer
-# lane: a short, fixed, generic path keeps rounds comparable and private
-# (C:\pulse-shots, deleted afterwards). If it exists (another run, or a
-# folder that is not ours), the sandbox's own folder is used instead.
-$work = Join-Path $env:SystemDrive 'pulse-shots'
-$ownWork = $false
+# lane: a short, generic path keeps prompts short and private
+# (C:\pulse-shots-<pid>, deleted afterwards). r3: it is PER RUN - parallel
+# rigs used to share C:\pulse-shots, and the second one fell back to its long
+# sandbox path or had its seed scripts deleted under it ("not recognized").
+$work = Join-Path $env:SystemDrive ('pulse-shots-' + $PID)
+$ownWork = $true
 # A folder this rig made carries a marker; one left behind by an aborted run
-# is reclaimed (and deleted again at the end). Anything else is not ours.
+# with the same pid is reclaimed (and deleted again at the end). Anything
+# else is not ours: take a fresh suffix.
 $workMark = Join-Path $work '.pulse-shots-rig'
-if (-not (Test-Path -LiteralPath $work)) { $ownWork = $true }
-elseif (Test-Path -LiteralPath $workMark) { $ownWork = $true }
-else { $work = Join-Path $root 'work' }
+if ((Test-Path -LiteralPath $work) -and -not (Test-Path -LiteralPath $workMark)) {
+    $work = Join-Path $env:SystemDrive ('pulse-shots-' + $PID + '-' + [guid]::NewGuid().ToString('N').Substring(0, 4))
+    $workMark = Join-Path $work '.pulse-shots-rig'
+}
 $live = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Pulse')).TrimEnd('\')
 if ([IO.Path]::GetFullPath($data).TrimEnd('\') -ieq $live) { throw "Refusing: sandbox data dir is the live Pulse folder." }
 New-Item -ItemType Directory -Force $bin, $data, $work | Out-Null
@@ -298,6 +309,12 @@ function Start-Gui([hashtable]$shot, [double]$s, [int]$logicalW) {
     if ($hooks) {
         $spec = $shot.stage
         if ($shot.select) { $spec += ',select=' + $shot.select }
+        # r3 (r3-10's knob): a LIVE re-scale of the warmed-up window, as
+        # multiples of the shot scale - the grid changes under existing
+        # output, exactly like a window resize or a DPI change.
+        if ($shot.ContainsKey('rezoomBy')) {
+            $spec += ',rezoom=' + (($shot.rezoomBy | ForEach-Object { ($s * $_).ToString([Globalization.CultureInfo]::InvariantCulture) }) -join ':')
+        }
         $inv = [Globalization.CultureInfo]::InvariantCulture
         $spec += ',ppp=' + $s.ToString($inv) + ",size=${logicalW}x$Height" + ',native=' + $native.ToString($inv)
         $spec += ",park=${ParkX}:${ParkY}"
@@ -567,13 +584,20 @@ $Shots = @(
     @{ id = 'rail-peek'; group = 'Sidebar'; title = 'Rail hover peek (flyout)'; stage = 'rest'; select = 'dev'; prefs = 'rail'; env = @{ TC_DIAG_RAIL_PEEK = 'open' }; how = 'gui.json collapsed + TC_DIAG_RAIL_PEEK=open' },
     @{ id = 'narrow-main'; group = 'Narrow'; title = "Narrow window ($NarrowWidth pt): main view"; stage = 'rest'; select = 'dev'; narrow = $true; how = "window $NarrowWidth pt wide (dev shown)"; crops = @($stripCrop) },
     @{ id = 'narrow-composer'; group = 'Narrow'; title = "Narrow window ($NarrowWidth pt): composer draft"; stage = 'draft'; select = 'dev'; narrow = $true; hook = $true; how = "hook draft, window $NarrowWidth pt wide (dev shown)"; crops = @($stripCrop) },
+    # r3: the resize bug, kept visible. Last before the banner: the live
+    # re-scale resizes build-box's PTY (125% and back), so every other
+    # build-box shot is taken before it. The re-attach shot is a fresh GUI
+    # after it - covers and chips must come back from the journal.
+    @{ id = 'live-resize'; group = 'Resize'; title = 'Live resize: 125% and back on a warmed-up window'; stage = 'rest'; select = 'build-box'; hook = $true; rezoomBy = @(1.25, 1.0); settle = 600; how = 'hook: rezoom to 1.25x the shot scale and back under existing output'; crops = @(@{ name = 'failure'; x = 240; y = -460; w = ($Width - 240); h = 460 }) },
+    @{ id = 'live-resize-reattach'; group = 'Resize'; title = 'Fresh window after the live resize'; stage = 'rest'; select = 'build-box'; hook = $true; how = 'a new GUI attaches after the live resize (journal re-parse)'; crops = @(@{ name = 'failure'; x = 240; y = -460; w = ($Width - 240); h = 460 }) },
     @{ id = 'banner'; group = 'Banners'; title = 'Daemon unreachable / reconnect banner'; stage = 'rest'; select = 'build-box'; banner = $true; how = 'the sandbox daemon is ended by pid while the GUI runs' }
 )
 $emptyShot = @{ id = 'launcher-empty'; group = 'Launcher'; title = 'Empty state (no terminals): embedded launcher'; stage = 'rest'; how = 'fresh sandbox, zero terminals' }
 
 $skipped = New-Object System.Collections.Generic.List[object]
 function Want([hashtable]$shot) {
-    if ($Only -and ($Only -notcontains $shot.id)) { return $false }
+    # (`banner-down` / `banner-back` name the banner shot's two captures.)
+    if ($Only -and ($Only -notcontains $shot.id) -and -not ($shot.id -eq 'banner' -and ($Only | Where-Object { $_ -like 'banner-*' }))) { return $false }
     if ($shot.ContainsKey('hook') -and $shot.hook -and -not $hooks) {
         if (-not ($skipped | Where-Object { $_.id -eq $shot.id })) {
             $skipped.Add([pscustomobject]@{ id = $shot.id; title = $shot.title; why = 'needs the PULSE_SHOT_STAGE hook (not in this build)' })
@@ -619,7 +643,8 @@ try {
             Stop-Gui
             Reset-Data
         }
-        # Phase B: seeded content.
+        # Phase B: seeded content (skipped when -Only names none of it).
+        if (-not ($Shots | Where-Object { Want $_ })) { continue }
         Seed-State
         Start-Daemon | Out-Null
         Seed-Content $s
@@ -666,7 +691,11 @@ try {
     $logDir = Join-Path $Out 'logs'
     New-Item -ItemType Directory -Force $logDir | Out-Null
     Get-ChildItem -LiteralPath $data -Filter '*.log*' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName $logDir -Force -ErrorAction SilentlyContinue }
-    if ($ownWork) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($ownWork) {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $work) { Start-Sleep -Seconds 2; Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $work) { Log "WARNING: could not delete $work" } else { Log "deleted $work" }
+    }
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path $root) { Start-Sleep -Seconds 3; Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path $root) { Log "WARNING: could not delete $root" } else { Log "deleted $root" }
