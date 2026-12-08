@@ -2223,15 +2223,33 @@ impl TermBackend {
         let idx = |l: i32| (l - lo) as usize;
         let mut pres = vec![Pres::Raw; (rows - lo) as usize];
         let mut newest_cover: Option<i32> = None;
-        if let Some(bf) = self.block_feed.as_ref().filter(|f| !f.stale) {
-            newest_cover = bf.covers.iter().filter(|c| c.cmd.is_some()).map(|c| c.line).max();
+        // The bare prompt strings this shell has shown (the text left of a
+        // verified cover's input column): a raw row that is EXACTLY one of
+        // them is a bare prompt row too. That is the asleep / exited card's
+        // last row — no live session, so no prompt capture marks it — and a
+        // superseded prompt the replay did not mark.
+        let mut prompts: Vec<String> = Vec::new();
+        // Covers and the prompt capture are PRIMARY-screen rows: over a
+        // full-screen app (claude, vim, htop) they would hide its rows.
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if let Some(bf) = self.block_feed.as_ref().filter(|f| !f.stale && !alt) {
+            let newest = bf.covers.iter().filter(|c| c.cmd.is_some()).max_by_key(|c| c.line);
+            newest_cover = newest.map(|c| c.line);
             for i in self.healthy_covers_in(lo, rows - 1) {
                 let c = &bf.covers[i];
                 pres[idx(c.line)] = match &c.cmd {
                     Some(cmd) => Pres::Cover(cmd.lines().next().unwrap_or("").trim().to_string()),
                     None => Pres::Drop,
                 };
+                prompts.push(self.row_prefix_text(c.line, c.col).trim().to_string());
             }
+            if let Some(c) = newest.filter(|c| {
+                c.line < lo
+                    && self.row_has_text_at(c.line, c.col, c.cmd.as_deref().unwrap_or("").lines().next().unwrap_or(""))
+            }) {
+                prompts.push(self.row_prefix_text(c.line, c.col).trim().to_string());
+            }
+            prompts.retain(|p| !p.is_empty());
             if let Some((line, col)) = bf.prompt_end.filter(|&(l, _)| l >= lo && l < rows) {
                 // A provisional capture (the ConPTY reorder) may sit at col 0,
                 // where "the input" would be the prompt string itself.
@@ -2245,6 +2263,13 @@ impl TermBackend {
         }
         if let Some(l) = blank_line.filter(|&l| l >= lo && l < rows) {
             pres[idx(l)] = Pres::Drop;
+        }
+        if !prompts.is_empty() {
+            for l in 0..rows {
+                if matches!(pres[idx(l)], Pres::Raw) && prompts.contains(&self.row_text_from(l, 0)) {
+                    pres[idx(l)] = Pres::Drop;
+                }
+            }
         }
         // Wrapped continuations of a covered / dropped row go with it.
         let mut swallow = false;
@@ -6050,6 +6075,40 @@ mod tests {
             texts(&b.dashboard_preview(10, None, Some("git status\nmore"))),
             vec!["\u{276f} ls", "out1", "out2", "clean"],
         );
+    }
+
+    /// Neon 06 F1.3: an asleep or exited terminal has no live prompt
+    /// capture (no session answers PromptState), so its last row, the bare
+    /// `PS C:\>`, used to show. A raw row that is exactly a prompt string
+    /// this shell has shown (left of a verified cover) is a bare prompt.
+    #[test]
+    fn dashboard_preview_drops_a_bare_prompt_without_a_capture() {
+        let mut b = two_commands();
+        b.block_feed.as_mut().unwrap().prompt_end = None;
+        assert_eq!(
+            texts(&b.dashboard_preview(10, None, None)),
+            vec!["\u{276f} ls", "out1", "out2", "\u{276f} git status", "clean"],
+        );
+        // Output that merely CONTAINS the prompt string stays.
+        b.advance_live(b"\r\nPS C:\\> is my prompt\r\n");
+        let rows = texts(&b.dashboard_preview(10, None, None));
+        assert_eq!(rows.last().map(String::as_str), Some("PS C:\\> is my prompt"), "{rows:?}");
+    }
+
+    /// Neon 06 F11: over a full-screen app the covers and the prompt
+    /// capture (primary-screen rows) are not applied to its rows.
+    #[test]
+    fn dashboard_preview_leaves_the_alt_screen_alone() {
+        let mut b = two_commands();
+        let (pl, _) = b.block_feed.as_ref().unwrap().prompt_end.expect("premise: at a prompt");
+        let mut d = b"\x1b[?1049h\x1b[H".to_vec();
+        for _ in 0..pl {
+            d.extend_from_slice(b"~\r\n");
+        }
+        d.extend_from_slice(b"ls -la  editor text");
+        b.advance_live(&d);
+        let rows = b.dashboard_preview(1, None, None);
+        assert_eq!(rows, vec![PreviewRow::Text(vec![("ls -la  editor text".into(), None)])]);
     }
 
     /// `max` keeps the NEWEST presented rows; dropped rows never count.

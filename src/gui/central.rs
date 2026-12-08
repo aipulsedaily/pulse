@@ -29,14 +29,19 @@ const CARD_PAD_B: f32 = 12.0;
 const PREVIEW_PT: f32 = 12.0;
 const PREVIEW_ROWS_MIN: usize = 4;
 const PREVIEW_ROWS_MAX: usize = 12;
-/// A card's floor: a header and one line — and room for its corner button
-/// (Wake / Restore) when it has one.
+/// A card's floor: a header and one line.
 const CARD_MIN_H: f32 = 64.0;
-const CARD_MIN_H_ACTION: f32 = 88.0;
+/// The corner button (Wake / Restore, S3 compact: 26px) and its insets. A
+/// card that carries one reserves a row for it under the preview (Neon 06
+/// F12: the button used to be painted over the last preview row, its mask
+/// cutting glyphs in half).
+const CARD_BTN_H: f32 = 26.0;
+const CARD_BTN_INSET: f32 = 8.0;
+const CARD_PAD_B_ACTION: f32 = CARD_BTN_INSET + CARD_BTN_H + 6.0;
 /// Folder group header above its cards (all-terminals view).
 const GROUP_HEAD_H: f32 = 30.0;
 
-use super::attention::{paint_state_dot, TermState};
+use super::attention::{last_command_failed, paint_state_dot, TermState};
 use super::term_backend::PreviewRow;
 
 /// The card header's chip for a program asking right now (r3-06): what it
@@ -70,12 +75,13 @@ pub(super) fn preview_cap(view_h: f32, grid_rows: usize, headers: usize, gap: f3
 /// carries a corner button). A grid row takes its tallest card's height.
 pub(super) fn card_content_h(text_lines: usize, preview_rows: usize, row_h: f32, action: bool) -> f32 {
     let top = (CARD_HEAD_H + text_lines as f32 * CARD_LINE_H + 4.0).max(CARD_HEAD_H + CARD_LINE_H + 4.0);
+    let pad_b = if action { CARD_PAD_B_ACTION } else { CARD_PAD_B };
     let h = if preview_rows == 0 {
-        CARD_HEAD_H + text_lines as f32 * CARD_LINE_H + CARD_PAD_B
+        CARD_HEAD_H + text_lines as f32 * CARD_LINE_H + pad_b
     } else {
-        top + preview_rows as f32 * row_h + CARD_PAD_B
+        top + preview_rows as f32 * row_h + pad_b
     };
-    h.max(if action { CARD_MIN_H_ACTION } else { CARD_MIN_H }).ceil()
+    h.max(CARD_MIN_H).ceil()
 }
 
 /// A preview row cut to the card's width in cells (r3-06): runs are kept
@@ -113,6 +119,34 @@ pub(super) fn clip_preview_row(row: &PreviewRow, max: usize) -> PreviewRow {
             PreviewRow::Text(out)
         }
     }
+}
+
+/// A preview row cut in the MIDDLE (Neon 06 F5): the row a program is
+/// asking on keeps its tail — `…prod-bot-1? [y/N]:` — where an end cut left
+/// `…to prod-bot-1? […` and hid the very slot being asked about. `tail`
+/// cells of the end survive (at most half the budget); colours ride along.
+pub(super) fn clip_preview_row_mid(row: &PreviewRow, max: usize, tail: usize) -> PreviewRow {
+    let PreviewRow::Text(runs) = row else { return clip_preview_row(row, max) };
+    let cells: Vec<(char, Option<Color32>)> =
+        runs.iter().flat_map(|(s, c)| s.chars().map(move |ch| (ch, *c))).collect();
+    if cells.len() <= max || max < 3 {
+        return clip_preview_row(row, max);
+    }
+    let tail = tail.min(max / 2);
+    let head = max - 1 - tail;
+    let mut out: Vec<(String, Option<Color32>)> = Vec::new();
+    let mut push = |ch: char, c: Option<Color32>| match out.last_mut() {
+        Some(r) if r.1 == c => r.0.push(ch),
+        _ => out.push((ch.to_string(), c)),
+    };
+    for &(ch, c) in &cells[..head] {
+        push(ch, c);
+    }
+    push('\u{2026}', cells[head].1);
+    for &(ch, c) in &cells[cells.len() - tail..] {
+        push(ch, c);
+    }
+    PreviewRow::Text(out)
 }
 
 /// The preview's text tone for plain (default-foreground) output: a step
@@ -156,6 +190,14 @@ pub(super) fn informative_title(t: &str) -> bool {
     }
     let is_exe = t.to_ascii_lowercase().ends_with(".exe");
     !(is_exe && (t.contains('\\') || t.contains('/') || !t.contains(' ')))
+}
+
+/// Does a card title only repeat its meta line (r3-06, Neon 06 F14)? The
+/// cwd or the command, as is (case and trailing separators aside).
+pub(super) fn title_repeats(title: &str, cwd: Option<&str>, cmd: Option<&str>) -> bool {
+    let norm = |s: &str| s.trim().trim_end_matches(['\\', '/']).to_lowercase();
+    let t = norm(title);
+    [cwd, cmd].into_iter().flatten().any(|x| norm(x) == t)
 }
 
 /// A command / title flattened to one line (a multi-line composer command
@@ -1533,7 +1575,7 @@ impl App {
         let mut new_here = false;
         let mut open_folder: Option<Uuid> = None;
         let view_h = ui.available_height();
-        egui::ScrollArea::vertical()
+        let scroll = egui::ScrollArea::vertical()
             // Per scope: switching folders never inherits another view's
             // scroll offset.
             .id_salt(("dashboard-scroll", folder))
@@ -1638,9 +1680,20 @@ impl App {
                     });
                 });
             });
+        // S4: a card cut by the viewport's edge fades into the canvas
+        // instead of being sliced across a text line — only on an edge that
+        // hides more (Neon 06 F15).
+        let view = scroll.inner_rect;
+        let off = scroll.state.offset.y;
+        dash_scroll_fades(
+            ui,
+            view,
+            off > 0.5,
+            off + view.height() < scroll.content_size.y - 0.5,
+        );
 
         if let Some(f) = open_folder {
-            self.central_view = CentralView::Dashboard(Some(f));
+            self.enter_dashboard(Some(f));
         }
         if new_here {
             self.open_launcher(ui.ctx(), folder);
@@ -1672,13 +1725,16 @@ impl App {
             .map(|r| one_line(&r.cmd))
             .filter(|c| !c.is_empty());
         // A shell that never set a title leaves the program path — noise
-        // (`informative_title`).
+        // (`informative_title`); a title that only repeats the meta line
+        // (the shell titling itself with its cwd, a program with its own
+        // command line) would say it twice and cost a preview row.
         let title = self
             .terms
             .get(&id)
             .and_then(|b| b.title.as_deref())
             .filter(|t| informative_title(t))
-            .map(one_line);
+            .map(one_line)
+            .filter(|t| !title_repeats(t, cwd.as_deref(), cmd.as_deref()));
         (cwd, cmd, title)
     }
 
@@ -1700,20 +1756,31 @@ impl App {
         // The header's meta line names the newest command: its own row in
         // the preview would say it twice.
         let skip = self.blocks.get(&id).and_then(|b| b.recs.last()).map(|r| r.cmd.as_str());
+        // A program asking: its question is the newest row — cut it in the
+        // middle so the answer slot (`[y/N]:`, `(yes/no)?`) stays.
+        let asking = self.asking(id).is_some();
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             preview_key(backend, max_chars).hash(&mut h);
             backend.preview_presentation_key().hash(&mut h);
-            (cap, blank, skip).hash(&mut h);
+            (cap, blank, skip, asking).hash(&mut h);
             h.finish()
         };
         let cache = self.previews.entry(id).or_default();
         if cache.key != Some(key) {
-            cache.rows = backend
-                .dashboard_preview(cap, blank, skip)
+            let rows = backend.dashboard_preview(cap, blank, skip);
+            let last = rows.len().saturating_sub(1);
+            cache.rows = rows
                 .iter()
-                .map(|r| clip_preview_row(r, max_chars))
+                .enumerate()
+                .map(|(i, r)| {
+                    if asking && i == last {
+                        clip_preview_row_mid(r, max_chars, 16)
+                    } else {
+                        clip_preview_row(r, max_chars)
+                    }
+                })
                 .collect();
             cache.key = Some(key);
             cache.galley = None;
@@ -1726,11 +1793,12 @@ impl App {
         let rows = self.card_preview(id, max_chars, cap, now);
         let (cwd, cmd, title) = self.card_lines(id);
         let lines = usize::from(cwd.is_some() || cmd.is_some()) + usize::from(title.is_some());
-        // Dead covers asleep too (status Dead + flag): both carry a button.
+        // Dead covers asleep too (status Dead + flag): both carry a button;
+        // reconnecting / sleeping carry a corner word in the same row.
         let action = self
             .state
             .terminal(id)
-            .is_some_and(|m| m.status == TermStatus::Dead || m.reconnecting);
+            .is_some_and(|m| m.status == TermStatus::Dead || m.reconnecting || m.asleep);
         card_content_h(lines, rows, row_h, action)
     }
 
@@ -1782,7 +1850,7 @@ impl App {
         let text_w = (w - 2.0 * CARD_PAD_X).max(10.0);
 
         let meta = self.state.terminal(id);
-        let name = meta.map(|m| m.name.as_str()).unwrap_or("(gone)");
+        let name = meta.map_or_else(|| "(gone)".to_string(), |m| m.name.clone());
         // S1 (section 04's one state model): the dot, the edge bar and the
         // header chip all read the same state as the sidebar, rail and
         // titlebar.
@@ -1804,8 +1872,10 @@ impl App {
                 Pos2::new(rect.min.x + wd, rect.max.y - 12.0),
             )
         };
+        // r3-06 (Neon 06 F5): the tag bar's width and near-full strength —
+        // a faint 2px hairline read as nothing next to a red failure chip.
         if state == TermState::NeedsYou {
-            painter.rect_filled(edge(2.0), CornerRadius::same(1), ATTENTION.gamma_multiply(0.55));
+            painter.rect_filled(edge(3.0), CornerRadius::same(1), ATTENTION.gamma_multiply(0.85));
         } else if let Some(col) = tag_color(meta.and_then(|m| m.color_tag)) {
             painter.rect_filled(edge(3.0), CornerRadius::same(1), col);
         }
@@ -1836,7 +1906,10 @@ impl App {
         let chip = if state == TermState::NeedsYou {
             Some((asking_chip(asking.as_ref()).to_string(), ATTENTION))
         } else {
+            // The chip and the red dot share S1's Failed rule (an interrupt —
+            // 130 / Ctrl+C — is not a failure).
             last_rec
+                .filter(|_| self.blocks.get(&id).is_some_and(|b| last_command_failed(&b.recs)))
                 .and_then(|r| failure_code(r.end_off.is_some(), r.exit))
                 .map(|code| {
                     let txt = if (-99..=999).contains(&code) {
@@ -1854,13 +1927,9 @@ impl App {
             name_right = pos.x - 10.0;
             painter.galley(pos, g, col);
         }
-        painter.text(
-            Pos2::new(name_x, head_y),
-            Align2::LEFT_CENTER,
-            ellipsize_to_px(&painter, name, &name_font, (name_right - name_x).max(20.0)),
-            name_font,
-            name_col,
-        );
+        let shown_name = ellipsize_to_px(&painter, &name, &name_font, (name_right - name_x).max(20.0));
+        let mut cut = shown_name != name;
+        painter.text(Pos2::new(name_x, head_y), Align2::LEFT_CENTER, shown_name, name_font, name_col);
 
         // Meta line (§6.2): `cwd · command` — the card names where it is
         // and what it is running / last ran (an open block IS the live
@@ -1871,6 +1940,11 @@ impl App {
         let (cwd, cmd, title) = self.card_lines(id);
         let small = FontId::proportional(11.0);
         let mut line_y = rect.min.y + CARD_HEAD_H;
+        let full_meta = match (&cwd, &cmd) {
+            (Some(c), Some(cmd)) => Some(format!("{c} \u{B7} {cmd}")),
+            (Some(x), None) | (None, Some(x)) => Some(x.clone()),
+            (None, None) => None,
+        };
         let meta_line = match (cwd, cmd) {
             (Some(c), Some(cmd)) => {
                 let head = format!(
@@ -1887,6 +1961,7 @@ impl App {
             (None, Some(cmd)) => Some(ellipsize_to_px(&painter, &cmd, &small, text_w)),
             (None, None) => None,
         };
+        cut |= meta_line != full_meta;
         if let Some(m) = meta_line {
             // TEXT_MUTED, the app's subline color (sidebar, titlebar cwd):
             // TEXT_FAINT left the card's "where / what" line near-illegible.
@@ -1940,27 +2015,31 @@ impl App {
             pp.galley(Pos2::new(rect.min.x + CARD_PAD_X, preview_top), galley, TEXT_MUTED);
         }
 
-        // Bottom-right status corner. A reconnecting card (ssh supervision
-        // between attempts, or mid-attempt) says so quietly and offers no
-        // button: its status flaps Dead/Running per attempt, which used to
-        // blink the Restore in and out, and a click there would race the
-        // supervision the sidebar row leaves alone.
+        // Bottom-right status corner, on the row the card reserves for it
+        // under the preview (`card_content_h`), so nothing is painted over
+        // a preview row:
+        // - reconnecting (ssh supervision between attempts, or mid-attempt):
+        //   said quietly, no button — its status flaps Dead/Running per
+        //   attempt, which used to blink a Restore in and out, and a click
+        //   would race the supervision the sidebar row leaves alone;
+        // - sleeping (the sub-second Running+asleep transient): said, so the
+        //   click on Sleep shows here at once (Neon 06 F7);
+        // - exited / asleep: the button — unless the link to the background
+        //   service is down, where its click could only be dropped (the
+        //   banner says why; the dot reads Disconnected).
+        let corner_y = rect.max.y - CARD_BTN_INSET - CARD_BTN_H / 2.0;
+        let quiet = |txt: &str| {
+            let g = painter.layout_no_wrap(txt.to_string(), FontId::proportional(12.0), TEXT_MUTED);
+            let pos = Pos2::new(rect.max.x - CARD_PAD_X - g.size().x, corner_y - g.size().y / 2.0);
+            painter.galley(pos, g, TEXT_MUTED);
+        };
+        let linked = self.ipc.as_ref().is_some_and(|c| c.is_connected());
         let mut pressed_restore = false;
         if reconnecting {
-            let galley = painter.layout_no_wrap(
-                "reconnecting\u{2026}".to_string(),
-                FontId::proportional(12.0),
-                TEXT_MUTED,
-            );
-            let size = galley.size();
-            let rr = Rect::from_min_size(
-                Pos2::new(rect.max.x - size.x - CARD_PAD_X, rect.max.y - size.y - CARD_PAD_B),
-                size,
-            );
-            // Mask the preview under the label with the card's own fill.
-            painter.rect_filled(rr.expand2(Vec2::new(8.0, 2.0)), CornerRadius::same(4), fill);
-            painter.galley(rr.min, galley, TEXT_MUTED);
-        } else if dead {
+            quiet("reconnecting\u{2026}");
+        } else if asleep && !dead {
+            quiet("sleeping\u{2026}");
+        } else if dead && linked {
             // r3-06: ONE rule for both resting states — the exited card's
             // `↻ Restore` and the asleep card's `↻ Wake` are the same
             // compact accent ghost button (S3's tone button: no box at rest,
@@ -1969,10 +2048,12 @@ impl App {
             // the judges' "inconsistent Wake/Restore". The wire verb is the
             // same RestartTerminal either way.
             let label = if asleep { "\u{21BB} Wake" } else { "\u{21BB} Restore" };
-            let g = painter.layout_no_wrap(label.to_string(), FontId::proportional(12.0), ACCENT);
-            let size = Vec2::new((g.size().x + 20.0).ceil(), 26.0);
+            // PLACEHOLDER: the galley takes its colour at paint time (Neon 06
+            // F7 — a colour baked in at layout made the hover tint a no-op).
+            let g = painter.layout_no_wrap(label.to_string(), FontId::proportional(12.0), Color32::PLACEHOLDER);
+            let size = Vec2::new((g.size().x + 20.0).ceil(), CARD_BTN_H);
             let br = Rect::from_min_size(
-                Pos2::new(rect.max.x - 8.0 - size.x, rect.max.y - 8.0 - size.y),
+                Pos2::new(rect.max.x - CARD_BTN_INSET - size.x, rect.max.y - CARD_BTN_INSET - size.y),
                 size,
             );
             let over = resp.hovered()
@@ -1983,19 +2064,34 @@ impl App {
             pressed_restore =
                 over && ui.input(|i| i.pointer.press_origin().is_some_and(|p| br.contains(p)));
             let bp = ui.painter();
-            // Mask the preview under the button with the card's own fill
-            // (invisible as a shape), then the hover lift.
-            bp.rect_filled(br.expand(2.0), CornerRadius::same(6), fill);
             if ht > 0.0 {
                 bp.rect_filled(br, CornerRadius::same(6), Color32::from_white_alpha((14.0 * ht) as u8));
             }
-            let col = lerp_col(ACCENT, ACCENT_HOVER, ht);
             bp.galley(
                 Pos2::new(br.min.x + 10.0, br.center().y - g.size().y / 2.0),
                 g,
-                col,
+                lerp_col(ACCENT, ACCENT_HOVER, ht),
             );
         }
+        // Neon 06 F18: a name or a meta line cut to fit is readable whole on
+        // hover — only then (a tooltip that repeats the card is noise).
+        let resp = if cut {
+            let full = match &full_meta {
+                Some(m) => format!("{name}\n{m}"),
+                None => name.clone(),
+            };
+            resp.on_hover_text(full)
+        } else {
+            resp
+        };
+        // Neon 06 F17 (mouse-first): the sidebar row's menu on the card —
+        // rename, duplicate, colour, move, sleep / wake, delete — so the
+        // dashboard is not a dead end for managing what it shows.
+        resp.context_menu(|ui| {
+            if let Some(t) = self.state.terminal(id).cloned() {
+                self.terminal_context_menu(ui, &t, None);
+            }
+        });
         if resp.clicked() {
             if pressed_restore {
                 return Some(CardAction::Restore);
@@ -2004,6 +2100,39 @@ impl App {
         }
         None
     }
+}
+
+/// The dashboard scroll view's edge fades (S4): the canvas (BG) fading in
+/// over an edge that hides more cards, easing in and out like every hover.
+fn dash_scroll_fades(ui: &egui::Ui, view: Rect, above: bool, below: bool) {
+    const FADE_H: f32 = 20.0;
+    let ctx = ui.ctx();
+    let id = Id::new("dashboard-scroll-fade");
+    let ta = ctx.animate_bool_with_time(id.with("above"), above, HOVER_T);
+    let tb = ctx.animate_bool_with_time(id.with("below"), below, HOVER_T);
+    let painter = ui.painter();
+    let fade = |top: f32, opaque_top: bool, t: f32| {
+        if t <= 0.0 {
+            return;
+        }
+        let r = Rect::from_min_size(Pos2::new(view.min.x, top), Vec2::new(view.width(), FADE_H));
+        let solid = BG.gamma_multiply(t);
+        let (ct, cb) = if opaque_top {
+            (solid, Color32::TRANSPARENT)
+        } else {
+            (Color32::TRANSPARENT, solid)
+        };
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(r.left_top(), ct);
+        mesh.colored_vertex(r.right_top(), ct);
+        mesh.colored_vertex(r.left_bottom(), cb);
+        mesh.colored_vertex(r.right_bottom(), cb);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 3, 2);
+        painter.add(mesh);
+    };
+    fade(view.min.y, true, ta);
+    fade(view.max.y - FADE_H, false, tb);
 }
 
 /// A dashboard group's header (r3-06): a folder — clickable, it opens that
@@ -2208,7 +2337,9 @@ mod tests {
         assert_eq!(card_content_h(2, 6, 15.0, false), 170.0);
         // Nothing to preview: the floor.
         assert_eq!(card_content_h(1, 0, 15.0, false), CARD_MIN_H);
-        assert_eq!(card_content_h(1, 0, 15.0, true), CARD_MIN_H_ACTION, "room for the button");
+        // A button gets its own row under the preview, never over it.
+        assert_eq!(card_content_h(1, 0, 15.0, true), 36.0 + 14.0 + CARD_PAD_B_ACTION);
+        assert_eq!(card_content_h(1, 6, 15.0, true), 54.0 + 90.0 + CARD_PAD_B_ACTION);
         assert_eq!(card_content_h(0, 1, 15.0, false), 81.0, "the preview still starts under the meta slot");
         assert!(card_content_h(1, 6, 15.0, false) < 168.0, "denser than the old fixed card");
     }
@@ -2232,6 +2363,37 @@ mod tests {
             clip_preview_row(&PreviewRow::Command("cargo test --all".into()), 10),
             PreviewRow::Command("cargo t\u{2026}".into()),
             "10 cells: `❯ ` + 8"
+        );
+    }
+
+    /// Neon 06 F14: a title that only repeats the meta line is not shown
+    /// a second time.
+    #[test]
+    fn title_repeats_the_meta_line() {
+        let cwd = Some(r"C:\pulse-shots\api-server");
+        let cmd = Some("cargo build");
+        assert!(title_repeats(r"c:\pulse-shots\api-server\", cwd, cmd), "the cwd");
+        assert!(title_repeats(" cargo build ", cwd, cmd), "the command");
+        assert!(!title_repeats("vim README.md", cwd, cmd));
+        assert!(!title_repeats("anything", None, None));
+    }
+
+    /// Neon 06 F5: the question row keeps its answer slot.
+    #[test]
+    fn clip_preview_row_mid_keeps_the_answer_slot() {
+        let q = "Do you want to deploy release 2.14.0 to prod-bot-1? [y/N]:";
+        let row = PreviewRow::Text(vec![(q.to_string(), None)]);
+        let PreviewRow::Text(out) = clip_preview_row_mid(&row, 40, 16) else { unreachable!() };
+        let s: String = out.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(s.chars().count(), 40);
+        assert!(s.ends_with("prod-bot-1? [y/N]:"), "{s}");
+        assert!(s.starts_with("Do you want to deploy rel"), "{s}");
+        assert_eq!(clip_preview_row_mid(&row, 80, 16), row, "fits: untouched");
+        // Colours survive the splice.
+        let row = PreviewRow::Text(vec![("aaaaaaaaaa".into(), None), ("bbbbbbbbbb".into(), Some(DANGER))]);
+        assert_eq!(
+            clip_preview_row_mid(&row, 9, 4),
+            PreviewRow::Text(vec![("aaaa".into(), None), ("\u{2026}".into(), None), ("bbbb".into(), Some(DANGER))])
         );
     }
 
