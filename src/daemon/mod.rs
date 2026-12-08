@@ -56,6 +56,8 @@ mod r10_c_tests;
 mod r2_06_tests;
 #[cfg(test)]
 mod r2_int_tests;
+#[cfg(test)]
+mod r3_09_tests;
 
 /// TEST ONLY: named contested points on production paths. A test ARMS a
 /// point and gets told the moment the production path reaches it (right
@@ -256,7 +258,80 @@ pub(crate) fn resume_host_program(family: &crate::state::ShellFamily, program: &
 /// over auto_restore while set (inv. 6 — a terminal asleep at reboot stays
 /// asleep after it).
 pub(crate) fn should_boot_restore(t: &TerminalMeta) -> bool {
-    t.auto_restore && t.launched_once && !t.asleep
+    // r3-09: and a terminal whose program ended (by itself, or by the user's
+    // Kill) stays exited — a service restart (crash, end, update) used to
+    // bring the user's `exit` back as a fresh "active" shell.
+    t.auto_restore && t.launched_once && !t.asleep && t.stays_exited_ms.is_none()
+}
+
+/// r3-09: terminals whose CURRENT spawn the user is killing (Kill, from the
+/// GUI or `pulse-ctl kill`): stamped in `kill_handle` beside the expected-
+/// exit stamp, taken by that spawn's exit (`stamp_ended`). A Kill is the
+/// user ending it — it stays exited like an `exit` — while the other
+/// deliberate ends (restart, delete, sleep, a takeover) must not stamp.
+static USER_KILLED: Mutex<Option<HashSet<Uuid>>> = Mutex::new(None);
+
+/// r3-09: the service is going down with the user's session (logoff,
+/// reboot, shutdown): set at WM_QUERYENDSESSION / WM_ENDSESSION(TRUE),
+/// cleared by a vetoed end. Shells the session end kills exit before the
+/// service does, and those exits are the session's doing, never the
+/// user's — `exit_stays_ended` refuses them, so they boot-restore.
+static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
+
+/// r3-09: how far back `shutdown_flush` un-stamps own exits: a shell the
+/// session end killed BEFORE the service heard WM_QUERYENDSESSION (no order
+/// between processes at one shutdown level) looks like an `exit` typed a
+/// moment ago. Worst case, an `exit` typed in the last 30s before a reboot
+/// restores as it always did.
+const SESSION_END_GRACE_MS: u64 = 30_000;
+
+/// r3-09 (pure): must this exit leave the terminal exited across a service
+/// restart? Yes when the user ended it — by Kill (`user_killed`), or by
+/// itself: the user's `exit`, a finished command, a remote shell ended on
+/// purpose. Never at the session's end (logoff/reboot kills the shells),
+/// and otherwise never for an exit the service caused (`expected`: restart,
+/// delete, sleep, a takeover, a held exit whose end was not seen), one
+/// still supervised (`reconnecting`), a held remote session still alive
+/// somewhere, an unknown code, or ssh's own failure (255: the LINK died,
+/// the remote shell did not say so — the reboot restore reconnects it, as
+/// before).
+fn exit_stays_ended(
+    user_killed: bool,
+    expected: bool,
+    held: &persist::HeldExit,
+    reconnecting: bool,
+    is_ssh: bool,
+    code: Option<u32>,
+    session_ending: bool,
+) -> bool {
+    if session_ending {
+        return false;
+    }
+    if user_killed {
+        return true;
+    }
+    if expected || reconnecting || code.is_none() {
+        return false;
+    }
+    match held {
+        persist::HeldExit::Alive | persist::HeldExit::Elsewhere => false,
+        persist::HeldExit::Ended => true,
+        persist::HeldExit::Ordinary => !(is_ssh && code == Some(255)),
+    }
+}
+
+/// r3-09 (pure): the session-end top-up's un-stamp — own exits stamped in
+/// the last `SESSION_END_GRACE_MS` before `now` are forgotten (see the
+/// constant). Returns whether anything changed.
+fn forget_recent_ends(state: &mut SharedState, now: u64) -> bool {
+    let mut changed = false;
+    for t in &mut state.terminals {
+        if t.stays_exited_ms.is_some_and(|ms| now.saturating_sub(ms) < SESSION_END_GRACE_MS) {
+            t.stays_exited_ms = None;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// P6b §5.2: a SubmitCommand payload must be ONE non-empty line — cmd
@@ -1720,7 +1795,7 @@ impl Core {
             self.feed_output_waiters(id, bytes, chunk_off);
         }
         if new_error {
-            self.report_error("terminal output could not be journaled (disk full?)");
+            self.report_error("Terminal output could not be saved (disk full?)");
         }
         chunk_off
     }
@@ -1767,7 +1842,7 @@ impl Core {
             self.on_journal_compact(id, base);
         }
         if new_error {
-            self.report_error("terminal output could not be journaled (disk full?)");
+            self.report_error("Terminal output could not be saved (disk full?)");
         }
     }
 
@@ -2699,6 +2774,11 @@ impl Core {
         // takes today's path below.
         let held = self.persist_on_exit(id, gen);
         let remote_alive = matches!(held, persist::HeldExit::Alive | persist::HeldExit::Elsewhere);
+        // r3-09: an exit that ended by itself is remembered (persisted), so
+        // a service restart leaves the terminal exited instead of restoring
+        // it "active". Judged after the reconnect verdict and the held
+        // verdict above, both of which it needs.
+        self.stamp_ended(id, &held, expected, code);
         // Close a block the dying session left open (exit=None) and persist
         // the sidecar. Journal lock released first; blocks is a leaf.
         if !remote_alive {
@@ -2756,6 +2836,47 @@ impl Core {
         self.expected_exits.lock().insert(id);
     }
 
+    /// r3-09: stamp `stays_exited_ms` on a terminal whose program the user
+    /// ended — by itself or by Kill (`exit_stays_ended`) — and save it, so
+    /// boot restore leaves it exited. Runs inside the exit's retirement (no
+    /// successor spawn can have published Running meanwhile; the Dead check
+    /// is belt and braces). The Kill mark and the reconnect map are read on
+    /// their own (leaves), never under `state`.
+    fn stamp_ended(&self, id: Uuid, held: &persist::HeldExit, expected: bool, code: Option<u32>) {
+        let user_killed = USER_KILLED.lock().as_mut().is_some_and(|s| s.remove(&id));
+        let reconnecting = self.reconnects.lock().contains_key(&id);
+        let ending = SESSION_ENDING.load(Ordering::SeqCst);
+        let save = {
+            let mut state = self.state.lock();
+            let stamped = match state.terminal_mut(id) {
+                Some(t) if t.status == TermStatus::Dead && !t.asleep => {
+                    let is_ssh = matches!(
+                        crate::state::shell_family(&t.kind, &t.program, &t.args),
+                        crate::state::ShellFamily::Ssh { .. }
+                    );
+                    if exit_stays_ended(user_killed, expected, held, reconnecting, is_ssh, code, ending) {
+                        t.stays_exited_ms = Some(now_ms());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !stamped {
+                return;
+            }
+            self.state_snapshot(&state)
+        };
+        if let Err(e) = save.write() {
+            // Not stamped on disk: the restart restores it, as before.
+            log::warn!("terminal {id}: failed to save that it stays exited: {e}");
+            self.state_save.mark();
+        }
+        #[cfg(test)]
+        testpoint::hit_for("ended-stamped", id);
+    }
+
     /// r2-06: a deliberate kill's handle on terminal `id`'s CURRENT spawn,
     /// its deliberate-end stamp set in the same `sessions` hold (as sleep
     /// does): that spawn's exit, which removes it from the map later,
@@ -2767,6 +2888,9 @@ impl Core {
         let sessions = self.sessions.lock();
         let s = sessions.get(&id)?;
         self.mark_expected_exit(id);
+        // r3-09: every kill_handle caller is the user's Kill (C2D and ctl):
+        // this spawn's exit leaves the terminal exited across a restart.
+        USER_KILLED.lock().get_or_insert_with(HashSet::new).insert(id);
         Some(s.killer.clone_killer())
     }
 
@@ -3584,6 +3708,9 @@ impl Core {
                         // wake spelling (Ctl Wake, GUI Restore/↻, tc
                         // restart, folder wake) shares the one clear-point.
                         t.asleep = false;
+                        // r3-09: running again — a later service restart
+                        // restores it (the same one clear-point).
+                        t.stays_exited_ms = None;
                         // Persist the hooked verdict so a client's very first
                         // attach already knows to reserve the composer strip
                         // (kills the 49↔52 boot resize flip — the epoch used
@@ -5204,6 +5331,7 @@ impl Core {
             retry_attempt: 0,
             retry_next_s: 0,
             persist: None,
+            stays_exited_ms: None,
             });
             let save = self.state_snapshot(&state);
             drop(state);
@@ -7127,8 +7255,14 @@ impl Core {
         // already spent some of it.
         self.drain_output_tail(Duration::from_millis(1000));
         self.flush_all();
-        // Final write before Windows kills us — log a failure (C1).
-        let save = self.state_snapshot(&self.state.lock());
+        // Final write before Windows kills us — log a failure (C1). r3-09:
+        // a shell the session end killed before the service heard of it is
+        // not an exit the user made (`SESSION_END_GRACE_MS`).
+        let save = {
+            let mut state = self.state.lock();
+            forget_recent_ends(&mut state, now_ms());
+            self.state_snapshot(&state)
+        };
         if let Err(e) = save.write() {
             log::error!("WM_ENDSESSION final save: {e}");
         }
@@ -7464,10 +7598,14 @@ unsafe extern "system" fn shutdown_wndproc(
 
     match msg {
         WM_QUERYENDSESSION => {
+            // r3-09: from here, exits are the session end's doing.
+            SESSION_ENDING.store(true, Ordering::SeqCst);
             let _ = ShutdownBlockReasonCreate(hwnd, w!("Flushing terminal journals"));
             LRESULT(1) // TRUE: allow shutdown
         }
         WM_ENDSESSION => {
+            // r3-09: a vetoed end (wParam FALSE) lets exits count again.
+            SESSION_ENDING.store(flushes_at_session_end(msg, wparam.0), Ordering::SeqCst);
             if flushes_at_session_end(msg, wparam.0) {
                 if let Some(core) = SHUTDOWN_CORE.get() {
                     core.shutdown_flush();
@@ -8122,6 +8260,7 @@ mod sync_tests {
             retry_attempt: 0,
             retry_next_s: 0,
             persist: None,
+            stays_exited_ms: None,
         };
         assert!(should_boot_restore(&t), "awake auto_restore terminal restores");
         t.asleep = true;

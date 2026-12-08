@@ -393,7 +393,11 @@ impl App {
                 Pos2::new(rail.max.x, rail.max.y - rail_peek::RESIZE_EDGE),
             )
         };
-        let on_peek = |p: Pos2| rail.contains(p) || fly_zone.contains(p);
+        // r3-09: the titlebar's sidebar toggle (the one toggle, every
+        // layout) is ON the peek: pinning from an open flyout must not start
+        // folding it on mouse-down.
+        let toggle = self.sidebar_toggle_rect.unwrap_or(Rect::NOTHING);
+        let on_peek = |p: Pos2| rail.contains(p) || fly_zone.contains(p) || toggle.contains(p);
         let renaming_row = self
             .renaming
             .as_ref()

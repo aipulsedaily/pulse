@@ -38,6 +38,8 @@ mod r14_e_tests;
 mod r15_e_tests;
 #[cfg(test)]
 mod r16_e_tests;
+#[cfg(test)]
+mod r3_09_tests;
 // r2-05: the detection corpus (every shell/TUI/REPL/prompt state through
 // the real detectors; known-bug ratchet).
 #[cfg(test)]
@@ -272,6 +274,9 @@ const MIN_DRAG_PX: f32 = 120.0;
 const MIN_NAME_PX: f32 = 90.0;
 /// Gap between the name and the dimmed cwd.
 const NAME_CWD_GAP: f32 = 8.0;
+/// r3-09: the titlebar cwd middle-ellipsizes down to this before it hides
+/// (about a dozen characters: `C:\pu…server` still says where).
+const MIN_CWD_PX: f32 = 80.0;
 
 // Borders (D6)
 // BORDER/BORDER_STRONG deleted in the doctrine stroke sweep (2026-07-03):
@@ -1819,6 +1824,11 @@ pub struct App {
     /// This frame's header Blocks-button rect: click-outside panel closing
     /// must exempt it, or the toggle would close-on-press + reopen-on-release.
     blocks_btn_rect: Option<Rect>,
+    /// r3-09: this frame's titlebar sidebar-toggle rect (the one toggle, in
+    /// every layout). The rail peek counts a press on it as ON the peek
+    /// (sidebar.rs `rail_peek_step`), so pinning from an open flyout never
+    /// starts folding it on mouse-down.
+    pub(super) sidebar_toggle_rect: Option<Rect>,
     /// Cross-session history popup (P4), open for the selected terminal only.
     /// None ⇒ zero cost, no index, no memory.
     history: Option<HistoryPopup>,
@@ -2083,7 +2093,7 @@ struct GuiPerf {
 }
 
 /// Milliseconds since `gui::run` began (0 if it never marked — tests).
-/// Is the generic "Daemon unreachable — reconnecting…" banner kept down?
+/// Is the generic "Lost connection…" banner (`DOWN_LINE`) kept down?
 /// While connected; while a connect refusal is being SAID instead (an older
 /// or wedged service, and R12-E: an update's handoff holding starts, "an
 /// update is being applied (vA to vB)…", or an unended start: the
@@ -2091,6 +2101,17 @@ struct GuiPerf {
 /// connect is still under way.
 pub(crate) fn disconnected_banner_hidden(connected: bool, refusal_said: bool, first_connect_pending: bool) -> bool {
     connected || refusal_said || first_connect_pending
+}
+
+/// r3-09 (pure): is the link to Pulse's background service DOWN — nothing
+/// typed or clicked can reach any terminal? True whenever the client is not
+/// connected, including while a skew refusal is said instead of the generic
+/// banner (that link is down just the same); false only while the very
+/// first connect is still under way (no terminal is shown yet). The one
+/// truth the titlebar dot (S1 `Disconnected`), the composer's disarm (02/03)
+/// and every other status dot read — `App::disconnected`.
+pub(crate) fn link_disconnected(connected: bool, first_connect_pending: bool) -> bool {
+    !connected && !first_connect_pending
 }
 
 /// R14-E (pure): the disconnected banner's line, as of `now` (FILETIME
@@ -2101,7 +2122,25 @@ pub(crate) fn disconnected_banner_hidden(connected: bool, refusal_said: bool, fi
 pub(crate) fn disconnected_line(starting: Option<&daemon_gate::StartUnderWay>, now: u64) -> (String, bool) {
     match starting {
         Some(s) => ipc::start_notice(s, now),
-        None => ("Daemon unreachable \u{2014} reconnecting\u{2026}".into(), true),
+        None => (DOWN_LINE.into(), true),
+    }
+}
+
+/// r3-09: the banners say what the user sees, in the user's words — the
+/// one name the app's other notices already use ("the Pulse service"),
+/// never "daemon" or "journal".
+pub(crate) const DOWN_LINE: &str = "Lost connection to the Pulse service \u{2014} reconnecting\u{2026}";
+/// A different service pid answered: the service restarted and brought the
+/// terminals back (exited ones stay exited — the daemon's boot restore).
+pub(crate) const BACK_LINE: &str = "Reconnected \u{2014} your terminals were restored.";
+
+/// r3-09 (pure, Neon 09 #20): the restart notice — no "terminals restored"
+/// claim when there were none.
+pub(crate) fn back_line(no_terminals: bool) -> &'static str {
+    if no_terminals {
+        "Reconnected to the Pulse service."
+    } else {
+        BACK_LINE
     }
 }
 
@@ -2342,6 +2381,7 @@ impl App {
             shell_hist: HashMap::new(),
             blocks_panel: None,
             blocks_btn_rect: None,
+            sidebar_toggle_rect: None,
             history: None,
             history_btn_rect: None,
             blocks_stamp: 0,
@@ -3172,11 +3212,7 @@ impl App {
         }
         // Alive means connected AND recently heard from: a half-open socket that
         // has gone quiet for >30s is treated as dead so we force a reconnect (R7).
-        let alive = self
-            .ipc
-            .as_ref()
-            .is_some_and(|c| c.is_connected() && c.silent_secs() <= 30);
-        if alive {
+        if self.ipc_connected() {
             return;
         }
         // M4: a connect in flight is polled, never waited on.
@@ -3217,7 +3253,7 @@ impl App {
                 if let Some(prev) = self.last_daemon_pid {
                     if prev != client.pid {
                         self.notice = Some((
-                            "Daemon restarted \u{2014} sessions restored from journal.".into(),
+                            back_line(self.state.terminals.is_empty()).into(),
                             Instant::now(),
                         ));
                     }
@@ -5099,7 +5135,7 @@ impl App {
             self.send(C2D::BlockText { id, start_off });
         } else {
             self.notice = Some((
-                "Restart the daemon from this build to copy block output.".into(),
+                "Copying block output needs a newer Pulse service \u{2014} restart Pulse.".into(),
                 Instant::now(),
             ));
         }
@@ -6200,12 +6236,26 @@ impl App {
                         .layout(Layout::right_to_left(Align::Center)),
                 );
                 rui.spacing_mut().item_spacing.x = 4.0;
+                // r3-09 (S5): the bar's tools — sidebar toggle, blocks,
+                // search, split-+, dashboard — are chrome, not signals:
+                // invisible at rest, they fade in while the pointer is
+                // anywhere over the bar (their region; always reachable by
+                // the mouse there — hit-testing never fades). A tool whose
+                // surface is OPEN stays shown (it is a state), and signals
+                // never fade: the waiting pill, the blocks failure dot, Wake.
+                let reveal = self.titlebar_reveal(ui, ctx, rect);
                 // polish-10: the bar's toggles show when their surface is
                 // open (a resting fill shift), and the dashboard glyph is a
                 // real toggle — a second click on the all-terminals view
                 // goes back to the terminal, like the dashboard's own Back.
                 let in_all_dashboard = self.central_view == CentralView::Dashboard(None);
-                if active_icon_button(
+                rui.set_opacity(tool_opacity(reveal, matches!(self.central_view, CentralView::Dashboard(_))));
+                // r3-09 (Neon 09 #6): no dashboard of nothing — with zero
+                // terminals the embedded launcher is the whole screen.
+                // (Kept while ON the dashboard: it is the way back.)
+                let on_dashboard = matches!(self.central_view, CentralView::Dashboard(_));
+                if (!self.state.terminals.is_empty() || on_dashboard)
+                    && active_icon_button(
                     &mut rui,
                     Icon::Grid,
                     matches!(self.central_view, CentralView::Dashboard(_)),
@@ -6223,11 +6273,20 @@ impl App {
                         self.enter_dashboard(None);
                     }
                 }
+                let launcher_open = self.launcher.as_ref().is_some_and(|l| !l.embedded);
+                rui.set_opacity(tool_opacity(reveal, launcher_open));
                 self.split_plus_button(&mut rui, ctx);
-                self.attention_pill(&mut rui);
+                rui.set_opacity(1.0);
+                // r3-09 (Neon 09 #18): no "N waiting" while the service is
+                // unreachable — every dot says Disconnected then, and no
+                // waiting terminal can be answered.
+                if !self.disconnected() {
+                    self.attention_pill(&mut rui);
+                }
                 if let Some((id, ..)) = &term_meta {
                     let id = *id;
                     rui.add_space(6.0);
+                    rui.set_opacity(tool_opacity(reveal, self.search.is_some()));
                     // Kill/Restore/Delete left the bar (task #22): lifecycle
                     // actions live on the sidebar row — its context menu
                     // (Kill/Restart + Delete) and the §5.2 hover cluster
@@ -6259,18 +6318,24 @@ impl App {
                             .get_mut(&id)
                             .map(|b| b.failed_count())
                             .unwrap_or(0);
+                        // A failure makes it a signal: shown at rest with
+                        // its red dot (a bare dot floating in the bar read
+                        // as nothing).
+                        rui.set_opacity(tool_opacity(reveal, self.blocks_panel.is_some() || failed > 0));
                         let resp = active_icon_button(
                             &mut rui,
                             Icon::Blocks,
                             self.blocks_panel.is_some(),
                             "Command blocks",
                         );
+                        // The failure dot is a signal: never faded.
+                        rui.set_opacity(1.0);
                         if failed > 0 {
-                            rui.painter().circle_filled(
-                                Pos2::new(resp.rect.max.x - 7.0, resp.rect.min.y + 7.0),
-                                3.0,
-                                DANGER,
-                            );
+                            // r3-09 (Neon 09 #9): a bar-coloured ring cuts
+                            // the dot off the glyph's top bar it sat on.
+                            let c = Pos2::new(resp.rect.max.x - 7.0, resp.rect.min.y + 7.0);
+                            rui.painter().circle_filled(c, 4.5, SURFACE);
+                            rui.painter().circle_filled(c, 3.0, DANGER);
                         }
                         self.blocks_btn_rect = Some(resp.rect);
                         if resp.clicked() {
@@ -6290,8 +6355,13 @@ impl App {
                     // Restore-slot pattern; task #22 moved Restore to the
                     // row, but Wake is the return-to-work affordance and
                     // earns the bar), dim "sleeping…" during the transient.
+                    // r3-09: a state, never faded with the tools.
+                    rui.set_opacity(1.0);
                     match self.presented(id) {
-                        PresentedStatus::Asleep => {
+                        // r3-09: no Wake while the service is unreachable —
+                        // the click could not reach it (it was dropped
+                        // silently); it returns with the connection.
+                        PresentedStatus::Asleep if !self.disconnected() => {
                             // polish-10: the bar-sized ghost (24px, r6,
                             // hand cursor) — the 32px dialog ghost nearly
                             // filled the 36px bar and had no hand cursor.
@@ -6326,20 +6396,32 @@ impl App {
                         .layout(Layout::left_to_right(Align::Center)),
                 );
                 lui.spacing_mut().item_spacing.x = 4.0;
-                // The toggle's x=36 slot straddles the 44px rail boundary, so
-                // while railed it lives in the rail itself (sidebar_rail's
-                // centered header stack); the titlebar hosts it only at full
-                // width. Same flag flips both sites — never two toggles.
-                if !self.prefs.sidebar_collapsed
-                    && icon_button(&mut lui, Icon::Sidebar, false)
-                        .on_hover_text("Collapse sidebar")
-                        .clicked()
-                {
-                    self.prefs.sidebar_collapsed = true;
-                    self.save_prefs();
-                    // No peek under the pointer that just collapsed it.
-                    self.rail_peek.require_rearm();
+                // r3-09: the sidebar toggle has ONE place — this slot, at
+                // x=36 of the bar — whether the sidebar is expanded, railed
+                // or peeking (it used to jump to the rail header while
+                // railed and into the flyout's footer while peeking). The
+                // bar spans the rail too, so the slot straddling the 44px
+                // rail edge is invisible here; railed, the title clamps
+                // right of it (name_x below). Expanded it collapses;
+                // railed/peeking it keeps the sidebar open (pinning from an
+                // open flyout snaps it, `pin_sidebar_from_peek`).
+                // Shown while the flyout peeks: that is when "keep it open"
+                // is the next thing the hand wants.
+                lui.set_opacity(tool_opacity(reveal.max(self.rail_peek.width_t()), false));
+                let (tip, collapse) = sidebar_toggle_role(self.prefs.sidebar_collapsed);
+                let toggle = icon_button(&mut lui, Icon::Sidebar, false).on_hover_text(tip);
+                self.sidebar_toggle_rect = Some(toggle.rect);
+                if toggle.clicked() {
+                    if collapse {
+                        self.prefs.sidebar_collapsed = true;
+                        self.save_prefs();
+                        // No peek under the pointer that just collapsed it.
+                        self.rail_peek.require_rearm();
+                    } else {
+                        self.pin_sidebar_from_peek(ctx);
+                    }
                 }
+                lui.set_opacity(1.0);
 
                 // Terminal identity (dot + name + dimmed cwd + inline search)
                 // starts at the TERMINAL column — right of the sidebar
@@ -6388,12 +6470,15 @@ impl App {
                     lui.add_space(2.0);
 
                     // Name + cwd under a pixel budget that preserves the drag
-                    // region (bar_text_budget: name middle-ellipsizes first,
-                    // cwd hides second — unit-tested ordering).
+                    // region (bar_text_budget: the name middle-ellipsizes
+                    // first, then the cwd, and the cwd hides last —
+                    // unit-tested ordering).
                     let search_w = if self.search.is_some() { SEARCH_CLUSTER_W } else { 0.0 };
                     let span = (right_edge - 4.0 - lui.cursor().min.x - search_w).max(0.0);
                     let name_font = semibold(13.0);
-                    let cwd_font = FontId::monospace(11.0);
+                    // r3-09: the UI face beside the name (a mono 11px path
+                    // next to a proportional title read as two fonts).
+                    let cwd_font = FontId::proportional(12.0);
                     let cwd_full = middle_ellipsize(cwd, 52);
                     let name_g = lui.painter().layout_no_wrap(
                         name.clone(),
@@ -6405,8 +6490,14 @@ impl App {
                         cwd_font.clone(),
                         TEXT_MUTED,
                     );
-                    let (name_px, show_cwd) =
-                        bar_text_budget(rect.width(), span, name_g.size().x, cwd_g.size().x);
+                    // r3-09 (Neon 09 #13, judge opus-3 #27): with the search
+                    // open its field already holds the bar's middle, so only
+                    // the hard drag floor is reserved beside it (the 40% goal
+                    // ON TOP of the 330px search hid the cwd on any window).
+                    let drag_bar_w = if self.search.is_some() { 0.0 } else { rect.width() };
+                    let (name_px, cwd_px) =
+                        bar_text_budget(drag_bar_w, span, name_g.size().x, cwd_g.size().x);
+                    let show_cwd = cwd_px > 0.0;
                     let name_txt =
                         ellipsize_to_px(lui.painter(), name, &name_font, name_px);
                     // The bar title is a rename entry point (§5.4): click =
@@ -6455,7 +6546,9 @@ impl App {
                             nr2.center().y - ng.size().y / 2.0,
                         );
                         lui.painter().galley(tp, ng, TEXT);
-                        if nresp.clicked() {
+                        // r3-09 (Neon 09 #14): a rename typed while the
+                        // service is unreachable was dropped on Enter.
+                        if nresp.clicked() && !self.disconnected() {
                             self.start_rename(
                                 RenameTarget::Term(id),
                                 name.clone(),
@@ -6468,7 +6561,8 @@ impl App {
                     // cwd (and an open search) toward the right cluster.
                     if show_cwd && !renaming_bar {
                         lui.add_space(4.0);
-                        lui.label(RichText::new(cwd_full).font(cwd_font).color(TEXT_MUTED));
+                        let cwd_txt = ellipsize_to_px(lui.painter(), &cwd_full, &cwd_font, cwd_px);
+                        lui.label(RichText::new(cwd_txt).font(cwd_font).color(TEXT_MUTED));
                     }
 
                     // Inline scrollback search (V4), shown when the magnifier
@@ -6606,9 +6700,12 @@ impl App {
             }
         }
         let fg = lerp_col(TEXT_SECONDARY, TEXT, t);
+        // r3-09 (Neon 09 #9, judges): the same 12px glyph box as every bar
+        // icon (`icon_button` draws in a 28px box shrunk by 8) — the 14px
+        // plus read heavier than its neighbours.
         let ir = Rect::from_center_size(
             Pos2::new(main_zone.center().x + 2.0, rect.center().y),
-            Vec2::splat(14.0),
+            Vec2::splat(12.0),
         );
         draw_icon(painter, ir, Icon::Plus, fg);
         let ct = aui
@@ -6754,6 +6851,36 @@ impl App {
     /// takes no layout row: depth by shadow, a signal dot, fade in and out,
     /// text wraps instead of running off the window, and hovering holds a
     /// timed one up. What is said, and for how long, is unchanged.
+    /// r3-09 (S5): the titlebar tools' reveal, 0..1 — up while the pointer
+    /// is anywhere over the bar, at the one chrome rate (HOVER_T).
+    fn titlebar_reveal(&self, ui: &egui::Ui, ctx: &egui::Context, bar: Rect) -> f32 {
+        let hot = ui.rect_contains_pointer(bar);
+        ctx.animate_bool_with_time(Id::new("titlebar-reveal"), hot, HOVER_T)
+    }
+
+    /// Alive means connected AND recently heard from: a half-open socket that
+    /// has gone quiet for >30s is treated as dead so we force a reconnect
+    /// (R7). r3-09: the reconnect loop, the banner and `disconnected` read
+    /// this ONE predicate (the banner used to check only `is_connected`, so
+    /// a wedged socket was being reconnected with no banner and a live-
+    /// looking composer).
+    fn ipc_connected(&self) -> bool {
+        self.ipc.as_ref().is_some_and(|c| c.is_connected() && c.silent_secs() <= 30)
+    }
+
+    /// N8: the very first connect, still under way, is not "unreachable".
+    fn first_connect_pending(&self) -> bool {
+        self.ipc.is_none() && self.connecting.is_some() && self.last_daemon_pid.is_none() && !self.first_connect_done
+    }
+
+    /// r3-09: the link to Pulse's background service is down — nothing typed
+    /// or clicked can reach any terminal (`link_disconnected`). The ONE flag
+    /// every surface reads: the titlebar dot and all status dots (S1
+    /// `Disconnected`), and the composer, which is disarmed while it holds.
+    pub(crate) fn disconnected(&self) -> bool {
+        link_disconnected(self.ipc_connected(), self.first_connect_pending())
+    }
+
     fn banner_overlay_ui(&mut self, ctx: &egui::Context) {
         // Expiry. The skew refusal's notice stays up while it is the case
         // (each failed connect re-says it; letting it lapse in between made
@@ -6769,10 +6896,13 @@ impl App {
         // opacity).
         let mut pills: Vec<(BannerKind, String, Color32, Color32, f32)> = Vec::new();
 
-        let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
-        // N8: the very first connect, still under way, is not "unreachable".
-        let first_pending = self.ipc.is_none() && self.connecting.is_some() && self.last_daemon_pid.is_none() && !self.first_connect_done;
-        let down_shown = !disconnected_banner_hidden(connected, self.skew_refused, first_pending);
+        let connected = self.ipc_connected();
+        let first_pending = self.first_connect_pending();
+        // r3-09 (Neon 09 #10): not while an update is being applied — the
+        // service was stopped on purpose for the handoff (the reconnect loop
+        // already stands down then), and "lost connection" flashed red over
+        // a window about to close.
+        let down_shown = !disconnected_banner_hidden(connected, self.skew_refused, first_pending) && !self.updates.applying();
         // Persistent pills fade in once; hidden, the animation snaps back to
         // 0 so the next appearance fades in again.
         let down_a = ctx.animate_bool_with_time(Id::new("banner-down"), down_shown, if down_shown { BANNER_FADE_IN } else { 0.0 });
@@ -6898,7 +7028,9 @@ impl App {
         }
         // Frames while anything fades; otherwise one when the next fade-out
         // starts.
-        if pills.iter().any(|p| p.4 < 1.0) {
+        // r3-09 (Neon 09 #11): a Starting pill's spinner turns every frame
+        // (it froze at the 1s countdown repaint once its fade-in ended).
+        if pills.iter().any(|p| p.4 < 1.0 || p.0 == BannerKind::Starting) {
             ctx.request_repaint();
         } else {
             let next = [
@@ -7619,6 +7751,26 @@ fn active_icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, tip: &str) ->
     resp
 }
 
+/// r3-09 (S5, pure): a titlebar tool's opacity — its surface open, it is a
+/// state and fully shown; otherwise it follows the bar's hover reveal.
+fn tool_opacity(reveal: f32, open: bool) -> f32 {
+    if open {
+        1.0
+    } else {
+        reveal.clamp(0.0, 1.0)
+    }
+}
+
+/// r3-09 (pure): the one sidebar toggle's tooltip and action by layout —
+/// expanded it collapses (true); railed or peeking it expands (false).
+fn sidebar_toggle_role(collapsed: bool) -> (&'static str, bool) {
+    if collapsed {
+        ("Expand sidebar", false)
+    } else {
+        ("Collapse sidebar", true)
+    }
+}
+
 fn menu_item_style(ui: &mut egui::Ui) {
     ui.spacing_mut().button_padding = Vec2::new(8.0, 5.0);
     ui.spacing_mut().item_spacing.y = 2.0;
@@ -7632,31 +7784,41 @@ fn menu_item_style(ui: &mut egui::Ui) {
 /// Pure truncation budget for the merged bar's identity cluster (task #21,
 /// unit-tested): given the bar width, the pixel span from the name's left
 /// edge to the right cluster, and the natural name/cwd widths, returns
-/// (pixels the name may render in, whether the cwd shows).
+/// (pixels the name may render in, pixels the cwd may render in — 0 hides
+/// it; less than `cwd_w` middle-ellipsizes it).
 ///
-/// Narrow-window order: the name middle-ellipsizes first (down to
-/// MIN_NAME_PX), then the cwd hides — and the drag-region reservation
-/// (DRAG_FRACTION of the bar at typical widths, a MIN_DRAG_PX hard floor
-/// below them) is taken off the top before any text is placed.
-fn bar_text_budget(bar_w: f32, span: f32, name_w: f32, cwd_w: f32) -> (f32, bool) {
-    let reserve = (bar_w * DRAG_FRACTION).max(MIN_DRAG_PX);
-    let mut avail = span - reserve;
-    if avail < MIN_NAME_PX {
-        // Below typical widths: keep a readable name and the hard drag floor
-        // instead of the 40% goal.
-        avail = MIN_NAME_PX.min(span - MIN_DRAG_PX);
+/// Narrow-window order (r3-09): the name middle-ellipsizes first (down to
+/// MIN_NAME_PX), then the cwd middle-ellipsizes (down to MIN_CWD_PX), then
+/// the drag region's DRAG_FRACTION goal gives way to its MIN_DRAG_PX hard
+/// floor, and only then does the cwd hide. (It used to hide as soon as the
+/// 40% goal no longer fit beside a full cwd: a 900px window showed a bare
+/// name over ~330px of empty bar.)
+fn bar_text_budget(bar_w: f32, span: f32, name_w: f32, cwd_w: f32) -> (f32, f32) {
+    let fit = |avail: f32| -> Option<(f32, f32)> {
+        if avail <= 0.0 {
+            return None;
+        }
+        if name_w + NAME_CWD_GAP + cwd_w <= avail {
+            return Some((name_w, cwd_w));
+        }
+        let name_min = name_w.min(MIN_NAME_PX);
+        let name_room = avail - NAME_CWD_GAP - cwd_w;
+        if name_room >= name_min {
+            return Some((name_room, cwd_w));
+        }
+        let cwd_room = avail - NAME_CWD_GAP - name_min;
+        (cwd_room >= MIN_CWD_PX.min(cwd_w)).then_some((name_min, cwd_room))
+    };
+    let goal = (bar_w * DRAG_FRACTION).max(MIN_DRAG_PX);
+    if let Some(b) = fit(span - goal).or_else(|| fit(span - MIN_DRAG_PX)) {
+        return b;
     }
+    // The cwd hides; the name keeps its floor inside the hard drag floor.
+    let avail = span - MIN_DRAG_PX;
     if avail <= 0.0 {
-        return (0.0, false);
+        return (0.0, 0.0);
     }
-    if name_w + NAME_CWD_GAP + cwd_w <= avail {
-        return (name_w, true);
-    }
-    let name_room = avail - NAME_CWD_GAP - cwd_w;
-    if name_room >= MIN_NAME_PX {
-        return (name_room, true);
-    }
-    (name_w.min(avail), false)
+    (name_w.min(avail), 0.0)
 }
 
 /// Middle-ellipsize `s` until it lays out within `budget` pixels (the merged
@@ -8799,6 +8961,7 @@ mod tests {
             retry_attempt: 0,
             retry_next_s: 0,
             persist: None,
+            stays_exited_ms: None,
         };
         let mut state = SharedState {
             folders: vec![folder(f_b, "B", 2), folder(f_a, "A", 1)],
@@ -8892,6 +9055,7 @@ mod tests {
             retry_attempt: 0,
             retry_next_s: 0,
             persist: None,
+            stays_exited_ms: None,
         };
         let nt = duplicate_spec(&t, &["claude"]);
         match &nt.kind {
@@ -8930,22 +9094,33 @@ mod tests {
     /// name middle-ellipsizes first, the cwd hides second, and the name
     /// never drops below its readability floor while a cwd is shown.
     #[test]
-    fn bar_truncation_name_ellipsizes_first_cwd_hides_second() {
+    fn bar_truncation_name_ellipsizes_first_cwd_hides_last() {
         // Roomy: both render untouched.
-        assert_eq!(bar_text_budget(1440.0, 970.0, 150.0, 200.0), (150.0, true));
+        assert_eq!(bar_text_budget(1440.0, 970.0, 150.0, 200.0), (150.0, 200.0));
         // Tighter: the name gives way (>= MIN_NAME_PX) while the cwd stays.
         let (w, cwd) = bar_text_budget(1000.0, 700.0, 150.0, 200.0);
-        assert!(cwd, "cwd must survive while the name can still shrink");
+        assert_eq!(cwd, 200.0, "cwd stays whole while the name can still shrink");
         assert!((MIN_NAME_PX..150.0).contains(&w), "name shrinks to {w}");
-        // Tighter still: the cwd hides before the name goes below its floor.
+        // Tighter still: the name sits at its floor and the cwd ellipsizes.
         let (w, cwd) = bar_text_budget(1000.0, 640.0, 150.0, 200.0);
-        assert!(!cwd, "cwd hides once the name would fall below MIN_NAME_PX");
-        assert!(w >= MIN_NAME_PX, "hiding the cwd gives the name room back");
-        // Minimum window: name keeps its floor, cwd gone, no panic.
+        assert!((w - MIN_NAME_PX).abs() < f32::EPSILON, "name at its floor: {w}");
+        assert!((MIN_CWD_PX..200.0).contains(&cwd), "cwd ellipsizes, never hides here: {cwd}");
+        // r3-09: the round-2 narrow window (900px, ~330px from the name to
+        // the right cluster, a short name): the cwd SHOWS (it hid there),
+        // whole, and the hard drag floor is kept.
+        let (w, cwd) = bar_text_budget(900.0, 330.0, 30.0, 170.0);
+        assert_eq!((w, cwd), (30.0, 170.0), "narrow: name and cwd both shown");
+        assert!(330.0 - w - NAME_CWD_GAP - cwd >= MIN_DRAG_PX, "the drag floor holds");
+        // Minimum window: name keeps its floor, the cwd ellipsized to fit.
         let (w, cwd) = bar_text_budget(800.0, 330.0, 150.0, 200.0);
-        assert!(!cwd && (w - MIN_NAME_PX).abs() < f32::EPSILON);
+        assert!((w - MIN_NAME_PX).abs() < f32::EPSILON);
+        assert!(cwd >= MIN_CWD_PX && w + NAME_CWD_GAP + cwd <= 330.0 - MIN_DRAG_PX + 0.01, "{cwd}");
+        // No room for even a short cwd: it hides; the name keeps the rest.
+        let (w, cwd) = bar_text_budget(800.0, 250.0, 150.0, 200.0);
+        assert_eq!(cwd, 0.0, "cwd hides last");
+        assert!((w - 130.0).abs() < f32::EPSILON, "name gets the span minus the drag floor: {w}");
         // Degenerate span never goes negative.
-        assert_eq!(bar_text_budget(800.0, 100.0, 150.0, 200.0), (0.0, false));
+        assert_eq!(bar_text_budget(800.0, 100.0, 150.0, 200.0), (0.0, 0.0));
     }
 
     /// The drag region keeps >= DRAG_FRACTION of the bar at typical sizes:
@@ -8955,7 +9130,7 @@ mod tests {
     fn bar_drag_region_reserved_at_typical_widths() {
         for (bar_w, span) in [(1200.0, 760.0), (1440.0, 970.0), (1920.0, 1400.0)] {
             let (w, cwd) = bar_text_budget(bar_w, span, 180.0, 260.0);
-            let used = w + if cwd { NAME_CWD_GAP + 260.0 } else { 0.0 };
+            let used = w + if cwd > 0.0 { NAME_CWD_GAP + cwd } else { 0.0 };
             assert!(
                 span - used >= bar_w * DRAG_FRACTION,
                 "drag region shrank below 40% at bar_w={bar_w}: span={span} used={used}"
@@ -9227,6 +9402,7 @@ mod tests {
             retry_attempt: 0,
             retry_next_s: 0,
             persist: None,
+            stays_exited_ms: None,
         };
         let sig = |needs_you: bool, quiet_ms: u64, cli_stream: bool| {
             let mut s = ActivityState::new();

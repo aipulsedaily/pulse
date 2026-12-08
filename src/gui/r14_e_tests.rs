@@ -368,7 +368,7 @@ fn a_start_under_way_escalates_after_its_patience() {
     assert!(line.contains("(pid 4242) is not responding") && line.contains("End it in Task Manager (pid 4242)"), "{line}");
     assert!(!line.contains("launch"));
     let (line, danger) = crate::gui::disconnected_line(None, at(30));
-    assert!(danger && line.starts_with("Daemon unreachable"), "{line}");
+    assert!(danger && line.starts_with("Lost connection to the Pulse service"), "{line}");
     assert_eq!(crate::gui::starting_after::<()>(&Err(s.clone().into())), Some(s.clone()));
     assert_eq!(crate::gui::starting_after::<()>(&Err(anyhow::anyhow!("other"))), None);
     assert_eq!(crate::gui::starting_after(&Ok(())), None);

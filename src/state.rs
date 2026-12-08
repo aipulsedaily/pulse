@@ -751,6 +751,22 @@ pub struct TerminalMeta {
     /// Snapshot field order is wire order; same-exe rule; no proto bump).
     #[serde(default)]
     pub persist: Option<PersistStatus>,
+    /// r3-09: wall-clock ms when this terminal's program ENDED and should
+    /// stay ended — it ended by itself (the user typed `exit`, the command
+    /// finished, a remote shell ended on purpose) or by the user's Kill —
+    /// while the service kept running (`exit_stays_ended`). None for every
+    /// other exit: one the service caused or still supervises (restart,
+    /// delete, sleep, a link death being reconnected, a held remote session
+    /// still alive or taken elsewhere), and an exit during a logoff/shutdown.
+    /// Boot restore skips a terminal carrying it (`should_boot_restore`): an
+    /// exited terminal stays exited across a service restart instead of
+    /// coming back "active" (the round-2 banner-back bug). Survives
+    /// `SharedState::load()` (unlike `status`, which is force-reset — the
+    /// reason a status check alone could not tell). Cleared by launch() in
+    /// the mutate that sets Running. APPENDED after `persist` (bincode
+    /// Snapshot field order is wire order; same-exe rule; no proto bump).
+    #[serde(default)]
+    pub stays_exited_ms: Option<u64>,
 }
 
 /// remote-persistence: the honest per-terminal state the GUI shows.
@@ -1078,7 +1094,7 @@ impl SharedState {
         Self::load_from(&state_path())
     }
 
-    fn load_from(path: &Path) -> (Self, bool) {
+    pub(crate) fn load_from(path: &Path) -> (Self, bool) {
         match std::fs::read(path) {
             Ok(bytes) => match serde_json::from_slice::<SharedState>(&bytes) {
                 Ok(mut s) => {
@@ -1323,6 +1339,7 @@ mod shell_family_tests {
             retry_attempt: 0,
             retry_next_s: 0,
             persist: None,
+            stays_exited_ms: None,
         };
         // WSL, pre-first-hook: the `--cd ~` truth.
         assert_eq!(meta.display_cwd(), "~");
@@ -1400,6 +1417,7 @@ mod shell_family_tests {
             retry_attempt: 0,
             retry_next_s: 0,
             persist: None,
+            stays_exited_ms: None,
         };
         meta.nested_chain = Some(NestedChain {
             cmds: vec!["sudo su".into(), "su - deploy".into()],
@@ -1493,6 +1511,7 @@ mod shell_family_tests {
             retry_attempt: 0,
             retry_next_s: 0,
             persist: None,
+            stays_exited_ms: None,
         };
         // Never launched: --session-id regardless of disk state.
         let (_, args) = meta.launch_command();
