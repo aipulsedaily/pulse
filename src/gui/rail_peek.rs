@@ -351,23 +351,6 @@ fn strip(painter: &egui::Painter, x0: f32, y0: f32, y1: f32, rgb: Color32, stops
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Opacity of a stop list at `dx` past the edge (linear between stops).
-fn stop_alpha(stops: &[(f32, f32)], dx: f32) -> f32 {
-    stops
-        .windows(2)
-        .find(|w| dx >= w[0].0 && dx <= w[1].0)
-        .map_or(0.0, |w| {
-            let t = (dx - w[0].0) / (w[1].0 - w[0].0);
-            w[0].1 + (w[1].1 - w[0].1) * t
-        })
-}
-
-/// How much of a terminal glyph's contrast survives `dx` points right of
-/// the open flyout's edge (1 = untouched): both layers, composited.
-fn edge_occlusion(dx: f32) -> f32 {
-    (1.0 - stop_alpha(&FADE_STOPS, dx)) * (1.0 - stop_alpha(&SHADOW_STOPS, dx))
-}
-
 fn edge_shade(painter: &egui::Painter, vis: Rect, strength: f32) {
     if strength <= 0.0 {
         return;
@@ -432,6 +415,23 @@ mod tests {
     use super::*;
 
     const FRAME: f64 = 1.0 / 60.0;
+
+    /// Opacity of a stop list at `dx` past the edge (linear between stops).
+    fn stop_alpha(stops: &[(f32, f32)], dx: f32) -> f32 {
+        stops
+            .windows(2)
+            .find(|w| dx >= w[0].0 && dx <= w[1].0)
+            .map_or(0.0, |w| {
+                let t = (dx - w[0].0) / (w[1].0 - w[0].0);
+                w[0].1 + (w[1].1 - w[0].1) * t
+            })
+    }
+
+    /// How much of a terminal glyph's contrast survives `dx` points right of
+    /// the open flyout's edge (1 = untouched): both layers, composited.
+    fn edge_occlusion(dx: f32) -> f32 {
+        (1.0 - stop_alpha(&FADE_STOPS, dx)) * (1.0 - stop_alpha(&SHADOW_STOPS, dx))
+    }
 
     fn idle(now: f64) -> PeekInput {
         PeekInput {
