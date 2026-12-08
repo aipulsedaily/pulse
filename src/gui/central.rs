@@ -19,6 +19,229 @@ const DASH_ESC_BLOCKED: &str = "dashboard-esc-blocked";
 /// Dashboard card text inset, left and right (px).
 const CARD_PAD_X: f32 = 16.0;
 
+/// Dashboard card geometry (r3-06): the header row's height (dot + name),
+/// one small text line (meta / title), the card's bottom padding, the
+/// preview's mono size, and the rows one card's preview may show at most /
+/// at least when the viewport is shared out.
+const CARD_HEAD_H: f32 = 36.0;
+const CARD_LINE_H: f32 = 14.0;
+const CARD_PAD_B: f32 = 12.0;
+const PREVIEW_PT: f32 = 12.0;
+const PREVIEW_ROWS_MIN: usize = 4;
+const PREVIEW_ROWS_MAX: usize = 12;
+/// A card's floor: a header and one line — and room for its corner button
+/// (Wake / Restore) when it has one.
+const CARD_MIN_H: f32 = 64.0;
+const CARD_MIN_H_ACTION: f32 = 88.0;
+/// Folder group header above its cards (all-terminals view).
+const GROUP_HEAD_H: f32 = 30.0;
+
+/// S1 ADAPTER (r3-06). Section 04 owns the one status API — `gui::attention`
+/// (`TermState`, `paint_state_dot`) plus `App::term_state` / `App::asking` /
+/// `App::daemon_down`. This module mirrors that exact shape over the pre-S1
+/// sources so the dashboard is written against it today. INTEGRATION: delete
+/// this module and the `impl App` block marked "S1 ADAPTER" below, and import
+/// `super::attention::{TermState, paint_state_dot}` instead — the duplicate
+/// `App` methods refuse to compile until that is done.
+mod s1_adapter {
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum TermState {
+        Running,
+        NeedsYou,
+        Failed,
+        Idle,
+        Asleep,
+        Exited,
+        Disconnected,
+    }
+
+    impl TermState {
+        pub(crate) fn colour(self) -> Color32 {
+            match self {
+                TermState::Running => ACCENT,
+                TermState::NeedsYou => ATTENTION,
+                TermState::Failed => DANGER,
+                TermState::Idle | TermState::Asleep | TermState::Exited => TEXT_MUTED,
+                TermState::Disconnected => TEXT_FAINT,
+            }
+        }
+
+        pub(crate) fn word(self) -> &'static str {
+            match self {
+                TermState::Running => "running",
+                TermState::NeedsYou => "waiting",
+                TermState::Failed => "failed",
+                TermState::Idle => "idle",
+                TermState::Asleep => "asleep",
+                TermState::Exited => "exited",
+                TermState::Disconnected => "disconnected",
+            }
+        }
+    }
+
+    /// One dot painter for every surface (04's grammar): halo on Running
+    /// (pulsing) and NeedsYou, a moon for Asleep (`bg` = the fill under it),
+    /// a hollow ring for Exited, a dotted faint ring for Disconnected.
+    pub(crate) fn paint_state_dot(p: &egui::Painter, c: Pos2, r: f32, s: TermState, bg: Color32, time: f64) {
+        match s {
+            TermState::Running => {
+                let pulse = 0.75 + 0.25 * (time as f32 * std::f32::consts::TAU).sin();
+                p.circle_filled(c, r * 1.5, ACCENT.gamma_multiply(0.20 * pulse));
+                p.circle_filled(c, r, ACCENT.gamma_multiply(pulse));
+            }
+            TermState::NeedsYou => {
+                p.circle_filled(c, r * 1.5, ATTENTION.gamma_multiply(0.22));
+                p.circle_filled(c, r, ATTENTION);
+            }
+            TermState::Failed | TermState::Idle => p.circle_filled(c, r, s.colour()),
+            TermState::Asleep => draw_moon(p, c, r + 0.5, s.colour(), bg),
+            TermState::Exited => p.circle_stroke(c, r - 0.5, Stroke::new(1.5, s.colour())),
+            TermState::Disconnected => {
+                for i in 0..8 {
+                    let a = i as f32 * std::f32::consts::TAU / 8.0;
+                    p.circle_filled(c + Vec2::angled(a) * (r - 0.5), 0.8, s.colour());
+                }
+            }
+        }
+    }
+
+    /// The adapter's derivation, 04's precedence: Asleep > Disconnected >
+    /// Exited > NeedsYou > Running > Failed > Idle.
+    pub(crate) fn derive(
+        act: Activity,
+        disconnected: bool,
+        asking: bool,
+        failed: bool,
+    ) -> TermState {
+        match act {
+            Activity::Asleep => TermState::Asleep,
+            _ if disconnected => TermState::Disconnected,
+            Activity::Dead => TermState::Exited,
+            Activity::NeedsYou => TermState::NeedsYou,
+            _ if asking => TermState::NeedsYou,
+            Activity::Working => TermState::Running,
+            Activity::Idle if failed => TermState::Failed,
+            Activity::Idle => TermState::Idle,
+        }
+    }
+}
+use s1_adapter::{paint_state_dot, TermState};
+
+/// S1 "failed": the newest block closed non-zero — and not because the
+/// user stopped it (130 = SIGINT under bash, 0xC000013A = Ctrl+C under
+/// Windows).
+pub(super) fn failed_not_interrupted(closed: bool, exit: Option<i64>) -> bool {
+    failure_code(closed, exit).is_some_and(|e| e != 130 && e != -1073741510 && e != 0xC000013A)
+}
+
+/// The card header's chip for a program asking right now (r3-06): what it
+/// wants, in one word or two — the lane says the long form.
+pub(super) fn asking_chip(p: Option<&prompt_detect::Prompt>) -> &'static str {
+    match p.map(|p| p.kind) {
+        Some(prompt_detect::PromptKind::Secret) => "password",
+        Some(prompt_detect::PromptKind::HostKey) => "host key",
+        Some(prompt_detect::PromptKind::AnyKey) => "press a key",
+        Some(_) => "asking",
+        None => TermState::NeedsYou.word(),
+    }
+}
+
+/// How many preview rows each card may show (r3-06): the viewport shared
+/// out over the grid's rows of cards (a short dashboard grows its previews
+/// instead of leaving 40% of the screen empty; a long one scrolls with
+/// readable cards), within [PREVIEW_ROWS_MIN, PREVIEW_ROWS_MAX].
+pub(super) fn preview_cap(view_h: f32, grid_rows: usize, headers: usize, gap: f32, row_h: f32) -> usize {
+    if grid_rows == 0 || row_h <= 0.0 {
+        return PREVIEW_ROWS_MIN;
+    }
+    let per = (view_h - gap - headers as f32 * GROUP_HEAD_H) / grid_rows as f32 - gap;
+    // The chrome above a preview (header + meta line + breath) and below it.
+    let chrome = CARD_HEAD_H + CARD_LINE_H + 4.0 + CARD_PAD_B;
+    (((per - chrome) / row_h).floor().max(0.0) as usize).clamp(PREVIEW_ROWS_MIN, PREVIEW_ROWS_MAX)
+}
+
+/// A card's natural height (r3-06): its header, its text lines, its preview
+/// rows and its bottom padding — never below the floor (taller when it
+/// carries a corner button). A grid row takes its tallest card's height.
+pub(super) fn card_content_h(text_lines: usize, preview_rows: usize, row_h: f32, action: bool) -> f32 {
+    let top = (CARD_HEAD_H + text_lines as f32 * CARD_LINE_H + 4.0).max(CARD_HEAD_H + CARD_LINE_H + 4.0);
+    let h = if preview_rows == 0 {
+        CARD_HEAD_H + text_lines as f32 * CARD_LINE_H + CARD_PAD_B
+    } else {
+        top + preview_rows as f32 * row_h + CARD_PAD_B
+    };
+    h.max(if action { CARD_MIN_H_ACTION } else { CARD_MIN_H }).ceil()
+}
+
+/// A preview row cut to the card's width in cells (r3-06): runs are kept
+/// whole up to the cut, the cut one ends in `…` (its own colour). A command
+/// row's budget leaves room for its `❯ `.
+pub(super) fn clip_preview_row(row: &PreviewRow, max: usize) -> PreviewRow {
+    match row {
+        PreviewRow::Command(c) => PreviewRow::Command(clip_preview_line(c, max.saturating_sub(2))),
+        PreviewRow::Text(runs) => {
+            let total: usize = runs.iter().map(|r| r.0.chars().count()).sum();
+            if total <= max {
+                return row.clone();
+            }
+            let mut left = max.saturating_sub(1);
+            let mut out: Vec<(String, Option<Color32>)> = Vec::new();
+            for (s, c) in runs {
+                if left == 0 {
+                    break;
+                }
+                let n = s.chars().count();
+                if n <= left {
+                    out.push((s.clone(), *c));
+                    left -= n;
+                } else {
+                    out.push((s.chars().take(left).collect(), *c));
+                    left = 0;
+                }
+            }
+            if max > 0 {
+                match out.last_mut() {
+                    Some(r) => r.0.push('\u{2026}'),
+                    None => out.push(("\u{2026}".to_string(), None)),
+                }
+            }
+            PreviewRow::Text(out)
+        }
+    }
+}
+
+/// The preview's text tone for plain (default-foreground) output: a step
+/// above TEXT_MUTED so six rows of mono read at a glance (AA on SURFACE).
+fn preview_plain() -> Color32 {
+    lerp_col(TEXT_MUTED, TEXT_SECONDARY, 0.5)
+}
+
+/// The preview as one layout job (r3-06): output in its own colours (plain
+/// output in the card's tone), command rows as the main view's `❯ cmd`.
+pub(super) fn preview_job(rows: &[PreviewRow], font: &FontId) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let fmt = |c: Color32| egui::TextFormat::simple(font.clone(), c);
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            job.append("\n", 0.0, fmt(preview_plain()));
+        }
+        match row {
+            PreviewRow::Command(c) => {
+                job.append("\u{276f} ", 0.0, fmt(ACCENT));
+                job.append(c, 0.0, fmt(TEXT_SECONDARY));
+            }
+            PreviewRow::Text(runs) => {
+                for (s, c) in runs {
+                    job.append(s, 0.0, fmt(c.unwrap_or_else(preview_plain)));
+                }
+            }
+        }
+    }
+    job
+}
+
 /// Whether an OSC window title says anything. Shells that never set one
 /// leave conhost's default, the program's own path
 /// (`C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe`): a card
