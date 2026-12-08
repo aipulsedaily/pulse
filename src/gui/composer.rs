@@ -9682,6 +9682,32 @@ mod paint_tests {
         assert!((dot.x - sigil_c).abs() < 0.01, "dot {} on the sigil's centre {sigil_c}", dot.x);
     }
 
+    /// polish-final integration (final-b's display_cmd): the busy lane is
+    /// permanent chrome, so a secret on the running command line never
+    /// paints there; the name stays, the value is masked.
+    #[test]
+    fn the_busy_lane_masks_a_secret_in_the_running_command() {
+        let mut bot = rec_cmd("API_SECRET=hunter2 ./bot");
+        bot.end_off = None;
+        bot.started_ms = now_ms().saturating_sub(5_000);
+        let h = Harness::new(vec![bot]);
+        let mut st = ComposerState {
+            mode: ComposerMode::Raw(RawReason::Busy),
+            cold: false,
+            ..Default::default()
+        };
+        let (_, shapes) = h.frame(&mut st, vec![], None);
+        let all: Vec<String> = texts(&shapes).iter().map(|t| t.galley.text().to_string()).collect();
+        assert!(
+            all.iter().all(|t| !t.contains("hunter2")),
+            "the secret never paints: {all:?}"
+        );
+        assert!(
+            all.iter().any(|t| t.contains("API_SECRET=")),
+            "the masked command still names itself: {all:?}"
+        );
+    }
+
     /// final-a (every judge: "the 4-line editor covers `error: …`"): the
     /// upward editor pushes the newest output up instead of painting over
     /// it. The grid lifts so its last row ends exactly where the editor's
