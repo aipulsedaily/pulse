@@ -1074,6 +1074,9 @@ pub fn spawn_with(
                 let mut osc = OscScanner::new(ns);
                 let mut win32_scan = crate::win32_input::ModeScanner::new();
                 let mut block_scan = super::blocks::BlockScanner::new();
+                // r3-01: the remote history report's payload never reaches
+                // the mirror, the journal or a client (see `HistRedactor`).
+                let mut hist_redact = super::remote_hist::HistRedactor::default();
                 // r2-03 wiring: OSC 7501 capability probe (claude's program
                 // status). Answered only when asked, in stream order.
                 let mut status_scan = super::program_status::Scanner::new();
@@ -1194,8 +1197,12 @@ pub fn spawn_with(
                     // twice). ≤64KiB slices keep any single journal-lock hold
                     // (the Attach serialization point) bounded and each Output
                     // frame within the granularity clients already assume.
-                    for chunk in batch.chunks(64 * 1024) {
+                    for chunk in batch.chunks_mut(64 * 1024) {
                         let events = super::perf::time(&super::perf::SCAN_NS, || block_scan.feed(chunk));
+                        // r3-01: scanned from the original bytes, ingested
+                        // redacted (same length: every offset holds).
+                        super::perf::time(&super::perf::SCAN_NS, || hist_redact.redact(chunk));
+                        let chunk: &[u8] = chunk;
                         // remote-persistence: a holder verb is handled with
                         // the mirror parsed EXACTLY up to it — a splice there
                         // hands everything the mirror held before it to the
