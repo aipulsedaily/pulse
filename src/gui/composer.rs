@@ -1617,19 +1617,6 @@ pub struct ComposerState {
     /// POSIX cwd cannot tell its own distro from the server in front, so
     /// this witness is what moves Tab to the remote lane there.
     pub(crate) nested_remote: bool,
-    // r3-03 stubs: r3-02 owns these (identical declaration on r3-02's
-    // branch; the integrator keeps r3-02's).
-    /// The link to Pulse's background service is down (stamped by the app
-    /// from `App::disconnected`): nothing typed can reach the terminal, and
-    /// the strip paints disarmed.
-    pub link_down: bool,
-}
-
-/// r3-03 stub — r3-02 owns this (see `ComposerState::handover`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Handover {
-    pub to_program: bool,
-    pub cmd: Option<String>,
 }
 
 impl ComposerState {
@@ -1711,7 +1698,6 @@ impl Default for ComposerState {
             latch_open: None,
             dispatch_pre: 0,
             nested_remote: false,
-            link_down: false,
         }
     }
 }
@@ -2273,37 +2259,6 @@ impl ComposerState {
     /// keep landing in the editor — never raw.
     pub(crate) fn buffering(&self) -> bool {
         self.post_submit.is_some() || !self.pending.is_empty()
-    }
-
-    // r3-03 stubs: r3-02 owns these four (same signatures on r3-02's
-    // branch; the integrator keeps r3-02's bodies).
-    /// The visible queue: (index into the queue, text), spacers skipped,
-    /// oldest first.
-    pub(crate) fn queued_lines(&self) -> Vec<(usize, &str)> {
-        self.pending
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| !s.is_empty())
-            .map(|(i, s)| (i, s.as_str()))
-            .collect()
-    }
-
-    /// The queue row's × — drops that one queued line (a stale index is a
-    /// no-op).
-    pub(crate) fn unqueue(&mut self, idx: usize) {
-        if idx < self.pending.len() {
-            self.pending.remove(idx);
-        }
-    }
-
-    /// How long until the queue goes stale and folds into the draft.
-    pub(crate) fn queue_stale_in(&self, _now: Instant) -> Option<Duration> {
-        None
-    }
-
-    /// The busy-click handover narration, live ~2.5s after the click.
-    pub(crate) fn handover(&self, _now: Instant) -> Option<Handover> {
-        None
     }
 
     /// The queue can take another blind submission.
