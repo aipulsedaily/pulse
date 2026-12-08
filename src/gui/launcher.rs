@@ -1364,6 +1364,8 @@ pub struct LauncherOut {
     /// The row list's viewport height laid out this frame (S4-snapped; the
     /// hosts ignore it, the tests pin it).
     pub list_h: f32,
+    /// The list continues below the viewport (its bottom fade is painted).
+    pub more_below: bool,
 }
 
 /// A row chosen in the footer folder-target popup. The popup (and the whole
@@ -1448,7 +1450,11 @@ const RIGHT_PAD: f32 = 12.0;
 /// The label/secondary inset from the row's left edge (after the glyph).
 const TEXT_X: f32 = 36.0;
 /// Height of the soft edge fade painted where the row list scrolls on.
-const FADE_H: f32 = 18.0;
+/// r3-07: 28 of a 34pt row. Now that the viewport ends on a whole row
+/// (S4), the fade is the only "more below" cue, and at 18pt it dimmed
+/// little more than the glyphs' descenders (the round-3 shot read as a list
+/// that simply ended).
+const FADE_H: f32 = 28.0;
 
 fn glyph_for(kind: &CandKind) -> Icon {
     match kind {
@@ -2090,6 +2096,7 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
         let off = scroll.state.offset.y;
         let more_above = off > 0.5;
         let more_below = off + vis.height() < scroll.content_size.y - 0.5;
+        out.more_below = more_below;
         let host = if vc.embedded { BG } else { SURFACE };
         let p = ui.painter().with_clip_rect(vis);
         if more_above {
@@ -4086,6 +4093,7 @@ mod tests {
                 out = view(ui, &mut st, &vc);
             });
             assert!(out.list_h <= max_h, "{max_h}: {}", out.list_h);
+            assert!(out.more_below, "{max_h}: the cut list must say it goes on");
             assert!(ends.iter().any(|e| (e - out.list_h).abs() < 0.01), "{max_h}: {} is mid-row", out.list_h);
         }
     }
