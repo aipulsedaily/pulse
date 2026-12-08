@@ -1587,28 +1587,11 @@ impl App {
         // takes the card's hover-lerped fill). The dot's LEFT edge sits on
         // the text column (x+16), like every line below it.
         let dot_c = Pos2::new(rect.min.x + CARD_PAD_X + 4.0, rect.min.y + 18.0);
-        match act {
-            // Same dot grammar as the sidebar row (halo on the two live
-            // signals), so a state reads identically on both surfaces.
-            Activity::Working => {
-                let pulse = 0.75 + 0.25 * (time as f32 * std::f32::consts::TAU).sin();
-                painter.circle_filled(dot_c, 6.0, ACCENT.gamma_multiply(0.20 * pulse));
-                painter.circle_filled(dot_c, 4.0, ACCENT.gamma_multiply(pulse));
-            }
-            Activity::Idle => {
-                painter.circle_filled(dot_c, 4.0, TEXT_MUTED);
-            }
-            Activity::NeedsYou => {
-                painter.circle_filled(dot_c, 6.0, ATTENTION.gamma_multiply(0.22));
-                painter.circle_filled(dot_c, 4.0, ATTENTION);
-            }
-            Activity::Asleep => {
-                draw_moon(&painter, dot_c, 4.5, TEXT_MUTED, fill);
-            }
-            Activity::Dead => {
-                painter.circle_stroke(dot_c, 3.5, Stroke::new(1.5, TEXT_MUTED));
-            }
-        }
+        // r3-04 (S1): the one state and dot painter, as on every surface.
+        let state = meta
+            .map(|m| self.term_state(m))
+            .unwrap_or_else(|| self.term_state_of(id));
+        attention::paint_state_dot(&painter, dot_c, 4.0, state, fill, time);
         // Name: ellipsized to its real pixel room (a char-count guess let
         // wide names run off the card). Asleep cards read dormant like the
         // sidebar row (S14/§7.1): muted, hover lifts only to secondary.
