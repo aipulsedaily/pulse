@@ -953,6 +953,12 @@ struct ActivityState {
     /// with `prompt_sig` (on consumed bytes only); the gates and the quiet
     /// clock are applied every pass (`attention::ask_verdict`).
     ask_class: Option<prompt_detect::Prompt>,
+    /// The grid size at that scan (r3-04, Neon #21: a reflow rescans).
+    scanned_size: (u16, u16),
+    /// r3-04 (Neon #4): when the user's input last re-armed the latch, and
+    /// `feed_gen` then — until a byte is consumed after it (the echo), a
+    /// viewing frame must not ack the stale screen and disarm.
+    armed_at: Option<(Instant, u64)>,
     /// r3-04 (S1): this pass's verdict — a running program is asking this
     /// (read by `App::asking`; feeds the NeedsYou latch).
     asking: Option<prompt_detect::Prompt>,
@@ -984,6 +990,8 @@ impl ActivityState {
             agent_seen: false,
             ask_class: None,
             asking: None,
+            scanned_size: (0, 0),
+            armed_at: None,
         }
     }
 }
@@ -1080,10 +1088,15 @@ fn activity_for(meta: Option<&TerminalMeta>, sig: Option<&ActivityState>) -> Act
     match sig {
         // r2-03 wiring: `agent_quiet` / `cli_stream && !agent_live` — see
         // update_activity (the two paths must not drift).
+        // r3-04 (S1): a program asking right now is NeedsYou on every
+        // surface, viewed or not. The LATCH (`needs_you`) is the alert —
+        // the "N waiting" pill and the taskbar flash — and viewing acks it;
+        // the question itself stays amber until it is answered (the cursor
+        // moves on, so a stale painted question can never hold it).
         Some(s) => derive_activity(
             dead,
             asleep,
-            s.needs_you,
+            s.needs_you || s.asking.is_some(),
             agent_quiet(s),
             is_cli || s.agent_live || s.agent_seen,
             s.cli_stream && !s.agent_live,
@@ -3917,6 +3930,17 @@ impl App {
         // Bug A: a fresh session may alert once (respawn is a deliberate user
         // act, like boot).
         ast.armed = true;
+        // r3-04 (Neon #8): the old world's live readings die with it. The
+        // fresh backend's hook count restarts at 0, so an agent seen at
+        // `pre` 0 in the old one would otherwise mark the new shell a CLI.
+        ast.prompt_sig = false;
+        ast.ask_class = None;
+        ast.asking = None;
+        ast.agent_seen_at_pre = None;
+        ast.agent_seen = false;
+        ast.agent_working = false;
+        ast.screen_working = false;
+        ast.armed_at = None;
     }
 
     fn apply_snapshot(&mut self, state: SharedState) {
@@ -4311,15 +4335,24 @@ impl App {
             // task #22 CLI attention: claude-kind terminals and shells whose
             // tracker reports a known inner CLI — and (r2-03) any terminal
             // whose agent reports its own status, attributed or not.
+            // r3-04 (Neon #20): plus the stream's own witness (an exec hook
+            // that launched an agent CLI) — central's `cli_session` reads it
+            // too, and the daemon's `inner_cli` lags it by a round-trip.
             let attributed = matches!(t.kind, crate::state::TermKind::Claude { .. })
                 || t.inner_cli.is_some()
-                || st.agent_live;
+                || st.agent_live
+                || backend.cli_live();
             // Prompt-signature scan only when the backend consumed bytes
             // since the last scan (UX HIGH-3); the cached verdict keeps the
             // exact per-frame latch semantics of the unconditional scan.
-            let pre_seen = backend.hook_counters().pre_seen;
-            if st.scanned_gen != backend.feed_gen {
+            // r3-04 (Neon #21): a resize reflows the grid without consuming
+            // a byte, so the size keys the scan too.
+            let counters = backend.hook_counters();
+            let pre_seen = counters.pre_seen;
+            let size = (backend.size.cols, backend.size.rows);
+            if st.scanned_gen != backend.feed_gen || st.scanned_size != size {
                 st.scanned_gen = backend.feed_gen;
+                st.scanned_size = size;
                 st.prompt_sig = backend.looks_like_prompt();
                 // r2-03 wiring: the heuristic Working cue (an agent's
                 // spinner line on screen) — for CLI terminals, and inside a
@@ -4355,41 +4388,77 @@ impl App {
             // so `Read-Host '…[y/N]'` (its `: ` tail), sudo's password,
             // ssh's host key and `read -p` never lit amber anywhere while
             // the composer's lane said "deploy is asking".
+            let dead = t.status == TermStatus::Dead;
             let gate = attention::AskGate::from_counters(
-                t.status != TermStatus::Dead,
+                !dead,
                 backend.mode().contains(TermMode::ALT_SCREEN),
-                backend.hook_counters(),
-                self.blocks
-                    .get(&id)
-                    .is_some_and(|b| b.recs.iter().any(|r| r.end_off.is_none())),
+                counters,
+                // The open record is the newest (records sort by start); a
+                // bounded look, never the whole history per frame.
+                self.blocks.get(&id).is_some_and(|b| {
+                    b.recs.iter().rev().take(4).any(|r| r.end_off.is_none())
+                }),
                 is_cli,
                 st.agent_live,
             );
-            let now = Instant::now();
-            st.asking = match attention::ask_verdict(st.ask_class, gate, backend.last_output_at(), now) {
-                prompt_detect::Verdict::Yield(p) => Some(p),
-                prompt_detect::Verdict::Pending(at) => {
-                    // An idle app makes no frames: wake for the verdict.
-                    ctx.request_repaint_after(at.saturating_duration_since(now));
-                    None
+            // Nothing on the cursor row ⇒ nothing to gate (the common case).
+            st.asking = None;
+            if st.ask_class.is_some() {
+                let now = Instant::now();
+                match attention::ask_verdict(st.ask_class, gate, backend.last_output_at(), now) {
+                    prompt_detect::Verdict::Yield(p) => st.asking = Some(p),
+                    prompt_detect::Verdict::Pending(at) => {
+                        // An idle app makes no frames: wake for the verdict.
+                        ctx.request_repaint_after(at.saturating_duration_since(now));
+                    }
+                    prompt_detect::Verdict::None => {}
                 }
-                prompt_detect::Verdict::None => None,
-            };
-            let sig = st.prompt_sig || st.asking.is_some();
+            }
+            // r3-04 (Neon #11): a hooked shell back at its OWN prompt runs
+            // nothing, so nothing in it is asking. The phrase scan's eight
+            // rows can still hold a question the user answered with a bare
+            // Enter (no echo) — now that `Read-Host`'s `: ` tail matches, the
+            // next command run there would light a stale amber.
+            let at_own_prompt = !gate.pre_shell && !gate.busy && !is_cli;
+            let sig = (st.prompt_sig && !at_own_prompt) || st.asking.is_some();
             let quiet = st.last_output.elapsed();
-            // r2-03 wiring: a reporting agent's done/blocked arrive as `sig`
-            // (looks_like_prompt); the output-quiet guess is only the
-            // fallback for CLIs that do not report — and is held off while
-            // the agent is evidently mid-turn (a quiet pause in a long tool
-            // call is not "done").
-            step_attention(
-                st,
-                bell,
-                sig,
-                is_cli && !st.agent_live && !st.agent_working,
-                quiet,
-                viewing,
-            );
+            // r3-04 (Neon #4): the user's input re-armed the latch, and its
+            // echo has not arrived yet (nothing consumed since, under the
+            // CLI quiet). A viewing frame in that gap acked the STALE screen
+            // — the old quiet, the question just answered — and disarmed the
+            // latch before the command even started: over ssh, or behind
+            // the composer's whole-line send, the very question or turn end
+            // the user switched tabs to wait for never alerted.
+            let awaiting_echo = st
+                .armed_at
+                .is_some_and(|(at, gen)| gen == backend.feed_gen && at.elapsed() < CLI_ATTENTION_QUIET);
+            let armed_before = st.armed;
+            if dead {
+                // r3-04 (Neon #9): an exited program is asking nothing; a
+                // prompt left on its last screen never latches or flashes.
+                st.needs_you = false;
+                st.cli_stream = false;
+                if viewing {
+                    st.bursts = 0;
+                }
+            } else {
+                // r2-03 wiring: a reporting agent's done/blocked arrive as
+                // `sig` (looks_like_prompt); the output-quiet guess is only
+                // the fallback for CLIs that do not report — and is held off
+                // while the agent is evidently mid-turn (a quiet pause in a
+                // long tool call is not "done").
+                step_attention(
+                    st,
+                    bell,
+                    sig,
+                    is_cli && !st.agent_live && !st.agent_working,
+                    quiet,
+                    viewing,
+                );
+            }
+            if awaiting_echo {
+                st.armed = armed_before;
+            }
             if st.needs_you && !was && !focused && !self.attention_flashed.contains(&id) {
                 flash = true;
                 self.attention_flashed.insert(id);
@@ -4452,6 +4521,13 @@ impl App {
                 _ => {}
             }
         }
+        // r3-04 (Neon #10): with no link, nothing is known to be working or
+        // waiting — every dot reads Disconnected (attention::term_state),
+        // and the pill and the pulse stand down with them.
+        if self.s1_link_down() {
+            any_working = false;
+            waiting.clear();
+        }
         self.any_working = any_working;
         self.waiting = waiting;
         if flash {
@@ -4474,6 +4550,13 @@ impl App {
         if let Some(st) = self.activity.get_mut(&id) {
             st.armed = true;
             st.cli_stream = false;
+            let now = Instant::now();
+            // r3-04 (Neon #4): hold the arm until the echo lands.
+            st.armed_at = self.terms.get(&id).map(|b| (now, b.feed_gen));
+            // r3-04 (Neon #14): output after the user's own input is a
+            // response, not an attach repaint — a CLI turn sent in the first
+            // seconds after boot must still alert when it ends.
+            st.cli_suppress_until = st.cli_suppress_until.min(now);
         }
     }
 
@@ -9706,6 +9789,14 @@ mod tests {
         (app, peer, ctx)
     }
 
+    /// r3-04: a shell whose process is live (the bare meta reads Dead, and
+    /// an exited program never latches attention).
+    fn live_meta(id: Uuid, order: i64) -> TerminalMeta {
+        let mut m = shell_meta(id, order);
+        m.status = TermStatus::Running;
+        m
+    }
+
     fn shell_meta(id: Uuid, order: i64) -> TerminalMeta {
         serde_json::from_value(serde_json::json!({
             "id": id, "name": "t", "folder": null, "kind": "Shell",
@@ -9722,7 +9813,7 @@ mod tests {
         let (mut app, peer, ctx) = reducer_app();
         let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
         peer.deliver(D2C::Snapshot {
-            state: SharedState { terminals: vec![shell_meta(x, 0), shell_meta(y, 1)], ..Default::default() },
+            state: SharedState { terminals: vec![live_meta(x, 0), live_meta(y, 1)], ..Default::default() },
         });
         for id in [x, y] {
             peer.deliver(D2C::Replay { id, bytes: b"PS C:\\> \r\n".to_vec() });
@@ -9872,7 +9963,7 @@ mod tests {
         let (mut app, peer, ctx) = reducer_app();
         let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
         peer.deliver(D2C::Snapshot {
-            state: SharedState { terminals: vec![shell_meta(x, 0), shell_meta(y, 1)], ..Default::default() },
+            state: SharedState { terminals: vec![live_meta(x, 0), live_meta(y, 1)], ..Default::default() },
         });
         peer.deliver(D2C::Replay { id: x, bytes: b"PS C:\\> ".to_vec() });
         peer.deliver(D2C::StreamPos { id: x, off: 0 });
@@ -10025,5 +10116,281 @@ mod tests {
         });
         app.drain_ipc(&ctx);
         assert!(!app.comp_cache.contains_key(&y));
+    }
+
+    // ---- r3-04 (spec S1): attention from the prompt detector -------------
+
+    /// two_attached (both processes live).
+    fn s1_live() -> (App, crate::gui::ipc::TestPeer, egui::Context, Uuid, Uuid) {
+        two_attached()
+    }
+
+    /// The bootstrap's hook OSC (token "0", the test backends' default).
+    fn s1_hook(verb: &str, json: &str) -> Vec<u8> {
+        let hex: String = json.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("\x1b]7717;0;{verb};{hex}\x07").into_bytes()
+    }
+
+    /// y becomes a hooked terminal (epoch 1: its scanner runs) that has
+    /// returned one prompt and then started `cmd`, whose output is `then`.
+    fn s1_run_in_background(
+        app: &mut App,
+        peer: &crate::gui::ipc::TestPeer,
+        ctx: &egui::Context,
+        y: Uuid,
+        cmd: &str,
+        then: &str,
+    ) {
+        peer.deliver(D2C::Blocks { id: y, epoch: 1, full: true, recs: vec![] });
+        app.drain_ipc(ctx);
+        let mut bytes = s1_hook("pre", r#"{"e":0,"n":1,"d":"C:"}"#);
+        bytes.extend_from_slice(b"PS C:\\> ");
+        bytes.extend(s1_hook("exec", &format!(r#"{{"c":"{cmd}"}}"#)));
+        bytes.extend_from_slice(then.as_bytes());
+        peer.deliver(D2C::Output { id: y, bytes });
+        app.drain_ipc(ctx);
+        let c = app.terms[&y].hook_counters();
+        assert!(c.exec_ord > c.pre_ord, "premise: a command is running in y");
+    }
+
+    /// r3-04 (S1, the headline): a program in a BACKGROUND tab asking a
+    /// question the agents' phrase table does not know (bash `read -p`) goes
+    /// amber everywhere — the latch, the "N waiting" pill set, TermState,
+    /// and `asking` — once its quiet window passes, without ever being
+    /// shown. Round 2 left it grey while the lane said "is asking".
+    #[test]
+    fn a_background_question_needs_you() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        s1_run_in_background(&mut app, &peer, &ctx, y, "./release.sh", "\r\nShip it to prod? [y/N] ");
+        assert!(
+            !app.terms[&y].looks_like_prompt(),
+            "premise: the phrase table alone misses it"
+        );
+        // Still inside the prompt's own quiet window: not yet.
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&y].needs_you, "a line still being written is not a question");
+        std::thread::sleep(prompt_detect::SHAPE_QUIET + Duration::from_millis(30));
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].needs_you, "the question latches amber in the background");
+        assert_eq!(app.waiting, vec![y], "the titlebar pill counts it");
+        assert_eq!(app.term_state_of(y), attention::TermState::NeedsYou);
+        assert_eq!(
+            app.asking(y).map(|p| p.kind),
+            Some(prompt_detect::PromptKind::Confirm)
+        );
+        assert!(!app.activity[&x].needs_you, "the shown idle prompt never does");
+        assert_eq!(app.term_state_of(x), attention::TermState::Idle);
+        // Viewing it acks the amber; the question itself is still asked.
+        app.select_terminal(y);
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&y].needs_you, "viewing acks the alert");
+        assert!(app.waiting.is_empty(), "the pill stands down");
+        assert!(app.asking(y).is_some(), "the program is still asking");
+        assert_eq!(
+            app.term_state_of(y),
+            attention::TermState::NeedsYou,
+            "and its dot stays amber until answered (the lane says so too)"
+        );
+        // Answered: the cursor moves on, the amber goes.
+        peer.deliver(D2C::Output { id: y, bytes: b"y\r\nshipping...\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert!(app.asking(y).is_none());
+        assert_ne!(app.term_state_of(y), attention::TermState::NeedsYou);
+    }
+
+    /// r3-04 (Neon #11): a question answered with a bare Enter (no echo)
+    /// stays on screen above the prompt that comes back; with `Read-Host`'s
+    /// `: ` tail now matching, the phrase scan would read it as still
+    /// waiting and light a stale amber on the NEXT command. A hooked shell
+    /// at its own prompt runs nothing, so nothing in it asks.
+    #[test]
+    fn an_answered_question_left_on_screen_never_relatches() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        s1_run_in_background(
+            &mut app,
+            &peer,
+            &ctx,
+            y,
+            "./deploy.ps1",
+            "\r\nDo you want to deploy release 2.14.0 to prod-bot-1? [y/N]: ",
+        );
+        // The user goes there and answers with a bare Enter.
+        app.select_terminal(y);
+        app.update_activity(&ctx, true);
+        app.rearm_attention(y);
+        let mut back = b"\r\nskipped.\r\n".to_vec();
+        back.extend(s1_hook("pre", r#"{"e":0,"n":2,"d":"C:"}"#));
+        back.extend_from_slice(b"PS C:\\> ");
+        peer.deliver(D2C::Output { id: y, bytes: back });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        // Then runs something quick and leaves.
+        app.rearm_attention(y);
+        app.select_terminal(x);
+        let mut next = s1_hook("exec", r#"{"c":"echo hi"}"#);
+        next.extend_from_slice(b"\r\nhi\r\n");
+        next.extend(s1_hook("pre", r#"{"e":0,"n":3,"d":"C:"}"#));
+        next.extend_from_slice(b"PS C:\\> ");
+        peer.deliver(D2C::Output { id: y, bytes: next });
+        app.drain_ipc(&ctx);
+        assert!(
+            app.terms[&y].looks_like_prompt(),
+            "premise: the answered question is still in the scan's rows"
+        );
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&y].needs_you, "a shell at its own prompt asks nothing");
+        assert!(app.waiting.is_empty());
+    }
+
+    /// r3-04 (Neon #4): the frame after the user's input, before its echo,
+    /// must not ack the stale screen: the latch stays armed, so the
+    /// question the command asks once the user has switched away alerts.
+    #[test]
+    fn input_keeps_the_latch_armed_until_its_echo() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(y);
+        app.activity.get_mut(&y).unwrap().last_output = Instant::now() - Duration::from_secs(10);
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&y].armed, "premise: viewing a quiet tab acks it");
+        app.rearm_attention(y); // Enter on `./release.sh`, echo in flight
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].armed, "no ack of the screen the input left behind");
+        // The user switches away; the command asks.
+        app.select_terminal(x);
+        s1_run_in_background(&mut app, &peer, &ctx, y, "./release.sh", "\r\nShip it? [y/N] ");
+        std::thread::sleep(prompt_detect::SHAPE_QUIET + Duration::from_millis(30));
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].needs_you, "the question alerts");
+        assert_eq!(app.waiting, vec![y]);
+    }
+
+    /// r3-04 (Neon #9): an exited program asks nothing — the question on
+    /// its last screen never latches or flashes.
+    #[test]
+    fn an_exited_terminal_never_latches() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        peer.deliver(D2C::Output { id: y, bytes: b"Do you want to proceed?\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        let mut dead = live_meta(y, 1);
+        dead.status = TermStatus::Dead;
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![live_meta(x, 0), dead], ..Default::default() },
+        });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, false);
+        assert!(!app.activity[&y].needs_you);
+        assert!(app.waiting.is_empty() && app.attention_flashed.is_empty());
+        assert_eq!(app.term_state_of(y), attention::TermState::Exited);
+    }
+
+    /// r3-04 (S1 / Neon #10): with the link to the background service
+    /// down, every dot reads Disconnected and nothing claims to be waiting
+    /// or working — the titlebar's green "running" dot under the
+    /// unreachable banner was the round-2 contradiction.
+    #[test]
+    fn link_down_reads_disconnected_everywhere() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        s1_run_in_background(&mut app, &peer, &ctx, y, "sudo apt upgrade", "\r\n[sudo] password for alice: ");
+        app.update_activity(&ctx, false);
+        assert_eq!(app.waiting, vec![y], "premise: waiting while connected");
+        app.ipc = None;
+        app.update_activity(&ctx, false);
+        assert!(app.waiting.is_empty(), "no pill over a dead link");
+        assert!(!app.any_working);
+        for id in [x, y] {
+            assert_eq!(app.term_state_of(id), attention::TermState::Disconnected);
+        }
+    }
+
+    /// r3-04 (Neon #8): a Reset drops the old world's readings. Its fresh
+    /// backend counts hooks from 0 again, so an agent seen at `pre` 0
+    /// before would mark the new shell a CLI session (false done-amber on
+    /// every later quiet command).
+    #[test]
+    fn a_reset_forgets_the_agent_it_saw() {
+        let (mut app, _peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        app.update_activity(&ctx, true);
+        {
+            let st = app.activity.get_mut(&y).unwrap();
+            st.agent_seen_at_pre = Some(0);
+            st.prompt_sig = true;
+        }
+        app.apply_reset(y);
+        app.update_activity(&ctx, true);
+        let st = &app.activity[&y];
+        assert!(!st.agent_seen && st.agent_seen_at_pre.is_none(), "no CLI carried over");
+        assert!(!st.needs_you, "no stale prompt verdict carried over");
+    }
+
+    /// r3-04 (S1): a password in a background tab — sudo under a running
+    /// command, and ssh's own prompt before any hook (pre-shell) — goes
+    /// amber; a free-text-looking line in a pre-shell tab does not.
+    #[test]
+    fn passwords_need_you_and_pre_shell_needs_the_unmistakable() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        s1_run_in_background(&mut app, &peer, &ctx, y, "sudo apt upgrade", "\r\n[sudo] password for alice: ");
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].needs_you, "a password needs you at once");
+
+        // Pre-shell: no hook ever ran in this lifetime (ssh auth).
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        peer.deliver(D2C::Output { id: y, bytes: b"alice@prod-bot-1's password: ".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].needs_you, "ssh's password prompt needs you");
+
+        assert!(
+            prompt_detect::classify_row("Last login: what changed?", 0).is_some(),
+            "premise: the shape is a free-text question"
+        );
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        peer.deliver(D2C::Output { id: y, bytes: b"Last login: what changed? ".to_vec() });
+        app.drain_ipc(&ctx);
+        std::thread::sleep(prompt_detect::QUESTION_QUIET + Duration::from_millis(30));
+        app.update_activity(&ctx, true);
+        assert!(
+            !app.activity[&y].needs_you,
+            "a free-text shape with no command running is never a question"
+        );
+    }
+
+    /// r3-04 (S1): a finished command that failed reads Failed (red) until
+    /// the next command; a Ctrl+C does not.
+    #[test]
+    fn a_failed_last_command_reads_failed() {
+        let (mut app, peer, ctx, x, _y) = s1_live();
+        app.select_terminal(x);
+        let rec = |exit: i64, off: u64| BlockRec {
+            epoch: 1,
+            n: 1,
+            cmd: ".\\scripts\\test.ps1".into(),
+            cwd: None,
+            exit: Some(exit),
+            started_ms: 0,
+            ended_ms: Some(1),
+            start_off: off,
+            end_off: Some(off + 1),
+            truncated: false,
+            shell: 0,
+        };
+        peer.deliver(D2C::Blocks { id: x, epoch: 1, full: true, recs: vec![rec(101, 0)] });
+        app.drain_ipc(&ctx);
+        app.activity.get_mut(&x).unwrap().last_output = Instant::now() - Duration::from_secs(5);
+        assert_eq!(app.term_state_of(x), attention::TermState::Failed);
+        peer.deliver(D2C::Blocks { id: x, epoch: 1, full: true, recs: vec![rec(130, 0)] });
+        app.drain_ipc(&ctx);
+        assert_eq!(app.term_state_of(x), attention::TermState::Idle, "Ctrl+C is not a failure");
+        peer.deliver(D2C::Blocks { id: x, epoch: 1, full: true, recs: vec![rec(1, 0), rec(0, 5)] });
+        app.drain_ipc(&ctx);
+        assert_eq!(app.term_state_of(x), attention::TermState::Idle, "the next success clears it");
     }
 }
