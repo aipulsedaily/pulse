@@ -5843,7 +5843,7 @@ impl App {
             let n = popup.hits.len();
             let visible = row_list::visible_rows(n, HIST_ROWS, room, pitch);
             let new_sel = hist_key_nav(popup.sel, n, up, down);
-            if new_sel != popup.sel {
+            if new_sel != popup.sel && n > 0 {
                 popup.sel = new_sel;
                 // Display rows run oldest (top) to newest (bottom).
                 popup.scroll.reveal(n - 1 - new_sel, n, visible);
@@ -10139,6 +10139,15 @@ mod tests {
         run(&mut app, vec![key(egui::Key::ArrowUp)]);
         run(&mut app, vec![key(egui::Key::Enter)]);
         assert_eq!(app.composers[&x].draft, "cargo build");
+        // A query that matches nothing, then an arrow: no rows to walk (and
+        // no `n - 1` underflow on the way).
+        let mut hp = HistoryPopup::new();
+        hp.query = "zzqx".into();
+        hp.sel = 2;
+        app.history = Some(hp);
+        run(&mut app, vec![]);
+        run(&mut app, vec![key(egui::Key::ArrowDown)]);
+        assert!(app.history.as_ref().is_some_and(|h| h.hits.is_empty()));
     }
 
     /// r3-07 (Neon #14/#19): Esc peels a typed filter/query first, then
