@@ -4108,7 +4108,8 @@ mod tests {
         assert!(match_spans("PowerShell", "zz").is_empty());
         // Case folding that changes byte length: no highlight at all.
         assert!(match_spans("İstanbul", "stan").is_empty());
-        let job = highlight_job("PowerShell", &[0..3], &FontId::proportional(13.0), TEXT, ACCENT);
+        let spans = match_spans("PowerShell", "pow");
+        let job = highlight_job("PowerShell", &spans, &FontId::proportional(13.0), TEXT, ACCENT);
         assert_eq!(job.sections.len(), 2);
         assert_eq!(job.sections[0].format.color, ACCENT);
         assert_eq!(job.text, "PowerShell");
