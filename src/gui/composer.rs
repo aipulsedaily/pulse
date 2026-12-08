@@ -158,6 +158,76 @@ const NESTED_STALL: Duration = Duration::from_millis(1000);
 /// cursor too, but repaint every 50–100ms; this is several of their frames.
 const HIDDEN_QUIET: Duration = Duration::from_millis(500);
 
+/// r3-02 (input honesty): a queued line older than this never fires on its
+/// own. When its prompt comes back, the queue folds into the visible draft
+/// and waits for a deliberate Enter. The field failure was a line queued
+/// under a bot that ran for hours: it ran as root the moment the bot died.
+const QUEUE_STALE: Duration = Duration::from_secs(60);
+
+/// r3-02: the prompt a queue would fire at has been up this long without
+/// the queue being pumped. Nobody was watching it come back (the tab was
+/// left, or the window was minimised), so the moment has passed and the
+/// queue folds into the draft. It is the same doctrine as `WINDOW_STALE`.
+const QUEUE_PROMPT_STALE: Duration = WINDOW_STALE;
+
+/// r3-02: a password prompt that appears within this long of the editor's
+/// own submission is asking for what the user typed ahead since then
+/// (`sudo su⏎` and the password typed blind, before `[sudo] password for`
+/// paints over a slow ssh link). That type-ahead goes to the program in
+/// order, as a terminal would send it. It never folds into the visible
+/// draft, where it would sit in plaintext and could run as a command later.
+const SECRET_TYPEAHEAD: Duration = Duration::from_secs(5);
+
+/// r3-02: how long the lane narrates a busy click's keyboard handover.
+const HANDOVER_NOTE: Duration = Duration::from_millis(2500);
+
+/// r3-02: the hidden-cursor yield's release edge. When the program appends
+/// log lines at least this long after the user's last key to it, it is a
+/// log stream (a spinner bot, a leaked `?25l`), not an inline UI answering
+/// that key.
+const RELEASE_INPUT_GAP: Duration = Duration::from_secs(1);
+
+/// r3-02: one queued blind submission, plus the moment it was queued (the
+/// staleness rule and the type-ahead split both read it). An empty `text`
+/// is a queued empty-Enter spacer.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Queued {
+    pub text: String,
+    pub at: Instant,
+}
+
+/// r3-02: a busy click's keyboard handover, narrated by the lane for
+/// HANDOVER_NOTE (painted by the composer visuals).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Handover {
+    /// true: the click gave the keyboard to the running program. false: no
+    /// sign that anything reads the keyboard, so the editor kept it.
+    pub to_program: bool,
+    /// The program, as the lane names it (`python3`), when known.
+    pub cmd: Option<String>,
+}
+
+/// r3-02: what the user typed after a moment that makes it an answer (the
+/// editor's own submission, or a question appearing on screen). It is only
+/// recorded when the draft was blank at that moment: a half-typed command
+/// is the user's, never the program's.
+#[derive(Clone, Copy, Debug)]
+struct TypedSince {
+    since: Instant,
+}
+
+/// r3-02: the hidden-cursor yield, kept for its release edge. The baseline
+/// is where the log stood at the yield, or at the program's last answer
+/// to a key.
+#[derive(Clone, Copy, Debug)]
+struct HiddenYield {
+    history: usize,
+    line: i32,
+    grid: (u16, u16),
+    /// The terminal cursor was visible at the baseline.
+    shown: bool,
+}
+
 /// Per-terminal composer mode. Raw is the default and the fallback.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ComposerMode {
@@ -1400,7 +1470,32 @@ pub struct ComposerState {
     /// Blind-typed queue: submissions awaiting their prompt cycle. An empty
     /// string is a queued empty-Enter spacer (order against real commands is
     /// preserved — the flush rule requires byte order across queued Enters).
-    pending: VecDeque<String>,
+    pending: VecDeque<Queued>,
+    /// r3-02: the editor's latest submission, while its prompt has not come
+    /// back (cleared by the returning pre). A password prompt inside
+    /// SECRET_TYPEAHEAD of it takes what was typed since.
+    typeahead: Option<TypedSince>,
+    /// r3-02: the draft was blank when the program's latest output landed.
+    /// If that output is a question, what was typed after it is the answer.
+    /// The frames between the question painting and the yield decision
+    /// used to strand those keys in the draft.
+    answer_since: Option<TypedSince>,
+    /// `last_output_at` as the tick last saw it (the answer rule's edge).
+    seen_output: Option<Instant>,
+    /// r3-02: the last raw key sent to this PTY (the release edge's gap).
+    last_raw_input: Option<Instant>,
+    /// r3-02: a hidden-cursor yield waiting for its release edge.
+    hidden_yield: Option<HiddenYield>,
+    /// r3-02: this busy span's hidden-cursor yield was released (the
+    /// program kept logging): it never yields for a hidden cursor again
+    /// until the next prompt, so the editor never flaps.
+    hidden_refuted: bool,
+    /// r3-02: the last busy click's handover, for the lane's narration.
+    handover: Option<(Instant, Handover)>,
+    /// r3-02 (with r3-09): the link to Pulse's background service is down.
+    /// Stamped by the app. Enter, Run and the queue pump are inert: nothing
+    /// typed can reach the terminal, so nothing is taken from the draft.
+    pub link_down: bool,
     /// Outbox: a grid-verified single-line command whose SubmitHold just
     /// released and should become a PERMANENT history cover in the backend
     /// (`❯ cmd` styling instead of ever showing the raw `PS …>` — the
@@ -1575,6 +1670,14 @@ impl Default for ComposerState {
             submit_hold: None,
             post_submit: None,
             pending: VecDeque::new(),
+            typeahead: None,
+            answer_since: None,
+            seen_output: None,
+            last_raw_input: None,
+            hidden_yield: None,
+            hidden_refuted: false,
+            handover: None,
+            link_down: false,
             pending_history_cover: None,
             pending_clear: None,
             pending_submit_cmd: None,
@@ -1898,7 +2001,7 @@ impl ComposerState {
             Some(ProgramReads::ReplPrompt)
         } else if pager_prompt_shape(&prefix, gap, line == rows - 1) {
             Some(ProgramReads::Pager)
-        } else if !backend.mode().contains(TermMode::SHOW_CURSOR) {
+        } else if !self.hidden_refuted && !backend.mode().contains(TermMode::SHOW_CURSOR) {
             // Ink (an unattributed claude/gemini), prompts/inquirer/clack
             // menus and bubbletea inline UIs hide the terminal cursor and
             // draw their own, then sit silent waiting for keys. Progress
@@ -2004,6 +2107,8 @@ impl ComposerState {
         self.modes_off_seen = false;
         self.modes_on_since = None;
         self.latch_open = None;
+        self.hidden_yield = None;
+        self.hidden_refuted = false;
     }
 
     /// r2-01 (cmd.exe): a command was started under the live prompt latch,
@@ -2026,6 +2131,8 @@ impl ComposerState {
         self.episode_used = false;
         self.busy_cmd = None;
         self.latch_open = None;
+        // r3-02: the prompt is back — every per-execution input rule ends.
+        self.end_execution_input();
         // The manual escape hatch is scoped to the execution it was taken
         // during: a real prompt hand-back returns routing to the automatic
         // gate (never a permanent, stale ownership claim).
@@ -2064,6 +2171,7 @@ impl ComposerState {
         self.busy_cmd = None;
         self.latch_open = None;
         self.input_override = None;
+        self.end_execution_input();
         self.mode = ComposerMode::Raw(RawReason::NoPrompt);
     }
 
@@ -2099,6 +2207,7 @@ impl ComposerState {
         self.heur_episode = false;
         self.busy_cmd = None;
         self.latch_open = None;
+        self.end_execution_input();
     }
 
     /// Session exited. Draft kept; queued submissions fold into it (a dead
@@ -2130,6 +2239,19 @@ impl ComposerState {
         self.heur_episode = false;
         self.busy_cmd = None;
         self.latch_open = None;
+        self.end_execution_input();
+    }
+
+    /// r3-02: an execution ended (a fresh prompt, a certified attach, a
+    /// reset, an exit). The rules scoped to it end too: the type-ahead and
+    /// answer markers, the hidden-cursor yield and its refutation, and the
+    /// click narration.
+    fn end_execution_input(&mut self) {
+        self.typeahead = None;
+        self.answer_since = None;
+        self.hidden_yield = None;
+        self.hidden_refuted = false;
+        self.handover = None;
     }
 
     /// The post-submit typeahead buffer is engaged: a submit window is open
@@ -2156,21 +2278,141 @@ impl ComposerState {
             .pending
             .iter()
             .rev()
-            .take_while(|p| p.is_empty())
+            .take_while(|p| p.text.is_empty())
             .count();
         if tail_spacers < SPACER_QUEUE_CAP && self.pending_has_room() {
-            self.pending.push_back(String::new());
+            self.pending.push_back(Queued {
+                text: String::new(),
+                at: Instant::now(),
+            });
         }
     }
 
     /// Enter during the typeahead window: the draft becomes a queued blind
     /// submission, dispatched on its own prompt cycle by `pump_pending`
     /// (one command per cycle — the fusion-proof rule).
+    #[cfg(test)]
     fn queue_draft(&mut self) {
+        self.queue_draft_at(Instant::now());
+    }
+
+    /// `queue_draft`, stamped with the frame's clock.
+    fn queue_draft_at(&mut self, now: Instant) {
         let text = std::mem::take(&mut self.draft);
         self.recall = None;
         self.clear_tab();
-        self.pending.push_back(text.trim_end().to_string());
+        self.pending.push_back(Queued {
+            text: text.trim_end().to_string(),
+            at: now,
+        });
+    }
+
+    /// r3-02: the queued lines the lane shows, oldest first, as (index into
+    /// the queue, text). Spacers (queued empty Enters) are not lines.
+    pub(crate) fn queued_lines(&self) -> Vec<(usize, &str)> {
+        self.pending
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| !q.text.is_empty())
+            .map(|(i, q)| (i, q.text.as_str()))
+            .collect()
+    }
+
+    /// r3-02: the × on a queued line: it leaves the queue and never runs. A
+    /// stale or out-of-range index is a no-op.
+    pub(crate) fn unqueue(&mut self, idx: usize) {
+        if idx < self.pending.len() {
+            self.pending.remove(idx);
+        }
+    }
+
+    /// r3-02: Esc over a blank draft: the newest queued line comes back
+    /// into the editor (caret at its end) and leaves the queue. Spacers
+    /// queued after it go with it: they were the Enter presses behind it.
+    pub(crate) fn unqueue_last_into_draft(&mut self) {
+        let Some(&(idx, _)) = self.queued_lines().last() else {
+            return;
+        };
+        let line = self.pending[idx].text.clone();
+        self.unqueue(idx);
+        self.pending.truncate(idx);
+        self.draft = line;
+        self.recall = None;
+        self.clear_tab();
+        self.caret_to_end = true;
+    }
+
+    /// r3-02: how long until the queue goes stale and stops being allowed to
+    /// fire on its own (its oldest line reaches QUEUE_STALE). `None` = no
+    /// line is queued. Zero = it already has: at its prompt it folds into
+    /// the draft.
+    pub(crate) fn queue_stale_in(&self, now: Instant) -> Option<Duration> {
+        self.pending
+            .iter()
+            .filter(|q| !q.text.is_empty())
+            .map(|q| (q.at + QUEUE_STALE).saturating_duration_since(now))
+            .min()
+    }
+
+    /// r3-02: the queue must not fire on its own any more. A line has been
+    /// waiting QUEUE_STALE, or the prompt it would fire at (`prompt_since`)
+    /// came back QUEUE_PROMPT_STALE ago without anyone pumping it (the tab
+    /// was left, or the window hidden).
+    fn queue_stale(&self, prompt_since: Option<Instant>, now: Instant) -> bool {
+        // Spacers age out with the lines: a bare Enter pressed a minute
+        // into a run is not a blank line anybody still wants.
+        self.queue_stale_in(now).is_some_and(|d| d.is_zero())
+            || self.pending.iter().any(|q| {
+                q.text.is_empty() && now.saturating_duration_since(q.at) >= QUEUE_STALE
+            })
+            || (!self.pending.is_empty()
+                && prompt_since
+                    .is_some_and(|t| now.saturating_duration_since(t) >= QUEUE_PROMPT_STALE))
+    }
+
+    /// r3-02: the last busy click's handover, while the lane still narrates
+    /// it (HANDOVER_NOTE).
+    pub(crate) fn handover(&self, now: Instant) -> Option<Handover> {
+        self.handover
+            .as_ref()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < HANDOVER_NOTE)
+            .map(|(_, h)| h.clone())
+    }
+
+    /// r3-02: take what was typed since `t` out of the editor, as the
+    /// keystrokes it stands for: the lines queued at or after `t.since`
+    /// (each with its Enter) and then the whole draft, which was blank at
+    /// `t.since` (both rules record only then). Lines queued earlier were
+    /// typed for the shell. They stay queued, and the caller's yield folds
+    /// them into the draft.
+    fn take_typed_since(&mut self, t: TypedSince) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut kept = VecDeque::new();
+        for q in self.pending.drain(..) {
+            if q.at >= t.since {
+                bytes.extend_from_slice(keystroke_bytes(&q.text).as_bytes());
+                bytes.push(b'\r');
+            } else {
+                kept.push_back(q);
+            }
+        }
+        self.pending = kept;
+        let draft = std::mem::take(&mut self.draft);
+        bytes.extend_from_slice(keystroke_bytes(&draft).as_bytes());
+        self.recall = None;
+        bytes
+    }
+
+    /// Queue composer-authored keystrokes on the `pending_clear` outbox,
+    /// after anything already there (byte order is the user's typing order).
+    fn send_keystrokes(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        match &mut self.pending_clear {
+            Some(v) => v.extend_from_slice(&bytes),
+            None => self.pending_clear = Some(bytes),
+        }
     }
 
     /// Fold queued blind submissions back into the visible draft (oldest
@@ -2183,7 +2425,12 @@ impl ComposerState {
         if self.pending.is_empty() {
             return;
         }
-        let mut lines: Vec<String> = self.pending.drain(..).filter(|p| !p.is_empty()).collect();
+        let mut lines: Vec<String> = self
+            .pending
+            .drain(..)
+            .map(|p| p.text)
+            .filter(|p| !p.is_empty())
+            .collect();
         if !self.draft.trim().is_empty() {
             lines.push(std::mem::take(&mut self.draft));
         }
@@ -2201,7 +2448,7 @@ impl ComposerState {
     fn flush_to_pty(&mut self, reason: RawReason, now: Instant) {
         let mut bytes = Vec::new();
         for item in self.pending.drain(..) {
-            bytes.extend_from_slice(keystroke_bytes(&item).as_bytes());
+            bytes.extend_from_slice(keystroke_bytes(&item.text).as_bytes());
             bytes.push(b'\r');
         }
         let draft = std::mem::take(&mut self.draft);
@@ -2292,7 +2539,7 @@ impl ComposerState {
             // all-spacer buffer is abandoned, never blind-fired at a shell
             // that stopped prompting.
             if !self.pending.is_empty()
-                && self.pending.iter().all(|p| p.is_empty())
+                && self.pending.iter().all(|p| p.text.is_empty())
                 && self.draft.trim().is_empty()
             {
                 if trace_enabled() {
@@ -2324,6 +2571,8 @@ impl ComposerState {
             || self.post_submit.is_some()
             || self.submit_hold.is_some()
             || self.pending.is_empty()
+            // r3-02: nothing can reach the terminal; the queue waits.
+            || self.link_down
         {
             return None;
         }
@@ -2350,7 +2599,24 @@ impl ComposerState {
         if !ready {
             return None;
         }
-        let text = self.pending.pop_front()?;
+        // r3-02: a stale queue never fires on its own. A line typed a minute
+        // ago (or a prompt that came back while nobody was looking) is not
+        // the user's present intent: it folds into the visible draft, and
+        // one deliberate Enter runs it.
+        let prompt_since = self
+            .at_prompt_since
+            .or_else(|| self.heur.as_ref().map(|h| h.since));
+        if self.queue_stale(prompt_since, now) {
+            if trace_enabled() {
+                log::info!(
+                    "[composer] stale queue folded into the draft ({} queued)",
+                    self.pending.len()
+                );
+            }
+            self.fold_pending_into_draft();
+            return None;
+        }
+        let text = self.pending.pop_front()?.text;
         Some(self.dispatch_submission(backend, cover_line, cwd, &text, now))
     }
 
@@ -2380,6 +2646,9 @@ impl ComposerState {
     /// composer (D7 — the last input target the user chose is authoritative).
     /// Keys typed into a TUI (`at_prompt` false) do NOT use the episode.
     pub fn on_raw_input(&mut self, now: Instant) {
+        // r3-02: the hidden-cursor release edge tells a program answering
+        // these keys from one logging on its own.
+        self.last_raw_input = Some(now);
         if self.at_prompt_since.is_some() {
             self.episode_used = true;
             if trace_enabled() {
@@ -2415,17 +2684,139 @@ impl ComposerState {
     /// the tier: an immediate shape yields now, a quiet-tier question yields
     /// once output has been quiet for `QUESTION_QUIET`, and until then parks
     /// a wakeup (`prompt_wake`) so an idle terminal still gets the frame.
-    fn prompt_yield_due(&mut self, backend: &TermBackend, now: Instant) -> bool {
+    fn prompt_yield_due(
+        &mut self,
+        backend: &TermBackend,
+        now: Instant,
+    ) -> Option<super::prompt_detect::PromptKind> {
         use super::prompt_detect::{probe, verdict, Verdict};
         self.prompt_wake = None;
         match verdict(&probe(backend), backend.last_output_at(), now) {
-            Verdict::Yield(_) => true,
+            Verdict::Yield(p) => Some(p.kind),
             Verdict::Pending(at) => {
                 self.prompt_wake = Some(at);
-                false
+                None
             }
-            Verdict::None => false,
+            Verdict::None => None,
         }
+    }
+
+    /// r3-02: the busy editor yields to a program that reads the keyboard,
+    /// and what the user typed for that program goes to it. Nothing they
+    /// typed is dropped, and nothing aimed at the program stays in the
+    /// draft. Three rules, first match wins:
+    /// - the post-submit window is still live: everything buffered was typed
+    ///   blind behind the submission and is the program's (`python⏎1+1⏎`,
+    ///   r2-01's REPL flush, now for every question too);
+    /// - a password prompt inside SECRET_TYPEAHEAD of the editor's own
+    ///   submission: what was typed since that submission is the password
+    ///   (`sudo su⏎hunter2⏎` over a slow link). The old fold put it in the
+    ///   VISIBLE draft, where Enter at the next prompt would run it and put
+    ///   it in the shell's history;
+    /// - a question or reader with the draft blank when its output landed:
+    ///   the keys typed since then answer it. These are the keys typed in
+    ///   the frames between the question painting and the yield decision
+    ///   (the quiet tiers, 80–300ms). They used to sit stranded in the draft
+    ///   (Neon #9, "the key on the yield frame is dropped").
+    ///
+    /// Everything else (a half-typed command, lines queued before the
+    /// moment) folds into the visible draft, as before. A hidden-cursor
+    /// yield and a mouse app have no question to answer, so they only fold.
+    /// The hidden-cursor yield also records its release edge's baseline.
+    fn yield_for_program(
+        &mut self,
+        backend: &TermBackend,
+        asked: Option<super::prompt_detect::PromptKind>,
+        reads: Option<ProgramReads>,
+        now: Instant,
+    ) {
+        use super::prompt_detect::PromptKind;
+        // (Neon 02 #2) Never a host key: accepting one is a decision about
+        // trust, made only after the fingerprint was on screen. `yes⏎`
+        // typed blind behind `ssh newhost⏎` folds; keys typed after the
+        // question painted still answer it (the third rule).
+        if self.post_submit.is_some() && asked != Some(PromptKind::HostKey) {
+            self.flush_to_pty(RawReason::Busy, now);
+            self.typeahead = None;
+            self.answer_since = None;
+            return;
+        }
+        let secret_ahead = (asked == Some(PromptKind::Secret))
+            .then_some(self.typeahead)
+            .flatten()
+            .filter(|t| now.saturating_duration_since(t.since) <= SECRET_TYPEAHEAD);
+        let answers = asked.is_some()
+            || reads.is_some_and(|r| !matches!(r, ProgramReads::HiddenCursorUi | ProgramReads::Mouse));
+        let since = secret_ahead.or(self.answer_since.filter(|_| answers));
+        if let Some(t) = since {
+            let bytes = self.take_typed_since(t);
+            if trace_enabled() && !bytes.is_empty() {
+                log::info!(
+                    "[composer] {} typed ahead for the program sent to it ({asked:?} {reads:?})",
+                    bytes.len()
+                );
+            }
+            self.send_keystrokes(bytes);
+        }
+        self.typeahead = None;
+        self.answer_since = None;
+        self.yield_to_program(now);
+        if reads == Some(ProgramReads::HiddenCursorUi) {
+            self.hidden_yield = Some(HiddenYield {
+                history: backend.history_size(),
+                line: backend.cursor_line(),
+                grid: (backend.size.cols, backend.size.rows),
+                shown: false,
+            });
+        }
+    }
+
+    /// r3-02: the hidden-cursor yield's release edge (the Raw(Busy) arm,
+    /// every frame). The program has appended log lines since the yield, or
+    /// since its last answer to a key, and not as an answer: the user's last
+    /// key to it is at least RELEASE_INPUT_GAP old. So it was a log stream
+    /// with a hidden cursor (a spinner bot, a leaked `?25l`), not an inline
+    /// UI waiting for keys. Growth that follows a key closely is the UI
+    /// answering it and moves the baseline instead. Returns whether the
+    /// editor came back.
+    fn hidden_release(&mut self, backend: &TermBackend, now: Instant) -> bool {
+        let Some(h) = self.hidden_yield else {
+            return false;
+        };
+        let grid = (backend.size.cols, backend.size.rows);
+        let history = backend.history_size();
+        let line = backend.cursor_line();
+        let shown = backend.mode().contains(TermMode::SHOW_CURSOR);
+        let rebase = HiddenYield {
+            history,
+            line,
+            grid,
+            shown,
+        };
+        if grid != h.grid || history < h.history {
+            // A resize reflows, a clear shrinks: no comparison survives.
+            self.hidden_yield = Some(rebase);
+            return false;
+        }
+        // The log grew, or the program turned its cursor back on (the
+        // spinner finished): either way it was not an inline UI sitting
+        // silent, unless the change answers the user's key.
+        if history == h.history && line <= h.line && (h.shown || !shown) {
+            return false;
+        }
+        let answered = self
+            .last_raw_input
+            .is_some_and(|k| now.saturating_duration_since(k) < RELEASE_INPUT_GAP);
+        if answered {
+            self.hidden_yield = Some(rebase);
+            return false;
+        }
+        if trace_enabled() {
+            log::info!("[composer] hidden-cursor program kept logging -> the editor comes back");
+        }
+        self.hidden_yield = None;
+        self.hidden_refuted = true;
+        true
     }
 
     /// The busy editor steps aside for the running program (the inline-
@@ -2473,6 +2864,33 @@ impl ComposerState {
         if at_prompt || !busy {
             return false;
         }
+        let cmd = recs
+            .iter()
+            .rev()
+            .find(|r| r.end_off.is_none())
+            .map(|r| r.cmd.as_str())
+            .or(self.busy_cmd.as_deref())
+            .and_then(super::prompt_detect::asker);
+        // r3-02: only with evidence that something reads the keyboard. A
+        // click on a bot's last log line (to select it, or "near the input")
+        // used to hand the bot the keyboard for its whole run: what was
+        // typed next reached its tty, echoed into the log and ran in the
+        // shell when it exited. Without evidence the editor keeps the keys
+        // and says so; ⌨ hands them over by hand.
+        if !Self::reader_evidence(backend, now) {
+            if trace_enabled() {
+                log::info!("[composer] grid click while busy, no reader -> the editor keeps the keyboard");
+            }
+            self.want_focus = true;
+            self.handover = Some((
+                now,
+                Handover {
+                    to_program: false,
+                    cmd,
+                },
+            ));
+            return false;
+        }
         if trace_enabled() {
             log::info!("[composer] grid click while busy → editor yields raw");
         }
@@ -2482,7 +2900,35 @@ impl ComposerState {
             self.input_override = None;
         }
         self.yield_to_program(now);
+        self.handover = Some((
+            now,
+            Handover {
+                to_program: true,
+                cmd,
+            },
+        ));
         true
+    }
+
+    /// r3-02: the screen shows something waiting for the keyboard at the
+    /// cursor: a question the detector reads (yielding or still in its quiet
+    /// window), or a visible cursor parked right after text on its row with
+    /// output quiet for QUESTION_QUIET (a prompt in a shape nobody
+    /// anticipated). A cursor at the start of an empty row under a log
+    /// stream is none, and neither is a hidden cursor after a progress line.
+    fn reader_evidence(backend: &TermBackend, now: Instant) -> bool {
+        use super::prompt_detect::{probe, verdict, Verdict, QUESTION_QUIET};
+        if !matches!(verdict(&probe(backend), backend.last_output_at(), now), Verdict::None) {
+            return true;
+        }
+        let (prefix, gap) = backend.cursor_prefix_gap();
+        let quiet = backend
+            .last_output_at()
+            .is_none_or(|t| now.saturating_duration_since(t) >= QUESTION_QUIET);
+        !prefix.trim().is_empty()
+            && gap <= 1
+            && quiet
+            && backend.mode().contains(TermMode::SHOW_CURSOR)
     }
 
     /// Drain composer-authored PTY bytes queued during `tick` (the typeahead
@@ -2570,6 +3016,7 @@ impl ComposerState {
     /// typing, and the trailing Enter is added by the caller).
     pub(crate) fn take_draft_for_program(&mut self) -> String {
         self.recall = None;
+        self.clear_tab();
         keystroke_bytes(&std::mem::take(&mut self.draft))
     }
 
@@ -2789,8 +3236,11 @@ impl ComposerState {
             && !inputs.open_block
             && inputs.at_prompt
             && !self.buffering();
-        (self.mode == ComposerMode::Compose && submit_ready)
-            || gate(&inputs) == GateVerdict::AutoArm
+        // r3-02: nothing runs while the link to the background service is
+        // down (the Enter and Run rule in `show`).
+        !self.link_down
+            && ((self.mode == ComposerMode::Compose && submit_ready)
+                || gate(&inputs) == GateVerdict::AutoArm)
     }
 
     /// Submit: returns the submission bytes, keeps the composer in Compose
@@ -2815,6 +3265,19 @@ impl ComposerState {
         backend: &TermBackend,
         cover_line: Option<i32>,
         cwd: Option<&str>,
+    ) -> (Vec<u8>, bool) {
+        self.submit_at(backend, cover_line, cwd, Instant::now())
+    }
+
+    /// `submit` on the caller's frame clock (r3-02, Neon 02 #17): the
+    /// window, the hold and the queue stamps all share the instant the
+    /// frame's ticks and pumps compare against.
+    pub(crate) fn submit_at(
+        &mut self,
+        backend: &TermBackend,
+        cover_line: Option<i32>,
+        cwd: Option<&str>,
+        now: Instant,
     ) -> (Vec<u8>, bool) {
         // Bug 1a (the "history rows inconsistently styled" root cause): an
         // Enter landing in the pre→133;B prompt-RENDER window passes
@@ -2844,7 +3307,7 @@ impl ComposerState {
                     self.pending.len() + 1
                 );
             }
-            self.queue_draft();
+            self.queue_draft_at(now);
             self.want_focus = true;
             self.mode = ComposerMode::Compose;
             return (Vec::new(), false);
@@ -2854,7 +3317,7 @@ impl ComposerState {
         self.clear_tab();
         // Stay in the editor: a Run from a Raw-armable state arms it too.
         self.want_focus = true;
-        self.dispatch_submission(backend, cover_line, cwd, &text, Instant::now())
+        self.dispatch_submission(backend, cover_line, cwd, &text, now)
     }
 
     /// The shared submission core (hand-typed Enter, Run ▸, history Run and
@@ -2930,6 +3393,11 @@ impl ComposerState {
         self.episode_used = true;
         self.dispatch_pre = self.last_pre;
         if !spacer {
+            // r3-02: what is typed from here until this command's prompt
+            // comes back may be for the command (its password). Recorded
+            // only over a blank draft: a pump dispatch under a half-typed
+            // line leaves that line the user's.
+            self.typeahead = self.draft.trim().is_empty().then_some(TypedSince { since: now });
             // r2-01: what this busy span is running, for the REPL yield.
             self.busy_cmd = Some(text.trim().to_string());
             // r2-01: cmd.exe has no exec hook, so nothing used to end its
@@ -3083,6 +3551,14 @@ impl ComposerState {
             );
         }
         let inputs = self.gate_inputs(backend, recs, running, now);
+        // r3-02: the answer rule's edge. Whenever new output lands, record
+        // whether the draft was blank at that moment: if the output is a
+        // question, what is typed from here on is its answer.
+        let out_at = backend.last_output_at();
+        if out_at != self.seen_output {
+            self.seen_output = out_at;
+            self.answer_since = self.draft.trim().is_empty().then_some(TypedSince { since: now });
+        }
         // r2-01: does the program under this busy span read the keyboard?
         // Only a held Compose can owe it the keys (Raw already routes them
         // to the grid; the Editor override outranks every automatic yield).
@@ -3103,6 +3579,18 @@ impl ComposerState {
         // over a dead PTY). A genuine prompt transition expires it too —
         // that edge lives in `apply_pre_edge`, on the stream.
         if inputs.alt || !running || inputs.asleep {
+            self.input_override = None;
+        }
+        // r3-02 (Neon 02 #5): a password prompt ends the Editor override.
+        // The take-back staged lines for the program in a visible editor:
+        // a password typed there would sit in plaintext (and in its undo
+        // history). The prompt yield below then hands the keys over.
+        if self.editor_override()
+            && (inputs.open_block || inputs.exec_busy)
+            && !backend.cursor_at_prompt_end()
+            && super::prompt_detect::classify(&super::prompt_detect::probe(backend))
+                .is_some_and(|p| p.kind == super::prompt_detect::PromptKind::Secret)
+        {
             self.input_override = None;
         }
         // Bug C: strip-hide hysteresis clock — stamp the ALT_SCREEN rising
@@ -3259,9 +3747,19 @@ impl ComposerState {
                     self.want_focus = false;
                     self.has_focus = false;
                     self.last_activity = Some(now);
-                } else if !inputs.at_prompt
-                    && (inputs.open_block || self.busy_since.is_some())
-                    && self.prompt_yield_due(backend, now)
+                } else if let Some(asked) = ((!inputs.at_prompt
+                    && (inputs.open_block || self.busy_since.is_some()))
+                    // r3-02 (Neon 02 #6): the editor submitted a command
+                    // and no exec hook came for it (bash's ignorespace for
+                    // ` sudo su`, or the hook still in flight), so the old
+                    // latch still reads "at a prompt". The cursor has
+                    // left that prompt's end: a question on its row is
+                    // the command's.
+                    || (self.typeahead.is_some()
+                        && !backend.cursor_at_prompt_end()
+                        && !self.heur_live(backend)))
+                .then(|| self.prompt_yield_due(backend, now))
+                .flatten()
                 {
                     // Inline-prompt auto-yield (permanent editor's ONE
                     // exception): the running command is asking a question
@@ -3278,7 +3776,8 @@ impl ComposerState {
                             "[composer] inline interactive prompt while busy → editor yields raw"
                         );
                     }
-                    self.yield_to_program(now);
+                    // r3-02: what was typed for the question goes to it.
+                    self.yield_for_program(backend, Some(asked), None, now);
                 } else if let Some(why) = reads {
                     // r2-01: the program under the busy span READS THE
                     // KEYBOARD (a REPL, a primary-screen pager, a mouse app,
@@ -3293,11 +3792,7 @@ impl ComposerState {
                     if trace_enabled() {
                         log::info!("[composer] program reads the keyboard ({why:?}) -> editor yields raw");
                     }
-                    if self.post_submit.is_some() {
-                        self.flush_to_pty(RawReason::Busy, now);
-                    } else {
-                        self.yield_to_program(now);
-                    }
+                    self.yield_for_program(backend, None, Some(why), now);
                 } else {
                     // Certainty-loss demotion (restored-render fix): Compose
                     // whose current-prompt cover can no longer be justified
@@ -3360,16 +3855,22 @@ impl ComposerState {
                             // like every other uncertain yield.
                             let fresh_prompt = self.at_prompt_since.is_some()
                                 && self.last_pre > self.dispatch_pre;
-                            if !fresh_prompt {
+                            // r3-02: and never a stale queue (see
+                            // `pump_pending`): it folds and waits.
+                            if !fresh_prompt
+                                || self.queue_stale(self.at_prompt_since, now)
+                                || self.link_down
+                                || cursor_row_asks(backend)
+                            {
                                 self.fold_pending_into_draft();
                             }
                             if !self.pending.is_empty() {
                                 let mut bytes = Vec::new();
                                 for item in
-                                    self.pending.drain(..).filter(|p| !p.is_empty())
+                                    self.pending.drain(..).filter(|p| !p.text.is_empty())
                                 {
                                     bytes.extend_from_slice(
-                                        keystroke_bytes(&item).as_bytes(),
+                                        keystroke_bytes(&item.text).as_bytes(),
                                     );
                                     bytes.push(b'\r');
                                 }
@@ -3391,6 +3892,24 @@ impl ComposerState {
                 }
             }
             ComposerMode::Raw(_) => {
+                // r3-02: the hidden-cursor yield's release edge. A program
+                // that keeps logging with its cursor hidden was never
+                // waiting for keys: the editor comes back for the rest of
+                // the run instead of leaving the keyboard on its tty.
+                if self.mode != ComposerMode::Raw(RawReason::Busy) {
+                    self.hidden_yield = None;
+                } else if running
+                    && !inputs.alt
+                    && !inputs.mouse
+                    && self.hidden_release(backend, now)
+                {
+                    self.mode = ComposerMode::Compose;
+                    if grid_focused {
+                        self.want_focus = true;
+                    }
+                    self.last_activity = Some(now);
+                    return self.tick_wakeup(now, heur_wake);
+                }
                 let verdict = gate(&inputs);
                 // MANUAL OVERRIDE (belt for the promotion the ⌨ click
                 // already made): the gate re-derives the mode every frame,
@@ -3485,6 +4004,12 @@ impl ComposerState {
                     wake = Some(wake.map_or(d, |w| w.min(d)));
                 }
             }
+        }
+        // r3-02: the busy click's narration must leave the lane on time on
+        // an idle terminal (nothing else would repaint it away).
+        if let Some((at, _)) = self.handover.as_ref().filter(|_| self.handover(now).is_some()) {
+            let d = *at + HANDOVER_NOTE;
+            wake = Some(wake.map_or(d, |w| w.min(d)));
         }
         // A pending certainty-loss demotion must fire on time even on a
         // fully idle terminal (the broken restored session repaints rarely).
@@ -5230,7 +5755,9 @@ pub fn kbd_toggle_available(st: &ComposerState, backend: &TermBackend, running: 
     if st.mode == ComposerMode::Compose {
         return true;
     }
-    if !running || st.asleep {
+    // r3-02: nothing typed into a taken-back editor could reach the
+    // program while the link to the background service is down.
+    if !running || st.asleep || st.link_down {
         return false;
     }
     let alt = backend.mode().contains(TermMode::ALT_SCREEN);
@@ -5770,16 +6297,25 @@ pub fn show(
                     // Ctrl+C there is the query box's own copy, and an
                     // accidental interrupt from inside a search would be
                     // the worst possible surprise.
+                    // r3-02 (Neon 02 #12): the post-submit window counts as
+                    // busy too. Before the exec hook lands the old latch is
+                    // still live, so a Ctrl+C a beat after Enter, aimed at
+                    // the command just submitted, was swallowed by both
+                    // arms. And the queue folds into the draft instead of
+                    // being destroyed: what was typed is never silently
+                    // lost, and nothing queued fires after an interrupt.
+                    let in_window = state.post_submit.is_some();
                     if !editor_sel
-                        && state.at_prompt_since.is_none()
-                        && !heur_armed
+                        && (state.at_prompt_since.is_none() || in_window)
+                        && (!heur_armed || in_window)
                         && inputs.running
+                        && !state.link_down
                         && !state.search_active()
                     {
                         ui.input_mut(|i| {
                             i.events.retain(|e| !matches!(e, egui::Event::Copy))
                         });
-                        state.pending.clear();
+                        state.fold_pending_into_draft();
                         state.post_submit = None;
                         state.last_activity = Some(now);
                         out.write = clear_chord(backend);
@@ -5905,6 +6441,11 @@ pub fn show(
                     // says so); another Enter only stacked more blank lines
                     // onto it. Swallowed — the user splits or edits it.
                     EnterAction::InsertNewline if cmd_multiline => EnterAction::Swallow,
+                    // r3-02 (with r3-09): the link to the background
+                    // service is down, so nothing typed can reach the
+                    // terminal. Enter neither runs, queues nor sends, and
+                    // the draft stays exactly as typed.
+                    _ if state.link_down => EnterAction::Swallow,
                     a => a,
                 };
                 match action {
@@ -5947,7 +6488,7 @@ pub fn show(
                             let n = consume_all_enters(ui);
                             if n > 0 {
                                 if has_draft {
-                                    state.queue_draft();
+                                    state.queue_draft_at(now);
                                     for _ in 1..n {
                                         state.push_spacer();
                                     }
@@ -6032,6 +6573,18 @@ pub fn show(
                     && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
                 {
                     state.recall_revert();
+                    set_caret_chars(ui.ctx(), ed_id, state.draft.chars().count());
+                }
+                // r3-02: Esc with nothing typed takes the newest queued line
+                // back into the editor, the undo of the Enter that queued
+                // it (one Esc per layer, like the recall walk above). It is
+                // out of the queue, so it will not run on its own. The next
+                // Esc, over the draft it left, blurs as always.
+                if state.draft.trim().is_empty()
+                    && !state.queued_lines().is_empty()
+                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                {
+                    state.unqueue_last_into_draft();
                     set_caret_chars(ui.ctx(), ed_id, state.draft.chars().count());
                 }
                 // History ghost accept (Tier-2a #2): Right-arrow with the
@@ -6560,7 +7113,7 @@ pub fn show(
             if submit_now {
                 // Focus is NOT surrendered: the post-submit typeahead
                 // window keeps the editor live for the next command.
-                let (bytes, spacer) = state.submit(backend, cover_line, sub_cwd);
+                let (bytes, spacer) = state.submit_at(backend, cover_line, sub_cwd, now);
                 out.write = bytes;
                 out.spacer_gesture = spacer;
             } else if out.write.is_empty() {
@@ -6736,7 +7289,10 @@ pub fn show(
                         state.search_cancel();
                         out.toggle_history = true;
                     } else if run_rect.contains(p) {
-                        if state.search_active() {
+                        if state.link_down {
+                            // r3-02: Run is inert while the link is down
+                            // (the Enter rule above); the draft is kept.
+                        } else if state.search_active() {
                             // Run while searching can only mean "back out":
                             // the visible text is the QUERY — submitting it
                             // as a command would be the worst surprise.
@@ -6746,7 +7302,7 @@ pub fn show(
                             // Run ▸ is gated on a non-empty draft, so this is
                             // never the spacer gesture (that is Enter only).
                             // Focus stays in the editor (typeahead window).
-                            let (bytes, _) = state.submit(backend, cover_line, sub_cwd);
+                            let (bytes, _) = state.submit_at(backend, cover_line, sub_cwd, now);
                             out.write = bytes;
                         } else if state.sends_to_program(&inputs) && has_draft {
                             // Mouse-first parity with the override's Enter:
@@ -6764,7 +7320,7 @@ pub fn show(
                             // Mid-window / mid-busy Run click = the Enter
                             // gesture: queue for the next prompt cycle
                             // (mouse-first parity with Enter's Queue).
-                            state.queue_draft();
+                            state.queue_draft_at(now);
                         }
                     } else if !resp.has_focus() {
                         // Anywhere else on the strip: focus the editor.
@@ -8001,6 +8557,10 @@ mod remote_history_tests;
 #[cfg(test)]
 #[path = "composer_engage_tests.rs"]
 mod engage_tests;
+
+#[cfg(test)]
+#[path = "composer_honesty_tests.rs"]
+mod honesty_tests;
 
 #[cfg(test)]
 mod tests {
@@ -13205,8 +13765,11 @@ mod tests {
         assert_eq!(st.mode, ComposerMode::Compose);
 
         // The command asks: the classifier yields the editor same frame.
+        // r3-02: past SECRET_TYPEAHEAD (a password asked for this late is
+        // not what was typed ahead of the submission; inside it the line
+        // would be sudo's — `composer_honesty_tests`).
         b.advance_live(b"[sudo] password for alec: ");
-        st.tick(&b, &recs, true, true, false, t0 + Duration::from_millis(500));
+        st.tick(&b, &recs, true, true, false, t0 + SECRET_TYPEAHEAD + Duration::from_secs(1));
         assert_eq!(
             st.mode,
             ComposerMode::Raw(RawReason::Busy),
@@ -13774,7 +14337,7 @@ mod tests {
         );
         assert!(o.write.is_empty(), "Enter during busy queues, never submits raw");
         assert_eq!(st.pending.len(), 1, "the draft became a queued submission");
-        assert_eq!(st.pending[0], "git st");
+        assert_eq!(st.pending[0].text, "git st");
         assert!(st.draft.is_empty());
         assert_eq!(st.mode, ComposerMode::Compose, "the box never leaves");
     }
@@ -14326,6 +14889,41 @@ mod tests {
         );
         assert_eq!(st.draft, "keep me", "the visible draft is kept");
         assert!(st.pending.is_empty());
+    }
+
+    /// r3-02 (Neon 02 #14): the demotion flush is a blind write at a prompt
+    /// the editor could not certify. A stale queue never rides it, and
+    /// neither does any queue when the cursor row is a question: both fold
+    /// into the draft instead.
+    #[test]
+    fn demotion_never_flushes_a_stale_queue_or_into_a_question() {
+        for (row, stale) in [(&b"PS C:\\> "[..], true), (&b"Overwrite? [y/N] "[..], false)] {
+            let recs: Vec<BlockRec> = Vec::new();
+            let now = Instant::now();
+            let mut b = backend_full_screen_prompt();
+            let mut st = ComposerState::default();
+            assert_eq!(sim_frame(&mut st, &mut b, &recs, now), Some(5));
+            st.draft = "slow".into();
+            let _ = st.submit_at(&b, Some(5), Some("C:\\"), now);
+            st.draft = "next".into();
+            let at = if stale {
+                now.checked_sub(QUEUE_STALE).expect("uptime past a minute")
+            } else {
+                now
+            };
+            st.queue_draft_at(at);
+            let mut d = hook_bytes("exec", r#"{"c":"slow"}"#);
+            d.extend_from_slice(b"slow\r\n");
+            d.extend(hook_bytes("pre", r#"{"e":0,"n":9,"d":"C:"}"#));
+            d.extend_from_slice(row);
+            b.advance_live(&d);
+            let t1 = now + Duration::from_millis(100);
+            let _ = sim_frame(&mut st, &mut b, &recs, t1);
+            st.tick(&b, &recs, true, false, false, t1 + DEMOTE);
+            assert_eq!(st.mode, ComposerMode::Raw(RawReason::NoPrompt), "{stale}");
+            assert!(st.take_pending_clear().is_none(), "nothing blind-fires ({stale})");
+            assert_eq!(st.draft, "next", "folded, visible ({stale})");
+        }
     }
 
     /// A window whose resolution tick arrives WINDOW_STALE late (deselected

@@ -56,6 +56,16 @@ pub(super) fn failure_code(closed: bool, exit: Option<i64>) -> Option<i64> {
 /// selection (`press_clean` false), was that gesture. Each of those used to
 /// restart the dead session as a side effect — right as the user was copying
 /// its crash output or closing a popup over it.
+/// r3-02: is a grid click on a busy terminal a candidate keyboard handover
+/// (`busy_click_yield` then wants evidence of a reader)? Only the same plain
+/// body click the dead-relaunch gate accepts: one whose press cleared a
+/// selection or dismissed an overlay/menu (`press_clean` false), a modifier
+/// click, and a block toolbar/chrome click are those gestures, never "give
+/// the program my keyboard" (Neon 02 #4).
+pub(super) fn busy_click_candidate(plain_mods: bool, press_clean: bool, chrome_action: bool) -> bool {
+    plain_mods && press_clean && !chrome_action
+}
+
 pub(super) fn relaunch_on_click(
     dead_plain: bool,
     plain_mods: bool,
@@ -841,7 +851,11 @@ impl App {
                 if let Some(st) = self.composers.get_mut(&id) {
                     st.want_focus = true;
                 }
-            } else if plain_mods && block_action.is_none() && !chrome_click {
+            } else if busy_click_candidate(
+                plain_mods,
+                press_clean,
+                block_action.is_some() || chrome_click,
+            ) {
                 // r2-02 busy-scoped click-to-yield: WHILE A COMMAND RUNS (no
                 // latch, no cover, no armed episode), a plain click on the
                 // live rows (the cursor's row and below) hands the keyboard
@@ -849,6 +863,11 @@ impl App {
                 // question the detector missed. A click into scrollback
                 // keeps typing in the editor, and `busy_click_yield` is a
                 // strict no-op at a prompt (Bug 4 above).
+                // r3-02: only with evidence that something reads the keys (a
+                // question at the cursor, or a visible cursor parked after
+                // text in a quiet row). A click on a bot's last log line
+                // keeps the keyboard in the editor. Both outcomes are
+                // narrated in the lane (`ComposerState::handover`).
                 if let (Some(st), Some(b), Some(card), Some(pos)) = (
                     self.composers.get_mut(&id),
                     self.terms.get(&id),
@@ -1910,6 +1929,16 @@ mod tests {
             !relaunch_on_click(true, true, true, true),
             "a block toolbar button (Copy output / Run again)"
         );
+    }
+
+    /// r3-02 (Neon 02 #4): a click that cleared a selection or closed a
+    /// popup over a busy terminal's last rows never hands it the keyboard.
+    #[test]
+    fn busy_click_candidate_is_a_plain_clean_body_click() {
+        assert!(busy_click_candidate(true, true, false), "the plain body click");
+        assert!(!busy_click_candidate(true, false, false), "the press cleared a selection / closed a popup");
+        assert!(!busy_click_candidate(false, true, false), "a modifier click");
+        assert!(!busy_click_candidate(true, true, true), "a toolbar / chrome click");
     }
 
     /// Preview row budget: what fits, capped, never zero.
