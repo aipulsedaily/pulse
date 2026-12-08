@@ -2142,8 +2142,9 @@ impl TermBackend {
     }
 
     /// The bottom-most `max` non-blank screen rows, top-to-bottom, as plain
-    /// text. Used for the dashboard preview and prompt-signature detection.
+    /// text (test premises: the raw grid under the dashboard preview).
     /// Reads the live screen region (Line 0..rows), independent of scrollback.
+    #[cfg(test)]
     pub fn preview_lines(&self, max: usize) -> Vec<String> {
         let grid = self.term.grid();
         let cols = self.size.cols as usize;
@@ -3337,6 +3338,7 @@ pub enum PreviewRow {
 
 impl PreviewRow {
     /// The row's characters (a Command without its `❯`).
+    #[cfg(test)]
     pub fn text(&self) -> String {
         match self {
             PreviewRow::Text(runs) => runs.iter().map(|r| r.0.as_str()).collect(),
