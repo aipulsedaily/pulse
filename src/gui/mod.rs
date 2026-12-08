@@ -379,6 +379,10 @@ const CLI_ATTENTION_QUIET: Duration = Duration::from_secs(3);
 /// attention episode: attach-resize conhost repaints and respawn banners
 /// would otherwise light every reopened CLI terminal amber at boot.
 const CLI_ATTACH_SUPPRESS: Duration = Duration::from_secs(5);
+/// r3-10 → r3-04: output this soon after a PTY resize is the resize's
+/// conhost repaint, not the program — it never arms an unread or CLI
+/// streaming episode (it rides `cli_suppress_until`).
+const RESIZE_SUPPRESS: Duration = Duration::from_millis(600);
 /// Unread ack machine: a live-output episode on an unselected terminal only
 /// QUEUES an unread check; the verdict runs once the stream has been quiet
 /// this long, by comparing the grid against the acked baseline
@@ -1514,6 +1518,28 @@ enum CentralView {
     Terminal,
     /// A card dashboard scoped to one folder, or all terminals when `None`.
     Dashboard(Option<Uuid>),
+}
+
+/// S2/S4 (r3 integration): the top padding that drops a bottom-anchored
+/// card's top edge (`card_top`, before padding) UP onto the grid row
+/// boundary at or above it — the same snap r3-03 gives Ctrl-R.
+pub(crate) fn hist_card_top_pad(grid: Rect, cell_h: f32, card_top: f32) -> f32 {
+    (card_top - composer::grid_row_floor(grid, cell_h, card_top)).max(0.0)
+}
+
+/// r3-07 (integrated): the launcher's target folder when the entry point
+/// named none — an explicit folder wins; else the folder dashboard on screen
+/// (`view`: `Some(folder)` while a dashboard shows; the all-terminals one is
+/// `Some(None)`, i.e. Ungrouped); else the selected terminal's folder.
+pub(crate) fn launcher_default_folder(
+    explicit: Option<Uuid>,
+    view: Option<Option<Uuid>>,
+    selected_folder: Option<Uuid>,
+) -> Option<Uuid> {
+    explicit.or(match view {
+        Some(f) => f,
+        None => selected_folder,
+    })
 }
 
 /// What a dashboard-card click asked for (§6.2).
@@ -4711,7 +4737,7 @@ impl App {
         // r3-04 (Neon #10): with no link, nothing is known to be working or
         // waiting — every dot reads Disconnected (attention::term_state),
         // and the pill and the pulse stand down with them.
-        if self.s1_link_down() {
+        if self.disconnected() {
             any_working = false;
             waiting.clear();
         }
@@ -5290,7 +5316,7 @@ impl App {
             let l = self.layout_for(id, base);
             if let Some(b) = self.terms.get_mut(&id) {
                 if let Some((cols, rows)) = b.resize_to(l, cell) {
-                    self.send(C2D::Resize { id, cols, rows });
+                    self.send_resize(id, cols, rows);
                 }
             }
         }
@@ -5537,18 +5563,25 @@ impl App {
                         let (hrect, _) =
                             ui.allocate_exact_size(Vec2::new(inner_w, 28.0), Sense::hover());
                         let nav_w = 2.0 * 28.0 + 4.0;
-                        let chip_font = FontId::proportional(11.0);
                         let chip_txt = if failed_total > 0 {
                             format!("Failures {failed_total}")
                         } else {
                             "Failures".into()
                         };
-                        let cg = ui.painter().layout_no_wrap(chip_txt, chip_font, Color32::PLACEHOLDER);
+                        // r3 integration (S3): THE compact Secondary token —
+                        // TEXT_SECONDARY at rest, DANGER-toned (the armed red
+                        // wash) while it filters. The red dot rides in front
+                        // of the label while there are failures.
+                        let chip_spec = icons::BtnSpec {
+                            tone: if panel.failed_only { DANGER } else { TEXT_SECONDARY },
+                            ..icons::BtnSpec::new(icons::BtnKind::Secondary, icons::BtnSize::Compact)
+                        };
                         let dot_w = if failed_total > 0 { 10.0 } else { 0.0 };
-                        let chip_w = cg.size().x + dot_w + 20.0;
+                        let chip_sz = icons::btn_size(ui, chip_spec.kind, chip_spec.size, &chip_txt);
+                        let chip_w = chip_sz.x + dot_w;
                         let chip_rect = Rect::from_min_size(
-                            Pos2::new(hrect.max.x - nav_w - 8.0 - chip_w, hrect.center().y - 12.0),
-                            Vec2::new(chip_w, 24.0),
+                            Pos2::new(hrect.max.x - nav_w - 8.0 - chip_w, hrect.center().y - chip_sz.y / 2.0),
+                            Vec2::new(chip_w, chip_sz.y),
                         );
                         let well = Rect::from_min_max(
                             hrect.min,
@@ -5605,32 +5638,17 @@ impl App {
                             } else {
                                 "Show only failed commands"
                             });
-                        let ht = ui.ctx().animate_bool_with_time(cresp.id, cresp.hovered(), HOVER_T);
-                        let fill = if panel.failed_only {
-                            DANGER.gamma_multiply(0.22)
-                        } else {
-                            lerp_col(SURFACE_2, SURFACE_3, ht)
-                        };
-                        ui.painter().rect_filled(chip_rect, CornerRadius::same(12), fill);
-                        let mut tx = chip_rect.min.x + 10.0;
+                        icons::paint_btn(ui, chip_rect, &cresp, chip_spec, &chip_txt);
                         if failed_total > 0 {
+                            // The label is centred in the widened rect: the
+                            // dot sits just before its first glyph.
+                            let label_l = chip_rect.center().x - (chip_sz.x - 20.0) / 2.0;
                             ui.painter().circle_filled(
-                                Pos2::new(tx + 3.0, chip_rect.center().y),
+                                Pos2::new(label_l - 7.0, chip_rect.center().y),
                                 3.0,
                                 DANGER,
                             );
-                            tx += dot_w;
                         }
-                        let ccol = if panel.failed_only {
-                            TEXT
-                        } else {
-                            lerp_col(TEXT_SECONDARY, TEXT, ht)
-                        };
-                        ui.painter().galley(
-                            Pos2::new(tx, chip_rect.center().y - cg.size().y / 2.0),
-                            cg,
-                            ccol,
-                        );
                         if cresp.clicked() {
                             panel.failed_only = !panel.failed_only;
                         }
@@ -5859,6 +5877,7 @@ impl App {
         &mut self,
         ctx: &egui::Context,
         strip_rect: Rect,
+        grid: Option<(Rect, f32)>,
         id: Uuid,
         prompt_cwd: Option<&str>,
     ) {
@@ -5916,7 +5935,8 @@ impl App {
                     ));
                 }
                 let mut entries = history::build_index(&lists);
-                entries.retain(|e| !hist_is_noise(&e.cmd));
+                // r3-01 follow-up: a secret-shaped command is never offered.
+                entries.retain(|e| !hist_is_noise(&e.cmd) && composer::recallable(&e.cmd));
                 entries
             };
             let stamp = self.blocks_stamp;
@@ -6007,6 +6027,14 @@ impl App {
             let Some(popup) = self.history.as_mut() else { return };
             let n = popup.hits.len();
             let visible = row_list::visible_rows(n, HIST_ROWS, room, pitch);
+            // S4 for the output BEHIND the card (r3 integration; Ctrl-R's
+            // rule): the card's top edge lands on a grid row boundary — the
+            // slack becomes the card's own top padding — so the terminal row
+            // above it is never sliced. Card: margin 4 + list + 4 + query row
+            // + margin 4, its bottom 6pt above the strip.
+            let list_h = if n == 0 { pitch } else { visible as f32 * pitch };
+            let card_top = strip_rect.top() - 6.0 - (list_h + 4.0 + pitch + 8.0);
+            let top_pad = grid.map_or(0.0, |(g, cell_h)| hist_card_top_pad(g, cell_h, card_top));
             let new_sel = hist_key_nav(popup.sel, n, up, down);
             if new_sel != popup.sel && n > 0 {
                 popup.sel = new_sel;
@@ -6038,6 +6066,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(inner_w);
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        ui.add_space(top_pad);
                         if n == 0 {
                             let (r, _) =
                                 ui.allocate_exact_size(Vec2::new(inner_w, pitch), Sense::hover());
@@ -7177,6 +7206,27 @@ impl App {
         link_disconnected(self.ipc_connected(), self.first_connect_pending())
     }
 
+    /// Resize a terminal's PTY. r3-10 → r3-04 (integrated): the resize's
+    /// conhost repaint (and the daemon's geometry stamp) is not the
+    /// program's output — for RESIZE_SUPPRESS it rides the attach window
+    /// (`cli_suppress_until`): it never arms a CLI streaming episode and an
+    /// unwatched terminal adopts the repainted grid instead of going unread.
+    fn send_resize(&mut self, id: Uuid, cols: u16, rows: u16) {
+        self.send(C2D::Resize { id, cols, rows });
+        let st = self.activity.entry(id).or_insert_with(ActivityState::new);
+        st.cli_suppress_until = st.cli_suppress_until.max(Instant::now() + RESIZE_SUPPRESS);
+    }
+
+    /// r3 integration: stamp `ComposerState::link_down` on EVERY composer
+    /// (shown or not) from `disconnected`, once per frame before any tick or
+    /// show — Enter/Run swallow, the pump and the disarmed strip read it.
+    pub(crate) fn stamp_link_down(&mut self) {
+        let down = self.disconnected();
+        for st in self.composers.values_mut() {
+            st.link_down = down;
+        }
+    }
+
     fn banner_overlay_ui(&mut self, ctx: &egui::Context) {
         // Expiry. The skew refusal's notice stays up while it is the case
         // (each failed connect re-says it; letting it lapse in between made
@@ -7413,6 +7463,18 @@ impl App {
     /// "New terminal here…") used to mutate the invisible embed and read as
     /// a dead control (field report #2) — those now open the overlay.
     fn open_launcher(&mut self, ctx: &egui::Context, folder: Option<Uuid>) {
+        // r3-07 (integrated): with no folder asked for, the new terminal goes
+        // where the user is — the folder dashboard on screen, else the
+        // selected terminal's folder (opening from build-box in Build said
+        // "Ungrouped").
+        let folder = launcher_default_folder(
+            folder,
+            match self.central_view {
+                CentralView::Dashboard(f) => Some(f),
+                CentralView::Terminal => None,
+            },
+            self.selected.and_then(|id| self.state.terminal(id)).and_then(|t| t.folder),
+        );
         self.search = None;
         self.blocks_panel = None;
         self.history = None;
@@ -7767,6 +7829,9 @@ impl eframe::App for App {
         // like it does for the PTY-resize gate. Never set in normal use.
         let focused = ctx.input(|i| i.focused) || self.diag_assume_focus;
         self.update_activity(ctx, focused);
+        // r3 integration (r3-02/03/09): every composer learns, before this
+        // frame's tick and show, whether its keys can reach the terminal.
+        self.stamp_link_down();
 
         // Idle heartbeat (R7): ping periodically to notice a dead daemon.
         if self.last_ping.elapsed() > Duration::from_secs(10) {
@@ -10474,7 +10539,7 @@ mod tests {
         let strip = Rect::from_min_max(Pos2::new(250.0, 860.0), Pos2::new(1440.0, 890.0));
         for _ in 0..3 {
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                app.history_popup_ui(ui.ctx(), strip, x, None)
+                app.history_popup_ui(ui.ctx(), strip, None, x, None)
             });
         }
         let r = ctx
@@ -10508,7 +10573,7 @@ mod tests {
         let strip = Rect::from_min_max(Pos2::new(250.0, 860.0), Pos2::new(1440.0, 890.0));
         let run = |app: &mut App, keys: Vec<egui::Event>| {
             let raw = egui::RawInput { events: keys, ..Default::default() };
-            let _ = ctx.run_ui(raw, |ui| app.history_popup_ui(ui.ctx(), strip, x, None));
+            let _ = ctx.run_ui(raw, |ui| app.history_popup_ui(ui.ctx(), strip, None, x, None));
         };
         app.history = Some(HistoryPopup::new());
         run(&mut app, vec![]);
@@ -10553,10 +10618,10 @@ mod tests {
         let mut hp = HistoryPopup::new();
         hp.query = "cargo".into();
         app.history = Some(hp);
-        let _ = ctx.run_ui(esc(), |ui| app.history_popup_ui(ui.ctx(), area, x, None));
+        let _ = ctx.run_ui(esc(), |ui| app.history_popup_ui(ui.ctx(), area, None, x, None));
         let hp = app.history.as_ref().expect("first Esc keeps the popup");
         assert!(hp.query.is_empty());
-        let _ = ctx.run_ui(esc(), |ui| app.history_popup_ui(ui.ctx(), area, x, None));
+        let _ = ctx.run_ui(esc(), |ui| app.history_popup_ui(ui.ctx(), area, None, x, None));
         assert!(app.history.is_none());
     }
 
@@ -10634,7 +10699,7 @@ mod tests {
         app.history = Some(HistoryPopup::new());
         let _ = ctx.run_ui(esc(), |ui| {
             app.blocks_panel_ui(ui.ctx(), area, x);
-            app.history_popup_ui(ui.ctx(), area, x, None);
+            app.history_popup_ui(ui.ctx(), area, None, x, None);
         });
         assert!(app.blocks_panel.is_some(), "Esc belongs to the dialog, not the blocks panel");
         assert!(app.history.is_some(), "nor to the history popup");
@@ -10642,7 +10707,7 @@ mod tests {
         app.modal = None;
         let _ = ctx.run_ui(esc(), |ui| app.blocks_panel_ui(ui.ctx(), area, x));
         assert!(app.blocks_panel.is_none());
-        let _ = ctx.run_ui(esc(), |ui| app.history_popup_ui(ui.ctx(), area, x, None));
+        let _ = ctx.run_ui(esc(), |ui| app.history_popup_ui(ui.ctx(), area, None, x, None));
         assert!(app.history.is_none());
     }
 
@@ -10911,10 +10976,71 @@ mod tests {
         app.ipc = None;
         app.update_activity(&ctx, false);
         assert!(app.waiting.is_empty(), "no pill over a dead link");
+        // r3 integration: every composer, shown or not, is disarmed.
+        app.composers.entry(x).or_default();
+        app.composers.entry(y).or_default();
+        app.stamp_link_down();
+        assert!(app.composers.values().all(|c| c.link_down), "every composer is disarmed");
         assert!(!app.any_working);
         for id in [x, y] {
             assert_eq!(app.term_state_of(id), attention::TermState::Disconnected);
         }
+    }
+
+    /// S4 (r3 integration): the History popup's card top lands on a grid
+    /// row edge like Ctrl-R's — the slack is the card's own top padding.
+    #[test]
+    fn history_card_top_snaps_to_a_grid_row() {
+        let grid = Rect::from_min_max(Pos2::new(0.0, 40.0), Pos2::new(800.0, 560.0));
+        let bottom = grid.max.y - term_view::PAD_B;
+        for top in [100.0, 233.3, 401.9, bottom - 16.0] {
+            let pad = hist_card_top_pad(grid, 16.0, top);
+            assert!((0.0..16.0).contains(&pad), "pad {pad} for {top}");
+            let edge = top - pad;
+            let rows = (bottom - edge) / 16.0;
+            assert!((rows - rows.round()).abs() < 1e-3, "{edge} is a row edge");
+        }
+    }
+
+    /// r3-10 → r3-04 (integrated): a PTY resize's repaint is not output —
+    /// a background terminal resized and then repainted does not go unread.
+    #[test]
+    fn a_resize_repaint_is_not_unread_output() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        app.update_activity(&ctx, true);
+        // Control: past the attach window, live output queues an unread check.
+        app.activity.get_mut(&y).unwrap().cli_suppress_until = Instant::now();
+        peer.deliver(D2C::Output { id: y, bytes: b"tick\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        assert!(app.activity[&y].unread_pending, "premise: live output is unread");
+        app.activity.get_mut(&y).unwrap().unread_pending = false;
+        app.send_resize(y, 100, 30);
+        // The repaint right behind it is adopted, never unread.
+        peer.deliver(D2C::Output { id: y, bytes: b"\x1b[Hrepaint".to_vec() });
+        app.drain_ipc(&ctx);
+        assert!(!app.activity[&y].unread_pending, "a resize repaint is not unread");
+        assert!(app.activity[&y].unread_adopt, "it becomes the new baseline");
+        let until = app.activity[&y].cli_suppress_until;
+        assert!(until >= Instant::now() + RESIZE_SUPPRESS - Duration::from_millis(100));
+        assert!(until <= Instant::now() + RESIZE_SUPPRESS + Duration::from_millis(5));
+        // It never SHORTENS a longer window (the attach one).
+        let long = Instant::now() + Duration::from_secs(5);
+        app.activity.get_mut(&y).unwrap().cli_suppress_until = long;
+        app.send_resize(y, 90, 30);
+        assert_eq!(app.activity[&y].cli_suppress_until, long);
+    }
+
+    /// r3-07 (integrated): a launcher opened with no folder targets where
+    /// the user is.
+    #[test]
+    fn the_launcher_defaults_to_the_folder_in_view() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        assert_eq!(launcher_default_folder(Some(a), None, Some(b)), Some(a), "explicit wins");
+        assert_eq!(launcher_default_folder(None, None, Some(b)), Some(b), "the selected terminal's folder");
+        assert_eq!(launcher_default_folder(None, None, None), None, "an ungrouped terminal: Ungrouped");
+        assert_eq!(launcher_default_folder(None, Some(Some(a)), Some(b)), Some(a), "a folder dashboard");
+        assert_eq!(launcher_default_folder(None, Some(None), Some(b)), None, "the all-terminals dashboard");
     }
 
     /// r3-04 (Neon #8): a Reset drops the old world's readings. Its fresh

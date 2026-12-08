@@ -280,10 +280,10 @@ pub fn shell_choices() -> Vec<ShellChoice> {
         ShellChoice {
             kind_tag: "cmd".into(),
             label: "cmd".into(),
-            // P6b degraded note (§13, stated honestly): cmd's PROMPT hooks
-            // carry no exec and cannot render ERRORLEVEL, so records show
-            // duration + cwd but never exit codes.
-            detail: "no exit codes".into(),
+            // cmd's PROMPT hooks carry no exec and cannot render ERRORLEVEL
+            // (records show duration + cwd, never exit codes) — r3-07: that
+            // is implementation detail, not a launcher row's business.
+            detail: "Command Prompt".into(),
         },
     ];
     let path_var = std::env::var_os("PATH").unwrap_or_default();

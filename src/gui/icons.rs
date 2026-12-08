@@ -387,12 +387,33 @@ pub(super) fn nav_icon_button(
     hover_disabled: &str,
 ) -> bool {
     if enabled {
-        icon_button(ui, icon, false).on_hover_text(hover_enabled).clicked()
+        // r3-07 (integrated): an enabled nav glyph rests at TEXT_SECONDARY —
+        // at icon_button's TEXT_MUTED the Blocks ^/v read as disabled next
+        // to their TEXT_FAINT disabled form.
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+        let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
+        if t > 0.0 {
+            ui.painter().rect_filled(rect, CornerRadius::same(6), OV_HOVER.gamma_multiply(t));
+        }
+        draw_icon(ui.painter(), rect.shrink(8.0), icon, nav_glyph_color(true, t));
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(hover_enabled)
+            .clicked()
     } else {
         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-        draw_icon(ui.painter(), rect.shrink(8.0), icon, TEXT_FAINT);
+        draw_icon(ui.painter(), rect.shrink(8.0), icon, nav_glyph_color(false, 0.0));
         resp.on_hover_text(hover_disabled);
         false
+    }
+}
+
+/// A nav glyph's colour: enabled rests at TEXT_SECONDARY and warms to TEXT
+/// on hover (`t`); disabled is TEXT_FAINT.
+fn nav_glyph_color(enabled: bool, t: f32) -> Color32 {
+    if enabled {
+        lerp_col(TEXT_SECONDARY, TEXT, t)
+    } else {
+        TEXT_FAINT
     }
 }
 
@@ -812,6 +833,16 @@ mod tests {
         let k = 1.0 - f32::from(top.a()) / 255.0;
         let ch = |b: u8, t: u8| (f32::from(t) + f32::from(b) * k).round().min(255.0) as u8;
         Color32::from_rgb(ch(base.r(), top.r()), ch(base.g(), top.g()), ch(base.b(), top.b()))
+    }
+
+    /// r3-07 (integrated): an enabled nav glyph at rest is distinct from
+    /// its disabled form and readable (it rested at TEXT_MUTED, which read
+    /// as disabled beside TEXT_FAINT).
+    #[test]
+    fn enabled_nav_glyph_reads_enabled() {
+        assert_eq!(nav_glyph_color(true, 0.0), TEXT_SECONDARY);
+        assert_eq!(nav_glyph_color(true, 1.0), TEXT);
+        assert_eq!(nav_glyph_color(false, 0.0), TEXT_FAINT);
     }
 
     /// The surfaces a button or readable text rests on.

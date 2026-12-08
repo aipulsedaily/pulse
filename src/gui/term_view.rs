@@ -2606,11 +2606,15 @@ fn render(
                 // HollowBlock, or any shape while unfocused: outline only.
                 // Whole physical pixels (`line_w`): a 1pt stroke at 125% /
                 // 150% scaling straddled pixel rows and drew a blurred box.
+                // r3-03 → r3-10 (integrated): an UNFOCUSED outline (Compose
+                // holds the keys, or the window is in the background) is
+                // dimmed — it marks where the program's cursor is, not where
+                // typing goes, and at full TEXT it competed with the caret.
                 _ => {
                     cursor_shapes.push(Shape::Rect(RectShape::stroke(
                         cell_rect,
                         CornerRadius::ZERO,
-                        Stroke::new(line_w, cur_col),
+                        Stroke::new(line_w, hollow_cursor_color(cur_col, focused)),
                         StrokeKind::Inside,
                     )));
                 }
@@ -3327,6 +3331,16 @@ fn row_signature(row: &alacritty_terminal::grid::Row<alacritty_terminal::term::c
 /// each short line of streamed output (a bot log, a progress line) cost a
 /// 70ms burst of full-rate frames instead of one; and the glide ran even
 /// for a hollow unfocused cursor or one hidden under the prompt cover.
+/// The hollow cursor's outline colour: full on a focused grid (an
+/// app-requested HollowBlock), dimmed while the grid is unfocused.
+fn hollow_cursor_color(cur_col: Color32, focused: bool) -> Color32 {
+    if focused {
+        cur_col
+    } else {
+        cur_col.gamma_multiply(0.55)
+    }
+}
+
 fn cursor_glides(
     prev: Option<(f32, f32, usize)>,
     (x, y, display_offset): (f32, f32, usize),
@@ -4452,6 +4466,16 @@ mod tests {
                 if cell.contains_rect(r.rect) && r.rect.height() < 3.0)),
             "strikeout kept in the fill"
         );
+    }
+
+    /// r3 integration: the unfocused outline is dimmed; an app-requested
+    /// HollowBlock on a focused grid keeps full colour.
+    #[test]
+    fn unfocused_cursor_outline_is_dimmed() {
+        let c = Color32::from_rgb(220, 222, 230);
+        assert_eq!(hollow_cursor_color(c, true), c);
+        let d = hollow_cursor_color(c, false);
+        assert!(d.a() < c.a() && d.a() > 0, "dimmed, still visible: {d:?}");
     }
 
     /// BUG (r2-10): the unfocused (hollow) cursor stroked 1pt — 1.5 device

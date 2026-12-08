@@ -398,7 +398,7 @@ impl App {
                 let mut sent = false;
                 if let Some(b) = self.terms.get_mut(&id) {
                     if let Some((cols, rows)) = b.resize_to(l, cell) {
-                        self.send(C2D::Resize { id, cols, rows });
+                        self.send_resize(id, cols, rows);
                         sent = true;
                     }
                 }
@@ -445,7 +445,7 @@ impl App {
                 let l = self.layout_for(id, base);
                 if let Some(b) = self.terms.get_mut(&id) {
                     if let Some((cols, rows)) = b.resize_to(l, cell) {
-                        self.send(C2D::Resize { id, cols, rows });
+                        self.send_resize(id, cols, rows);
                     }
                 }
             }
@@ -1339,7 +1339,8 @@ impl App {
             }
             // The popup anchors above the strip; drawn after the strip so it
             // floats over the grid (Foreground order handles z).
-            self.history_popup_ui(ui.ctx(), strip_rect, id, prompt_cwd.as_deref());
+            let hist_grid = self.terms.get(&id).map(|b| (grid_area, b.size.cell_height));
+            self.history_popup_ui(ui.ctx(), strip_rect, hist_grid, id, prompt_cwd.as_deref());
             if !comp_write.is_empty() {
                 // Same post-send behavior as write_and_pin: submissions jump
                 // the viewport back to the live bottom.
@@ -1400,7 +1401,9 @@ impl App {
             self.launcher_drift_rebuild();
             let avail = ui.available_size();
             let w = 560.0f32.min(avail.x - 32.0).max(200.0);
-            ui.add_space(avail.y * 0.24);
+            // r3-07 (integrated): a modest lead-in — at 24% "OTHER / Custom
+            // command…" fell below the fold at 1440×900.
+            ui.add_space((avail.y * 0.10).clamp(24.0, 96.0));
             ui.vertical_centered(|ui| {
                 ui.label(
                     RichText::new("Start a terminal")
@@ -2052,7 +2055,7 @@ impl App {
             let pos = Pos2::new(rect.max.x - CARD_PAD_X - g.size().x, corner_y - g.size().y / 2.0);
             painter.galley(pos, g, TEXT_MUTED);
         };
-        let linked = self.ipc.as_ref().is_some_and(|c| c.is_connected());
+        let linked = !self.disconnected();
         let mut pressed_restore = false;
         if reconnecting {
             quiet("reconnecting\u{2026}");
@@ -2067,30 +2070,23 @@ impl App {
             // the judges' "inconsistent Wake/Restore". The wire verb is the
             // same RestartTerminal either way.
             let label = if asleep { "\u{21BB} Wake" } else { "\u{21BB} Restore" };
-            // PLACEHOLDER: the galley takes its colour at paint time (Neon 06
-            // F7 — a colour baked in at layout made the hover tint a no-op).
-            let g = painter.layout_no_wrap(label.to_string(), FontId::proportional(12.0), Color32::PLACEHOLDER);
-            let size = Vec2::new((g.size().x + 20.0).ceil(), CARD_BTN_H);
+            // r3 integration (S3): THE compact ACCENT-toned Secondary token
+            // (`icons::paint_btn`), painted into the card's corner. The card
+            // keeps the click (a hover-only sense here never steals it).
+            let spec = icons::BtnSpec { tone: ACCENT, ..icons::BtnSpec::new(icons::BtnKind::Secondary, icons::BtnSize::Compact) };
+            let size = Vec2::new(icons::btn_size(ui, spec.kind, spec.size, label).x, CARD_BTN_H);
             let br = Rect::from_min_size(
                 Pos2::new(rect.max.x - CARD_BTN_INSET - size.x, rect.max.y - CARD_BTN_INSET - size.y),
                 size,
             );
+            let bresp = ui.interact(br, resp.id.with("act"), Sense::hover());
             let over = resp.hovered()
                 && ui.ctx().pointer_latest_pos().is_some_and(|p| br.contains(p));
-            let ht = ui.ctx().animate_bool_with_time(resp.id.with("act"), over, HOVER_T);
             // A Restore click is pressed AND released on the button; a press
             // elsewhere on the card stays a Select.
             pressed_restore =
                 over && ui.input(|i| i.pointer.press_origin().is_some_and(|p| br.contains(p)));
-            let bp = ui.painter();
-            if ht > 0.0 {
-                bp.rect_filled(br, CornerRadius::same(6), Color32::from_white_alpha((14.0 * ht) as u8));
-            }
-            bp.galley(
-                Pos2::new(br.min.x + 10.0, br.center().y - g.size().y / 2.0),
-                g,
-                lerp_col(ACCENT, ACCENT_HOVER, ht),
-            );
+            icons::paint_btn(ui, br, &bresp, spec, label);
         }
         // Neon 06 F18: a name or a meta line cut to fit is readable whole on
         // hover — only then (a tooltip that repeats the card is noise).

@@ -225,7 +225,7 @@ impl App {
             .blocks
             .get(&t.id)
             .is_some_and(|b| last_command_failed(&b.recs));
-        state_from(act, t.reconnecting || self.s1_link_down(), failed)
+        state_from(act, t.reconnecting || self.disconnected(), failed)
     }
 
     /// S1: this terminal's state by id. A terminal the state no longer
@@ -233,7 +233,7 @@ impl App {
     pub(crate) fn term_state_of(&self, id: Uuid) -> TermState {
         match self.state.terminal(id) {
             Some(t) => self.term_state(t),
-            None => state_from(self.activity_of(id), self.s1_link_down(), false),
+            None => state_from(self.activity_of(id), self.disconnected(), false),
         }
     }
 
@@ -262,19 +262,6 @@ impl App {
         cs.next()
             .map(|c| c.to_ascii_uppercase().to_string() + cs.as_str())
             .unwrap_or_default()
-    }
-
-    /// Stand-in for section 09's `App::disconnected()` (the one truth for
-    /// "the link to Pulse's background service is down"), with its body, so
-    /// this branch builds alone. INTEGRATION: replace the call sites with
-    /// `self.disconnected()` and delete this.
-    pub(super) fn s1_link_down(&self) -> bool {
-        let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
-        let first_pending = self.ipc.is_none()
-            && self.connecting.is_some()
-            && self.last_daemon_pid.is_none()
-            && !self.first_connect_done;
-        !connected && !first_pending
     }
 }
 

@@ -30,6 +30,9 @@ mod reestablish;
 use reestablish::Reestablish;
 mod remote_probe;
 mod remote_hist;
+/// r3-01: the one secret-shaped-command classifier, shared with the GUI's
+/// history suggestions (Up / Ctrl-R / the ghost / the History popup).
+pub(crate) use remote_hist::looks_secret;
 pub mod serialize;
 mod session;
 pub(crate) mod tracker;

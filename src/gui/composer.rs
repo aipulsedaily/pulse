@@ -4176,7 +4176,7 @@ impl ComposerState {
             .rev()
             .filter(|r| {
                 let k = r.cmd.trim();
-                !k.is_empty() && seen.insert(k)
+                !k.is_empty() && recallable(k) && seen.insert(k)
             })
             .map(|r| r.cmd.clone())
             .collect();
@@ -4551,7 +4551,7 @@ pub(crate) fn search_results(recs: &[BlockRec], query: &str, cap: usize) -> Vec<
     let mut scored: Vec<(i32, SearchHit)> = Vec::new();
     for r in recs.iter().rev() {
         let key = r.cmd.trim();
-        if key.is_empty() || !seen.insert(key) {
+        if key.is_empty() || !seen.insert(key) || !recallable(key) {
             continue;
         }
         let disp = r.cmd.replace(['\r', '\n'], " ");
@@ -4703,6 +4703,15 @@ pub(crate) fn scoped_history(
 /// must be the SAME tracked-cwd string the Tab completer receives
 /// (`prompt_cwd` in show()), so the two features can never disagree about
 /// where we are.
+/// r3-01 follow-up (integrated): a command the history features may OFFER
+/// back — never a secret-shaped one (`export BINANCE_SECRET=…`,
+/// `mysql -pHunter2`, a token literal). A secret typed live in this terminal
+/// is still in its own output and the block store; it is only never
+/// re-offered by Up, Ctrl-R, the ghost or the History popup.
+pub(crate) fn recallable(cmd: &str) -> bool {
+    !crate::daemon::looks_secret(cmd)
+}
+
 pub(crate) fn history_ghost(
     recs: &[BlockRec],
     draft: &str,
@@ -4714,7 +4723,7 @@ pub(crate) fn history_ghost(
     }
     recs.iter().rev().find_map(|r| {
         let rest = r.cmd.strip_prefix(draft)?;
-        if rest.is_empty() || rest.contains('\n') || r.cmd.trim().is_empty() {
+        if rest.is_empty() || rest.contains('\n') || r.cmd.trim().is_empty() || !recallable(&r.cmd) {
             return None;
         }
         (!path_sensitive(fam, &r.cmd) || same_cwd(r.cwd.as_deref(), cur_cwd))
@@ -5580,10 +5589,10 @@ fn answers_stood_down(ui: &Ui, terminal_id: Uuid, feed_gen: u64) -> bool {
 const PILL_GAP: f32 = 6.0;
 
 /// Total width of the answer buttons (0 when none show).
-fn quick_answers_width(painter: &egui::Painter, answers: &[super::prompt_detect::QuickAnswer]) -> f32 {
+fn quick_answers_width(ui: &Ui, answers: &[super::prompt_detect::QuickAnswer]) -> f32 {
     answers
         .iter()
-        .map(|a| pill_width(painter, a.label) + PILL_GAP)
+        .map(|a| pill_width(ui, a) + PILL_GAP)
         .sum::<f32>()
         .max(PILL_GAP)
         - PILL_GAP
@@ -5602,7 +5611,6 @@ fn quick_answers_width(painter: &egui::Painter, answers: &[super::prompt_detect:
 /// the row's left edge on the lane's centre line.
 fn quick_answer_verbs(
     ui: &Ui,
-    painter: &egui::Painter,
     terminal_id: Uuid,
     at: Pos2,
     feed_gen: u64,
@@ -5617,7 +5625,7 @@ fn quick_answer_verbs(
     let t = ui.input(|i| i.time);
     let mut x = min_x;
     for (i, a) in answers.iter().enumerate() {
-        let w = pill_width(painter, a.label);
+        let w = pill_width(ui, a);
         let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H / 2.0), Vec2::new(w, PILL_H));
         let resp = ui
             .interact(r, Id::new(("prompt_answer", terminal_id, i)), Sense::click())
@@ -5631,8 +5639,7 @@ fn quick_answer_verbs(
                     if a.primary { " \u{2014} the default" } else { "" }
                 ),
             });
-        let ht = hover_t(ui, terminal_id, a.label, resp.hovered());
-        paint_pill(painter, r, a.label, a.primary, ht);
+        super::icons::paint_btn(ui, r, &resp, super::icons::BtnSpec::new(pill_kind(a), PILL_SIZE), a.label);
         if resp.clicked() {
             write.extend_from_slice(a.send.as_bytes());
             ui.ctx()
@@ -5687,7 +5694,7 @@ fn upward_rows(rows: usize, row_h: f32, last_top: f32, grid_rect: Rect) -> usize
 /// screens, where the composer never grows), so the rows' edges sit at
 /// `bottom - k·cell_h`. Anything the composer lays over the grid takes its
 /// top from here and never slices an output row in half.
-fn grid_row_floor(grid_rect: Rect, cell_h: f32, y: f32) -> f32 {
+pub(crate) fn grid_row_floor(grid_rect: Rect, cell_h: f32, y: f32) -> f32 {
     let bottom = grid_rect.max.y - super::term_view::PAD_B;
     if y >= bottom {
         return y.min(grid_rect.max.y);
@@ -5932,40 +5939,22 @@ fn paint_queue(ui: &Ui, state: &mut ComposerState, g: &QueueGeom<'_>) {
     }
 }
 
-/// r3-03 (S3 compact button, local copy of r3-08's token — the integrator
-/// swaps this for `icons::paint_btn(.., BtnSpec::new(Primary|Secondary,
-/// Compact), ..)`): 26px tall, 10px pad, radius 6, 12px label. Primary is
-/// the filled accent with a dark label; secondary is a ghost that lifts on
-/// hover.
+/// r3-03 + r3-08 (S3): the answers are THE compact button token — the
+/// program's default is Primary (filled accent), the other(s) the
+/// Secondary ghost.
+const PILL_SIZE: super::icons::BtnSize = super::icons::BtnSize::Compact;
 const PILL_H: f32 = 26.0;
-const PILL_PAD: f32 = 10.0;
-const ON_ACCENT: Color32 = Color32::from_rgb(0x0C, 0x0E, 0x13);
 
-fn pill_width(painter: &egui::Painter, label: &str) -> f32 {
-    painter
-        .layout_no_wrap(label.to_string(), FontId::proportional(12.0), super::TEXT)
-        .size()
-        .x
-        + 2.0 * PILL_PAD
+fn pill_kind(a: &super::prompt_detect::QuickAnswer) -> super::icons::BtnKind {
+    if a.primary {
+        super::icons::BtnKind::Primary
+    } else {
+        super::icons::BtnKind::Secondary
+    }
 }
 
-fn paint_pill(painter: &egui::Painter, rect: Rect, label: &str, primary: bool, hover_t: f32) {
-    let (fill, text) = if primary {
-        (lerp_col(super::ACCENT, super::ACCENT_HOVER, hover_t), ON_ACCENT)
-    } else {
-        (
-            super::SURFACE_2.gamma_multiply(0.6 + 0.4 * hover_t),
-            lerp_col(super::TEXT_SECONDARY, super::TEXT, hover_t),
-        )
-    };
-    painter.rect_filled(rect, CornerRadius::same(6), fill);
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(12.0),
-        text,
-    );
+fn pill_width(ui: &Ui, a: &super::prompt_detect::QuickAnswer) -> f32 {
+    super::icons::btn_size(ui, pill_kind(a), PILL_SIZE, a.label).x
 }
 
 /// Paint the composer's prompt prefix — accent `❯` + dimmed live cwd — on a
@@ -8210,7 +8199,7 @@ pub fn show(
                     let answers = super::prompt_detect::quick_answers(&p);
                     let shown = !answers_stood_down(ui, terminal_id, backend.feed_gen);
                     let pills_w = if shown && !answers.is_empty() {
-                        quick_answers_width(&painter, &answers) + 12.0
+                        quick_answers_width(ui, &answers) + 12.0
                     } else {
                         0.0
                     };
@@ -8234,7 +8223,6 @@ pub fn show(
                     if pills_w > 0.0 {
                         quick_answer_verbs(
                             ui,
-                            &painter,
                             terminal_id,
                             Pos2::new(
                                 (label_r.max.x.min(label_max) + 12.0).max(label_x),
@@ -8404,7 +8392,7 @@ pub fn show(
                     let pills_w = if !answers.is_empty()
                         && !answers_stood_down(ui, terminal_id, backend.feed_gen)
                     {
-                        quick_answers_width(&painter, &answers) + 12.0
+                        quick_answers_width(ui, &answers) + 12.0
                     } else {
                         0.0
                     };
@@ -8457,7 +8445,6 @@ pub fn show(
                     if pills_w > 0.0 {
                         quick_answer_verbs(
                             ui,
-                            &painter,
                             terminal_id,
                             Pos2::new(
                                 (label_r.max.x.min(label_max) + 12.0).max(label_x),
@@ -9237,9 +9224,8 @@ mod paint_tests {
         let mut right = 0.0;
         let full = ctx.run_ui(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let p = ui.painter().clone();
                 let mut w = Vec::new();
-                right = quick_answer_verbs(ui, &p, Uuid::nil(), Pos2::new(100.0, 300.0), 0, &answers, &mut w);
+                right = quick_answer_verbs(ui, Uuid::nil(), Pos2::new(100.0, 300.0), 0, &answers, &mut w);
             });
         });
         let pills: Vec<egui::epaint::RectShape> = full
@@ -9250,12 +9236,16 @@ mod paint_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(pills.len(), 2, "one button per answer");
-        assert_eq!(pills[0].rect.min.x, 100.0, "the first starts where the label ended");
-        assert!(pills[1].rect.min.x > pills[0].rect.max.x, "left to right, in order");
-        assert_eq!(pills[1].fill, super::super::ACCENT, "the default is the primary button");
-        assert_ne!(pills[0].fill, super::super::ACCENT);
-        assert_eq!(right, pills[1].rect.max.x);
+        // r3 integration: THE S3 token — the default is the filled Primary;
+        // the other answer is the Secondary ghost (no fill at rest), so it
+        // shows as its label to the left of the primary.
+        assert_eq!(pills.len(), 1, "only the primary is filled at rest");
+        assert_eq!(pills[0].fill, super::super::ACCENT, "the default is the primary button");
+        let all: Vec<Shape> = full.shapes.iter().map(|c| c.shape.clone()).collect();
+        let yes = text_shape(&all, "Yes").expect("the ghost answer's label");
+        assert!(yes.pos.x >= 100.0, "the first starts where the label ended");
+        assert!(yes.pos.x < pills[0].rect.min.x, "left to right, in order");
+        assert_eq!(right, pills[0].rect.max.x);
     }
 
     /// r3-03: queued lines are VISIBLE — a row each on the grid's last rows,
@@ -9265,9 +9255,11 @@ mod paint_tests {
         let ctx = egui::Context::default();
         let b = clean_prompt();
         let mut st = ComposerState::default();
-        st.pending.push_back("git pull --rebase".into());
-        st.pending.push_back(String::new()); // a spacer: never a row
-        st.pending.push_back("cargo test".into());
+        let at = Instant::now();
+        let q = |text: &str| Queued { text: text.to_string(), at };
+        st.pending.push_back(q("git pull --rebase"));
+        st.pending.push_back(q("")); // a spacer: never a row
+        st.pending.push_back(q("cargo test"));
         let font = FontId::monospace(13.0);
         let lane_x = STRIP.min.x + super::super::term_view::PAD_L;
         let frame = |st: &mut ComposerState, events: Vec<egui::Event>| -> Vec<Shape> {
@@ -12526,6 +12518,28 @@ mod tests {
 
     /// §11 recall: recs [a, b, b, "", c] → Up: c, b, a (dupes and blanks
     /// skipped); Down walks back and past-newest restores the saved draft;
+    /// r3-01 follow-up (integrated): a secret typed in this terminal is
+    /// never offered back — not by Up, Ctrl-R or the ghost.
+    #[test]
+    fn a_secret_typed_here_is_never_offered_back() {
+        let secret = "export BINANCE_SECRET=q8Zr2LkV9xWm4TbN";
+        let recs: Vec<BlockRec> = ["git status", secret].iter().map(|c| rec(c)).collect();
+        let mut st = ComposerState::default();
+        st.recall_prev(&recs);
+        assert_eq!(st.draft, "git status", "Up skips the secret");
+        st.recall_prev(&recs);
+        assert_eq!(st.draft, "git status", "and it is not further back either");
+        let hits = search_results(&recs, "", 10);
+        assert!(hits.iter().all(|h| h.cmd != secret), "Ctrl-R never lists it");
+        assert_eq!(hits.len(), 1);
+        let fam = complete::Family::Pwsh;
+        assert_eq!(history_ghost(&recs, "export B", &fam, None), None, "no ghost of it");
+        assert_eq!(history_ghost(&recs, "git s", &fam, None).as_deref(), Some("tatus"));
+        // Everyday references stay offered.
+        assert!(recallable("export TOKEN=$(cat ~/.token)"));
+        assert!(recallable("IS_SANDBOX=1 claude"));
+    }
+
     /// an edit mid-recall drops the recall state.
     #[test]
     fn recall_walks_and_dedupes() {
@@ -15926,10 +15940,14 @@ mod tests {
         let mut st = ComposerState::default();
         assert_eq!(sim_frame(&mut st, &mut b, &recs, now), Some(5));
 
+        // r3 integration: one injected clock for the submit, the queue and
+        // the tick (the submit used to read `Instant::now()` itself, so more
+        // than 1ms of scheduling delay left the window not yet stale — a
+        // flake under load).
         st.draft = "a".into();
-        let _ = st.submit(&b, Some(5), Some("C:\\"));
+        let _ = st.submit_at(&b, Some(5), Some("C:\\"), now);
         st.draft = "b".into();
-        st.queue_draft();
+        st.queue_draft_at(now);
         st.draft = "c-partial".into();
 
         st.tick(&b, &recs, true, false, false, now + WINDOW_STALE + Duration::from_millis(1));

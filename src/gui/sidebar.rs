@@ -408,10 +408,9 @@ impl App {
     /// S5: healthy is chrome, so it shows only with the rest of the footer
     /// (`chrome_t`); unreachable is a signal and always shows.
     fn daemon_dot(&self, ui: &egui::Ui, c: Pos2, resp: egui::Response, chrome_t: f32) {
-        // INTEGRATION (r3-09 653b929): `let connected = !self.disconnected();`
-        // (the one link-down truth; it also keeps the dot quiet during the
-        // very first connect).
-        let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
+        // r3-09: the one link-down truth (it also keeps the dot quiet
+        // during the very first connect, and counts a half-open socket).
+        let connected = !self.disconnected();
         let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
         let col = if connected {
             SUCCESS.gamma_multiply((0.45 + 0.55 * t) * chrome_t)
