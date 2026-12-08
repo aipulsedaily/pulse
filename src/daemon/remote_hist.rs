@@ -268,7 +268,8 @@ fn unquote(w: &str) -> &str {
 /// not a path to one.
 fn literal_value(v: &str) -> bool {
     let v = unquote(v);
-    if v.is_empty() || v.starts_with('$') || v.starts_with('`') {
+    // (`•••` is `mask_secrets`' own mask: what it already hid.)
+    if v.is_empty() || v.starts_with('$') || v.starts_with('`') || v.starts_with(MASK) {
         return false;
     }
     let lower = v.to_ascii_lowercase();
@@ -558,6 +559,84 @@ pub(crate) fn looks_secret(cmd: &str) -> bool {
         || (has_prog(&["passwd"]) && words.contains(&"--stdin"))
         || words.iter().any(|w| matches!(unquote(w), "--password-stdin" | "--passphrase-fd"));
     cmd.contains('|') && echoed_literal && reads_password
+}
+
+/// What a masked value reads as on screen.
+pub(crate) const MASK: &str = "\u{2022}\u{2022}\u{2022}";
+
+/// Final-B: `cmd` with its secret VALUES masked, for display on chrome that
+/// stays on screen (the sidebar, a card, a tooltip): `API_SECRET=•••
+/// ./bot`, `deploy --password •••`, a key-shaped word → `•••`. The names
+/// stay so the line still says what ran. Whatever `looks_secret` still
+/// flags after that (a header, `mysql -pX`, `echo pw | sudo -S`) keeps only
+/// the program word: `curl •••`.
+pub(crate) fn mask_secrets(cmd: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut mask_next = false;
+    for w in cmd.split(' ') {
+        let t = unquote(w);
+        if mask_next && !w.is_empty() {
+            mask_next = false;
+            if !w.starts_with('-') && literal_value(w) {
+                out.push(MASK.into());
+                continue;
+            }
+        }
+        // A secret-named option whose value is the next word.
+        let long = t.starts_with("--") || (t.starts_with('-') && t.len() > 2 && t.as_bytes()[1].is_ascii_alphabetic());
+        if long && !t.contains('=') && secret_name(t) {
+            mask_next = true;
+            out.push(w.into());
+            continue;
+        }
+        // A key-shaped or random word on its own.
+        if has_key_shape(t) || (!t.contains('=') && (random_value(t) || hex_key(t))) {
+            out.push(MASK.into());
+            continue;
+        }
+        out.push(mask_assignments(w));
+    }
+    let masked = out.join(" ");
+    if !looks_secret(&masked) {
+        return masked;
+    }
+    match cmd.split_whitespace().next() {
+        Some(prog) if !looks_secret(prog) => format!("{prog} {MASK}"),
+        _ => MASK.into(),
+    }
+}
+
+/// Every secret `name=value` in one word with its value masked (the value
+/// runs to the next `,`, `&` or `;`, or a closing quote).
+fn mask_assignments(w: &str) -> String {
+    let b = w.as_bytes();
+    let mut out = String::with_capacity(w.len());
+    let mut from = 0;
+    for (j, _) in w.match_indices('=') {
+        if j < from {
+            continue;
+        }
+        let start = b[..j]
+            .iter()
+            .rposition(|&c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
+            .map_or(0, |p| p + 1);
+        let name = &w[start..j];
+        // (An opening quote stays: `PW="x"` → `PW="•••"`.)
+        let q = usize::from(w[j + 1..].starts_with(['"', '\'']));
+        let rest = &w[j + 1 + q..];
+        let end = rest.find([',', '&', ';', '"', '\'']).unwrap_or(rest.len());
+        let value = &rest[..end];
+        if name.trim_start_matches('-').is_empty() || value.is_empty() {
+            continue;
+        }
+        if (secret_name(name) && literal_value(value)) || random_value(value) || hex_key(value) {
+            out.push_str(&w[from..=j + q]);
+            out.push_str(MASK);
+            from = j + 1 + q + end;
+        }
+    }
+    out.push_str(&w[from..]);
+    out
 }
 
 /// r3-01: the `hist` report's payload, kept out of everything Pulse writes
@@ -1270,6 +1349,26 @@ mod tests {
         assert!(missed.is_empty(), "secrets that would be kept: {missed:#?}");
         let dropped: Vec<&&str> = EVERYDAY.iter().filter(|c| looks_secret(c)).collect();
         assert!(dropped.is_empty(), "everyday commands that would be lost: {dropped:#?}");
+    }
+
+    /// Final-B: the display mask hides every secret in the corpus, keeps
+    /// the names that say what ran, and leaves everyday lines alone.
+    #[test]
+    fn mask_secrets_hides_values_and_keeps_names() {
+        for c in SECRETS {
+            let m = mask_secrets(c);
+            assert!(!looks_secret(&m), "{c:?} still secret as {m:?}");
+            assert!(m.contains(MASK), "{c:?} → {m:?}");
+            assert!(!m.contains("hunter2"), "{c:?} → {m:?}");
+        }
+        for c in EVERYDAY {
+            assert!(!looks_secret(&mask_secrets(c)));
+        }
+        assert_eq!(mask_secrets("API_SECRET=abc123 ./bot"), "API_SECRET=\u{2022}\u{2022}\u{2022} ./bot");
+        assert_eq!(mask_secrets("export DB_PASS=hunter2"), "export DB_PASS=\u{2022}\u{2022}\u{2022}");
+        assert_eq!(mask_secrets("deploy --password hunter2 --env prod"), "deploy --password \u{2022}\u{2022}\u{2022} --env prod");
+        assert_eq!(mask_secrets("export DB_PASS=\"hunter2\""), "export DB_PASS=\"\u{2022}\u{2022}\u{2022}\"");
+        assert_eq!(mask_secrets("echo hunter2 | sudo -S apt update"), "echo \u{2022}\u{2022}\u{2022}");
     }
 
     /// The listing filter: a secret entry is dropped, and ONLY it — the

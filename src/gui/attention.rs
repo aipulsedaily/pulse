@@ -30,6 +30,10 @@ use super::{Activity, App, BlockRec, TerminalMeta};
 pub(crate) enum TermState {
     /// Output in the last moment, or an agent mid-turn: pulsing accent.
     Running,
+    /// Final-B: a command is running (an open block of this spawn) and
+    /// quiet: a steady accent dot. A quiet bot is still running — it used to
+    /// fade to the idle grey between its log lines.
+    Busy,
     /// A program is asking (prompt detector), a bell rang, or a CLI turn
     /// finished; latched until viewed: amber with a halo.
     NeedsYou,
@@ -51,7 +55,7 @@ impl TermState {
     /// The state's one colour, on every surface.
     pub(crate) fn colour(self) -> Color32 {
         match self {
-            TermState::Running => super::ACCENT,
+            TermState::Running | TermState::Busy => super::ACCENT,
             TermState::NeedsYou => super::ATTENTION,
             TermState::Failed => super::DANGER,
             TermState::Idle | TermState::Asleep | TermState::Exited => super::TEXT_MUTED,
@@ -62,7 +66,7 @@ impl TermState {
     /// The state's one word (sidebar second line, tooltips, a11y).
     pub(crate) fn word(self) -> &'static str {
         match self {
-            TermState::Running => "running",
+            TermState::Running | TermState::Busy => "running",
             TermState::NeedsYou => "waiting",
             TermState::Failed => "failed",
             TermState::Idle => "idle",
@@ -86,6 +90,23 @@ pub(super) fn state_from(act: Activity, disconnected: bool, failed: bool) -> Ter
         Activity::Idle if failed => TermState::Failed,
         Activity::Idle => TermState::Idle,
     }
+}
+
+/// Final-B: a quiet terminal whose command is still running is Busy (a
+/// steady accent), never Idle grey.
+pub(super) fn with_open_command(s: TermState, open: bool) -> TermState {
+    if s == TermState::Idle && open {
+        TermState::Busy
+    } else {
+        s
+    }
+}
+
+/// Is a command running now: the newest record is open and belongs to the
+/// CURRENT spawn (an older epoch's open record is a session that died
+/// mid-command). The sidebar's `row_blocks_of` reads the same rule.
+pub(super) fn command_open(recs: &[BlockRec], epoch: u32) -> bool {
+    recs.last().is_some_and(|r| r.end_off.is_none() && r.epoch == epoch)
 }
 
 /// A user interrupt is not a failure: bash's 128+SIGINT, and Windows'
@@ -125,7 +146,7 @@ pub(crate) fn paint_state_dot(
             p.circle_filled(c, r * 1.5, col.gamma_multiply(0.22));
             p.circle_filled(c, r, col);
         }
-        TermState::Failed | TermState::Idle => {
+        TermState::Busy | TermState::Failed | TermState::Idle => {
             p.circle_filled(c, r, col);
         }
         TermState::Asleep => super::draw_moon(p, c, r * 1.125, col, bg),
@@ -221,11 +242,10 @@ impl App {
     /// path).
     pub(crate) fn term_state(&self, t: &TerminalMeta) -> TermState {
         let act = self.activity_from_meta(t);
-        let failed = self
-            .blocks
-            .get(&t.id)
-            .is_some_and(|b| last_command_failed(&b.recs));
-        state_from(act, t.reconnecting || self.disconnected(), failed)
+        let b = self.blocks.get(&t.id);
+        let failed = b.is_some_and(|b| last_command_failed(&b.recs));
+        let open = b.is_some_and(|b| command_open(&b.recs, b.epoch));
+        with_open_command(state_from(act, t.reconnecting || self.disconnected(), failed), open)
     }
 
     /// S1: this terminal's state by id. A terminal the state no longer
@@ -296,11 +316,14 @@ mod tests {
         let all = [Running, NeedsYou, Failed, Idle, Asleep, Exited, Disconnected];
         let words: std::collections::HashSet<_> = all.iter().map(|s| s.word()).collect();
         assert_eq!(words.len(), all.len(), "one word each");
+        // Busy is Running without the pulse: the same word and colour.
+        assert_eq!(Busy.word(), Running.word());
+        assert_eq!(Busy.colour(), Running.colour());
         assert_eq!(NeedsYou.colour(), super::super::ATTENTION);
         assert_eq!(Failed.colour(), super::super::DANGER);
         assert_eq!(Running.colour(), super::super::ACCENT);
         for quiet in [Idle, Asleep, Exited, Disconnected] {
-            for loud in [Running, NeedsYou, Failed] {
+            for loud in [Running, Busy, NeedsYou, Failed] {
                 assert_ne!(quiet.colour(), loud.colour(), "{quiet:?} vs {loud:?}");
             }
         }
@@ -324,6 +347,25 @@ mod tests {
         assert_eq!(state_from(A::Working, false, true), S::Running);
         assert_eq!(state_from(A::Idle, false, true), S::Failed);
         assert_eq!(state_from(A::Idle, false, false), S::Idle);
+    }
+
+    /// Final-B: a quiet terminal with its command still running reads Busy
+    /// (steady accent), not Idle grey; an older spawn's open record, a
+    /// closed one, and every louder state are left alone.
+    #[test]
+    fn a_quiet_running_command_is_busy_not_idle() {
+        use TermState as S;
+        let open = |epoch| BlockRec { epoch, ..rec(None, false) };
+        assert!(command_open(&[open(1)], 1));
+        assert!(!command_open(&[open(1)], 2), "a dead spawn's command");
+        assert!(!command_open(&[rec(Some(0), true)], 1));
+        assert!(!command_open(&[], 1));
+        assert_eq!(with_open_command(S::Idle, true), S::Busy);
+        assert_eq!(with_open_command(S::Idle, false), S::Idle);
+        for s in [S::Running, S::NeedsYou, S::Asleep, S::Exited, S::Disconnected] {
+            assert_eq!(with_open_command(s, true), s);
+        }
+        assert_eq!(S::Busy.colour(), super::super::ACCENT);
     }
 
     /// Failed = the newest command closed non-zero; a Ctrl+C is the user's

@@ -1492,10 +1492,44 @@ pub fn witnessed_launch_line(cmd: &str) -> Option<String> {
     if line.is_empty()
         || line.chars().count() > REPLAY_LINE_MAX
         || line.chars().any(|c| c.is_control())
+        // Final-B: a line carrying a secret (`ANTHROPIC_API_KEY=sk-… claude`)
+        // is never kept for replay: state.json is plain text.
+        || super::looks_secret(line)
     {
         return None;
     }
     Some(line.to_string())
+}
+
+/// Final-B: record a witnessed launch `cmd` as the chain's replay witness
+/// (`launch_cmd`). Returns whether the chain changed. A line the gate
+/// refuses for a SECRET also drops the older witness: it is no longer what
+/// runs there, and the reconnect then composes the resume (or replays
+/// nothing) instead of re-typing a stale line. Any other refusal leaves the
+/// previous witness standing (env-prefix-cli).
+pub(crate) fn witness_launch(chain: &mut crate::state::NestedChain, cmd: &str) -> bool {
+    match witnessed_launch_line(cmd) {
+        Some(line) if chain.launch_cmd.as_deref() != Some(line.as_str()) => {
+            chain.launch_cmd = Some(line);
+            true
+        }
+        Some(_) => false,
+        None if super::looks_secret(cmd) => chain.launch_cmd.take().is_some(),
+        None => false,
+    }
+}
+
+/// Final-B: drop every secret-bearing replay witness a state.json written
+/// before the gate above still holds (at boot; the next save rewrites the
+/// file without it).
+pub(crate) fn scrub_secret_launch_lines(state: &mut crate::state::SharedState) {
+    for t in &mut state.terminals {
+        if let Some(c) = t.nested_chain.as_mut() {
+            if c.launch_cmd.as_deref().is_some_and(super::looks_secret) {
+                c.launch_cmd = None;
+            }
+        }
+    }
 }
 
 /// env-prefix-cli: the resume SUFFIX that may be APPENDED to a witnessed
@@ -4075,6 +4109,46 @@ mod tests {
         // `-r` with no id is the interactive picker: no token.
         let cli = analyze_cmdline("claude -r", Path::new("/")).unwrap();
         assert_eq!(cli.resume_token, None);
+    }
+
+    /// Final-B: an env-prefixed secret on the launch line is never stored
+    /// for replay (state.json is plain text); it also drops the older
+    /// witness, and a state.json that already holds one is scrubbed at boot.
+    #[test]
+    fn a_secret_launch_line_is_never_kept_for_replay() {
+        let secret = "cd '/srv/app' && ANTHROPIC_API_KEY=sk-ant-abc123def456ghi789jkl claude";
+        assert_eq!(witnessed_launch_line(secret), None);
+        assert_eq!(witnessed_launch_line("IS_SANDBOX=1 claude").as_deref(), Some("IS_SANDBOX=1 claude"));
+        let mut ch = chain_launched("/srv/app", None);
+        assert!(witness_launch(&mut ch, "IS_SANDBOX=1 claude"));
+        assert_eq!(ch.launch_cmd.as_deref(), Some("IS_SANDBOX=1 claude"));
+        assert!(!witness_launch(&mut ch, "IS_SANDBOX=1 claude"), "unchanged");
+        assert!(witness_launch(&mut ch, "API_SECRET=hunter2 claude"), "the old witness goes");
+        assert_eq!(ch.launch_cmd, None);
+        assert!(!witness_launch(&mut ch, "API_SECRET=hunter2 claude"));
+        // A non-secret refusal (control bytes) leaves the witness standing.
+        let mut ch = chain_launched("/srv/app", Some("claude"));
+        assert!(!witness_launch(&mut ch, "claude\r--x"));
+        assert_eq!(ch.launch_cmd.as_deref(), Some("claude"));
+        // The boot scrub.
+        let meta = |name: &str| -> crate::state::TerminalMeta {
+            serde_json::from_value(serde_json::json!({
+                "id": uuid::Uuid::new_v4(), "name": name, "folder": null, "kind": "Shell",
+                "program": "bash", "args": [], "cwd": "/",
+                "last_cols": 80, "last_rows": 24, "order": 0
+            }))
+            .unwrap()
+        };
+        let mut st = crate::state::SharedState::default();
+        let mut t = meta("a");
+        t.nested_chain = Some(chain_launched("/srv/app", Some("export DB_PASS=hunter2; claude")));
+        st.terminals.push(t);
+        let mut t = meta("b");
+        t.nested_chain = Some(chain_launched("/srv/app", Some("IS_SANDBOX=1 claude")));
+        st.terminals.push(t);
+        scrub_secret_launch_lines(&mut st);
+        assert_eq!(st.terminals[0].nested_chain.as_ref().unwrap().launch_cmd, None);
+        assert_eq!(st.terminals[1].nested_chain.as_ref().unwrap().launch_cmd.as_deref(), Some("IS_SANDBOX=1 claude"));
     }
 
     /// r2-03 (Neon 03 #7): the `cd '<dir>' &&` head Pulse itself types is

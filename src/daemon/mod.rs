@@ -32,7 +32,7 @@ mod remote_probe;
 mod remote_hist;
 /// r3-01: the one secret-shaped-command classifier, shared with the GUI's
 /// history suggestions (Up / Ctrl-R / the ghost / the History popup).
-pub(crate) use remote_hist::looks_secret;
+pub(crate) use remote_hist::{looks_secret, mask_secrets};
 pub mod serialize;
 mod session;
 pub(crate) mod tracker;
@@ -5224,13 +5224,9 @@ impl Core {
                 // both and name a session he may never have asked for.
                 // Normalised + gated by `witnessed_launch_line`; a line it
                 // refuses leaves the previous witness standing rather than
-                // half-recording one.
-                if let Some(line) = tracker::witnessed_launch_line(cmd) {
-                    if chain.launch_cmd.as_deref() != Some(line.as_str()) {
-                        chain.launch_cmd = Some(line);
-                        changed = true;
-                    }
-                }
+                // half-recording one (final-B: a SECRET-bearing line is
+                // never stored and drops the old witness, `witness_launch`).
+                changed |= tracker::witness_launch(chain, cmd);
             }
             // A beacon-refined Explicit token must not be clobbered by a
             // later re-witness of the SAME adapter that carries none (the
@@ -7838,6 +7834,8 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     let (mut loaded_state, state_healthy) = SharedState::load();
+    // Final-B: no secret-bearing replay line survives in state.json.
+    tracker::scrub_secret_launch_lines(&mut loaded_state);
     // Sandbox verification only (an isolated TC_DATA_DIR): seed runtime
     // persistence statuses (`test-seed-status.json`: id -> PersistStatus)
     // so the GUI's states can be screenshot-checked. Never in a user's

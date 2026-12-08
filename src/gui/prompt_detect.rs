@@ -1035,11 +1035,11 @@ pub(crate) fn lane_label(p: &Prompt, who: Option<&str>) -> String {
             format!("{who} wants a password \u{2014} keys go straight to it, never shown or stored")
         }
         PromptKind::HostKey => "host key check \u{2014} answer yes or no".to_string(),
-        PromptKind::Confirm => format!("{who} is asking"),
+        PromptKind::Confirm => format!("{who} is waiting for an answer"),
         PromptKind::AnyKey => format!("{who} is waiting for a key"),
-        PromptKind::Menu => format!("{who} is asking \u{2014} arrow keys to choose, Enter to pick"),
+        PromptKind::Menu => format!("{who} is waiting \u{2014} arrow keys to choose, Enter to pick"),
         PromptKind::Question => {
-            format!("{who} is asking \u{2014} type your answer in the terminal")
+            format!("{who} is waiting \u{2014} type your answer in the terminal")
         }
     }
 }
