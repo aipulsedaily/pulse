@@ -80,7 +80,6 @@ pub enum CandKind {
         session_id: Uuid,
         cwd: PathBuf,
         preview: String,
-        project: String,
     },
     /// "New Claude session" in last_spawn's cwd.
     ClaudeNew,
@@ -648,14 +647,17 @@ pub fn spec_for(
             let nt = spec_from_spawn(&s, folder, taken)?;
             Some((nt, s))
         }
-        CandKind::ClaudeSession { session_id, cwd, preview, project } => {
+        CandKind::ClaudeSession { session_id, cwd, preview } => {
             // Exactly the old Import spec per session (§4.4/F7), plus name
             // uniquification so pending_create's name join stays exact.
-            let base: String = if preview.is_empty() {
-                project.clone()
-            } else {
-                preview.chars().take(28).collect()
-            };
+            // r3-07 (Neon #5): named like its launcher row, never by Claude's
+            // munged project key ("C--Terminal-Control").
+            let base: String = session_title(preview, cwd)
+                .chars()
+                .take(28)
+                .collect::<String>()
+                .trim_end()
+                .to_string();
             let nt = NewTerminal {
                 name: uniquify_name(&base, taken),
                 folder,
@@ -819,14 +821,13 @@ pub fn build(
         .filter(|s| !imported.contains(&s.session_id))
         .take(8)
     {
-        let label = if s.preview.is_empty() { s.project.clone() } else { s.preview.clone() };
+        let label = session_title(&s.preview, &s.cwd);
         let secondary = format!("{} · {}", s.cwd.to_string_lossy(), short_age(s.modified));
         out.push(Candidate::new(
             CandKind::ClaudeSession {
                 session_id: s.session_id,
                 cwd: s.cwd.clone(),
                 preview: s.preview.clone(),
-                project: s.project.clone(),
             },
             label,
             secondary,
@@ -930,15 +931,60 @@ pub fn filter(cands: &[Candidate], query: &str) -> Vec<u32> {
         .collect()
 }
 
-/// Relative age, launcher-secondary style ("2h", not "2h ago" — lane width).
+/// Relative age in the app's one vocabulary ("just now", "5m ago": the
+/// History popup and the Blocks panel say it the same way). r3-07: the
+/// launcher alone said "now" / "1m" / "2d".
 fn short_age(t: SystemTime) -> String {
-    let secs = SystemTime::now().duration_since(t).unwrap_or_default().as_secs();
+    age_words(SystemTime::now().duration_since(t).unwrap_or_default().as_secs())
+}
+
+/// The app's relative-age wording for an age in seconds (pure, unit-tested;
+/// gui/mod.rs `time_ago_ms` delegates here so there is one formatter).
+pub fn age_words(secs: u64) -> String {
     match secs {
-        0..=59 => "now".into(),
-        60..=3599 => format!("{}m", secs / 60),
-        3600..=86399 => format!("{}h", secs / 3600),
-        _ => format!("{}d", secs / 86400),
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86399 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86400),
     }
+}
+
+/// The title a Claude session row shows. r3-07: a session whose head had no
+/// usable prompt showed Claude's munged project key ("C--Terminal-Control"),
+/// internal filesystem encoding rather than a name. It now shows the folder
+/// the session ran in ("Terminal Control"). A prompt is one line with its
+/// whitespace runs collapsed (a pasted multi-line prompt read as gaps), and a
+/// quote left open by the 80-char head cut is dropped instead of ending the
+/// title on a stray `"`.
+pub fn session_title(preview: &str, cwd: &Path) -> String {
+    let one = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.is_empty() {
+        let leaf = cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !leaf.is_empty() {
+            return leaf;
+        }
+        let whole = cwd.to_string_lossy().into_owned();
+        return if whole.is_empty() { "Claude session".into() } else { whole };
+    }
+    if one.matches('"').count() % 2 == 1 {
+        if let Some(i) = one.rfind('"') {
+            let mut joined = String::with_capacity(one.len());
+            joined.push_str(one[..i].trim_end());
+            let rest = one[i + 1..].trim_start();
+            if !rest.is_empty() {
+                joined.push(' ');
+                joined.push_str(rest);
+            }
+            let joined = joined.trim_end_matches([':', ',', ' ']).to_string();
+            if !joined.is_empty() {
+                return joined;
+            }
+        }
+    }
+    one
 }
 
 /// Quote-aware command line splitter (moved from gui/mod.rs with the form
@@ -1315,6 +1361,11 @@ pub struct LauncherOut {
     pub close: bool,
     /// Footer chip "New folder…" — App opens Modal::NewFolder.
     pub new_folder: bool,
+    /// The row list's viewport height laid out this frame (S4-snapped; the
+    /// hosts ignore it, the tests pin it).
+    pub list_h: f32,
+    /// The list continues below the viewport (its bottom fade is painted).
+    pub more_below: bool,
 }
 
 /// A row chosen in the footer folder-target popup. The popup (and the whole
@@ -1351,6 +1402,10 @@ pub fn clear_query(st: &mut LauncherState) {
     st.hits = filter(&st.cands, "");
     st.sel = 0;
     st.typed = None;
+    // The × beside the query also retires an open inline expansion (Neon
+    // #20): its row may filter back into a different place, and typing
+    // already collapses one; the first Esc reaches here only with none open.
+    collapse_expansions(st);
 }
 
 /// Close both inline expansions and drop any focus intent aimed at their
@@ -1384,17 +1439,22 @@ const ROW_H: f32 = 34.0;
 const LABEL_TOP: f32 = 12.0;
 const LABEL_H: f32 = 16.0;
 const LABEL_BOTTOM: f32 = 4.0;
-/// Right-edge lane reserved on EVERY row for the kb-selection ↩ hint, so a
-/// row's secondary text stays put as the selection moves (it used to jump
-/// 20px left whenever its row became selected).
-const HINT_W: f32 = 22.0;
-/// Inset of the hint lane's glyph centre from the row's right edge (the
-/// query row's clear × sits on the same column).
-const HINT_CX: f32 = 20.0;
+/// r3-07: the ONE right inner edge. Every row's secondary text, the query
+/// row's clear ×, and the footer hint end here, mirroring the glyph column's
+/// 12px left inset. Before, secondary text ended 34px in, beside a 22px lane
+/// reserved on every row for a ↩ hint shown only on the selected row: three
+/// right edges 14–34px apart, and the palette read as shifted left (25px
+/// padding on the left, 47px on the right). The selection is marked by its
+/// accent bar and fill, and the footer names Enter, so the ↩ glyph is gone.
+const RIGHT_PAD: f32 = 12.0;
 /// The label/secondary inset from the row's left edge (after the glyph).
 const TEXT_X: f32 = 36.0;
 /// Height of the soft edge fade painted where the row list scrolls on.
-const FADE_H: f32 = 18.0;
+/// r3-07: 28 of a 34pt row. Now that the viewport ends on a whole row
+/// (S4), the fade is the only "more below" cue, and at 18pt it dimmed
+/// little more than the glyphs' descenders (the round-3 shot read as a list
+/// that simply ended).
+const FADE_H: f32 = 28.0;
 
 fn glyph_for(kind: &CandKind) -> Icon {
     match kind {
@@ -1406,7 +1466,7 @@ fn glyph_for(kind: &CandKind) -> Icon {
         },
         CandKind::RecentDir { .. } => Icon::Folder,
         CandKind::ClaudeNew | CandKind::ClaudeSession { .. } => Icon::ClaudeSpark,
-        CandKind::Custom => Icon::Terminal,
+        CandKind::Custom => Icon::Plus,
     }
 }
 
@@ -1483,7 +1543,56 @@ fn build_plan(st: &LauncherState) -> Vec<Item> {
             items.push(Item::Row(RowRef::Cand(ci as u32)));
         }
     }
+    // r3-07: the Custom row under rows of another section gets its own quiet
+    // label. With only a 6px gap it read as the last member of whatever
+    // section preceded it (a "pow" query showed SHELLS: PowerShell, Custom
+    // command…), and its 56px pitch broke the list's rhythm. Alone under the
+    // "no matches" line it needs none.
+    if typed_rows || other_rows {
+        if let Some(pos) = items.iter().position(|i| {
+            matches!(i, Item::Row(RowRef::Cand(c)) if matches!(st.cands[*c as usize].kind, CandKind::Custom))
+        }) {
+            items.insert(pos, Item::Label(CUSTOM_LABEL));
+        }
+    }
     items
+}
+
+/// The Custom row's section label (see `build_plan`).
+const CUSTOM_LABEL: &str = "OTHER";
+
+/// Height of one display-plan item in the row list (expansions excluded).
+fn item_height(item: &Item) -> f32 {
+    match item {
+        Item::Label(_) => LABEL_TOP + LABEL_H + LABEL_BOTTOM,
+        Item::Row(_) | Item::Empty => ROW_H,
+    }
+}
+
+/// S4 (r3-07): the row list's viewport height, snapped so it ends exactly on
+/// a row's bottom edge. The overflowing list used to end wherever `max_h`
+/// fell, slicing a row in half above the footer ("Custom command…" cut
+/// mid-glyph in the empty-state launcher). Returns the whole list's height
+/// when it fits; otherwise the deepest row end that fits (never a label
+/// end: a section label alone at the bottom is an orphan); `max_h` itself
+/// only when not even one row fits.
+fn snap_list_height(heights: &[(f32, bool)], max_h: f32) -> f32 {
+    let total: f32 = heights.iter().map(|h| h.0).sum();
+    if total <= max_h {
+        return total;
+    }
+    let mut y = 0.0;
+    let mut best = None;
+    for &(h, is_row) in heights {
+        y += h;
+        if y > max_h {
+            break;
+        }
+        if is_row {
+            best = Some(y);
+        }
+    }
+    best.unwrap_or(max_h)
 }
 
 /// The palette body: query row, sections, custom expansion, footer. Hosted in
@@ -1547,8 +1656,10 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
     // Clear (×): signal-only — present while there is a query to clear,
     // the mouse twin of the first Esc. Its 24px lane is reserved always so
     // the field never changes width as the query empties/fills.
+    // The × glyph (10px) ends on the shared right edge; its 20px hit box
+    // stays centred on the glyph.
     let clear_rect = Rect::from_center_size(
-        Pos2::new(qrect.max.x - HINT_CX, qrect.center().y),
+        Pos2::new(qrect.max.x - RIGHT_PAD - 5.0, qrect.center().y),
         Vec2::splat(20.0),
     );
     if !st.query.is_empty() {
@@ -1594,12 +1705,14 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
     let te = tui.add(
         egui::TextEdit::singleline(&mut st.query)
             .id(Id::new("launcher_q"))
-            .hint_text(hint)
             .font(FontId::proportional(13.0))
             .frame(egui::Frame::NONE)
             .margin(egui::Margin::ZERO)
             .desired_width(te_rect.width()),
     );
+    if st.query.is_empty() {
+        paint_placeholder(ui.painter(), te.rect, hint, FontId::proportional(13.0));
+    }
     // A focus intent armed when the launcher was opened is claimed here, on
     // the painted response — never as a bare `request_focus` for an id that
     // may not exist in this pass (see `LauncherState::focus_req`).
@@ -1607,7 +1720,11 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
     // Still armed after that means the intent belongs to an expansion field
     // that is about to paint: the query must not snatch focus back from it.
     let pending_elsewhere = st.focus_req.is_armed();
-    if (claimed || (vc.keys_enabled && !pending_elsewhere))
+    // r3-07 (Neon #20): re-grab only when NOTHING holds the keyboard. Every
+    // frame used to re-request it, which took focus away from any other
+    // field (a sidebar folder rename beside the empty-state launcher).
+    let free = ui.ctx().memory(|m| m.focused().is_none() || m.has_focus(te.id));
+    if (claimed || (vc.keys_enabled && !pending_elsewhere && free))
         && !st.custom_open
         && !st.ssh_open
         && !st.folder_menu
@@ -1725,14 +1842,33 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
 
     // ── rows ──
     let width = vc.width;
+    // Floor: a tiny host window must still show a few rows (the embed's
+    // budget can go to ~0 or below on a short window).
+    let budget = vc.max_h.max(80.0);
+    // S4: at rest the viewport ends on a row's bottom edge. An open
+    // expansion's height is not in the plan, so it keeps the plain budget
+    // (it scrolls itself into view anyway).
+    let list_h = if st.custom_open || st.ssh_open {
+        budget
+    } else {
+        let heights: Vec<(f32, bool)> = plan
+            .iter()
+            .map(|i| (item_height(i), !matches!(i, Item::Label(_))))
+            .collect();
+        snap_list_height(&heights, budget)
+    };
+    out.list_h = list_h;
     let scroll = egui::ScrollArea::vertical()
-        // Floor: a tiny host window must still show a few rows (the embed's
-        // budget can go to ~0 or below on a short window).
-        .max_height(vc.max_h.max(80.0))
+        .max_height(list_h)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             let mut sel_i = 0usize;
+            // The row right under a section label (Neon #21): a keyboard
+            // move onto it brings the label into view too, in every
+            // section, not only the first.
+            let mut after_label = false;
             for item in &plan {
+                let under_label = std::mem::replace(&mut after_label, matches!(item, Item::Label(_)));
                 match item {
                     Item::Empty => {
                         let (erect, _) =
@@ -1754,7 +1890,7 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
                             Align2::LEFT_CENTER,
                             *lbl,
                             semibold(11.0),
-                            TEXT_FAINT,
+                            TEXT_MUTED,
                         );
                         ui.add_space(LABEL_BOTTOM);
                     }
@@ -1805,19 +1941,9 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
                                 CandKind::RecentDir { .. }
                             ),
                         };
-                        // The Custom row has no section label of its own:
-                        // a little air keeps it from reading as the last
-                        // row of whatever section precedes it.
-                        if is_custom && this_sel > 0 {
-                            ui.add_space(6.0);
-                        }
                         let (rect, resp) = ui
                             .allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        // An open expansion owns Enter (it creates from the
-                        // fields), so its row stops advertising ↩.
-                        let expanded =
-                            (is_custom && st.custom_open) || (is_ssh_to && st.ssh_open);
                         let p = ui.painter().clone();
                         // Hover eases in/out (HOVER_T, the app-wide hover
                         // timing) instead of snapping on and off.
@@ -1849,18 +1975,9 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
                         // or kb selection), like the sidebar's icon buttons.
                         let emph = if selected { 1.0 } else { ht };
                         draw_icon(&p, grect.shrink(1.0), glyph, lerp_col(TEXT_MUTED, TEXT_SECONDARY, emph));
-                        // Secondary, right-aligned against a FIXED hint lane;
-                        // the ↩ hint fills that lane on the kb-selected row
-                        // (silent accelerator), so no text shifts as the
-                        // selection moves.
-                        let right_x = rect.max.x - 12.0 - HINT_W;
-                        if selected && !expanded {
-                            paint_return_hint(
-                                &p,
-                                Pos2::new(rect.max.x - HINT_CX, rect.center().y),
-                                TEXT_MUTED,
-                            );
-                        }
+                        // Secondary, right-aligned on the shared right edge
+                        // (RIGHT_PAD); it never moves with the selection.
+                        let right_x = rect.max.x - RIGHT_PAD;
                         let mut sec_w = 0.0;
                         if !secondary.is_empty() {
                             // At most half the text lane, middle-ellipsized
@@ -1895,9 +2012,16 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
                         } else {
                             label
                         };
-                        let mut job = egui::text::LayoutJob::single_section(
-                            label,
-                            egui::TextFormat::simple(FontId::proportional(13.0), TEXT),
+                        // The query's matched characters in the accent (the
+                        // Ctrl-R / History grammar): a filtered row says why
+                        // it is there.
+                        let spans = match_spans(&label, &st.query);
+                        let mut job = highlight_job(
+                            &label,
+                            &spans,
+                            &FontId::proportional(13.0),
+                            TEXT,
+                            ACCENT,
                         );
                         job.wrap = egui::text::TextWrapping::truncate_at_width(lane_w);
                         let lg = p.layout_job(job);
@@ -1909,9 +2033,9 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
                         if kb_moved && selected {
                             // Keep a little context around the kb row (it
                             // used to stop flush against the clip edge), and
-                            // returning to the first row brings its section
-                            // label back into view too.
-                            let above = if this_sel == 0 {
+                            // a row under a section label brings the label
+                            // back into view too.
+                            let above = if under_label {
                                 LABEL_TOP + LABEL_H + LABEL_BOTTOM
                             } else {
                                 8.0
@@ -1972,6 +2096,7 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
         let off = scroll.state.offset.y;
         let more_above = off > 0.5;
         let more_below = off + vis.height() < scroll.content_size.y - 0.5;
+        out.more_below = more_below;
         let host = if vc.embedded { BG } else { SURFACE };
         let p = ui.painter().with_clip_rect(vis);
         if more_above {
@@ -2025,11 +2150,11 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
         ui.add_space(4.0);
         let (frect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
         let p = ui.painter().clone();
-        let fname = st
-            .folder
-            .and_then(|id| vc.folders.iter().find(|f| f.id == id))
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| "(no folder)".into());
+        let fname = folder_chip_label(
+            st.folder
+                .and_then(|id| vc.folders.iter().find(|f| f.id == id))
+                .map(|f| f.name.as_str()),
+        );
         let hint_font = FontId::proportional(11.0);
         let hint_w = p
             .layout_no_wrap(footer_hint(vc.embedded).into(), hint_font.clone(), TEXT_FAINT)
@@ -2039,17 +2164,18 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
         // hint: the chip must never paint over it.
         let chip_font = FontId::proportional(12.0);
         let chip_budget =
-            (frect.width() - 16.0 - 20.0 - 16.0 - hint_w - (12.0 + HINT_W)).max(60.0);
-        let chip_txt =
-            super::ellipsize_to_px(&p, &format!("in: {fname}"), &chip_font, chip_budget);
+            (frect.width() - TEXT_X - 20.0 - 16.0 - hint_w - RIGHT_PAD).max(60.0);
+        let chip_txt = super::ellipsize_to_px(&p, &fname, &chip_font, chip_budget);
         // Laid out with the PLACEHOLDER colour so `galley`'s colour argument
         // really tints it (a baked colour made the hover lerp a no-op).
         let cg = p.layout_no_wrap(chip_txt, chip_font, Color32::PLACEHOLDER);
-        // Text + a painted chevron (the old "▾" text glyph came from a
-        // fallback face: undersized and off the text baseline).
-        let chip_rect = Rect::from_min_size(
+        // r3-07: a folder glyph on the rows' glyph column says what the chip
+        // targets (the sidebar group), and the name sits on the rows' text
+        // column: one grid from the query row to the footer. Text + a
+        // painted chevron (the old "▾" text glyph came from a fallback face).
+        let chip_rect = Rect::from_min_max(
             Pos2::new(frect.min.x + 8.0, frect.center().y - 11.0),
-            Vec2::new(cg.size().x + 8.0 + 14.0 + 6.0, 22.0),
+            Pos2::new(frect.min.x + TEXT_X + cg.size().x + 4.0 + 10.0 + 6.0, frect.center().y + 11.0),
         );
         let chip = ui.interact(chip_rect, Id::new("launcher_folder_chip"), Sense::click());
         // The pill holds while its menu is open: the chip reads as the
@@ -2061,7 +2187,13 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
             p.rect_filled(chip_rect, CornerRadius::same(6), SURFACE_2.gamma_multiply(ct));
         }
         let fg = lerp_col(TEXT_SECONDARY, TEXT, ct);
-        let text_x = chip_rect.min.x + 8.0;
+        draw_icon(
+            &p,
+            Rect::from_center_size(Pos2::new(frect.min.x + 20.0, chip_rect.center().y), Vec2::splat(13.0)),
+            Icon::Folder,
+            lerp_col(TEXT_MUTED, TEXT_SECONDARY, ct),
+        );
+        let text_x = frect.min.x + TEXT_X;
         p.galley(
             Pos2::new(text_x, chip_rect.center().y - cg.size().y / 2.0),
             cg.clone(),
@@ -2085,14 +2217,14 @@ pub fn view(ui: &mut egui::Ui, st: &mut LauncherState, vc: &ViewCtx) -> Launcher
         {
             st.folder_menu = !st.folder_menu;
         }
-        // Right edge on the rows' secondary column (the ↩ lane and the query
-        // row's × share the column to its right): one grid, top to bottom.
+        // Right edge on the shared right edge (rows' secondary text, the
+        // query row's ×): one grid, top to bottom.
         p.text(
-            Pos2::new(frect.max.x - 12.0 - HINT_W, frect.center().y),
+            Pos2::new(frect.max.x - RIGHT_PAD, frect.center().y),
             Align2::RIGHT_CENTER,
             footer_hint(vc.embedded),
             hint_font,
-            TEXT_FAINT,
+            TEXT_MUTED,
         );
 
         // Folder chip popup: strokeless surface, same grammar as the panels.
@@ -2115,17 +2247,90 @@ fn footer_hint(embedded: bool) -> &'static str {
     }
 }
 
-/// The kb-selected row's "Enter" hint as a painted return arrow (⏎ shape,
-/// same 1.5px stroke family as the icon set). The "↩" text glyph it
-/// replaces resolved through a fallback face and read as a stray "⊃".
-fn paint_return_hint(p: &Painter, c: Pos2, col: Color32) {
-    let s = Stroke::new(1.3, col);
-    let (l, r) = (c.x - 4.5, c.x + 4.5);
-    let (top, mid) = (c.y - 4.0, c.y + 2.0);
-    p.line_segment([Pos2::new(r, top), Pos2::new(r, mid)], s);
-    p.line_segment([Pos2::new(r, mid), Pos2::new(l, mid)], s);
-    p.line_segment([Pos2::new(l, mid), Pos2::new(l + 3.0, mid - 3.0)], s);
-    p.line_segment([Pos2::new(l, mid), Pos2::new(l + 3.0, mid + 3.0)], s);
+/// Gap between an empty field's caret and its placeholder's first glyph.
+pub(crate) const PLACEHOLDER_GAP: f32 = 4.0;
+
+/// An empty text field's placeholder, painted a caret's width clear of the
+/// caret. r3-07: egui's `hint_text` starts on the caret's own x, so the 2px
+/// caret overprinted the first letter ("|type to filter", "|Search…",
+/// "|Filter commands"). `field` is the TextEdit's rect; the text is muted
+/// and vertically centred on it.
+pub(crate) fn paint_placeholder(p: &Painter, field: Rect, text: &str, font: FontId) {
+    p.text(
+        Pos2::new(field.min.x + PLACEHOLDER_GAP, field.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        font,
+        TEXT_MUTED,
+    );
+}
+
+/// Byte ranges of `text` that a launcher/history query's tokens match
+/// (case-insensitive substring per whitespace token, the `filter` rule),
+/// sorted and merged. r3-07: the filtered palette never showed WHY a row
+/// matched ("pow" left "PowerShell" unmarked). Empty when the text's
+/// lowercase form changes byte length (non-ASCII case folding), where byte
+/// offsets would not line up; a missing highlight beats a wrong one.
+pub(crate) fn match_spans(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let lc = text.to_lowercase();
+    if lc.len() != text.len() {
+        return Vec::new();
+    }
+    let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
+    for tok in query.split_whitespace() {
+        let t = tok.to_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(i) = lc[from..].find(&t) {
+            let s = from + i;
+            let e = s + t.len();
+            if text.is_char_boundary(s) && text.is_char_boundary(e) {
+                spans.push(s..e);
+            }
+            from = e;
+        }
+    }
+    spans.sort_by_key(|r| r.start);
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+    for r in spans {
+        match merged.last_mut() {
+            Some(m) if r.start <= m.end => m.end = m.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
+}
+
+/// A one-line layout job for `text` with the `spans` lifted to `hit`.
+pub(crate) fn highlight_job(
+    text: &str,
+    spans: &[std::ops::Range<usize>],
+    font: &FontId,
+    base: Color32,
+    hit: Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let mut at = 0;
+    for r in spans {
+        if r.start > at {
+            job.append(&text[at..r.start], 0.0, egui::TextFormat::simple(font.clone(), base));
+        }
+        job.append(&text[r.clone()], 0.0, egui::TextFormat::simple(font.clone(), hit));
+        at = r.end;
+    }
+    if at < text.len() {
+        job.append(&text[at..], 0.0, egui::TextFormat::simple(font.clone(), base));
+    }
+    job
+}
+
+/// The footer chip's target name, in the sidebar's own words: a terminal
+/// with no folder sits under "Ungrouped" there. r3-07: the chip said
+/// "in: (no folder)", which judges read as debug text.
+fn folder_chip_label(folder: Option<&str>) -> String {
+    folder.map(str::to_owned).unwrap_or_else(|| "Ungrouped".into())
 }
 
 /// A vertical fade from the host background to transparent (`solid_top`:
@@ -2463,7 +2668,7 @@ fn folder_menu(
                     }
                     resp.clicked()
                 };
-                if row(ui, "(no folder)", st.folder.is_some(), st.folder.is_none()) {
+                if row(ui, &folder_chip_label(None), st.folder.is_some(), st.folder.is_none()) {
                     pick = Some(FolderPick::None_);
                 }
                 // Many folders scroll inside the popup instead of growing it
@@ -2571,7 +2776,6 @@ mod tests {
         FoundSession {
             session_id: id,
             cwd: PathBuf::from(cwd),
-            project: "proj".into(),
             modified: SystemTime::now(),
             preview: preview.into(),
         }
@@ -2881,7 +3085,6 @@ mod tests {
                 session_id: sid,
                 cwd: PathBuf::from("C:\\Proj"),
                 preview: "fix the bug in the overlay code before the deadline".into(),
-                project: "proj".into(),
             },
             "fix the bug".into(),
             String::new(),
@@ -3326,7 +3529,9 @@ mod tests {
             dir: Some(PathBuf::from("C:\\Some")),
             pending: None,
         });
+        st.ssh_open = true;
         clear_query(&mut st);
+        assert!(!st.ssh_open, "r3-07: the × retires an open expansion too");
         assert!(st.query.is_empty());
         assert_eq!(st.hits.len(), st.cands.len(), "every row is back");
         assert_eq!(st.sel, 0);
@@ -3670,12 +3875,24 @@ mod tests {
         assert_eq!(shown(&st).iter().filter(|l| l.ends_with("(ssh)")).count(), 12);
     }
 
+    /// A headless context with the app's named semibold family bound (the
+    /// section labels use it; a bare default context has no such family).
+    fn view_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        let prop = defs.families[&egui::FontFamily::Proportional].clone();
+        defs.families
+            .insert(egui::FontFamily::Name(super::super::UI_SEMIBOLD.into()), prop);
+        ctx.set_fonts(defs);
+        ctx
+    }
+
     /// r2-09: the whole view path — a path typed and Enter pressed in the
     /// SAME breath activates the typed row, never the list under it.
     #[test]
     fn view_enter_right_after_a_path_opens_it() {
         let dir = std::env::temp_dir();
-        let ctx = egui::Context::default();
+        let ctx = view_ctx();
         let mut st = LauncherState::new(None, false, degraded_shells(), Vec::new());
         st.cands = build(&SharedState::default(), &[], &degraded_shells(), &[], &[], Path::new("C:\\"));
         st.query = dir.to_string_lossy().into_owned();
@@ -3769,5 +3986,139 @@ mod tests {
         // The production job really is asynchronous for UNC paths.
         assert!(matches!(probe_job(PathBuf::from("\\\\nohost.invalid\\x")), ProbeJob::Async(_)));
         assert!(matches!(probe_job(std::env::temp_dir()), ProbeJob::Done(true)));
+    }
+
+    /// r3-07: a session whose head held no prompt was titled by Claude's
+    /// munged project key ("C--Terminal-Control"). It is titled by the folder
+    /// it ran in; a prompt is one line; a quote the head cut left open does
+    /// not end the title.
+    #[test]
+    fn claude_session_titles_are_names_not_slugs() {
+        // (Claude keys this session's folder as "C--Terminal-Control".)
+        let s = session(Uuid::new_v4(), "C:\\Terminal Control", "");
+        let cands = build(&SharedState::default(), &[], &[], &[s], &[], Path::new("C:\\"));
+        let row = cands
+            .iter()
+            .find(|c| matches!(c.kind, CandKind::ClaudeSession { .. }))
+            .unwrap();
+        assert_eq!(row.label, "Terminal Control");
+        assert!(row.secondary.starts_with("C:\\Terminal Control \u{b7} "));
+        // The terminal it creates is named the same way.
+        let (nt, _) = spec_for(row, &spawn("powershell", "C:\\"), None, &[]).unwrap();
+        assert_eq!(nt.name, "Terminal Control");
+
+        assert_eq!(session_title("", Path::new("C:\\")), "C:\\");
+        assert_eq!(session_title("", Path::new("")), "Claude session");
+        assert_eq!(session_title("  fix   the\n\toverlay ", Path::new("C:\\x")), "fix the overlay");
+        assert_eq!(
+            session_title("It seems like one-shotting / \"what have you built with", Path::new("C:\\x")),
+            "It seems like one-shotting / what have you built with"
+        );
+        assert_eq!(session_title("say \"hi\" please", Path::new("C:\\x")), "say \"hi\" please");
+        assert_eq!(session_title("condition: \"", Path::new("C:\\x")), "condition");
+    }
+
+    /// r3-07: one relative-age vocabulary across the app.
+    #[test]
+    fn ages_use_the_app_wording() {
+        assert_eq!(age_words(0), "just now");
+        assert_eq!(age_words(59), "just now");
+        assert_eq!(age_words(60), "1m ago");
+        assert_eq!(age_words(7200), "2h ago");
+        assert_eq!(age_words(3 * 86400), "3d ago");
+    }
+
+    /// r3-07: under other rows the Custom row carries its own label (it read
+    /// as a member of the section above it); alone under "no matches" it
+    /// does not.
+    #[test]
+    fn custom_row_is_labelled_under_other_sections() {
+        let state = SharedState::default();
+        let mut st = LauncherState::new(None, false, Vec::new(), Vec::new());
+        st.cands = build(&state, &[], &degraded_shells(), &[], &[], Path::new("C:\\Work"));
+        for q in ["", "pow"] {
+            st.query = q.into();
+            st.hits = filter(&st.cands, &st.query);
+            let plan = build_plan(&st);
+            let n = plan.len();
+            assert!(matches!(plan[n - 2], Item::Label(CUSTOM_LABEL)), "query {q:?}");
+            assert!(matches!(plan[n - 1], Item::Row(RowRef::Cand(i)) if matches!(st.cands[i as usize].kind, CandKind::Custom)));
+        }
+        st.query = "zzqx".into();
+        st.hits = filter(&st.cands, &st.query);
+        assert!(!build_plan(&st).iter().any(|i| matches!(i, Item::Label(_))));
+    }
+
+    /// S4 (r3-07): the row list never ends mid-row. `heights` = (height,
+    /// is a row); the viewport ends on a row's bottom edge.
+    #[test]
+    fn list_height_snaps_to_a_row_end() {
+        let h = [(32.0, false), (34.0, true), (34.0, true), (32.0, false), (34.0, true)];
+        assert_eq!(snap_list_height(&h, 500.0), 166.0, "fits: the whole list");
+        assert_eq!(snap_list_height(&h, 120.0), 100.0, "two rows, not a half third");
+        assert_eq!(snap_list_height(&h, 140.0), 100.0, "never ends on a lone label");
+        assert_eq!(snap_list_height(&h, 20.0), 20.0, "nothing fits: the budget");
+    }
+
+    /// S4 through the real view: the empty-state launcher's list (the
+    /// round-2 shot cut "Custom command…" in half above the footer) lays its
+    /// viewport out on a row boundary.
+    #[test]
+    fn view_never_lays_out_a_half_row() {
+        let ctx = view_ctx();
+        let shells: Vec<ShellChoice> = (0..10).map(|i| ShellChoice {
+            kind_tag: "powershell".into(),
+            label: format!("Shell {i}"),
+            detail: String::new(),
+        }).collect();
+        let sessions: Vec<FoundSession> =
+            (0..3).map(|i| session(Uuid::new_v4(), "C:\\p", &format!("prompt {i}"))).collect();
+        let mut st = LauncherState::new(None, true, shells.clone(), sessions);
+        st.cands = build(&SharedState::default(), &[], &shells, &st.sessions, &[], Path::new("C:\\"));
+        st.hits = filter(&st.cands, "");
+        let plan = build_plan(&st);
+        let mut ends = Vec::new();
+        let mut y = 0.0;
+        for i in &plan {
+            y += item_height(i);
+            if !matches!(i, Item::Label(_)) {
+                ends.push(y);
+            }
+        }
+        let total = y;
+        let folders = Vec::new();
+        for max_h in [200.0, 333.0, 517.0, total - 17.0] {
+            let vc = ViewCtx { folders: &folders, keys_enabled: false, embedded: true, width: 560.0, max_h };
+            let mut out = LauncherOut::default();
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                out = view(ui, &mut st, &vc);
+            });
+            assert!(out.list_h <= max_h, "{max_h}: {}", out.list_h);
+            assert!(out.more_below, "{max_h}: the cut list must say it goes on");
+            assert!(ends.iter().any(|e| (e - out.list_h).abs() < 0.01), "{max_h}: {} is mid-row", out.list_h);
+        }
+    }
+
+    #[test]
+    fn match_spans_mark_every_token() {
+        assert_eq!(match_spans("PowerShell", "pow"), vec![0..3]);
+        assert_eq!(match_spans("PowerShell", "shell pow"), vec![0..3, 5..10]);
+        assert_eq!(match_spans("abab", "ab"), vec![0..4], "adjacent hits merge");
+        assert_eq!(match_spans("abc", "abc bc"), vec![0..3], "overlaps merge");
+        assert!(match_spans("PowerShell", "").is_empty());
+        assert!(match_spans("PowerShell", "zz").is_empty());
+        // Case folding that changes byte length: no highlight at all.
+        assert!(match_spans("İstanbul", "stan").is_empty());
+        let spans = match_spans("PowerShell", "pow");
+        let job = highlight_job("PowerShell", &spans, &FontId::proportional(13.0), TEXT, ACCENT);
+        assert_eq!(job.sections.len(), 2);
+        assert_eq!(job.sections[0].format.color, ACCENT);
+        assert_eq!(job.text, "PowerShell");
+    }
+
+    #[test]
+    fn folder_chip_speaks_the_sidebar_vocabulary() {
+        assert_eq!(folder_chip_label(None), "Ungrouped");
+        assert_eq!(folder_chip_label(Some("Build")), "Build");
     }
 }

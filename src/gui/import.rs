@@ -8,7 +8,6 @@ use uuid::Uuid;
 pub struct FoundSession {
     pub session_id: Uuid,
     pub cwd: PathBuf,
-    pub project: String,
     pub modified: SystemTime,
     pub preview: String,
 }
@@ -24,7 +23,6 @@ pub fn scan() -> Vec<FoundSession> {
         return Vec::new();
     };
     for project_dir in project_dirs.flatten() {
-        let project_name = project_dir.file_name().to_string_lossy().to_string();
         let Ok(files) = std::fs::read_dir(project_dir.path()) else {
             continue;
         };
@@ -49,7 +47,6 @@ pub fn scan() -> Vec<FoundSession> {
             sessions.push(FoundSession {
                 session_id,
                 cwd,
-                project: project_name.clone(),
                 modified,
                 preview,
             });
@@ -86,7 +83,13 @@ fn peek(path: &std::path::Path) -> (Option<PathBuf>, String) {
         if preview.is_empty() {
             if let Some(s) = v.get("summary").and_then(|s| s.as_str()) {
                 preview = s.to_string();
-            } else if v.get("type").and_then(|t| t.as_str()) == Some("user") {
+            } else if v.get("type").and_then(|t| t.as_str()) == Some("user")
+                // r3-07: `isMeta` user lines are text Claude Code injects
+                // (hook notices such as "A session-scoped Stop hook is now
+                // active with condition: …"), not what the user typed. They
+                // titled sessions in the launcher.
+                && v.get("isMeta").and_then(|m| m.as_bool()) != Some(true)
+            {
                 if let Some(msg) = v.get("message") {
                     let content = msg.get("content");
                     let text = match content {
@@ -110,4 +113,29 @@ fn peek(path: &std::path::Path) -> (Option<PathBuf>, String) {
         }
     }
     (cwd, preview)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// r3-07: a hook notice Claude Code injects as an `isMeta` user line
+    /// titled the session in the launcher ("A session-scoped Stop hook is now
+    /// active with condition: …"). The preview is the first line the USER
+    /// typed.
+    #[test]
+    fn peek_skips_injected_meta_user_lines() {
+        let dir = std::env::temp_dir().join(format!("pulse-import-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let lines = [
+            r#"{"type":"user","isMeta":true,"cwd":"C:\\proj","message":{"role":"user","content":"A session-scoped Stop hook is now active with condition: \"x\""}}"#,
+            r#"{"type":"user","cwd":"C:\\proj","message":{"role":"user","content":"fix the overlay bug"}}"#,
+        ];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let (cwd, preview) = peek(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(cwd, Some(PathBuf::from("C:\\proj")));
+        assert_eq!(preview, "fix the overlay bug");
+    }
 }
