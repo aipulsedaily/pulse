@@ -832,8 +832,13 @@ fn build_sidebar_rows(state: &SharedState, gen: u64) -> SidebarRows {
 /// See `App::previews`.
 #[derive(Default)]
 struct PreviewCache {
-    key: Option<(u64, u16, u16, usize)>,
-    text: String,
+    /// r3-06: a hash of everything the cut depends on (`preview_key`, the
+    /// backend's presentation key, the blanked row, the newest command, the
+    /// row budget) — see `App::card_preview`.
+    key: Option<u64>,
+    /// r3-06: the rows as the card paints them (colours, `❯ cmd`), already
+    /// cut to the card's width.
+    rows: Vec<term_backend::PreviewRow>,
     /// Laid-out preview text (r4 perf-gui L2): `painter.text` re-CLONES and
     /// re-hashes the ~6-line String per card per frame (egui caches the
     /// galley, not the `impl ToString` copy). Rebuilt on key drift or a
@@ -10013,6 +10018,71 @@ mod tests {
     fn settle(app: &mut App, id: Uuid) {
         let st = app.activity.get_mut(&id).unwrap();
         st.last_output = Instant::now() - UNREAD_SETTLE - Duration::from_millis(10);
+    }
+
+    /// r3-06: a dashboard card shows the terminal as the main view does —
+    /// `❯ cmd` on a covered command row, never the raw `PS …>` prompt, and
+    /// not the command its header line already names. A cover minted after
+    /// its echo (the composer converting its hold: no new byte, `feed_gen`
+    /// unchanged) still re-cuts the cached preview.
+    #[test]
+    fn dashboard_card_preview_presents_the_terminal_like_the_main_view() {
+        let (mut app, _peer, _ctx, x, _y) = two_attached();
+        let hook = |verb: &str, json: &str| -> Vec<u8> {
+            let hex: String = json.bytes().map(|b| format!("{b:02x}")).collect();
+            format!("\x1b]7717;0123456789abcdef;{verb};{hex}\x07").into_bytes()
+        };
+        let prompt = |n: u32| -> Vec<u8> {
+            let mut d = hook("pre", &format!(r#"{{"e":0,"n":{n},"d":"C:"}}"#));
+            d.extend_from_slice(b"PS C:\\> \x1b]133;B\x07");
+            d
+        };
+        let now = Instant::now();
+        let row = {
+            let b = app.terms.get_mut(&x).unwrap();
+            b.enable_block_scan();
+            b.advance_live(b"\x1b[2J\x1b[H");
+            b.advance_live(&prompt(1));
+            b.advance_live(b"cargo test");
+            let row = b.cursor_line();
+            let mut d = b"\r\n".to_vec();
+            d.extend(hook("exec", r#"{"c":"cargo test"}"#));
+            d.extend_from_slice(b"test result: ok\r\n");
+            d.extend(prompt(2));
+            b.advance_live(&d);
+            row
+        };
+        let shown = |app: &App| -> Vec<String> {
+            app.previews[&x]
+                .rows
+                .iter()
+                .map(|r| match r {
+                    term_backend::PreviewRow::Command(c) => format!("\u{276f} {c}"),
+                    other => other.text(),
+                })
+                .collect()
+        };
+        app.card_preview(x, 60, 6, now);
+        assert_eq!(
+            shown(&app),
+            vec!["PS C:\\> cargo test", "test result: ok"],
+            "no cover yet: the echo row is raw; the live prompt row is never shown"
+        );
+        let gen = app.terms[&x].feed_gen;
+        app.terms.get_mut(&x).unwrap().add_history_cover(row, 8, None, "cargo test".into());
+        assert_eq!(app.terms[&x].feed_gen, gen, "premise: no byte arrived");
+        app.card_preview(x, 60, 6, now);
+        assert_eq!(shown(&app), vec!["\u{276f} cargo test", "test result: ok"]);
+        // The block record lands: the header's meta line now names
+        // `cargo test`, so the preview does not say it again.
+        let rec: BlockRec = serde_json::from_value(serde_json::json!({
+            "epoch": 1, "n": 2, "cmd": "cargo test", "cwd": "C:\\", "exit": 0,
+            "started_ms": 0, "ended_ms": 1, "start_off": 10, "end_off": 20,
+        }))
+        .unwrap();
+        app.blocks.entry(x).or_default().recs.push(rec);
+        app.card_preview(x, 60, 6, now);
+        assert_eq!(shown(&app), vec!["test result: ok"]);
     }
 
     /// r2-07 (attention on the dashboard): the selected terminal behind the
