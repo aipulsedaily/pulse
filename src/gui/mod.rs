@@ -8365,9 +8365,10 @@ fn style(ctx: &egui::Context) {
     // selected text stays TEXT on the accent wash (ACCENT on ACCENT@30 was
     // near-invisible).
     v.selection.stroke = Stroke::new(0.0, TEXT);
-    // Every caret in the app is the composer's: a 2px ACCENT beam (egui's
-    // default is an off-palette light blue).
-    v.text_cursor.stroke = Stroke::new(2.0, ACCENT);
+    // Every caret in the app is the composer's: a 2px TEXT beam, the
+    // terminal cursor's own colour (egui's default is an off-palette light
+    // blue; ACCENT fused into the ACCENT command heads it follows).
+    v.text_cursor.stroke = Stroke::new(2.0, TEXT);
     v.hyperlink_color = ACCENT;
 
     let radius = CornerRadius::same(8);

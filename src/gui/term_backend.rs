@@ -144,6 +144,9 @@ pub struct BlockAnchor {
 /// loop). The reordered text frame lands well within this window on both
 /// fast and slow relay paths.
 const PROMPT_END_QUIESCE: std::time::Duration = std::time::Duration::from_millis(40);
+/// r3-10: the longest a resize's conhost repaint holds the stale-cover
+/// prune off (`BlockFeed::resize_repaint`).
+const RESIZE_REPAINT_WINDOW: std::time::Duration = std::time::Duration::from_millis(1000);
 
 /// Per-backend block-anchoring state: feed-time capture, delta maintenance,
 /// honest decay. `None` on the backend ⇒ that session pays zero cost.
@@ -244,16 +247,34 @@ pub struct BlockFeed {
     /// active (the visible cursor belongs to the alt grid) so alt exit never
     /// fakes an upward jump.
     last_cursor_line: Option<i32>,
+    /// r3-10 (Neon 10 #3): a PTY resize's conhost repaint is in flight —
+    /// the cursor row right after the local resize, and a deadline. The
+    /// repaint starts at `CSI H` and rewrites every row with what is already
+    /// there; split across Output frames, the first frame ends with the
+    /// cursor high up and the up-move prune wiped every cover below it. The
+    /// prune waits until the cursor is back on its row (the repaint's own
+    /// final CUP), a command starts, or the deadline passes.
+    resize_repaint: Option<(i32, std::time::Instant)>,
     /// History size right after the attach Replay was parsed (captured at
     /// StreamPos — the frame the daemon sends immediately after Replay,
     /// before any live Output). ReplayAnchors rows are in replay coordinate
     /// space; live output landing before the hints frame shifts the grid, so
     /// hint rows are re-based by `history_now - replay_base_history`.
     replay_base_history: usize,
-    /// Grid size at StreamPos: a resize between the Replay and the hints
-    /// frame reflows rows unmappably — hints are dropped whole (drop, never
-    /// drift).
+    /// Grid size at StreamPos. A resize between the Replay and the hints
+    /// frame reflows rows: the hints then map through `hint_remap` (r3-10),
+    /// and without one they are dropped whole (drop, never drift).
     replay_size: (u16, u16),
+    /// r3-10: this attach's restored-history hints (D2C::ReplayAnchors) have
+    /// not landed yet — set at StreamPos, cleared when they arrive.
+    hints_pending: bool,
+    /// r3-10: built by a resize that lands while the hints are pending —
+    /// the corrective resize right after a cold attach (window layout or DPI
+    /// differs from the PTY's last size) beat the hints (computed on a
+    /// worker, tens to hundreds of ms after the Replay) and the WHOLE batch
+    /// used to drop: the GUI came up with no history covers, no exit chips
+    /// and no gutter (the screenshot rig's "transient grid" symptom).
+    hint_remap: Option<HintRemap>,
     /// Freshest FEED-TIME cwd from the last `pre` hook whose payload carried
     /// one (bash/pwsh `d` field; cmd's static PROMPT sends an empty payload
     /// and stays None). The composer lane label prefers this over the
@@ -511,8 +532,11 @@ impl BlockFeed {
             pending_prompt_start: false,
             pending_end_line_upgrade: false,
             last_cursor_line: None,
+            resize_repaint: None,
             replay_base_history: history,
             replay_size: (0, 0),
+            hints_pending: false,
+            hint_remap: None,
             live_cwd: None,
             meter: ScrollMeter::default(),
             sync_debt: 0,
@@ -521,6 +545,17 @@ impl BlockFeed {
             input_since_prompt_end: false,
         }
     }
+}
+
+/// r3-10: where the Replay's rows went after the resize(s) that beat the
+/// hints — replay row → grid row as of `base_history` (later output shifts
+/// rows up by the history growth since, exactly like the no-resize path).
+/// Only logical-line starts are mapped: every hint row (a prompt row, with
+/// or without its command) is one.
+#[derive(Debug, Default)]
+struct HintRemap {
+    rows: std::collections::HashMap<i32, i32>,
+    base_history: usize,
 }
 
 /// One restored-history hint after the App joined it to its BlockRec (see
@@ -1274,6 +1309,15 @@ impl TermBackend {
             bf.last_cursor_line = Some(cur);
             return;
         }
+        if let Some((row, until)) = bf.resize_repaint {
+            if cur < row && std::time::Instant::now() < until {
+                // Mid-repaint: the rows are being rewritten with what they
+                // already show — nothing to prune yet.
+                bf.last_cursor_line = Some(cur);
+                return;
+            }
+            bf.resize_repaint = None;
+        }
         let up_move = bf.last_cursor_line.is_some_and(|p| cur < p);
         bf.covers
             .retain(|c| c.line < cur || (!up_move && c.line == cur));
@@ -1398,6 +1442,8 @@ impl TermBackend {
         let line = walk_to_logical_start(&self.term, cmd_last, 64);
         let bf = self.block_feed.as_mut().unwrap();
         bf.saw_exec_since_pre = true;
+        // A command started: screen rewrites from here on are its own.
+        bf.resize_repaint = None;
         // A command is now running: the captured prompt end is DEAD until the
         // next prompt's 133;B re-captures it. Leaving the stale cell live let
         // `cursor_at_prompt_end()` spuriously match mid-render (the cursor
@@ -1933,6 +1979,8 @@ impl TermBackend {
         bf.next_off = Some(off);
         bf.replay_base_history = h;
         bf.replay_size = size;
+        bf.hints_pending = true;
+        bf.hint_remap = None;
     }
 
     /// Mint history covers + block anchors from restored-history hints
@@ -1947,6 +1995,12 @@ impl TermBackend {
     /// growth since the Replay parse (live output may precede this frame);
     /// stale/alt/resized-since-replay states drop the batch whole.
     pub fn apply_replay_hints(&mut self, mut hints: Vec<ReplayHint>) {
+        // r3-10: this attach's hints have landed — later resizes need no
+        // remap, and a remap built by an earlier one is consumed here.
+        let remap = self.block_feed.as_mut().and_then(|bf| {
+            bf.hints_pending = false;
+            bf.hint_remap.take()
+        });
         if hints.is_empty() {
             return;
         }
@@ -1956,12 +2010,21 @@ impl TermBackend {
         let rows = self.size.rows as i32;
         let delta = {
             let Some(bf) = self.block_feed.as_ref() else { return };
-            if !bf.enabled || bf.stale || alt || bf.replay_size != size_now {
+            if !bf.enabled || bf.stale || alt {
                 return;
             }
-            match hist_now.checked_sub(bf.replay_base_history) {
-                Some(d) => d as i32,
-                None => return, // history shrank since replay: unmappable
+            match &remap {
+                // A resize beat the hints: rows map through the remap it
+                // built, shifted by the output since (r3-10).
+                Some(m) => match hist_now.checked_sub(m.base_history) {
+                    Some(d) => d as i32,
+                    None => return,
+                },
+                None if bf.replay_size != size_now => return,
+                None => match hist_now.checked_sub(bf.replay_base_history) {
+                    Some(d) => d as i32,
+                    None => return, // history shrank since replay: unmappable
+                },
             }
         };
         hints.sort_by_key(|h| (h.row, h.start_off));
@@ -1974,7 +2037,13 @@ impl TermBackend {
         let mut covers: Vec<PresCover> = Vec::new();
         let mut verified_rows: Vec<i32> = Vec::new();
         for h in &hints {
-            let line = h.row - delta;
+            let line = match &remap {
+                Some(m) => match m.rows.get(&h.row) {
+                    Some(&at_base) => at_base - delta,
+                    None => continue, // its row left the ring in the reflow
+                },
+                None => h.row - delta,
+            };
             if line < -hist || line >= rows {
                 continue;
             }
@@ -2715,6 +2784,7 @@ impl TermBackend {
         let clean_prompt = !alt && self.cursor_at_prompt_end();
         let pre = self.pre_resize_ordinals();
         let pre_covers = self.pre_resize_cover_ordinals();
+        let pre_hints = self.pre_resize_hint_ordinals();
         // r2-07: a rows-only GROW keeps content on its lines (conhost
         // parity, below) — but alacritty's `Term::resize` rotates the
         // selection down by the rows it pulls from scrollback, and the
@@ -2757,6 +2827,7 @@ impl TermBackend {
         // spacer: the bare-prompt sig still there and the input area blank)
         // — the genuinely un-remappable drop to the honest raw row.
         self.apply_resize_cover_ordinals(pre_covers);
+        self.apply_resize_hint_ordinals(pre_hints);
         let cur = self.term.grid().cursor.point;
         let h = self.term.grid().history_size();
         if let Some(bf) = self.block_feed.as_mut() {
@@ -2783,6 +2854,10 @@ impl TermBackend {
             // Reflow moved the cursor row: re-baseline the up-move detector
             // so the next feed can't read the jump as a screen rewrite.
             bf.last_cursor_line = Some(cur.line.0);
+            // The PTY resize this returns makes conhost repaint the screen
+            // from its top row: hold the up-move prune until it is done.
+            bf.resize_repaint = (!alt)
+                .then(|| (cur.line.0, std::time::Instant::now() + RESIZE_REPAINT_WINDOW));
         }
         Some((cols, rows))
     }
@@ -2887,6 +2962,77 @@ impl TermBackend {
             .collect();
         if let Some(bf) = self.block_feed.as_mut() {
             bf.covers = verified;
+        }
+    }
+
+    /// r3-10, PRE-resize while this attach's hints are still in flight:
+    /// every logical-line start's ordinal (bottom-up, the anchors' own
+    /// scheme), keyed by its REPLAY row — through the remap an earlier
+    /// resize built, else through the history growth since the Replay (the
+    /// no-resize rule of `apply_replay_hints`). None = no hints pending
+    /// (the common case: nothing is walked). An unmappable state (history
+    /// shrank, alt screen) yields an empty table: the batch will drop.
+    fn pre_resize_hint_ordinals(&self) -> Option<Vec<(i32, u32)>> {
+        let bf = self.block_feed.as_ref()?;
+        if !bf.hints_pending {
+            return None;
+        }
+        if bf.stale || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return Some(Vec::new());
+        }
+        let hist = self.term.grid().history_size();
+        let bottom = self.term.bottommost_line().0;
+        let mut ord_of: std::collections::HashMap<i32, u32> = std::collections::HashMap::new();
+        let mut count = 0u32;
+        for r in (-(hist as i32)..=bottom).rev() {
+            if is_countable_start(&self.term, r) {
+                count += 1;
+                ord_of.insert(r, count);
+            }
+        }
+        let out = match &bf.hint_remap {
+            Some(m) => match hist.checked_sub(m.base_history) {
+                Some(grew) => m
+                    .rows
+                    .iter()
+                    .filter_map(|(&replay_row, &at_base)| {
+                        ord_of.get(&(at_base - grew as i32)).map(|&o| (replay_row, o))
+                    })
+                    .collect(),
+                None => Vec::new(),
+            },
+            None => match hist.checked_sub(bf.replay_base_history) {
+                Some(grew) => ord_of.iter().map(|(&r, &o)| (r + grew as i32, o)).collect(),
+                None => Vec::new(),
+            },
+        };
+        Some(out)
+    }
+
+    /// r3-10, POST-resize: each pending replay row's ordinal → its new row
+    /// (the same bottom-up walk `apply_resize_ordinals` uses), stored as the
+    /// remap the late hints will map through.
+    fn apply_resize_hint_ordinals(&mut self, pre: Option<Vec<(i32, u32)>>) {
+        let Some(pre) = pre else { return };
+        let max_ord = pre.iter().map(|&(_, o)| o).max().unwrap_or(0);
+        let bottom = self.term.bottommost_line().0;
+        let history = self.term.grid().history_size();
+        let mut row_of_ord: Vec<Option<i32>> = vec![None; max_ord as usize + 1];
+        let mut count = 0u32;
+        let mut r = bottom;
+        while r >= -(history as i32) && count < max_ord {
+            if is_countable_start(&self.term, r) {
+                count += 1;
+                row_of_ord[count as usize] = Some(r);
+            }
+            r -= 1;
+        }
+        let rows = pre
+            .into_iter()
+            .filter_map(|(replay_row, o)| row_of_ord[o as usize].map(|row| (replay_row, row)))
+            .collect();
+        if let Some(bf) = self.block_feed.as_mut() {
+            bf.hint_remap = Some(HintRemap { rows, base_history: history });
         }
     }
 
@@ -4226,6 +4372,52 @@ mod tests {
     /// blanks its bare-prompt row; mismatched hints (row no longer shows the
     /// command) vanish without a trace.
     #[test]
+    fn replay_hints_survive_a_resize_that_beats_them() {
+        // r3-10: the hints are computed on a worker after the Replay; a
+        // corrective resize (cold start at another window size or DPI, the
+        // screenshot rig's "transient grid") used to land first and the
+        // whole batch dropped — no covers, no exit chips, no gutter.
+        let mut b = TermBackend::new_with_history(
+            GridSize { cols: 40, rows: 6, cell_width: 8.0, cell_height: 16.0 },
+            100,
+        );
+        b.advance(b"PS C:\\> echo hi\r\nhi\r\nPS C:\\> dir\r\nf1\r\nf2\r\nPS C:\\> ");
+        b.set_stream_pos(500);
+        b.enable_block_scan();
+        let hints = || {
+            vec![
+                ReplayHint {
+                    start_off: 100,
+                    row: 0,
+                    col: 8,
+                    cmd: Some("echo hi".into()),
+                    cwd: Some("C:\\".into()),
+                },
+                ReplayHint {
+                    start_off: 200,
+                    row: 2,
+                    col: 8,
+                    cmd: Some("dir".into()),
+                    cwd: Some("C:\\".into()),
+                },
+            ]
+        };
+        // Shorter (rows scroll into history) and narrower, then live output.
+        b.resize_to(egui::vec2(30.0 * 8.0, 4.0 * 16.0), egui::vec2(8.0, 16.0));
+        b.resize_to(egui::vec2(36.0 * 8.0, 4.0 * 16.0), egui::vec2(8.0, 16.0));
+        b.advance_live(b"\r\nlater\r\nPS C:\\> ");
+        b.apply_replay_hints(hints());
+        let f = b.block_feed.as_ref().unwrap();
+        assert_eq!(f.anchors.len(), 2, "both blocks anchor after the resizes");
+        assert_eq!(row_text(&b, f.anchors[0].line), "PS C:\\> echo hi");
+        assert_eq!(row_text(&b, f.anchors[1].line), "PS C:\\> dir");
+        let covers = b.healthy_covers();
+        assert_eq!(covers.len(), 2, "both history covers minted");
+        // A later resize (hints already applied) needs no remap.
+        assert!(b.block_feed.as_ref().unwrap().hint_remap.is_none());
+    }
+
+    #[test]
     fn replay_hints_mint_covers_anchors_and_drop_mismatches() {
         let mut b = TermBackend::new_with_history(
             GridSize { cols: 40, rows: 10, cell_width: 8.0, cell_height: 16.0 },
@@ -4323,7 +4515,8 @@ mod tests {
         assert_eq!(f.anchors.len(), 1, "re-based hint verified and minted");
         assert_eq!(f.anchors[0].line, -d, "row re-based by the history growth");
 
-        // Resize between replay and hints ⇒ batch dropped.
+        // Resize between replay and hints ⇒ mapped through the resize (r3-10;
+        // the batch used to drop whole).
         let mut b2 = TermBackend::new_with_history(
             GridSize { cols: 40, rows: 4, cell_width: 8.0, cell_height: 16.0 },
             100,
@@ -4343,10 +4536,9 @@ mod tests {
             cmd: Some("echo hi".into()),
             cwd: None,
         }]);
-        assert!(
-            b2.block_feed.as_ref().unwrap().anchors.is_empty(),
-            "hints against a resized grid are dropped whole"
-        );
+        let f2 = b2.block_feed.as_ref().unwrap();
+        assert_eq!(f2.anchors.len(), 1, "the hint maps through the resize");
+        assert_eq!(row_text(&b2, f2.anchors[0].line), "PS C:\\> echo hi");
     }
 
     #[test]
@@ -5102,6 +5294,84 @@ mod tests {
             b.healthy_covers().is_empty(),
             "a reflow the verify step can't confirm drops the covers"
         );
+    }
+
+    /// r3-10, THE LIVE RESIZE-REPAINT BUG (sandbox-reproduced: a 125% → 100%
+    /// DPI step with one long wrapped line on screen left raw `PS …>` rows
+    /// where the covers were, the exit chip a row off, one scrollback row
+    /// gone, and the composer on "Typed text at the prompt"). The widen's
+    /// reflow pulled a history row onto the screen top and kept the cursor
+    /// row; conhost's repaint (shape from the sandbox journal: `CSI H`, its
+    /// TOP-anchored viewport, cursor restored) then overwrote that row and
+    /// moved every row up one under the remapped cover and prompt end.
+    #[test]
+    fn widen_under_a_conhost_repaint_keeps_rows_covers_and_the_prompt() {
+        let mut b = bhist(20, 6, 100);
+        b.advance_live(b"h1\r\nh2\r\n");
+        b.advance_live(&[b'A'; 30]); // wraps onto two rows at 20 cols
+        b.advance_live(b"\r\n");
+        b.advance_live(&prompt_frame(1));
+        b.advance_live(b"ls");
+        b.advance_live(&exec_hook("ls"));
+        b.add_history_cover(4, 8, Some("C:\\".into()), "ls".into());
+        b.advance_live(b"\r\nout\r\n");
+        b.advance_live(&prompt_frame(2));
+        assert_eq!(row_text(&b, 3), "PS C:\\> ls", "premise: the covered row");
+        assert_eq!(b.healthy_covers().len(), 1, "premise: the cover is live");
+        assert!(b.cursor_at_prompt_end(), "premise: a clean prompt");
+        assert_eq!(b.term.grid().history_size(), 1, "premise: h1 in history");
+        // The window widens to 40 cols; conhost repaints its own reflow.
+        b.resize_to(egui::vec2(40.0 * 8.0, 6.0 * 16.0), egui::vec2(8.0, 16.0));
+        let mut repaint = b"\x1b[?25l\x1b[Hh2\x1b[K\r\n".to_vec();
+        repaint.extend_from_slice(&[b'A'; 30]);
+        repaint.extend_from_slice(b"\x1b[K\r\nPS C:\\> ls\x1b[K\r\nout\x1b[K\r\nPS C:\\>\x1b[K\r\n\x1b[K\x1b[5;9H\x1b[?25h");
+        b.advance_live(&repaint);
+        let hist = b.term.grid().history_size() as i32;
+        let all: Vec<String> = (-hist..6).map(|l| row_text(&b, l)).collect();
+        for row in ["h1", "h2", "PS C:\\> ls", "out"] {
+            assert_eq!(
+                all.iter().filter(|r| r.as_str() == row).count(),
+                1,
+                "`{row}` exactly once — never lost, never doubled: {all:?}"
+            );
+        }
+        let covers = b.healthy_covers();
+        assert_eq!(covers.len(), 1, "the cover survives the repaint: {all:?}");
+        assert_eq!(row_text(&b, covers[0].line), "PS C:\\> ls", "on its own row");
+        assert!(b.cursor_at_prompt_end(), "the prompt end follows: the composer stays armed");
+    }
+
+    /// r3-10 (Neon 10 #3): a resize's conhost repaint split across Output
+    /// frames. The first frame ends right after its `CSI H` — the cursor
+    /// "jumped up" to row 0 and the stale-cover prune dropped every cover on
+    /// the screen, mid-repaint, though the repaint rewrites those rows with
+    /// exactly what they show. The prune now waits for the repaint.
+    #[test]
+    fn a_split_resize_repaint_keeps_the_covers() {
+        let mut b = bhist(40, 6, 100);
+        b.advance_live(&prompt_frame(1));
+        b.advance_live(b"ls");
+        b.advance_live(&exec_hook("ls"));
+        b.add_history_cover(0, 8, Some("C:\\".into()), "ls".into());
+        b.advance_live(b"\r\nout\r\n");
+        b.advance_live(&prompt_frame(2));
+        assert_eq!(b.healthy_covers().len(), 1, "premise: the cover is live");
+        b.resize_to(egui::vec2(40.0 * 8.0, 8.0 * 16.0), egui::vec2(8.0, 16.0));
+        // The window is wall-clock; a test thread starved on a loaded box
+        // must not outlive it (the frames below are microseconds apart in
+        // real use).
+        let guard = b.block_feed.as_mut().unwrap().resize_repaint.as_mut();
+        guard.expect("the resize arms the repaint guard").1 += Duration::from_secs(3600);
+        b.advance_live(b"\x1b[?25l\x1b[H");
+        b.advance_live(
+            b"PS C:\\> ls\x1b[K\r\nout\x1b[K\r\nPS C:\\>\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[3;9H\x1b[?25h",
+        );
+        let covers = b.healthy_covers();
+        assert_eq!(covers.len(), 1, "the cover outlives the split repaint");
+        assert_eq!(row_text(&b, covers[0].line), "PS C:\\> ls");
+        // The guard ends with the repaint: a real rewrite after it prunes.
+        b.advance_live(b"\x1b[H");
+        assert!(b.healthy_covers().is_empty(), "a later up-move still prunes");
     }
 
     /// F2: the stale-cover prune. A cover the cursor jumps back UP to (cls,

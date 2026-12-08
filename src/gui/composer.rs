@@ -5541,12 +5541,12 @@ fn lerp_col(from: Color32, to: Color32, t: f32) -> Color32 {
     from.lerp_to_gamma(to, t.clamp(0.0, 1.0))
 }
 
-/// The composer editors' caret and selection: a 2px beam (the same width
-/// as the grid's beam cursor) in TEXT — r3-03: it used to be ACCENT, the
-/// colour the highlighter gives a command's head word, so a caret parked
-/// after `.\scripts` fused into the `b` (Neon r2 #10). Selected glyphs
-/// stay TEXT on the accent wash (the global selection stroke recolours them
-/// to ACCENT, which nearly vanishes on an ACCENT@30 background).
+/// The composer editors' caret and selection: a 2px TEXT beam (the same
+/// width AND colour as the grid's beam cursor — the terminal cursor is the
+/// theme foreground; an ACCENT caret fused into the ACCENT command head it
+/// sits after, r3 judges), and selected glyphs stay TEXT on the accent wash
+/// (the global selection stroke recolours them to ACCENT, which nearly
+/// vanishes on an ACCENT@30 background).
 fn style_editor(ui: &mut Ui) {
     let v = ui.visuals_mut();
     v.text_cursor.stroke = Stroke::new(2.0, super::TEXT);

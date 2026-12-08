@@ -2141,6 +2141,55 @@ fn the_newest_size_wins_whichever_resize_applies_last() {
     assert_eq!(size(&core, id), Some((130, 45)), "the catch-up never applies a size older than the newest");
 }
 
+/// r3-10 (the PTY-resize repaint bug): every PTY resize writes the geometry
+/// change into the terminal's stream (journal + fanout) — the size before
+/// and the size after, as XTWINOPS reports — because ConPTY's own resize
+/// repaint carries none and every journal re-parse follows the stream's
+/// reports. Both resize paths stamp (the resize and launch's catch-up); a
+/// no-op resize stamps nothing.
+#[test]
+fn a_pty_resize_stamps_its_geometry_into_the_stream() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 2);
+    let tail = |core: &Core| core.journal(id).expect("journal").lock().tail();
+    core.do_resize(id, 100, 30);
+    let one = serialize::geometry_stamp((80, 24), (100, 30));
+    assert_eq!(tail(&core), one, "the resize is on record, old size then new");
+    core.do_resize(id, 100, 30);
+    assert_eq!(tail(&core), one, "an unchanged size writes nothing");
+    // Launch's catch-up resize (a Resize that landed while spawning).
+    core.size_want.lock().insert(id, (120, 40));
+    core.apply_state_size(id, (80, 24));
+    let mut two = one.clone();
+    two.extend(serialize::geometry_stamp((100, 30), (120, 40)));
+    assert_eq!(tail(&core), two, "the catch-up stamps too");
+}
+
+/// r3-10 (Neon 10 #2): the mirror takes the new size BEFORE the ConPTY
+/// call — conhost's repaint at the new size can be ingested the moment
+/// ResizePseudoConsole lands, and parsed into a mirror still at the old
+/// size a taller repaint scrolled real rows into its history. Held at the
+/// ConPTY call, the mirror is already resized, and no term lock is held.
+#[test]
+fn the_mirror_is_resized_before_the_pty() {
+    use alacritty_terminal::grid::Dimensions;
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 2);
+    let term = core.sessions.lock().get(&id).map(|s| s.term.clone()).expect("session");
+    let (at, go) = testpoint::pause_for("pty-resize", id);
+    let c2 = core.clone();
+    let resize = std::thread::spawn(move || c2.do_resize(id, 100, 30));
+    at.recv_timeout(Duration::from_secs(10)).expect("the resize reached its ConPTY call");
+    let size = term.try_lock_unfair().map(|t| (t.columns(), t.screen_lines()));
+    assert_eq!(size, Some((100, 30)), "the mirror is at the new size (and unlocked) before the PTY resizes");
+    go.send(()).expect("go");
+    join_within(resize, 10, "the resize");
+}
+
 /// M2: a reconnect attempt whose process was SPAWNED is `on_exit`'s to
 /// judge — the caller never re-arms the ladder from "the terminal is Dead".
 /// Forced order: the attempt's exit is finalized (and its ladder stopped —
