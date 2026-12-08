@@ -7997,9 +7997,17 @@ fn case_remote_history() -> anyhow::Result<()> {
             other => anyhow::bail!("the zsh setup returned {other:?}"),
         }
         c.send(&C2D::Input { id, bytes: b"ZDOTDIR=/tmp/r204z zsh\r".to_vec() })?;
-        let z = await_shell_view(&mut c, id, 60, "the nested zsh's history", |v| {
+        let z = match await_shell_view(&mut c, id, 60, "the nested zsh's history", |v| {
             v.worlds.iter().any(|(w, e)| *w == world && e.iter().any(|c| c == "echo z204-two"))
-        })?;
+        }) {
+            Ok(z) => z,
+            // What the terminal showed when zsh never reported: the one
+            // thing a CI log cannot otherwise tell.
+            Err(e) => {
+                let screen = screen_lines(&mut ctl, &mut rid, id).map(|l| l.join("\n")).unwrap_or_default();
+                anyhow::bail!("{e}\n--- screen ---\n{screen:?}");
+            }
+        };
         let ztail = &z.worlds.iter().find(|(w, _)| *w == world).unwrap().1;
         anyhow::ensure!(
             ztail.ends_with(&["echo z204-one".to_string(), "echo z204-two".to_string()]),
