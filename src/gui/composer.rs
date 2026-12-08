@@ -552,11 +552,12 @@ pub(crate) fn looks_like_shell_prompt(prefix: &str, col_gap: usize) -> bool {
     }
     match last {
         '$' | '#' | '\u{276f}' | '\u{3009}' => true,
-        // zsh `%` — but never a percentage tail (`100%`, `45%`, and r2-01:
-        // the spaced `100 %` some uploaders print).
-        '%' => !t[..t.len() - 1]
-            .trim_end()
-            .ends_with(|c: char| c.is_ascii_digit()),
+        // zsh `%` — but never a percentage tail (`100%`, `45%`, `12.5%`,
+        // and r2-01: the spaced `100 %` some uploaders print). A number
+        // that ENDS a word is a hostname, not a percentage: zsh's default
+        // `%m%# ` on `web01` or `ip-10-0-0-5` is `web01%`, and reading it
+        // as progress left every such host unhooked.
+        '%' => !percent_tail(&t[..t.len() - 1]),
         // fish/pwsh/nushell/cmd `>` — but never bash/zsh PS2 (a bare `>`
         // continuation row) and never an echoed `>>` redirect tail.
         // r2-01: nor a markup tail (`</html>`, `<br>`): no shell prompt
@@ -567,6 +568,18 @@ pub(crate) fn looks_like_shell_prompt(prefix: &str, col_gap: usize) -> bool {
         // `]`, plain words — refuses.
         _ => false,
     }
+}
+
+/// Is `before` (the text left of a `%`) the number of a percentage — a
+/// run of digits (and `.`) standing on its own, not the end of a word
+/// such as a hostname (`web01`, `ip-10-0-0-5`)?
+fn percent_tail(before: &str) -> bool {
+    let s = before.trim_end();
+    let num = s.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if num.len() == s.len() || !s[num.len()..].contains(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    !num.ends_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_')
 }
 
 /// The leading-glyph prompt shapes: `➜  dir`, robbyrussell's `➜  dir
@@ -11544,6 +11557,14 @@ mod tests {
         // a bare word ending `>` reads as a REPL prompt (`mysql>`,
         // `sqlite>`), which refuses it too: the continuation stays raw.
         assert!(!looks_like_shell_prompt("quote>", 1));
+        // zsh's default `%m%# ` on a host whose name ends in a digit is a
+        // prompt, not a percentage (CI's runner `runnervmadfh8` exposed it).
+        for p in ["runnervmadfh8%", "web01%", "ip-10-0-0-5%", "db_2%", "user@web01 ~ %"] {
+            assert!(looks_like_shell_prompt(p, 1), "{p:?} is a zsh prompt");
+        }
+        for p in ["12.5%", "Progress: 45%", "[====] 99%", "x=7%", "100 %"] {
+            assert!(!looks_like_shell_prompt(p, 0), "{p:?} is a percentage");
+        }
 
         // Best-effort cwd parse (the display-only `# cwd` chip).
         assert_eq!(
