@@ -123,6 +123,7 @@ fn add_ssh_terminal(core: &Core, id: Uuid) {
         retry_attempt: 0,
         retry_next_s: 0,
         persist: None,
+        stays_exited_ms: None,
     });
 }
 
@@ -267,7 +268,7 @@ fn a_restore_that_cannot_be_admitted_is_said() {
     core.clients.lock().push(Arc::new(ClientConn {
         tx,
         attached: Mutex::new(HashSet::new()),
-        alive: AtomicBool::new(true),
+        alive: AtomicBool::new(true), sock: None, token: None,
         scope: SCOPE_FULL,
         self_session: None,
         proto: crate::protocol::PROTO,

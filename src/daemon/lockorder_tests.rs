@@ -195,7 +195,7 @@ fn completion_arming_never_waits_on_the_journal_while_holding_completion() {
     let client = Arc::new(ClientConn {
         tx,
         attached: Mutex::new(HashSet::new()),
-        alive: AtomicBool::new(true),
+        alive: AtomicBool::new(true), sock: None, token: None,
         scope: 0,
         self_session: None,
         proto: 15,
@@ -264,6 +264,7 @@ pub(super) fn add_ssh_terminal(core: &Core, id: Uuid) {
         retry_attempt: 0,
         retry_next_s: 0,
         persist: None,
+        stays_exited_ms: None,
     });
 }
 
@@ -427,7 +428,7 @@ fn a_stopped_late_payload_releases_its_kill_phase_and_promotion() {
 /// scope; the reply body.
 fn ctl_call(core: &Arc<Core>, req: CtlRequest) -> CtlBody {
     let (tx, rx) = sync_channel(64);
-    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto: 16 });
+    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), sock: None, token: None, scope: SCOPE_FULL, self_session: None, proto: 16 });
     core.handle_ctl(&client, 1, req);
     for f in rx.try_iter() {
         if let Ok(D2C::Ctl { body, .. }) = crate::protocol::read_frame::<_, D2C>(&mut &f[..]) {
@@ -444,7 +445,7 @@ fn ctl_run(core: &Arc<Core>, id: Uuid) -> CtlBody {
 /// A GUI client of protocol `proto` (full scope).
 fn gui_client(proto: u32) -> Arc<ClientConn> {
     let (tx, _rx) = sync_channel(64);
-    Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto })
+    Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), sock: None, token: None, scope: SCOPE_FULL, self_session: None, proto })
 }
 
 /// A pwsh tab whose typed ssh in front is `opener`.
@@ -1339,7 +1340,7 @@ fn automation_asks_the_shell_in_front() {
     let core = test_core();
     let id = Uuid::new_v4();
     let (tx, _rx) = sync_channel(16);
-    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: 0, self_session: None, proto: 15 });
+    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), sock: None, token: None, scope: 0, self_session: None, proto: 15 });
     add_ssh_terminal(&core, id);
     add_session(&core, id, 7);
     add_journal(&core, id);
@@ -2140,6 +2141,55 @@ fn the_newest_size_wins_whichever_resize_applies_last() {
     assert_eq!(size(&core, id), Some((130, 45)), "the catch-up never applies a size older than the newest");
 }
 
+/// r3-10 (the PTY-resize repaint bug): every PTY resize writes the geometry
+/// change into the terminal's stream (journal + fanout) — the size before
+/// and the size after, as XTWINOPS reports — because ConPTY's own resize
+/// repaint carries none and every journal re-parse follows the stream's
+/// reports. Both resize paths stamp (the resize and launch's catch-up); a
+/// no-op resize stamps nothing.
+#[test]
+fn a_pty_resize_stamps_its_geometry_into_the_stream() {
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 2);
+    let tail = |core: &Core| core.journal(id).expect("journal").lock().tail();
+    core.do_resize(id, 100, 30);
+    let one = serialize::geometry_stamp((80, 24), (100, 30));
+    assert_eq!(tail(&core), one, "the resize is on record, old size then new");
+    core.do_resize(id, 100, 30);
+    assert_eq!(tail(&core), one, "an unchanged size writes nothing");
+    // Launch's catch-up resize (a Resize that landed while spawning).
+    core.size_want.lock().insert(id, (120, 40));
+    core.apply_state_size(id, (80, 24));
+    let mut two = one.clone();
+    two.extend(serialize::geometry_stamp((100, 30), (120, 40)));
+    assert_eq!(tail(&core), two, "the catch-up stamps too");
+}
+
+/// r3-10 (Neon 10 #2): the mirror takes the new size BEFORE the ConPTY
+/// call — conhost's repaint at the new size can be ingested the moment
+/// ResizePseudoConsole lands, and parsed into a mirror still at the old
+/// size a taller repaint scrolled real rows into its history. Held at the
+/// ConPTY call, the mirror is already resized, and no term lock is held.
+#[test]
+fn the_mirror_is_resized_before_the_pty() {
+    use alacritty_terminal::grid::Dimensions;
+    let core = test_core();
+    let id = Uuid::new_v4();
+    add_ssh_terminal(&core, id);
+    add_session(&core, id, 2);
+    let term = core.sessions.lock().get(&id).map(|s| s.term.clone()).expect("session");
+    let (at, go) = testpoint::pause_for("pty-resize", id);
+    let c2 = core.clone();
+    let resize = std::thread::spawn(move || c2.do_resize(id, 100, 30));
+    at.recv_timeout(Duration::from_secs(10)).expect("the resize reached its ConPTY call");
+    let size = term.try_lock_unfair().map(|t| (t.columns(), t.screen_lines()));
+    assert_eq!(size, Some((100, 30)), "the mirror is at the new size (and unlocked) before the PTY resizes");
+    go.send(()).expect("go");
+    join_within(resize, 10, "the resize");
+}
+
 /// M2: a reconnect attempt whose process was SPAWNED is `on_exit`'s to
 /// judge — the caller never re-arms the ladder from "the terminal is Dead".
 /// Forced order: the attempt's exit is finalized (and its ladder stopped —
@@ -2314,11 +2364,11 @@ fn an_early_exit_never_detaches_an_attached_gui() {
     let id = Uuid::new_v4();
     quick_exit_terminal(&core, id);
     let (tx, rx) = sync_channel::<Arc<[u8]>>(256);
-    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::from([id])), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto: crate::protocol::PROTO });
+    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::from([id])), alive: AtomicBool::new(true), sock: None, token: None, scope: SCOPE_FULL, self_session: None, proto: crate::protocol::PROTO });
     core.clients.lock().push(client.clone());
     // N3: a LEGACY client too (proto < 12: pushed a Replay, re-attached).
     let (ltx, lrx) = sync_channel::<Arc<[u8]>>(256);
-    let legacy = Arc::new(ClientConn { tx: ltx, attached: Mutex::new(HashSet::from([id])), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto: 11 });
+    let legacy = Arc::new(ClientConn { tx: ltx, attached: Mutex::new(HashSet::from([id])), alive: AtomicBool::new(true), sock: None, token: None, scope: SCOPE_FULL, self_session: None, proto: 11 });
     core.clients.lock().push(legacy.clone());
     let (at, go) = testpoint::pause_for("publish", id);
     let deferred = testpoint::arm_for("exit-deferred", id);
@@ -2622,7 +2672,7 @@ fn an_idle_reattach_keeps_automation_and_completion() {
     idle_held(&core, id, true);
     idle_reattach(&core, id);
     let (tx, _rx) = sync_channel(16);
-    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: 0, self_session: None, proto: 15 });
+    let client = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), sock: None, token: None, scope: 0, self_session: None, proto: 15 });
     assert_eq!(core.comp_arm(&client, id, "/etc", Instant::now()), completion::CompGate::Arm, "completion arms right after an idle reattach");
     let run = ctl_run(&core, id);
     assert!(!matches!(&run, CtlBody::Err { code, .. } if code == "hooks_unverified"), "run is not refused after an idle reattach: {run:?}");

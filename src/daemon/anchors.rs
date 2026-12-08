@@ -483,7 +483,8 @@ fn scan_events(region: &[u8], region_base: u64) -> Vec<(u64, EvKind)> {
                 | HookVerb::Beacon { .. }
                 | HookVerb::PromptStart
                 | HookVerb::Comp { .. }
-                | HookVerb::Holder { .. } => continue,
+                | HookVerb::Holder { .. }
+                | HookVerb::Hist { .. } => continue,
             };
             events.push((abs + ev.offset_in_chunk as u64, kind));
         }
@@ -988,6 +989,68 @@ mod tests {
                     "every emitted hint must verify on its replay row"
                 );
             }
+        }
+    }
+
+    /// What the inbox ConPTY sends after `ResizePseudoConsole` (sandbox
+    /// journal, 2026-12-08): its viewport repainted from `CSI H`, one row
+    /// per line, cursor restored — and NO XTWINOPS report. `screen` is the
+    /// stream so far, parsed at `from` and resized the conhost way to `to`.
+    fn conhost_repaint(screen: &[u8], from: (u16, u16), to: (u16, u16)) -> Vec<u8> {
+        let mut t = replay_term(screen, from.0, from.1);
+        serialize::resize_conhost(&mut t, to.0 as usize, to.1 as usize);
+        let rows: Vec<String> = (0..to.1 as i32).map(|l| row_string(&t, l)).collect();
+        let cur = t.grid().cursor.point;
+        let mut out = b"\x1b[?25l\x1b[H".to_vec();
+        out.extend_from_slice(rows.join("\x1b[K\r\n").as_bytes());
+        out.extend_from_slice(
+            format!("\x1b[K\x1b[{};{}H\x1b[?25h", cur.line.0 + 1, cur.column.0 + 1).as_bytes(),
+        );
+        out
+    }
+
+    /// r3-10, THE PTY-RESIZE REPAINT BUG (sandbox-reproduced: a live GUI
+    /// resized 145x52 → 109x40 → 145x52, then any fresh attach — a GUI
+    /// restart, a second window — came back with no history covers, no exit
+    /// chips and no failure gutter). ConPTY's resize repaint carries no size
+    /// report, so the mapping parse replayed a 8-row repaint into a 12-row
+    /// grid: content shifted without a scroll, every checkpoint fell outside
+    /// ROW_TOL and dropped, and the reconstruction showed the shifted rows
+    /// TWICE. The daemon now writes the geometry into the stream at every
+    /// PTY resize (`geometry_stamp`, before the ConPTY call): every block
+    /// maps, and every command row appears exactly once.
+    #[test]
+    fn daemon_geometry_stamps_keep_hints_across_a_conhost_resize_repaint() {
+        let mut sh = Shell::new();
+        sh.s.extend_from_slice(b"\x1b[8;12;60t");
+        sh.prompt().run("echo one", "a\r\nb\r\n");
+        sh.prompt().run("echo two", "c\r\nd\r\n");
+        sh.prompt().run("echo three", "e\r\nf\r\n");
+        sh.prompt().run("echo four", "g\r\nh\r\n");
+        sh.prompt(); // the live prompt, on the bottom row
+        // The window shrinks to 8 rows, then grows back: the daemon stamps
+        // each PTY resize, conhost repaints each new viewport.
+        sh.s.extend(serialize::geometry_stamp((60, 12), (60, 8)));
+        let r = conhost_repaint(&sh.s, (60, 12), (60, 8));
+        sh.s.extend(r);
+        sh.s.extend(serialize::geometry_stamp((60, 8), (60, 12)));
+        let r = conhost_repaint(&sh.s, (60, 8), (60, 12));
+        sh.s.extend(r);
+        sh.run("echo five", "i\r\n");
+        sh.prompt();
+        let (hints, rt) = hints_for(&sh, 60, 12);
+        let blocks: Vec<_> = hints.iter().filter(|h| h.kind == ANCHOR_BLOCK).collect();
+        for r in &sh.recs {
+            let h = blocks
+                .iter()
+                .find(|h| h.start_off == r.start_off)
+                .unwrap_or_else(|| panic!("block `{}` lost across the resize: {hints:?}", r.cmd));
+            assert!(row_text_at(&rt, h.row, h.col as usize, &r.cmd), "`{}` verifies on its row", r.cmd);
+        }
+        let hist = rt.grid().history_size() as i32;
+        for cmd in ["echo one", "echo two", "echo three", "echo four", "echo five"] {
+            let rows = (-hist..12).filter(|&l| row_string(&rt, l) == format!("PS C:\\> {cmd}")).count();
+            assert_eq!(rows, 1, "`{cmd}` appears exactly once in the reconstruction (no repaint double)");
         }
     }
 

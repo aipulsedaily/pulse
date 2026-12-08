@@ -5648,7 +5648,7 @@ impl Core {
             self.feed_output_waiters(id, &b, chunk_off);
         }
         if new_error {
-            self.report_error("terminal output could not be journaled (disk full?)");
+            self.report_error("Terminal output could not be saved (disk full?)");
         }
         true
     }

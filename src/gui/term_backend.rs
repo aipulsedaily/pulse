@@ -19,12 +19,14 @@ use std::sync::mpsc;
 
 use super::theme::TerminalTheme;
 use crate::daemon::blocks::{BlockScanner, HookVerb};
+use crate::daemon::program_status::{self, AgentState, AgentStatus, Osc7501, Report};
 use crate::win32_input::ModeScanner;
 
 /// Scrollback depth of every GUI grid — shared between `TermBackend::new`'s
 /// Term config and the block-anchor saturation check (once the ring is full,
 /// history_size() stops growing while rows still evict, so anchor tracking
-/// goes blind and must drop out rather than drift).
+/// goes blind and must drop out rather than drift; r2-07: a live feed frees
+/// its oldest rows before that can happen — `parse_metered`).
 const GUI_SCROLLBACK: usize = 10_000;
 
 /// Max superseded-prompt spacer rows tracked per backend (P3 "more lines"
@@ -142,6 +144,9 @@ pub struct BlockAnchor {
 /// loop). The reordered text frame lands well within this window on both
 /// fast and slow relay paths.
 const PROMPT_END_QUIESCE: std::time::Duration = std::time::Duration::from_millis(40);
+/// r3-10: the longest a resize's conhost repaint holds the stale-cover
+/// prune off (`BlockFeed::resize_repaint`).
+const RESIZE_REPAINT_WINDOW: std::time::Duration = std::time::Duration::from_millis(1000);
 
 /// Per-backend block-anchoring state: feed-time capture, delta maintenance,
 /// honest decay. `None` on the backend ⇒ that session pays zero cost.
@@ -242,16 +247,34 @@ pub struct BlockFeed {
     /// active (the visible cursor belongs to the alt grid) so alt exit never
     /// fakes an upward jump.
     last_cursor_line: Option<i32>,
+    /// r3-10 (Neon 10 #3): a PTY resize's conhost repaint is in flight —
+    /// the cursor row right after the local resize, and a deadline. The
+    /// repaint starts at `CSI H` and rewrites every row with what is already
+    /// there; split across Output frames, the first frame ends with the
+    /// cursor high up and the up-move prune wiped every cover below it. The
+    /// prune waits until the cursor is back on its row (the repaint's own
+    /// final CUP), a command starts, or the deadline passes.
+    resize_repaint: Option<(i32, std::time::Instant)>,
     /// History size right after the attach Replay was parsed (captured at
     /// StreamPos — the frame the daemon sends immediately after Replay,
     /// before any live Output). ReplayAnchors rows are in replay coordinate
     /// space; live output landing before the hints frame shifts the grid, so
     /// hint rows are re-based by `history_now - replay_base_history`.
     replay_base_history: usize,
-    /// Grid size at StreamPos: a resize between the Replay and the hints
-    /// frame reflows rows unmappably — hints are dropped whole (drop, never
-    /// drift).
+    /// Grid size at StreamPos. A resize between the Replay and the hints
+    /// frame reflows rows: the hints then map through `hint_remap` (r3-10),
+    /// and without one they are dropped whole (drop, never drift).
     replay_size: (u16, u16),
+    /// r3-10: this attach's restored-history hints (D2C::ReplayAnchors) have
+    /// not landed yet — set at StreamPos, cleared when they arrive.
+    hints_pending: bool,
+    /// r3-10: built by a resize that lands while the hints are pending —
+    /// the corrective resize right after a cold attach (window layout or DPI
+    /// differs from the PTY's last size) beat the hints (computed on a
+    /// worker, tens to hundreds of ms after the Replay) and the WHOLE batch
+    /// used to drop: the GUI came up with no history covers, no exit chips
+    /// and no gutter (the screenshot rig's "transient grid" symptom).
+    hint_remap: Option<HintRemap>,
     /// Freshest FEED-TIME cwd from the last `pre` hook whose payload carried
     /// one (bash/pwsh `d` field; cmd's static PROMPT sends an empty payload
     /// and stays None). The composer lane label prefers this over the
@@ -259,6 +282,155 @@ pub struct BlockFeed {
     /// same frame the fresh prompt renders (the stale-lane bug where
     /// `cd`'s new cwd waited for an unrelated Snapshot broadcast).
     live_cwd: Option<String>,
+    /// r2-07: the upper-bound meter that keeps the ring short of saturation
+    /// (see `TermBackend::parse_metered`).
+    meter: ScrollMeter,
+    /// Bound of bytes parsed while a DECSET-2026 sync block was pending —
+    /// vte holds them back, so the rows they will push are still owed and
+    /// land all at once at the ESU (or the `pump_sync` flush).
+    sync_debt: usize,
+    /// r2-07: captures whose hook landed inside a pending sync block,
+    /// waiting for the block to be applied (`settle_deferred`).
+    deferred: Vec<Capture>,
+    /// r2-07: decoration painted to the RIGHT of the cursor while it sat at
+    /// the prompt end with an empty input buffer — zsh's RPROMPT, a right
+    /// prompt segment — as the cells (column, char), keyed by the prompt end
+    /// they were recorded against (any later prompt-end change or shift
+    /// invalidates them). It cannot be typed input, so `reclaim_text` looks
+    /// past it.
+    prompt_tail: Option<PromptTail>,
+    /// Local input was sent since the current prompt end was captured. The
+    /// tail is recorded only before that: once the user has typed, the
+    /// cursor can sit at the prompt end with INPUT to its right (Home).
+    input_since_prompt_end: bool,
+}
+
+/// r2-07: an UPPER BOUND on how many rows parsing a byte stream can push
+/// into scrollback, byte by byte (escape state carried across chunks). A
+/// line feed (LF/VT/FF, IND, NEL) pushes at most one; printed text wraps at
+/// most once per `cols` cells after the cursor was last repositioned (each
+/// reposition — CUP and friends, HT, DECRC — may park it on the last column,
+/// so it counts one up front); the bulk scrollers (SU, ED, DL, REP) push at
+/// most a screenful. Over-counting is safe (an earlier, larger trim);
+/// under-counting can only end in the old honest saturation fallback.
+#[derive(Clone, Copy, Default, Debug)]
+struct ScrollMeter {
+    state: MeterState,
+    /// Cells printed since the last counted wrap or reposition.
+    cells: usize,
+    /// False until the first counted reposition: the column the stream
+    /// started at is unknown, so the first printed cell counts a wrap.
+    primed: bool,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum MeterState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    /// OSC / DCS / SOS / PM / APC payload, up to BEL or ST.
+    Str,
+    /// ESC seen inside a string: `\` ends it, anything else is a new escape.
+    StrEsc,
+}
+
+impl ScrollMeter {
+    fn reposition(&mut self) -> usize {
+        self.cells = 0;
+        self.primed = true;
+        1
+    }
+
+    /// The bound this byte adds.
+    fn step(&mut self, b: u8, cols: usize, rows: usize) -> usize {
+        let cols = cols.max(1);
+        match self.state {
+            MeterState::Ground => match b {
+                0x1b => {
+                    self.state = MeterState::Esc;
+                    0
+                }
+                b'\n' | 0x0b | 0x0c => 1,
+                b'\t' => self.reposition(),
+                0x00..=0x1f | 0x7f | 0x80..=0xbf => 0,
+                _ => {
+                    // A UTF-8 lead of a 3/4-byte sequence may be a wide cell.
+                    let w = if b >= 0xe0 { 2 } else { 1 };
+                    if !self.primed {
+                        self.primed = true;
+                        self.cells = w;
+                        return 1;
+                    }
+                    self.cells += w;
+                    if self.cells >= cols {
+                        self.cells -= cols;
+                        1
+                    } else {
+                        0
+                    }
+                }
+            },
+            MeterState::Esc => {
+                self.state = MeterState::Ground;
+                match b {
+                    b'[' => {
+                        self.state = MeterState::Csi;
+                        0
+                    }
+                    b']' | b'P' | b'X' | b'^' | b'_' => {
+                        self.state = MeterState::Str;
+                        0
+                    }
+                    // Intermediates (`ESC ( B`, `ESC # 8`): the final follows.
+                    0x20..=0x2f | 0x1b => {
+                        self.state = MeterState::Esc;
+                        0
+                    }
+                    b'D' | b'E' => 1,
+                    b'8' => self.reposition(),
+                    _ => 0,
+                }
+            }
+            MeterState::Csi => match b {
+                0x40..=0x7e => {
+                    self.state = MeterState::Ground;
+                    match b {
+                        b'S' | b'J' | b'M' | b'b' => rows.max(1),
+                        b'H' | b'f' | b'G' | b'`' | b'C' | b'a' | b'D' | b'A' | b'B' | b'e'
+                        | b'd' | b'E' | b'F' | b'I' | b'Z' | b'u' => self.reposition(),
+                        _ => 0,
+                    }
+                }
+                0x1b => {
+                    self.state = MeterState::Esc;
+                    0
+                }
+                0x18 | 0x1a => {
+                    self.state = MeterState::Ground;
+                    0
+                }
+                _ => 0,
+            },
+            MeterState::Str => {
+                match b {
+                    0x07 | 0x18 | 0x1a => self.state = MeterState::Ground,
+                    0x1b => self.state = MeterState::StrEsc,
+                    _ => {}
+                }
+                0
+            }
+            MeterState::StrEsc => {
+                if b == b'\\' {
+                    self.state = MeterState::Ground;
+                    0
+                } else {
+                    self.state = MeterState::Esc;
+                    self.step(b, cols, rows)
+                }
+            }
+        }
+    }
 }
 
 /// One presentational cover row (P3). `cmd == None` ⇒ blank spacer;
@@ -360,11 +532,30 @@ impl BlockFeed {
             pending_prompt_start: false,
             pending_end_line_upgrade: false,
             last_cursor_line: None,
+            resize_repaint: None,
             replay_base_history: history,
             replay_size: (0, 0),
+            hints_pending: false,
+            hint_remap: None,
             live_cwd: None,
+            meter: ScrollMeter::default(),
+            sync_debt: 0,
+            deferred: Vec::new(),
+            prompt_tail: None,
+            input_since_prompt_end: false,
         }
     }
+}
+
+/// r3-10: where the Replay's rows went after the resize(s) that beat the
+/// hints — replay row → grid row as of `base_history` (later output shifts
+/// rows up by the history growth since, exactly like the no-resize path).
+/// Only logical-line starts are mapped: every hint row (a prompt row, with
+/// or without its command) is one.
+#[derive(Debug, Default)]
+struct HintRemap {
+    rows: std::collections::HashMap<i32, i32>,
+    base_history: usize,
 }
 
 /// One restored-history hint after the App joined it to its BlockRec (see
@@ -426,7 +617,113 @@ pub struct TermBackend {
     /// stale at worst (the Copy event is processed before this frame's
     /// render).
     pub cur_blank_line: Option<i32>,
+    /// r2-07: the view's selection drag is in progress (primary button held
+    /// since a press that started a local selection). Output never clears
+    /// a selection while this is set — see `clear_live_selection_on_output`.
+    /// Written by the view every frame from its own drag latch.
+    pub selection_held: bool,
+    /// r2-03: the agent CLI's OWN status (OSC 7501 program status — see
+    /// `daemon::program_status`), as last reported on this stream. Read it
+    /// through `agent_status`, which ages out a `Working` the stream has
+    /// stopped backing.
+    agent: Option<AgentStatus>,
+    status_scan: program_status::Scanner,
+    /// End offset (in the chunk being fed) of the last shell PROMPT hook
+    /// (`pre` / 133;A) the block scan saw — a prompt means the foreground
+    /// program is gone, so a status reported before it is over.
+    prompt_hook_at: Option<usize>,
+    /// r2-03: the latest exec hook on this stream launched an agent CLI
+    /// (`tracker::names_agent_cli`) and no prompt has come back since.
+    exec_cli: bool,
 }
+
+/// r2-07: the prompt end a tail was recorded against, and the decoration
+/// cells (column, char) right of it (see `BlockFeed::prompt_tail`).
+type PromptTail = ((i32, usize), Vec<(usize, char)>);
+
+/// One feed-time grid capture a hook asks for (r2-07: deferrable across a
+/// DECSET-2026 block — see `TermBackend::settle_deferred`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Capture {
+    /// Exec, with its absolute journal offset.
+    Exec(u64),
+    Pre,
+    PromptStart,
+    PromptEnd,
+}
+
+/// r2-07: true when parsing `b` can neither move the cursor nor change a
+/// cell: only complete SGR sequences, DEC private mode flips (except the
+/// screen-switching, cursor-homing and cursor-restoring ones), and OSC /
+/// DCS-style strings. Anything else — text, C0 controls, every other
+/// escape, an incomplete sequence — is not.
+fn slice_is_inert(b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != 0x1b {
+            return false;
+        }
+        match b.get(i + 1) {
+            Some(b'[') => {
+                let mut j = i + 2;
+                while j < b.len() && (0x20..=0x3f).contains(&b[j]) {
+                    j += 1;
+                }
+                let Some(&fin) = b.get(j) else { return false };
+                let params = &b[i + 2..j];
+                let ok = match fin {
+                    b'm' => true,
+                    b'h' | b'l' => {
+                        params.first() == Some(&b'?')
+                            && !params[1..].split(|&c| c == b';').any(|p| {
+                                matches!(p, b"3" | b"6" | b"47" | b"1047" | b"1048" | b"1049")
+                            })
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+                i = j + 1;
+            }
+            Some(b']' | b'P' | b'_' | b'^' | b'X') => {
+                let mut j = i + 2;
+                loop {
+                    match b.get(j) {
+                        None => return false,
+                        Some(0x07) => {
+                            j += 1;
+                            break;
+                        }
+                        Some(0x1b) if b.get(j + 1) == Some(&b'\\') => {
+                            j += 2;
+                            break;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                i = j;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The first `feed_gen` of a new backend: 2^32 apart per backend, so no two
+/// backends of one GUI ever share a generation number (see the field).
+fn next_feed_gen_base() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BASE: AtomicU64 = AtomicU64::new(0);
+    BASE.fetch_add(1 << 32, Ordering::Relaxed)
+}
+
+/// r2-03: a reported `Working` with no output at all for this long is a
+/// status its program can no longer be backing (killed, link dropped
+/// without a `state=clear`). Claude repaints its spinner/timer at least
+/// once a second for the whole of a turn, so a real turn never gets near
+/// it; the waiting states are quiet by nature and never age.
+pub const AGENT_WORKING_STALE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The single Term::Config constructor — `Term::set_options` replaces the
 /// WHOLE config, so every custom field must live here or a runtime history
@@ -482,8 +779,23 @@ impl TermBackend {
             jump_flash: None,
             history_cap: history,
             last_output_at: None,
-            feed_gen: 0,
+            // r2-07: every backend counts in its own disjoint range. The
+            // consumers key caches on the bare number across backend SWAPS
+            // (Reset / sleep freeze-frame / reconnect rebuild a fresh grid
+            // under the same terminal id): the fleet's prompt-signature
+            // verdict, the dashboard preview, the unread baseline, the
+            // composer's heuristic latch. A fresh grid restarting at 0
+            // landed on the old grid's number after its Replay, and the
+            // OLD verdict was reused — a restored terminal whose previous
+            // screen showed a permission prompt went amber on a clean
+            // prompt.
+            feed_gen: next_feed_gen_base(),
             cur_blank_line: None,
+            selection_held: false,
+            agent: None,
+            status_scan: program_status::Scanner::new(),
+            prompt_hook_at: None,
+            exec_cli: false,
         }
     }
 
@@ -492,37 +804,71 @@ impl TermBackend {
     /// rebuilt from a ≤2MB replay (≈ ≤4k lines). Shrink to the replay
     /// ceiling and truly free the rows (alacritty `set_options` →
     /// `update_history` → `shrink_lines`; measured up to ~35MB per
-    /// saturated 158-col terminal). A history shrink moves every
-    /// history-relative coordinate, so the drop-don't-drift doctrine
-    /// applies — the same clear set as ring saturation: anchors, covers,
-    /// prompt_end, incoming_prompt dropped, chrome degraded via `stale`
-    /// (the next Reset/Replay rebuilds all of it from hints). Scrollback
-    /// beyond the kept tail is lost — exactly what wake already does.
-    /// Returns true when it actually shrank (idempotent; the caller then
-    /// invalidates search).
+    /// saturated 158-col terminal). Scrollback beyond the kept tail is lost
+    /// — exactly what wake already does. Returns true when it actually
+    /// shrank (idempotent; the caller then invalidates search).
+    ///
+    /// r2-07: the shrink drops only the OLDEST rows and renumbers nothing
+    /// (see `drop_oldest_history`), so the surviving anchors and covers
+    /// stay exact. It used to stale the whole feed and clear every cover —
+    /// on EVERY dead or asleep terminal, the first Snapshot after the
+    /// transition, even with 40 lines of scrollback and nothing freed: the
+    /// dead terminal's `❯ cwd cmd` history snapped back to raw `PS …>`
+    /// rows, and an asleep terminal lost the covers its freeze-frame
+    /// re-attach had just restored.
     pub fn shrink_history_for_idle(&mut self) -> bool {
         const IDLE_HISTORY: usize = 2_000;
         if self.history_cap <= IDLE_HISTORY {
             return false;
         }
         self.history_cap = IDLE_HISTORY;
-        // Selection coordinates die with the rows under them.
-        self.term.selection = None;
-        self.term.set_options(term_config(IDLE_HISTORY));
-        if let Some(bf) = self.block_feed.as_mut() {
-            bf.stale = true;
-            bf.anchors.clear();
-            bf.prompt_end = None;
-            bf.incoming_prompt = None;
-            bf.covers.clear();
-        }
-        let h = self.history_size();
-        if let Some(bf) = self.block_feed.as_mut() {
-            bf.last_history = h;
-        }
+        self.drop_oldest_history(IDLE_HISTORY, IDLE_HISTORY);
         // Re-key preview/paint caches (they key on feed_gen).
         self.feed_gen = self.feed_gen.wrapping_add(1);
         true
+    }
+
+    /// Free the OLDEST scrollback rows down to `keep` and leave the ring's
+    /// capacity at `cap_after`. Grid lines are screen-relative — `Line(-1)`
+    /// is always the row just above the screen — so every surviving row
+    /// keeps its coordinate: only what pointed INTO the freed rows dies
+    /// (anchors, covers, a selection reaching up there). The scroll tracker
+    /// is re-baselined to the new depth, so the shrink never reads as an
+    /// ED3. Callers bring the tracker up to date first (`track_scroll`).
+    fn drop_oldest_history(&mut self, keep: usize, cap_after: usize) {
+        // Rows at or above `-keep` survive whatever the current depth (and
+        // under alt the active grid's depth is the alt grid's 0, not the
+        // primary's — never derive the floor from it).
+        let floor = -(keep as i32);
+        if self
+            .term
+            .selection
+            .as_ref()
+            .and_then(|s| s.to_range(&self.term))
+            .is_some_and(|r| r.start.line.0 < floor)
+        {
+            self.term.selection = None;
+        }
+        self.term.set_options(term_config(keep));
+        if cap_after != keep {
+            self.term.set_options(term_config(cap_after));
+        }
+        let h = self.history_size();
+        if let Some(bf) = self.block_feed.as_mut() {
+            bf.anchors.retain(|a| a.line >= floor);
+            bf.covers.retain(|c| c.line >= floor);
+            if bf.prompt_end.is_some_and(|(l, _)| l < floor) {
+                bf.prompt_end = None;
+            }
+            if bf.incoming_prompt.is_some_and(|l| l < floor) {
+                bf.incoming_prompt = None;
+            }
+            // Under alt the primary history is the inactive grid's and the
+            // alt-exit resync owns the baseline.
+            if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+                bf.last_history = h;
+            }
+        }
     }
 
     /// Feed daemon output through the VT parser.
@@ -556,7 +902,9 @@ impl TermBackend {
         if let Some(on) = self.mode_scan.feed(bytes) {
             self.win32_input = on;
         }
+        let reports = self.status_scan.feed(bytes);
         self.parser.advance(&mut self.term, bytes);
+        self.apply_agent_reports(reports, None);
         self.drain_events();
     }
 
@@ -582,12 +930,41 @@ impl TermBackend {
         if let Some(on) = self.mode_scan.feed(bytes) {
             self.win32_input = on;
         }
+        let reports = self.status_scan.feed(bytes);
+        self.prompt_hook_at = None;
         match &self.block_feed {
             None => self.parser.advance(&mut self.term, bytes),
             Some(_) => self.advance_scanned(bytes),
         }
+        let prompt_at = self.prompt_hook_at.take();
+        self.apply_agent_reports(reports, prompt_at);
         self.drain_events();
         self.clear_live_selection_on_output();
+        self.note_prompt_tail();
+    }
+
+    /// r2-07: while the cursor sits exactly at the prompt end (input buffer
+    /// empty), whatever is painted right of it on the prompt row is prompt
+    /// decoration, not input — record it for `reclaim_text` (see
+    /// `BlockFeed::prompt_tail`). Re-recorded at every clean feed, so it
+    /// always describes the CURRENT prompt's decoration.
+    fn note_prompt_tail(&mut self) {
+        if self.term.mode().contains(TermMode::ALT_SCREEN)
+            || !self.cursor_at_prompt_end()
+            || self.block_feed.as_ref().is_none_or(|f| f.input_since_prompt_end)
+        {
+            return;
+        }
+        let cur = self.term.grid().cursor.point;
+        let cols = self.size.cols as usize;
+        let row = &self.term.grid()[Line(cur.line.0)];
+        let cells: Vec<(usize, char)> = (cur.column.0..cols)
+            .map(|c| (c, row[Column(c)].c))
+            .filter(|&(_, ch)| ch != ' ' && ch != '\0')
+            .collect();
+        if let Some(bf) = self.block_feed.as_mut() {
+            bf.prompt_tail = Some(((cur.line.0, cur.column.0), cells));
+        }
     }
 
     /// Commit the pending prompt-end upgrade: the live cursor cell IS the
@@ -641,6 +1018,7 @@ impl TermBackend {
     pub fn note_input(&mut self) {
         if let Some(bf) = self.block_feed.as_mut() {
             bf.pending_prompt_end = false;
+            bf.input_since_prompt_end = true;
         }
     }
 
@@ -667,6 +1045,15 @@ impl TermBackend {
             return;
         }
         if self.term.grid().display_offset() != 0 {
+            return;
+        }
+        // r2-07: never under the user's hand. A drag in progress over a
+        // streaming log (a bot, `tail -f`, a build) lost its selection to
+        // the next output frame — `update_selection` then no-ops on None,
+        // so nothing on a live screen could be selected at all. The view
+        // mirrors its drag latch into `selection_held`; the policy applies
+        // again from the first output after the release.
+        if self.selection_held {
             return;
         }
         let touches_live = self
@@ -701,7 +1088,8 @@ impl TermBackend {
         let mut done = 0usize;
         for ev in events {
             let end = ev.offset_in_chunk; // byte AFTER the OSC terminator
-            self.parser.advance(&mut self.term, &bytes[done..end]);
+            self.parse_metered(&bytes[done..end]);
+            self.settle_deferred(&bytes[done..end]);
             done = end;
             self.track_scroll(); // shift anchors before reading the cursor
             // Feed-time event counters (P3): bumped BEFORE the sync-pending
@@ -711,6 +1099,8 @@ impl TermBackend {
                 let bf = self.block_feed.as_mut().unwrap();
                 match &ev.verb {
                     HookVerb::Pre { cwd, .. } => {
+                        self.prompt_hook_at = Some(end);
+                        self.exec_cli = false;
                         bf.pre_seen += 1;
                         bf.hook_ord += 1;
                         bf.pre_ord = bf.hook_ord;
@@ -720,7 +1110,15 @@ impl TermBackend {
                             bf.live_cwd = Some(cwd.clone());
                         }
                     }
-                    HookVerb::Exec { .. } => {
+                    HookVerb::PromptStart => {
+                        self.prompt_hook_at = Some(end);
+                        self.exec_cli = false;
+                    }
+                    HookVerb::Exec { cmd } => {
+                        // r2-03 (corpus B03-attribution-lag): judged from
+                        // the command TEXT the frame it arrives — the
+                        // daemon's inner_cli is a Snapshot round-trip away.
+                        self.exec_cli = crate::daemon::tracker::names_agent_cli(cmd).is_some();
                         bf.exec_seen += 1;
                         bf.hook_ord += 1;
                         bf.exec_ord = bf.hook_ord;
@@ -728,32 +1126,160 @@ impl TermBackend {
                     _ => {}
                 }
             }
-            // Skip capture while a DECSET-2026 sync block is pending: the
-            // grid hasn't applied these bytes yet, so the cursor would lie.
-            // (Hooks inside sync blocks don't happen at real prompts; safe
-            // to leave such a block unanchored.)
-            if self.parser.sync_timeout().sync_timeout().is_some() {
-                continue;
-            }
-            match ev.verb {
-                HookVerb::Exec { .. } => {
-                    if let Some(b) = base {
-                        self.capture_exec(b + end as u64);
-                    }
-                }
-                HookVerb::Pre { .. } => self.capture_pre(),
-                HookVerb::PromptStart => self.capture_prompt_start(),
-                HookVerb::PromptEnd => self.capture_prompt_end(),
+            let cap = match ev.verb {
+                HookVerb::Exec { .. } => base.map(|b| Capture::Exec(b + end as u64)),
+                HookVerb::Pre { .. } => Some(Capture::Pre),
+                HookVerb::PromptStart => Some(Capture::PromptStart),
+                HookVerb::PromptEnd => Some(Capture::PromptEnd),
                 // remote-completion: side-channel data; it anchors nothing.
                 HookVerb::Init { .. }
                 | HookVerb::Beacon { .. }
                 | HookVerb::Comp { .. }
-                | HookVerb::Holder { .. } => {}
+                | HookVerb::Holder { .. }
+                | HookVerb::Hist { .. } => None,
+            };
+            let Some(cap) = cap else { continue };
+            // A DECSET-2026 sync block is pending: the grid hasn't applied
+            // these bytes yet, so the cursor would lie. r2-07: the capture
+            // is DEFERRED instead of dropped — if nothing but inert bytes
+            // (SGR, mode flips, OSCs, the ESU itself) separates it from the
+            // block's end, the grid right after the ESU is exactly the grid
+            // at the hook and the capture runs then (`settle_deferred`). A
+            // sync-wrapped prompt frame (`BSU … PS> 133;B ESU`) used to
+            // never capture its prompt end, so it never armed.
+            if self.parser.sync_timeout().sync_timeout().is_some() {
+                self.block_feed.as_mut().unwrap().deferred.push(cap);
+                continue;
             }
+            self.run_capture(cap);
         }
-        self.parser.advance(&mut self.term, &bytes[done..]);
+        self.parse_metered(&bytes[done..]);
+        self.settle_deferred(&bytes[done..]);
         self.track_scroll();
         self.prune_stale_covers();
+    }
+
+    fn run_capture(&mut self, cap: Capture) {
+        match cap {
+            Capture::Exec(off) => self.capture_exec(off),
+            Capture::Pre => self.capture_pre(),
+            Capture::PromptStart => self.capture_prompt_start(),
+            Capture::PromptEnd => self.capture_prompt_end(),
+        }
+    }
+
+    /// r2-07: decide the captures deferred under a sync block, given the
+    /// slice just parsed after them. Anything that can move the cursor or
+    /// change a cell (`slice_is_inert` false) means the post-ESU grid is no
+    /// longer the grid at those hooks: they are dropped — exactly the old
+    /// behaviour, drop-don't-drift. Inert bytes keep them waiting; once the
+    /// block has been applied (ESU in this slice, or the `pump_sync` flush)
+    /// they run, in stream order, against the now-current grid.
+    fn settle_deferred(&mut self, slice: &[u8]) {
+        let Some(bf) = self.block_feed.as_mut() else { return };
+        if bf.deferred.is_empty() {
+            return;
+        }
+        if !slice_is_inert(slice) {
+            bf.deferred.clear();
+            return;
+        }
+        if self.parser.sync_timeout().sync_timeout().is_some() {
+            return; // still held back: keep waiting
+        }
+        self.track_scroll();
+        let caps = std::mem::take(&mut self.block_feed.as_mut().unwrap().deferred);
+        for cap in caps {
+            self.run_capture(cap);
+        }
+    }
+
+    /// r2-07: parse a live-feed slice WITHOUT letting the scrollback ring
+    /// saturate. A full ring makes scrolling unobservable (history_size()
+    /// pins at the cap while rows still rotate), and every anchor, cover
+    /// and prompt end went `stale` for the rest of the attach — after ~10k
+    /// lines of a log, a bot or a build, the composer could no longer cover
+    /// that terminal's prompt until the GUI restarted. Instead the slice is
+    /// parsed in pieces whose scroll bound (`ScrollMeter`) fits the room
+    /// left in the ring, and when it doesn't fit the OLDEST rows are freed
+    /// first (`make_room`) — they renumber nothing, so everything tracked
+    /// stays exact. Far from the cap this is one piece and one pass of a
+    /// byte counter; at the cap a trim of ~512 rows every ~512 lines.
+    /// Stale feeds parse plainly (nothing left to keep exact).
+    fn parse_metered(&mut self, bytes: &[u8]) {
+        if self.block_feed.as_ref().is_none_or(|f| f.stale) {
+            self.parser.advance(&mut self.term, bytes);
+            return;
+        }
+        let (cols, rows) = (self.size.cols as usize, self.size.rows as usize);
+        let mut i = 0;
+        while i < bytes.len() {
+            let h = self.term.grid().history_size();
+            let bf = self.block_feed.as_mut().unwrap();
+            let room = self
+                .history_cap
+                .saturating_sub(h + 1)
+                .saturating_sub(bf.sync_debt);
+            let start = i;
+            let mut used = 0usize;
+            let mut meter = bf.meter;
+            let mut need = 0usize;
+            while i < bytes.len() {
+                let before = meter;
+                let u = meter.step(bytes[i], cols, rows);
+                if used + u > room {
+                    meter = before;
+                    need = u;
+                    break;
+                }
+                used += u;
+                i += 1;
+            }
+            bf.meter = meter;
+            if i == start {
+                // Even the next byte may push more rows than are left.
+                if !self.make_room(need) {
+                    // Cannot (a sync block owes more than half the ring):
+                    // parse the rest as before — a saturation degrades
+                    // honestly through `track_scroll`.
+                    let bf = self.block_feed.as_mut().unwrap();
+                    for &b in &bytes[i..] {
+                        bf.meter.step(b, cols, rows);
+                    }
+                    self.parser.advance(&mut self.term, &bytes[i..]);
+                    return;
+                }
+                continue;
+            }
+            self.parser.advance(&mut self.term, &bytes[start..i]);
+            let pending = self.parser.sync_timeout().sync_timeout().is_some();
+            let bf = self.block_feed.as_mut().unwrap();
+            bf.sync_debt = if pending { bf.sync_debt + used } else { 0 };
+        }
+    }
+
+    /// r2-07: free the oldest scrollback so that `need` more rows (plus any
+    /// sync debt) fit, leaving at least a headroom's worth of room so trims
+    /// stay rare. Refuses (false) when that would cost more than half the
+    /// ring — a pathological burst then saturates honestly instead of
+    /// wiping the user's scrollback — or when the feed is already stale.
+    fn make_room(&mut self, need: usize) -> bool {
+        // Bring every tracked coordinate up to the grid as parsed so far.
+        self.track_scroll();
+        let cap = self.history_cap;
+        let rows = self.size.rows as usize;
+        let Some(bf) = self.block_feed.as_ref() else { return false };
+        if bf.stale {
+            return false;
+        }
+        let headroom = (cap / 16).clamp(rows + 2, 512.max(rows + 2));
+        let want = need.saturating_add(bf.sync_debt).max(headroom);
+        let keep = cap.saturating_sub(1).saturating_sub(want);
+        if keep < cap / 2 {
+            return false;
+        }
+        self.drop_oldest_history(keep, cap);
+        true
     }
 
     /// Feed-time stale-cover prune (F2): covers strictly BELOW the cursor
@@ -782,6 +1308,15 @@ impl TermBackend {
         if !bf.enabled || bf.stale {
             bf.last_cursor_line = Some(cur);
             return;
+        }
+        if let Some((row, until)) = bf.resize_repaint {
+            if cur < row && std::time::Instant::now() < until {
+                // Mid-repaint: the rows are being rewritten with what they
+                // already show — nothing to prune yet.
+                bf.last_cursor_line = Some(cur);
+                return;
+            }
+            bf.resize_repaint = None;
         }
         let up_move = bf.last_cursor_line.is_some_and(|p| cur < p);
         bf.covers
@@ -907,6 +1442,8 @@ impl TermBackend {
         let line = walk_to_logical_start(&self.term, cmd_last, 64);
         let bf = self.block_feed.as_mut().unwrap();
         bf.saw_exec_since_pre = true;
+        // A command started: screen rewrites from here on are its own.
+        bf.resize_repaint = None;
         // A command is now running: the captured prompt end is DEAD until the
         // next prompt's 133;B re-captures it. Leaving the stale cell live let
         // `cursor_at_prompt_end()` spuriously match mid-render (the cursor
@@ -935,6 +1472,15 @@ impl TermBackend {
     /// this split-feed point IS where the prompt string ends and PSReadLine's
     /// input area begins (P3 §5.2).
     fn capture_prompt_end(&mut self) {
+        // r2-07: a 133;B parsed while a full-screen app owns the screen (a
+        // program inside tmux / a pager showing raw marks) is not this
+        // shell's prompt: the cursor is the ALT grid's, and capturing it
+        // wrote alt coordinates into the primary world's prompt end, which
+        // survived the alt exit (a cover armed against an arbitrary row).
+        // Every other capture already ignores the alt grid.
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
         let cur = self.term.grid().cursor.point;
         // v0.1.1 (H1 fix): the capture is provisional ONLY when it carries the
         // ConPTY-reorder SIGNATURE — the 133;B arrived before its prompt text,
@@ -961,6 +1507,8 @@ impl TermBackend {
                 // above); a trusted capture is left final. On non-racing
                 // machines this is a no-op — the capture was already correct.
                 bf.pending_prompt_end = suspicious;
+                // A fresh prompt: nothing typed at it yet.
+                bf.input_since_prompt_end = false;
             }
         }
     }
@@ -1384,8 +1932,11 @@ impl TermBackend {
                 // L6 belt: a cold-attach seed is authoritative — never let a
                 // stray outstanding upgrade clobber it at the next quiet gap.
                 bf.pending_prompt_end = false;
+                bf.input_since_prompt_end = false;
             }
         }
+        // The replayed row's decoration is already on screen.
+        self.note_prompt_tail();
     }
 
     /// Reclaimable typed input at the current prompt, or why not (P4 §2.3).
@@ -1409,7 +1960,11 @@ impl TermBackend {
         if self.term.mode().contains(TermMode::ALT_SCREEN) {
             return Reclaim::Unavailable;
         }
-        extract_input(&self.term, pe)
+        let tail: &[(usize, char)] = match &bf.prompt_tail {
+            Some((at, cells)) if *at == pe => cells,
+            _ => &[],
+        };
+        extract_input(&self.term, pe, tail)
     }
 
     /// D2C::StreamPos: create the feed lazily; scanning stays off until a
@@ -1424,6 +1979,8 @@ impl TermBackend {
         bf.next_off = Some(off);
         bf.replay_base_history = h;
         bf.replay_size = size;
+        bf.hints_pending = true;
+        bf.hint_remap = None;
     }
 
     /// Mint history covers + block anchors from restored-history hints
@@ -1438,6 +1995,12 @@ impl TermBackend {
     /// growth since the Replay parse (live output may precede this frame);
     /// stale/alt/resized-since-replay states drop the batch whole.
     pub fn apply_replay_hints(&mut self, mut hints: Vec<ReplayHint>) {
+        // r3-10: this attach's hints have landed — later resizes need no
+        // remap, and a remap built by an earlier one is consumed here.
+        let remap = self.block_feed.as_mut().and_then(|bf| {
+            bf.hints_pending = false;
+            bf.hint_remap.take()
+        });
         if hints.is_empty() {
             return;
         }
@@ -1447,12 +2010,21 @@ impl TermBackend {
         let rows = self.size.rows as i32;
         let delta = {
             let Some(bf) = self.block_feed.as_ref() else { return };
-            if !bf.enabled || bf.stale || alt || bf.replay_size != size_now {
+            if !bf.enabled || bf.stale || alt {
                 return;
             }
-            match hist_now.checked_sub(bf.replay_base_history) {
-                Some(d) => d as i32,
-                None => return, // history shrank since replay: unmappable
+            match &remap {
+                // A resize beat the hints: rows map through the remap it
+                // built, shifted by the output since (r3-10).
+                Some(m) => match hist_now.checked_sub(m.base_history) {
+                    Some(d) => d as i32,
+                    None => return,
+                },
+                None if bf.replay_size != size_now => return,
+                None => match hist_now.checked_sub(bf.replay_base_history) {
+                    Some(d) => d as i32,
+                    None => return, // history shrank since replay: unmappable
+                },
             }
         };
         hints.sort_by_key(|h| (h.row, h.start_off));
@@ -1465,7 +2037,13 @@ impl TermBackend {
         let mut covers: Vec<PresCover> = Vec::new();
         let mut verified_rows: Vec<i32> = Vec::new();
         for h in &hints {
-            let line = h.row - delta;
+            let line = match &remap {
+                Some(m) => match m.rows.get(&h.row) {
+                    Some(&at_base) => at_base - delta,
+                    None => continue, // its row left the ring in the reflow
+                },
+                None => h.row - delta,
+            };
             if line < -hist || line >= rows {
                 continue;
             }
@@ -1587,7 +2165,20 @@ impl TermBackend {
     pub fn pump_sync(&mut self) -> Option<std::time::Instant> {
         let deadline = self.parser.sync_timeout().sync_timeout()?;
         if std::time::Instant::now() >= deadline {
+            // r2-07: the held-back rows land now — make room for what the
+            // sync block owes first (see `parse_metered`).
+            let owed = self
+                .block_feed
+                .as_ref()
+                .filter(|f| !f.stale)
+                .map_or(0, |f| f.sync_debt);
+            if owed > 0 && self.history_size() + 1 + owed > self.history_cap {
+                self.make_room(0);
+            }
             self.parser.stop_sync(&mut self.term);
+            if let Some(bf) = self.block_feed.as_mut() {
+                bf.sync_debt = 0;
+            }
             // Deferred bytes just hit the grid: change-detectors keyed on
             // feed_gen (activity rescan) must observe this flush too.
             self.feed_gen = self.feed_gen.wrapping_add(1);
@@ -1595,6 +2186,8 @@ impl TermBackend {
             // anchors/covers/prompt_end shift must observe it NOW, not at the
             // next feed, or they paint one-frame-stale rows.
             self.track_scroll();
+            // r2-07: hooks deferred inside the flushed block run now.
+            self.settle_deferred(&[]);
             self.prune_stale_covers();
             self.drain_events();
             self.clear_live_selection_on_output();
@@ -1618,8 +2211,9 @@ impl TermBackend {
     }
 
     /// The bottom-most `max` non-blank screen rows, top-to-bottom, as plain
-    /// text. Used for the dashboard preview and prompt-signature detection.
+    /// text (test premises: the raw grid under the dashboard preview).
     /// Reads the live screen region (Line 0..rows), independent of scrollback.
+    #[cfg(test)]
     pub fn preview_lines(&self, max: usize) -> Vec<String> {
         let grid = self.term.grid();
         let cols = self.size.cols as usize;
@@ -1632,7 +2226,17 @@ impl TermBackend {
             let row = &grid[Line(line)];
             let mut s = String::with_capacity(cols);
             for col in 0..cols {
-                s.push(row[Column(col)].c);
+                let cell = &row[Column(col)];
+                // r2-07 (r2-09 request): a wide char's spacer cell is not a
+                // character — copying it put a phantom space after every CJK
+                // char and emoji in the dashboard preview.
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                s.push(cell.c);
             }
             let trimmed = s.trim_end();
             if trimmed.is_empty() {
@@ -1644,44 +2248,372 @@ impl TermBackend {
         out
     }
 
+    /// r3-06: a dashboard card's preview — the bottom-most `max` rows of the
+    /// live screen AS THE MAIN VIEW PRESENTS THEM (top to bottom), so a card
+    /// is a small tile of the same terminal, never a raw dump of the grid
+    /// under the covers:
+    /// - a history-covered command row is `Command(cmd)` (the view paints
+    ///   `❯ cwd cmd` there, never the raw `PS …> cmd` echo); the wrapped
+    ///   continuation rows of a long command belong to it and are dropped;
+    /// - a blank spacer row is dropped, and so is the live prompt row (the
+    ///   composer is the one prompt) — unless it holds text typed at the
+    ///   prompt and not sent, which reads `Command(text)`;
+    /// - `blank_line` is a further row the caller's composer blanks (its
+    ///   heuristic nested-shell prompt, a submit hold): dropped;
+    /// - the NEWEST command row is dropped when its command is `skip_newest`
+    ///   (the card's header line already names it — the same command twice,
+    ///   one above the other, was the judges' "duplicate command line");
+    /// - every other row is `Text`, in its cell colours.
+    ///
+    /// A hookless session has no covers and no prompt capture: its rows are
+    /// all `Text` (raw is honest where nothing is known).
+    pub fn dashboard_preview(
+        &self,
+        max: usize,
+        blank_line: Option<i32>,
+        skip_newest: Option<&str>,
+    ) -> Vec<PreviewRow> {
+        #[derive(Clone)]
+        enum Pres {
+            Raw,
+            Drop,
+            Cover(String),
+            Typed(String),
+        }
+        let grid = self.term.grid();
+        let cols = self.size.cols as usize;
+        let rows = self.size.rows as i32;
+        if max == 0 || rows <= 0 || cols == 0 {
+            return Vec::new();
+        }
+        // A few rows above the screen too: a covered command in history can
+        // wrap onto screen row 0.
+        let lo = (-8).max(-(grid.history_size() as i32));
+        let idx = |l: i32| (l - lo) as usize;
+        let mut pres = vec![Pres::Raw; (rows - lo) as usize];
+        let mut newest_cover: Option<i32> = None;
+        // The bare prompt strings this shell has shown (the text left of a
+        // verified cover's input column): a raw row that is EXACTLY one of
+        // them is a bare prompt row too. That is the asleep / exited card's
+        // last row — no live session, so no prompt capture marks it — and a
+        // superseded prompt the replay did not mark.
+        let mut prompts: Vec<String> = Vec::new();
+        // Covers and the prompt capture are PRIMARY-screen rows: over a
+        // full-screen app (claude, vim, htop) they would hide its rows.
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if let Some(bf) = self.block_feed.as_ref().filter(|f| !f.stale && !alt) {
+            let newest = bf.covers.iter().filter(|c| c.cmd.is_some()).max_by_key(|c| c.line);
+            newest_cover = newest.map(|c| c.line);
+            for i in self.healthy_covers_in(lo, rows - 1) {
+                let c = &bf.covers[i];
+                pres[idx(c.line)] = match &c.cmd {
+                    Some(cmd) => Pres::Cover(cmd.lines().next().unwrap_or("").trim().to_string()),
+                    None => Pres::Drop,
+                };
+                prompts.push(self.row_prefix_text(c.line, c.col).trim().to_string());
+            }
+            if let Some(c) = newest.filter(|c| {
+                c.line < lo
+                    && self.row_has_text_at(c.line, c.col, c.cmd.as_deref().unwrap_or("").lines().next().unwrap_or(""))
+            }) {
+                prompts.push(self.row_prefix_text(c.line, c.col).trim().to_string());
+            }
+            prompts.retain(|p| !p.is_empty());
+            if let Some((line, col)) = bf.prompt_end.filter(|&(l, _)| l >= lo && l < rows) {
+                // A provisional capture (the ConPTY reorder) may sit at col 0,
+                // where "the input" would be the prompt string itself.
+                let typed = if bf.pending_prompt_end {
+                    String::new()
+                } else {
+                    self.row_text_from(line, col)
+                };
+                pres[idx(line)] = if typed.is_empty() { Pres::Drop } else { Pres::Typed(typed) };
+            }
+        }
+        if let Some(l) = blank_line.filter(|&l| l >= lo && l < rows) {
+            pres[idx(l)] = Pres::Drop;
+        }
+        if !prompts.is_empty() {
+            for l in 0..rows {
+                if matches!(pres[idx(l)], Pres::Raw) && prompts.contains(&self.row_text_from(l, 0)) {
+                    pres[idx(l)] = Pres::Drop;
+                }
+            }
+        }
+        let skip = skip_newest.map(|s| s.lines().next().unwrap_or("").trim());
+        // The newest command's echo with no cover over it (an exited
+        // terminal whose restored rows were never anchored — its last row is
+        // `PS C:\…> exit`): `<prompt><cmd>`, where the header names `cmd` and
+        // what precedes it ends like a prompt. Only below the newest cover,
+        // only the newest such row, only that command.
+        if let Some(cmd) = skip.filter(|c| !c.is_empty() && !alt) {
+            for l in (0..rows).rev() {
+                match &pres[idx(l)] {
+                    Pres::Cover(_) => break,
+                    Pres::Raw => {
+                        let t = self.row_text_from(l, 0);
+                        let echo = t.strip_suffix(cmd).is_some_and(|head| {
+                            head.trim_end().ends_with(['>', '$', '#', '%', '\u{276f}'])
+                        });
+                        if echo {
+                            pres[idx(l)] = Pres::Drop;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Wrapped continuations of a covered / dropped row go with it.
+        let mut swallow = false;
+        for l in lo..rows {
+            let i = idx(l);
+            if swallow {
+                pres[i] = Pres::Drop;
+            }
+            let wraps = grid[Line(l)][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            swallow = wraps && !matches!(pres[i], Pres::Raw);
+        }
+        let mut out: Vec<PreviewRow> = Vec::new();
+        for l in (0..rows).rev() {
+            if out.len() >= max {
+                break;
+            }
+            match &pres[idx(l)] {
+                Pres::Drop => {}
+                Pres::Cover(c) => {
+                    if newest_cover == Some(l) && skip == Some(c.as_str()) {
+                        continue;
+                    }
+                    if !c.is_empty() {
+                        out.push(PreviewRow::Command(c.clone()));
+                    }
+                }
+                Pres::Typed(t) => out.push(PreviewRow::Command(t.clone())),
+                Pres::Raw => {
+                    if let Some(runs) = self.preview_runs(l) {
+                        out.push(PreviewRow::Text(runs));
+                    }
+                }
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    /// One screen row as colour runs (r3-06), trailing blanks trimmed; None
+    /// for a blank row. Whitespace never splits a run (a gap between two
+    /// red words is one run), and a run's colour is `None` for the default
+    /// foreground so the card can paint plain output in its own tone.
+    fn preview_runs(&self, line: i32) -> Option<Vec<(String, Option<egui::Color32>)>> {
+        let row = &self.term.grid()[Line(line)];
+        let mut runs: Vec<(String, Option<egui::Color32>)> = Vec::new();
+        for col in 0..self.size.cols as usize {
+            let cell = &row[Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let blank = cell.c == '\0' || cell.flags.contains(Flags::HIDDEN);
+            let ch = if blank { ' ' } else { cell.c };
+            if ch.is_whitespace() {
+                match runs.last_mut() {
+                    Some(r) => r.0.push(' '),
+                    None => runs.push((" ".to_string(), None)),
+                }
+                continue;
+            }
+            let fg = preview_fg(&self.theme, cell.fg, cell.flags);
+            match runs.last_mut() {
+                Some(r) if r.1 == fg => r.0.push(ch),
+                // A run of only spaces takes the colour of what follows.
+                Some(r) if r.0.trim().is_empty() => {
+                    r.0.push(ch);
+                    r.1 = fg;
+                }
+                _ => runs.push((ch.to_string(), fg)),
+            }
+        }
+        while let Some(r) = runs.last_mut() {
+            let keep = r.0.trim_end().len();
+            if keep == 0 {
+                runs.pop();
+            } else {
+                r.0.truncate(keep);
+                break;
+            }
+        }
+        (!runs.is_empty()).then_some(runs)
+    }
+
+    /// The row's text from `col` to its end, NULs as spaces, wide-char
+    /// spacers skipped, trimmed (r3-06: what was typed at the live prompt).
+    fn row_text_from(&self, line: i32, col: usize) -> String {
+        let row = &self.term.grid()[Line(line)];
+        let mut s = String::new();
+        for c in col..self.size.cols as usize {
+            let cell = &row[Column(c)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            s.push(if cell.c == '\0' { ' ' } else { cell.c });
+        }
+        s.trim().to_string()
+    }
+
+    /// r3-06: what the dashboard preview's PRESENTATION depends on besides
+    /// the grid bytes (`feed_gen`): a cover minted after its echo landed (the
+    /// composer converts its hold a few frames later — no byte arrives) or a
+    /// prompt capture changing must re-cut a cached preview.
+    pub fn preview_presentation_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Some(bf) = &self.block_feed {
+            bf.stale.hash(&mut h);
+            bf.covers.len().hash(&mut h);
+            bf.covers.last().map(|c| (c.line, c.col, c.cmd.is_some())).hash(&mut h);
+            bf.prompt_end.hash(&mut h);
+            bf.pending_prompt_end.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// r2-03: fold one chunk's OSC 7501 reports into the agent status, in
+    /// stream order: a root report sets it, `state=clear` (the CLI exiting)
+    /// clears it, sub-agent entries are not the session's state. A shell
+    /// prompt hook AFTER the last report (`prompt_at`) means the reporting
+    /// program is gone without having said so (killed, crashed) — cleared.
+    fn apply_agent_reports(&mut self, reports: Vec<(usize, Osc7501)>, prompt_at: Option<usize>) {
+        let mut last = None;
+        for (off, ev) in reports {
+            let Osc7501::Report(body) = ev else { continue };
+            match program_status::parse_report(&body) {
+                Some(Report::Root(st)) => self.agent = Some(st),
+                Some(Report::Clear) => self.agent = None,
+                Some(Report::Child) | None => continue,
+            }
+            last = Some(off);
+        }
+        if prompt_at.is_some_and(|p| last.is_none_or(|l| p > l)) {
+            self.agent = None;
+        }
+    }
+
+    /// r2-03: the agent CLI's own status (claude's OSC 7501 report), or None
+    /// when no agent is reporting on this terminal. A `Working` report that
+    /// no output has backed for `AGENT_WORKING_STALE` is dropped (see there);
+    /// the waiting states are quiet by nature and stand until the agent
+    /// changes them, exits, or a shell prompt returns.
+    pub fn agent_status(&self) -> Option<&AgentStatus> {
+        self.agent_status_at(std::time::Instant::now())
+    }
+
+    fn agent_status_at(&self, now: std::time::Instant) -> Option<&AgentStatus> {
+        let st = self.agent.as_ref()?;
+        if st.state == AgentState::Working
+            && self
+                .last_output_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= AGENT_WORKING_STALE)
+        {
+            return None;
+        }
+        Some(st)
+    }
+
+    /// r2-03: does the bottom of the screen show an agent's in-progress
+    /// spinner line (`row_agent_working`)? The heuristic Working cue for
+    /// agents that do not report their status. Callers gate it on the
+    /// terminal being a CLI session and on consumed bytes (a grid walk).
+    pub fn screen_shows_agent_working(&self) -> bool {
+        let grid = self.term.grid();
+        let cols = self.size.cols as usize;
+        let mut seen = 0usize;
+        let mut text = String::with_capacity(cols);
+        for line in (0..self.size.rows as i32).rev() {
+            if seen >= 12 {
+                break;
+            }
+            let row = &grid[Line(line)];
+            text.clear();
+            for c in 0..cols {
+                let cell = &row[Column(c)];
+                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    text.push(cell.c);
+                }
+            }
+            let t = text.trim_end_matches(|ch: char| ch == '\0' || ch.is_whitespace());
+            if t.is_empty() {
+                continue;
+            }
+            seen += 1;
+            if row_agent_working(t) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// r2-03: is an agent CLI live on this stream RIGHT NOW, as far as the
+    /// stream itself can tell — it reports its own status (OSC 7501), or the
+    /// latest exec hook launched one and no prompt has returned since. The
+    /// GUI ORs this into the daemon's attribution (`inner_cli`), which lags
+    /// the stream by a Snapshot round-trip and misses unattributable
+    /// launches. A signal for the CLI-session lane only: it never writes or
+    /// routes input by itself.
+    pub fn cli_live(&self) -> bool {
+        self.exec_cli || self.agent_status().is_some()
+    }
+
     /// Conservative, high-precision check for an interactive prompt that is
     /// waiting on the user (V-A NeedsYou). The signature table is deliberately
     /// tiny — a false positive ("needs you" when it doesn't) is worse than a
     /// miss, so only Claude Code's permission-prompt phrasing is matched.
     ///
+    /// r2-03: when the agent reports its own status (OSC 7501) that is the
+    /// verdict, both ways — blocked / done / error need the user, working and
+    /// idle do not, whatever the grid happens to show ("Do you want …" in
+    /// claude's own prose while it works is not a prompt). The phrase scan is
+    /// the fallback for agents that do not report.
+    ///
     /// Allocation-free (UX HIGH-3): the caller runs this across the whole
     /// terminal fleet, so it walks cells directly instead of building per-row
     /// Strings; same semantics as matching against `preview_lines(8)`.
     pub fn looks_like_prompt(&self) -> bool {
-        const SIGS: &[&str] = &["Do you want", "\u{276f} 1. Yes"];
-        let title = self.title.as_deref().unwrap_or("");
-        if SIGS.iter().any(|s| title.contains(s)) {
+        if let Some(st) = self.agent_status() {
+            return st.needs_user();
+        }
+        if self.title.as_deref().is_some_and(row_needs_you) {
             return true;
         }
         let grid = self.term.grid();
         let cols = self.size.cols as usize;
         let rows = self.size.rows as i32;
         let mut seen = 0usize;
+        // One buffer reused across rows (amortised allocation-free); wide
+        // glyphs' spacer cells are skipped so a row reads as it renders.
+        let mut text = String::with_capacity(cols);
         for line in (0..rows).rev() {
             if seen >= 8 {
                 break;
             }
             let row = &grid[Line(line)];
-            // Trailing-trimmed length: the row is "blank" (skipped, not
-            // counted toward the 8) when every cell is whitespace/NUL.
-            let len = (0..cols)
-                .rev()
-                .find(|&c| {
-                    let ch = row[Column(c)].c;
-                    !(ch == '\0' || ch.is_whitespace())
-                })
-                .map(|c| c + 1)
-                .unwrap_or(0);
-            if len == 0 {
+            text.clear();
+            for c in 0..cols {
+                let cell = &row[Column(c)];
+                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    text.push(cell.c);
+                }
+            }
+            // The row is "blank" (skipped, not counted toward the 8) when
+            // every cell is whitespace/NUL.
+            let t = text.trim_end_matches(|ch: char| ch == '\0' || ch.is_whitespace());
+            if t.is_empty() {
                 continue;
             }
             seen += 1;
-            if SIGS.iter().any(|sig| row_contains(row, len, sig)) {
+            if row_needs_you(t) {
                 return true;
             }
         }
@@ -1827,6 +2759,7 @@ impl TermBackend {
             }
             return None;
         }
+        let (old_cols, old_rows) = (self.size.cols, self.size.rows);
         self.size = GridSize {
             cols,
             rows,
@@ -1847,10 +2780,23 @@ impl TermBackend {
         // prompt_end from alt coordinates and leak garbage past alt-exit.
         // C2 resizes under alt on every strip collapse, so this is now a
         // systematic path, not a drag-resize corner.
-        let clean_prompt = !self.term.mode().contains(TermMode::ALT_SCREEN)
-            && self.cursor_at_prompt_end();
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let clean_prompt = !alt && self.cursor_at_prompt_end();
         let pre = self.pre_resize_ordinals();
         let pre_covers = self.pre_resize_cover_ordinals();
+        let pre_hints = self.pre_resize_hint_ordinals();
+        // r2-07: a rows-only GROW keeps content on its lines (conhost
+        // parity, below) — but alacritty's `Term::resize` rotates the
+        // selection down by the rows it pulls from scrollback, and the
+        // conhost undo pushes those rows back WITHOUT rotating it back:
+        // every maximize / taller drag / strip collapse slid the highlight
+        // and the copied text off the text it was made on. Content lines
+        // are unchanged by that path, so the pre-resize selection is exact
+        // there. (A column change reflows, and alacritty drops the
+        // selection itself; a rows shrink rotates correctly.)
+        let keep_selection = (cols == old_cols && rows > old_rows)
+            .then(|| self.term.selection.clone())
+            .flatten();
         // Row GROWTH runs with alacritty's history-pull UNDONE
         // (serialize::resize_conhost — ONE implementation shared with the
         // daemon mirror and the restore/dead-attach scratch parses): alacritty
@@ -1868,6 +2814,9 @@ impl TermBackend {
             cols as usize,
             rows as usize,
         );
+        if keep_selection.is_some() {
+            self.term.selection = keep_selection;
+        }
         self.apply_resize_ordinals(pre);
         // Presentational covers ride the SAME ordinal remap as anchors (the
         // resize-drops-covers smoking gun: the user resizes constantly, and
@@ -1878,8 +2827,25 @@ impl TermBackend {
         // spacer: the bare-prompt sig still there and the input area blank)
         // — the genuinely un-remappable drop to the honest raw row.
         self.apply_resize_cover_ordinals(pre_covers);
+        self.apply_resize_hint_ordinals(pre_hints);
         let cur = self.term.grid().cursor.point;
+        let h = self.term.grid().history_size();
         if let Some(bf) = self.block_feed.as_mut() {
+            // r2-07: everything history-relative above (anchors, covers,
+            // prompt_end) is now in POST-resize coordinates — re-baseline
+            // the scroll tracker unconditionally. `apply_resize_ordinals`
+            // only did so when anchors existed, so with none (a fresh
+            // shell, a cold-attach seed, spacers only) the rows the resize
+            // itself pushed into history were shifted AGAIN on the next
+            // feed. Under alt the active grid is the alt one; the alt-exit
+            // resync in `track_scroll` owns the baseline there.
+            if !alt {
+                bf.last_history = h;
+            }
+            // The cursor's column relative to the wrap edge is unknown at
+            // the new width: the scroll meter re-primes (counts one up front).
+            bf.meter.primed = false;
+            bf.meter.cells = 0;
             bf.prompt_end = clean_prompt.then_some((cur.line.0, cur.column.0));
             // A prompt-render window can't survive a reflow (the incoming
             // row is unmappable mid-render) — drop, the ~15ms flash is
@@ -1888,6 +2854,10 @@ impl TermBackend {
             // Reflow moved the cursor row: re-baseline the up-move detector
             // so the next feed can't read the jump as a screen rewrite.
             bf.last_cursor_line = Some(cur.line.0);
+            // The PTY resize this returns makes conhost repaint the screen
+            // from its top row: hold the up-move prune until it is done.
+            bf.resize_repaint = (!alt)
+                .then(|| (cur.line.0, std::time::Instant::now() + RESIZE_REPAINT_WINDOW));
         }
         Some((cols, rows))
     }
@@ -1992,6 +2962,77 @@ impl TermBackend {
             .collect();
         if let Some(bf) = self.block_feed.as_mut() {
             bf.covers = verified;
+        }
+    }
+
+    /// r3-10, PRE-resize while this attach's hints are still in flight:
+    /// every logical-line start's ordinal (bottom-up, the anchors' own
+    /// scheme), keyed by its REPLAY row — through the remap an earlier
+    /// resize built, else through the history growth since the Replay (the
+    /// no-resize rule of `apply_replay_hints`). None = no hints pending
+    /// (the common case: nothing is walked). An unmappable state (history
+    /// shrank, alt screen) yields an empty table: the batch will drop.
+    fn pre_resize_hint_ordinals(&self) -> Option<Vec<(i32, u32)>> {
+        let bf = self.block_feed.as_ref()?;
+        if !bf.hints_pending {
+            return None;
+        }
+        if bf.stale || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return Some(Vec::new());
+        }
+        let hist = self.term.grid().history_size();
+        let bottom = self.term.bottommost_line().0;
+        let mut ord_of: std::collections::HashMap<i32, u32> = std::collections::HashMap::new();
+        let mut count = 0u32;
+        for r in (-(hist as i32)..=bottom).rev() {
+            if is_countable_start(&self.term, r) {
+                count += 1;
+                ord_of.insert(r, count);
+            }
+        }
+        let out = match &bf.hint_remap {
+            Some(m) => match hist.checked_sub(m.base_history) {
+                Some(grew) => m
+                    .rows
+                    .iter()
+                    .filter_map(|(&replay_row, &at_base)| {
+                        ord_of.get(&(at_base - grew as i32)).map(|&o| (replay_row, o))
+                    })
+                    .collect(),
+                None => Vec::new(),
+            },
+            None => match hist.checked_sub(bf.replay_base_history) {
+                Some(grew) => ord_of.iter().map(|(&r, &o)| (r + grew as i32, o)).collect(),
+                None => Vec::new(),
+            },
+        };
+        Some(out)
+    }
+
+    /// r3-10, POST-resize: each pending replay row's ordinal → its new row
+    /// (the same bottom-up walk `apply_resize_ordinals` uses), stored as the
+    /// remap the late hints will map through.
+    fn apply_resize_hint_ordinals(&mut self, pre: Option<Vec<(i32, u32)>>) {
+        let Some(pre) = pre else { return };
+        let max_ord = pre.iter().map(|&(_, o)| o).max().unwrap_or(0);
+        let bottom = self.term.bottommost_line().0;
+        let history = self.term.grid().history_size();
+        let mut row_of_ord: Vec<Option<i32>> = vec![None; max_ord as usize + 1];
+        let mut count = 0u32;
+        let mut r = bottom;
+        while r >= -(history as i32) && count < max_ord {
+            if is_countable_start(&self.term, r) {
+                count += 1;
+                row_of_ord[count as usize] = Some(r);
+            }
+            r -= 1;
+        }
+        let rows = pre
+            .into_iter()
+            .filter_map(|(replay_row, o)| row_of_ord[o as usize].map(|row| (replay_row, row)))
+            .collect();
+        if let Some(bf) = self.block_feed.as_mut() {
+            bf.hint_remap = Some(HintRemap { rows, base_history: history });
         }
     }
 
@@ -2236,7 +3277,7 @@ impl TermBackend {
         self.term.grid_mut().clear_history();
         self.clear_selection(); // its coordinates just died
         self.jump_flash = None;
-        self.feed_gen += 1; // grid changed: activity/prompt rescans re-run
+        self.feed_gen = self.feed_gen.wrapping_add(1); // grid changed: activity/prompt rescans re-run
         if let Some(bf) = self.block_feed.as_mut() {
             bf.anchors.retain(|a| a.line >= 0);
             if bf.prompt_end.is_some_and(|(l, _)| l < 0) {
@@ -2394,28 +3435,139 @@ impl TermBackend {
     }
 }
 
-/// True when the row's first `len` cells contain `sig` as a contiguous char
-/// sequence — the cell-walk equivalent of building the row's String and
-/// calling `contains` (allocation-free; UX HIGH-3).
-fn row_contains(
-    row: &alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell>,
-    len: usize,
-    sig: &str,
-) -> bool {
-    let m = sig.chars().count();
-    if m == 0 || m > len {
+/// r2-03: does one screen row (trailing-trimmed) show an agent / installer
+/// prompt that is waiting on the user — the phrase-scan FALLBACK of
+/// `looks_like_prompt` for programs that do not report their own status?
+///
+/// Structural shapes only, never bare prose (corpus B03-signature-in-shell-
+/// output: "Do you want to contribute?" in a README is not a prompt):
+///   - the agents' own decision phrases (claude permission / edit / trust /
+///     plan, codex and gemini approvals, claude's AskUserQuestion footer);
+///   - a menu cursor parked on a numbered option — `❯ 2. `, `› 1. `,
+///     `● 1. ` (claude, codex, gemini; any option, so moving the cursor
+///     off option 1 does not drop the signal — corpus B03-askuserquestion-
+///     miss / B03-other-agent-prompts);
+///   - a "Do you want …" question that ENDS in a y/n answer slot (apt,
+///     installers) — the one prose form that is a prompt by construction.
+fn row_needs_you(t: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "Do you want to proceed?",
+        "Do you want to make this edit",
+        "Do you want to create",
+        "Do you trust the files",
+        "Would you like to proceed?",
+        "Would you like to run the following command?",
+        "Allow execution of",
+        "Enter to select",
+    ];
+    if PHRASES.iter().any(|p| t.contains(p)) {
+        return true;
+    }
+    if menu_cursor_on_option(t) {
+        return true;
+    }
+    // r3-04: the slot may be followed by the read's own `: ` / `? `
+    // (PowerShell's `Read-Host` appends `: `; `read -p "… [y/N]? "`).
+    // (Neon r3-04 #2: the fullwidth `：`/`？` and a box border too.)
+    let tail = t.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(c, ':' | '?' | '\u{ff1a}' | '\u{ff1f}' | '\u{2502}' | '\u{2503}' | '\u{2551}')
+    });
+    t.contains("Do you want")
+        && ["[Y/n]", "[y/N]", "[y/n]", "[Y/N]", "(y/n)", "(Y/n)", "(y/N)", "(Y/N)"]
+            .iter()
+            .any(|s| tail.ends_with(s))
+}
+
+/// r2-03: does one screen row show an agent CLI's IN-PROGRESS spinner line —
+/// the heuristic "working" cue for agents that do not report their status
+/// (every ConPTY tab, see `daemon::program_status`)? Two shapes:
+///   - a status glyph, a space, then a Capitalised verb ending in `…`
+///     (`✻ Cogitating… (23s · ↓ 1.2k tokens)`, `· Brewing…`) — claude's
+///     spinner, whose verbs are user-configurable (`spinnerVerbs`), so the
+///     SHAPE is matched, never a verb list. The finished line is past tense
+///     without the ellipsis (`✻ Worked for 1m 3s`);
+///   - an interrupt hint (`esc to interrupt`), which claude's older spinner,
+///     codex's `Working (5s • Esc to interrupt)` and gemini's `(esc to
+///     cancel, 5s)` all show only while a turn runs.
+fn row_agent_working(t: &str) -> bool {
+    let lower_hit = |needle: &str| {
+        t.as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    };
+    if lower_hit("esc to interrupt") || lower_hit("(esc to cancel,") {
+        return true;
+    }
+    let s = t.trim_start();
+    let mut cs = s.chars();
+    let Some(glyph) = cs.next() else { return false };
+    if glyph.is_alphanumeric() || glyph.is_ascii_punctuation() && glyph != '*' {
         return false;
     }
-    for start in 0..=(len - m) {
-        if sig
-            .chars()
-            .enumerate()
-            .all(|(k, want)| row[Column(start + k)].c == want)
-        {
-            return true;
+    let rest = cs.as_str();
+    let Some(word) = rest.strip_prefix(' ') else { return false };
+    let Some((verb, _)) = word.split_once('\u{2026}') else { return false };
+    let mut vc = verb.chars();
+    vc.next().is_some_and(char::is_uppercase)
+        && verb.len() >= 3
+        && vc.all(|c| c.is_alphabetic() || c == '\'' || c == '-')
+}
+
+/// `❯` / `›` / `●`, optional spaces, digits, `. ` — a TUI menu cursor on a
+/// numbered option.
+fn menu_cursor_on_option(t: &str) -> bool {
+    t.match_indices(['\u{276f}', '\u{203a}', '\u{25cf}']).any(|(i, m)| {
+        let rest = t[i + m.len()..].trim_start_matches(' ');
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && rest[digits..].starts_with(". ")
+    })
+}
+
+/// r3-06: one row of a dashboard card's preview
+/// (`TermBackend::dashboard_preview`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PreviewRow {
+    /// Output, as colour runs; `None` = the default foreground.
+    Text(Vec<(String, Option<egui::Color32>)>),
+    /// A command row, painted `❯ cmd` like the main view's history cover.
+    Command(String),
+}
+
+impl PreviewRow {
+    /// The row's characters (a Command without its `❯`).
+    #[cfg(test)]
+    pub fn text(&self) -> String {
+        match self {
+            PreviewRow::Text(runs) => runs.iter().map(|r| r.0.as_str()).collect(),
+            PreviewRow::Command(c) => c.clone(),
         }
     }
-    false
+}
+
+/// A preview cell's glyph colour (r3-06): the grid's own palette (bold as
+/// bright, faint at 66%), or `None` for the default foreground — plain
+/// output takes the card's tone. Reverse video reads as plain (the card
+/// paints no cell fills, so a swapped fg would be the background colour).
+fn preview_fg(
+    theme: &TerminalTheme,
+    fg: alacritty_terminal::vte::ansi::Color,
+    flags: Flags,
+) -> Option<egui::Color32> {
+    use alacritty_terminal::vte::ansi::{Color, NamedColor};
+    if flags.contains(Flags::INVERSE)
+        || matches!(
+            fg,
+            Color::Named(
+                NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::DimForeground
+            )
+        )
+    {
+        return None;
+    }
+    let fg = if flags.contains(Flags::BOLD) { theme.bold_variant(fg) } else { fg };
+    let c = theme.get_color(fg);
+    Some(if flags.contains(Flags::DIM) { c.linear_multiply(0.66) } else { c })
 }
 
 /// Insert a presentational cover, deduped by grid line (a later cover for the
@@ -2465,7 +3617,19 @@ const RECLAIM_ROW_CAP: i32 = 64;
 /// caret is real text (Home/arrows) ⇒ refuse. Customized prediction colors
 /// without either attribute fail toward refusal — convenience lost, never
 /// wrong text.
-pub fn extract_input<L: EventListener>(term: &Term<L>, prompt_end: (i32, usize)) -> Reclaim {
+///
+/// r2-07: `tail` lists the cells (column, char) that were painted right of
+/// the cursor while it sat at the prompt end with an EMPTY input buffer —
+/// prompt decoration such as zsh's RPROMPT (`[main] 12:00` at the right
+/// margin), never input. On the prompt row such a cell, still showing the
+/// same char, no longer reads as text past the caret: raw-typed `git st`
+/// under an RPROMPT used to refuse as `CursorMidLine`, and the composer then
+/// cleared the user's text instead of reclaiming it.
+pub fn extract_input<L: EventListener>(
+    term: &Term<L>,
+    prompt_end: (i32, usize),
+    tail: &[(usize, char)],
+) -> Reclaim {
     let grid = term.grid();
     let cur = grid.cursor.point;
     let (pl, pc) = prompt_end;
@@ -2508,11 +3672,14 @@ pub fn extract_input<L: EventListener>(term: &Term<L>, prompt_end: (i32, usize))
     }
     {
         let row = &grid[Line(cur.line.0)];
+        // The decoration was recorded on the prompt row only.
+        let tail = if cur.line.0 == pl { tail } else { &[] };
         for c in cur.column.0..cols {
             let cell = &row[Column(c)];
             if cell.c != ' '
                 && cell.c != '\0'
                 && !cell.flags.intersects(Flags::DIM | Flags::ITALIC)
+                && !tail.contains(&(c, cell.c))
             {
                 return Reclaim::CursorMidLine;
             }
@@ -2626,7 +3793,7 @@ mod tests {
         assert!(!b.looks_like_prompt(), "empty grid is quiet");
         b.advance(b"PS C:\\> ");
         assert!(!b.looks_like_prompt(), "a plain prompt is not NeedsYou");
-        b.advance(b"\r\nDo you want to allow this?\r\n");
+        b.advance(b"\r\nDo you want to proceed?\r\n");
         assert!(b.looks_like_prompt(), "signature row matches");
         // Blank rows between content don't consume the 8-row budget.
         b.advance(b"\r\n\r\n\r\nmore\r\n");
@@ -2642,6 +3809,181 @@ mod tests {
         // Title signature still matches.
         b.title = Some("Do you want to proceed?".into());
         assert!(b.looks_like_prompt());
+    }
+
+    /// r2-07 (r2-09 request): the dashboard preview reads wide chars as
+    /// they display — no phantom space after each CJK char or emoji.
+    #[test]
+    fn preview_lines_skip_wide_char_spacers() {
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance("日本語 ok 🚀!".as_bytes());
+        assert_eq!(b.preview_lines(1), vec!["日本語 ok 🚀!".to_string()]);
+    }
+
+    /// r2-03: the phrase-scan fallback reads prompt SHAPES — agent decision
+    /// phrases, a menu cursor on any numbered option, a "Do you want …"
+    /// ending in a y/n slot — never bare prose; wide glyphs do not break it.
+    #[test]
+    fn needs_you_fallback_shapes() {
+        for yes in [
+            " Do you want to proceed?",
+            "\u{276f} 2. Yes, and don't ask again",
+            "\u{203a} 1. Yes, proceed (y)",
+            "\u{25cf} 1. Yes, allow once",
+            "Enter to select \u{b7} Tab/Arrow keys to navigate \u{b7} Esc to cancel",
+            "Do you want to continue? [Y/n]",
+            "Would you like to run the following command?",
+            "Allow execution of: 'systemctl'?",
+            // r3-04: the round-2 regression — `Read-Host` appends `: `.
+            "Do you want to deploy release 2.14.0 to prod-bot-1? [y/N]:",
+            "Do you want to deploy release 2.14.0 to prod-bot-1? [y/N]: ",
+            "Do you want to continue [Y/n]? ",
+            "Do you want to overwrite it? (Y/N) ",
+            "Do you want to continue? [Y/n]\u{ff1a}",
+        ] {
+            assert!(row_needs_you(yes), "{yes}");
+        }
+        for no in [
+            "Do you want to contribute? See CONTRIBUTING.md",
+            "Do you want me to also update the docs?",
+            "\u{276f} cargo build",
+            "\u{25cf} Bash(systemctl restart bot)",
+            "1. Yes",
+            "Do you want [y/N] support? It ships in 2.0.",
+            "Do you want to deploy release 2.14.0 to prod-bot-1? [y/N]: y",
+        ] {
+            assert!(!row_needs_you(no), "{no}");
+        }
+        // A wide glyph before the phrase: its spacer cell is skipped, so the
+        // row still reads as rendered.
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance("\u{1f916} Do you want to proceed?\r\n".as_bytes());
+        assert!(b.looks_like_prompt());
+    }
+
+    /// r2-03: the heuristic Working cue — claude's spinner SHAPE (any verb,
+    /// they are user-configurable), the interrupt hints of claude / codex /
+    /// gemini — and never the finished line, prose, or a shell prompt.
+    #[test]
+    fn agent_working_spinner_shapes() {
+        for yes in [
+            "\u{273b} Cogitating\u{2026} (23s \u{b7} \u{2193} 1.2k tokens \u{b7} esc to interrupt)",
+            "\u{2722} Brewing\u{2026}",
+            "\u{b7} Dilly-dallying\u{2026} (3s)",
+            "* Clauding\u{2026}",
+            "\u{2022} Working (5s \u{2022} Esc to interrupt)",
+            "\u{280b} Thinking (esc to cancel, 5s)",
+        ] {
+            assert!(row_agent_working(yes), "{yes}");
+        }
+        for no in [
+            "\u{273b} Worked for 1m 3s",
+            "\u{273b} Brewed for 12s",
+            "Loading\u{2026}",
+            "root@vps-trader:/root/bot# ",
+            "> ",
+            "- Reading\u{2026}",
+            "\u{25cf} Bash(systemctl restart bot)",
+            "\u{273b} it\u{2026}",
+        ] {
+            assert!(!row_agent_working(no), "{no}");
+        }
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance("\u{273b} Cogitating\u{2026} (2s)\r\n\r\n> \r\n".as_bytes());
+        assert!(b.screen_shows_agent_working());
+        b.advance("\r\n\u{273b} Worked for 2s\r\n".as_bytes());
+        b.advance(b"\x1b[2J\x1b[H> \r\n");
+        assert!(!b.screen_shows_agent_working());
+    }
+
+    fn status(body: &str) -> Vec<u8> {
+        format!("\x1b]7501;{body}\x07").into_bytes()
+    }
+
+    /// r2-03: claude's own OSC 7501 report drives the agent status — set by
+    /// the id-less root report, untouched by sub-agent entries, cleared by
+    /// `state=clear` (its exit) — even split mid-sequence across frames.
+    #[test]
+    fn agent_status_follows_the_reports() {
+        let mut b = TermBackend::new(GridSize::default());
+        assert!(b.agent_status().is_none(), "no agent until one reports");
+        // claude's first report: clear, then the root.
+        let mut first = status("state=clear");
+        first.extend(status("state=working:app=claude-code:progress=10"));
+        let (a, z) = first.split_at(first.len() - 7);
+        b.advance_live(a);
+        b.advance_live(z);
+        let st = b.agent_status().expect("working");
+        assert_eq!(st.state, AgentState::Working);
+        assert_eq!(st.app.as_deref(), Some("claude-code"));
+        // A sub-agent entry is not the session's state.
+        b.advance_live(&status("id=task1:state=blocked:kind=question"));
+        assert_eq!(b.agent_status().unwrap().state, AgentState::Working);
+        b.advance_live(&status("state=blocked:app=claude-code:kind=permission"));
+        let st = b.agent_status().unwrap();
+        assert_eq!((st.state, st.kind), (AgentState::Blocked, Some(program_status::BlockKind::Permission)));
+        b.advance_live(&status("state=clear"));
+        assert!(b.agent_status().is_none(), "exit clears");
+    }
+
+    /// r2-03: with a live report, NeedsYou is the agent's verdict both ways:
+    /// blocked / done / error need the user; working and idle do not, even
+    /// with permission-prompt phrasing on the grid (claude's own prose). No
+    /// report ⇒ the phrase scan, unchanged.
+    #[test]
+    fn agent_status_is_the_needs_you_verdict() {
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance_live(b" Do you want to proceed?\r\n \xe2\x9d\xaf 1. Yes\r\n");
+        assert!(b.looks_like_prompt(), "fallback: the phrase scan");
+        b.advance_live(&status("state=working:app=claude-code"));
+        assert!(!b.looks_like_prompt(), "working: a stale dialog on screen is not the verdict");
+        for (s, want) in [
+            ("blocked:kind=permission", true),
+            ("blocked:kind=question", true),
+            ("done", true),
+            ("error", true),
+            ("idle", false),
+            ("working", false),
+        ] {
+            b.advance_live(&status(&format!("state={s}:app=claude-code")));
+            assert_eq!(b.looks_like_prompt(), want, "{s}");
+        }
+        b.advance_live(&status("state=clear"));
+        assert!(b.looks_like_prompt(), "after exit: the phrase scan again");
+    }
+
+    /// r2-03: a status the stream stopped backing does not outlive its
+    /// program — a shell prompt hook after it clears it (claude killed with
+    /// no `state=clear`), a report AFTER the prompt in the same chunk
+    /// stands, and a `Working` with no output for AGENT_WORKING_STALE ages
+    /// out (the waiting states never age: they are quiet by nature).
+    #[test]
+    fn agent_status_ends_with_its_program() {
+        let mut b = bhist(80, 24, 100);
+        b.advance_live(&status("state=done:app=claude-code"));
+        assert!(b.agent_status().is_some());
+        b.advance_live(&hook("pre", r#"{"e":137,"n":1,"d":"/root"}"#));
+        assert!(b.agent_status().is_none(), "the shell is back: the agent is gone");
+        let mut chunk = hook("pre", r#"{"e":0,"n":2,"d":"/root"}"#);
+        chunk.extend(status("state=idle:app=claude-code"));
+        b.advance_live(&chunk);
+        assert!(b.agent_status().is_some(), "a report after the prompt stands");
+        let mut chunk = status("state=working:app=claude-code");
+        chunk.extend(b"\x1b]133;A\x07");
+        b.advance_live(&chunk);
+        assert!(b.agent_status().is_none(), "133;A after the report ends it");
+
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance_live(&status("state=working:app=claude-code"));
+        let t = b.last_output_at.unwrap();
+        assert!(b.agent_status_at(t + AGENT_WORKING_STALE / 2).is_some());
+        assert!(b.agent_status_at(t + AGENT_WORKING_STALE).is_none(), "stale working");
+        b.advance_live(&status("state=blocked:app=claude-code"));
+        let t = b.last_output_at.unwrap();
+        assert!(
+            b.agent_status_at(t + AGENT_WORKING_STALE * 100).is_some(),
+            "waiting states never age"
+        );
     }
 
     #[test]
@@ -2938,14 +4280,15 @@ mod tests {
             -h,
             "anchor shifted by exactly the history delta"
         );
-        // Scroll past what the ring can track: the anchor must disappear
-        // (never drift) — saturation clears + marks stale.
+        // Scroll past the ring: the anchor's row is freed and the anchor
+        // with it (never drift). r2-07: the oldest rows are freed before
+        // the ring fills, so the feed itself stays live.
         for i in 0..120 {
             b.advance_live(format!("m{i}\r\n").as_bytes());
         }
         let f = b.block_feed.as_ref().unwrap();
         assert!(f.anchors.is_empty(), "anchor survived past the ring");
-        assert!(f.stale);
+        assert!(!f.stale, "r2-07: no saturation, the feed stays live");
     }
 
     /// r2-M1: the idle shrink truly frees history rows and clears every
@@ -2974,19 +4317,106 @@ mod tests {
         assert!(b.shrink_history_for_idle(), "first shrink reports work done");
         assert!(b.history_size() <= 2_000, "rows past the ceiling are freed");
         let f = b.block_feed.as_ref().unwrap();
-        assert!(f.anchors.is_empty() && f.covers.is_empty());
-        assert!(f.prompt_end.is_none());
-        assert!(f.stale, "in-grid chrome degrades honestly until the next Reset");
+        // r2-07: the anchor sat ~3000 rows up — past the kept tail — so it
+        // died with its row; nothing else was touched and the feed is live.
+        assert!(f.anchors.is_empty(), "the anchor on a freed row died with it");
+        assert!(!f.stale, "a shrink renumbers nothing: the feed stays live");
         assert_ne!(b.feed_gen, gen_before, "paint/preview caches re-key");
         assert!(!b.shrink_history_for_idle(), "idempotent");
         // The grid still parses fine at the reduced cap.
         b.advance_live(b"still alive\r\n");
     }
 
+    /// r2-07: the idle shrink on a SHORT scrollback (the common dead or
+    /// asleep terminal) frees nothing and must change nothing: covers,
+    /// anchors and the selection stay exactly on their rows. It used to
+    /// stale the feed and wipe every cover, so a dead terminal's
+    /// `❯ cwd cmd` history snapped back to raw prompt rows on the first
+    /// Snapshot after it died.
+    #[test]
+    fn idle_shrink_keeps_covers_anchors_and_selection_it_does_not_free() {
+        let mut b = bhist(40, 5, 10_000);
+        b.advance_live(&prompt_frame(1));
+        b.advance_live(b"ls");
+        let row = b.cursor_line();
+        b.add_history_cover(row, 8, None, "ls".into());
+        let mut data = b"\r\n".to_vec();
+        data.extend(exec_hook("ls"));
+        b.advance_live(&data);
+        for i in 0..12 {
+            b.advance_live(format!("out{i}\r\n").as_bytes());
+        }
+        let covers_before: Vec<i32> = b.healthy_covers().iter().map(|c| c.line).collect();
+        let anchors_before: Vec<i32> = anchors(&b).iter().map(|a| a.line).collect();
+        assert_eq!(covers_before.len(), 1, "premise: the history cover is live");
+        assert!(covers_before[0] < 0, "premise: it scrolled into history");
+        assert_eq!(anchors_before.len(), 1, "premise: one anchor");
+        b.start_selection(SelectionType::Lines, 0.0, 16.0 + 1.0);
+        let sel_before = b.selection_text();
+        assert!(sel_before.is_some(), "premise: a selection");
+
+        assert!(b.shrink_history_for_idle());
+        let f = b.block_feed.as_ref().unwrap();
+        assert!(!f.stale, "nothing freed ⇒ nothing degraded");
+        assert_eq!(
+            b.healthy_covers().iter().map(|c| c.line).collect::<Vec<_>>(),
+            covers_before,
+            "the history cover still paints on its row"
+        );
+        assert_eq!(anchors(&b).iter().map(|a| a.line).collect::<Vec<_>>(), anchors_before);
+        assert_eq!(b.selection_text(), sel_before, "the selection is untouched");
+    }
+
     /// Restored-history hints (D2C::ReplayAnchors): verified hints mint
     /// history covers + block anchors on the replayed rows; a spacer hint
     /// blanks its bare-prompt row; mismatched hints (row no longer shows the
     /// command) vanish without a trace.
+    #[test]
+    fn replay_hints_survive_a_resize_that_beats_them() {
+        // r3-10: the hints are computed on a worker after the Replay; a
+        // corrective resize (cold start at another window size or DPI, the
+        // screenshot rig's "transient grid") used to land first and the
+        // whole batch dropped — no covers, no exit chips, no gutter.
+        let mut b = TermBackend::new_with_history(
+            GridSize { cols: 40, rows: 6, cell_width: 8.0, cell_height: 16.0 },
+            100,
+        );
+        b.advance(b"PS C:\\> echo hi\r\nhi\r\nPS C:\\> dir\r\nf1\r\nf2\r\nPS C:\\> ");
+        b.set_stream_pos(500);
+        b.enable_block_scan();
+        let hints = || {
+            vec![
+                ReplayHint {
+                    start_off: 100,
+                    row: 0,
+                    col: 8,
+                    cmd: Some("echo hi".into()),
+                    cwd: Some("C:\\".into()),
+                },
+                ReplayHint {
+                    start_off: 200,
+                    row: 2,
+                    col: 8,
+                    cmd: Some("dir".into()),
+                    cwd: Some("C:\\".into()),
+                },
+            ]
+        };
+        // Shorter (rows scroll into history) and narrower, then live output.
+        b.resize_to(egui::vec2(30.0 * 8.0, 4.0 * 16.0), egui::vec2(8.0, 16.0));
+        b.resize_to(egui::vec2(36.0 * 8.0, 4.0 * 16.0), egui::vec2(8.0, 16.0));
+        b.advance_live(b"\r\nlater\r\nPS C:\\> ");
+        b.apply_replay_hints(hints());
+        let f = b.block_feed.as_ref().unwrap();
+        assert_eq!(f.anchors.len(), 2, "both blocks anchor after the resizes");
+        assert_eq!(row_text(&b, f.anchors[0].line), "PS C:\\> echo hi");
+        assert_eq!(row_text(&b, f.anchors[1].line), "PS C:\\> dir");
+        let covers = b.healthy_covers();
+        assert_eq!(covers.len(), 2, "both history covers minted");
+        // A later resize (hints already applied) needs no remap.
+        assert!(b.block_feed.as_ref().unwrap().hint_remap.is_none());
+    }
+
     #[test]
     fn replay_hints_mint_covers_anchors_and_drop_mismatches() {
         let mut b = TermBackend::new_with_history(
@@ -3085,7 +4515,8 @@ mod tests {
         assert_eq!(f.anchors.len(), 1, "re-based hint verified and minted");
         assert_eq!(f.anchors[0].line, -d, "row re-based by the history growth");
 
-        // Resize between replay and hints ⇒ batch dropped.
+        // Resize between replay and hints ⇒ mapped through the resize (r3-10;
+        // the batch used to drop whole).
         let mut b2 = TermBackend::new_with_history(
             GridSize { cols: 40, rows: 4, cell_width: 8.0, cell_height: 16.0 },
             100,
@@ -3105,10 +4536,9 @@ mod tests {
             cmd: Some("echo hi".into()),
             cwd: None,
         }]);
-        assert!(
-            b2.block_feed.as_ref().unwrap().anchors.is_empty(),
-            "hints against a resized grid are dropped whole"
-        );
+        let f2 = b2.block_feed.as_ref().unwrap();
+        assert_eq!(f2.anchors.len(), 1, "the hint maps through the resize");
+        assert_eq!(row_text(&b2, f2.anchors[0].line), "PS C:\\> echo hi");
     }
 
     #[test]
@@ -3118,12 +4548,121 @@ mod tests {
         data.extend(exec_hook("cmd"));
         b.advance_live(&data);
         assert_eq!(anchors(&b).len(), 1);
-        for i in 0..80 {
-            b.advance_live(format!("s{i}\r\n").as_bytes());
-        }
+        // r2-07: ordinary output past the ring no longer saturates it (the
+        // oldest rows are freed first). What still can: one DECSET-2026
+        // block owing more rows than half the ring — vte holds it back and
+        // applies it in one go at the ESU.
+        b.advance_live(&sync_burst("s", 80));
+        b.advance_live(b"\x1b[?2026l");
         let f = b.block_feed.as_ref().unwrap();
         assert!(f.stale, "saturated ring must set stale");
         assert!(f.anchors.is_empty());
+    }
+
+    /// `n` lines inside an OPEN DECSET-2026 sync block (the caller sends the
+    /// ESU): vte holds them back and applies them in one go.
+    fn sync_burst(tag: &str, n: usize) -> Vec<u8> {
+        let mut v = b"\x1b[?2026h".to_vec();
+        for i in 0..n {
+            v.extend_from_slice(format!("{tag}{i}\r\n").as_bytes());
+        }
+        v
+    }
+
+    /// r2-07 (Neon 07 #1): output past the scrollback ring used to
+    /// saturate it, and saturation staled the whole feed for the rest of the
+    /// attach — after ~10k lines of a log, a bot or a build the composer
+    /// could never again cover that terminal's prompt, history covers and
+    /// block anchors stopped forming, typeahead reclaim was gone. The oldest
+    /// rows are now freed before the ring fills, and every tracked
+    /// coordinate stays exact through it.
+    #[test]
+    fn long_stream_past_the_ring_keeps_everything_live() {
+        let mut b = bhist(40, 5, 100);
+        let mut data = b"PS C:\\> early\r\n".to_vec();
+        data.extend(exec_hook("early"));
+        b.advance_live(&data);
+        // Line by line, then in big colored chunks with wrapped lines.
+        for i in 0..400 {
+            b.advance_live(format!("tick {i}\r\n").as_bytes());
+        }
+        for round in 0..4 {
+            let mut chunk = Vec::new();
+            for i in 0..120 {
+                chunk.extend_from_slice(format!("\x1b[32m{round}:{i}\x1b[0m {}\r\n", "w".repeat(i % 90)).as_bytes());
+            }
+            b.advance_live(&chunk);
+        }
+        let f = b.block_feed.as_ref().unwrap();
+        assert!(!f.stale, "the feed is still live after ~5x the ring");
+        assert!(b.history_size() < 100, "the ring never filled");
+        assert!(f.anchors.is_empty(), "the early anchor's row was freed with it");
+
+        // A command run now anchors and covers exactly on its text, through
+        // further trims.
+        b.advance_live(&prompt_frame(1));
+        b.advance_live(b"late");
+        let row = b.cursor_line();
+        b.add_history_cover(row, 8, None, "late".into());
+        let mut data = b"\r\n".to_vec();
+        data.extend(exec_hook("late"));
+        b.advance_live(&data);
+        for i in 0..60 {
+            b.advance_live(format!("out {i}\r\n").as_bytes());
+        }
+        assert!(!b.block_feed.as_ref().unwrap().stale);
+        let a = *anchors(&b).last().expect("the late command anchored");
+        assert_eq!(row_text(&b, a.line), "PS C:\\> late", "the anchor sits on its command row");
+        let covers = b.healthy_covers();
+        assert_eq!(covers.len(), 1, "the history cover survived the trims");
+        assert_eq!(covers[0].line, a.line, "…on the same row");
+        // And the next prompt is captured clean: the composer can cover it.
+        b.advance_live(&prompt_frame(2));
+        assert!(b.cursor_at_prompt_end(), "a clean prompt after the long stream");
+    }
+
+    /// r2-07: the scroll meter is an UPPER bound on the rows a stream
+    /// pushes into scrollback, across every way text scrolls: line feeds,
+    /// wrapping (from any column, wide cells), screen clears, SU, a cursor
+    /// parked on the last column, tabs — and escapes split across chunks.
+    #[test]
+    fn scroll_meter_bounds_real_scrolling() {
+        let (cols, rows) = (40usize, 5usize);
+        let fill: Vec<u8> = (0..5).flat_map(|i| format!("row{i}\r\n").into_bytes()).collect();
+        let cases: Vec<Vec<u8>> = vec![
+            b"a\r\n".repeat(50),
+            "x".repeat(1000).into_bytes(),
+            b"\x1b[5;40Hab\x1b[5;40Hcd\x1b[5;40Hef".repeat(20),
+            [fill.clone(), b"\x1b[2J".repeat(5)].concat(),
+            [fill.clone(), b"\x1b[10S".to_vec()].concat(),
+            // Rows painted by cursor addressing (no line feeds), then
+            // cleared / scrolled off in bulk.
+            b"\x1b[1;1Hx\x1b[5;1Hy\x1b[2J".repeat(10),
+            b"\x1b[1;1Hx\x1b[5;1Hy\x1b[5S".repeat(10),
+            "\u{65e5}\u{672c}\u{8a9e}".repeat(100).into_bytes(),
+            b"\tx".repeat(200),
+            [fill.clone(), b"\x1b]0;title\x07\x1b[1;31mred\x1b[0m\r\n".repeat(30)].concat(),
+            [fill, b"\x1bD\x1bE".repeat(20)].concat(),
+        ];
+        for (k, case) in cases.iter().enumerate() {
+            for split in [0usize, 1, 2, 3] {
+                let mut b = TermBackend::new_with_history(
+                    GridSize { cols: cols as u16, rows: rows as u16, cell_width: 8.0, cell_height: 16.0 },
+                    10_000,
+                );
+                let mut m = ScrollMeter::default();
+                let at = (split * case.len() / 4).min(case.len());
+                let mut bound = 0;
+                for part in [&case[..at], &case[at..]] {
+                    for &x in part {
+                        bound += m.step(x, cols, rows);
+                    }
+                    b.advance(part);
+                }
+                let grew = b.history_size();
+                assert!(grew <= bound, "case {k} split {split}: grew {grew} > bound {bound}");
+            }
+        }
     }
 
     #[test]
@@ -3231,6 +4770,110 @@ mod tests {
         assert!(b.cursor_at_prompt_end());
     }
 
+    /// r2-07 (corpus B07): a prompt frame wrapped in DECSET 2026 captures
+    /// its prompt end once the block is applied — in one chunk, or with the
+    /// ESU in a later chunk, or at the `pump_sync` timeout flush. A capture
+    /// followed (inside the block) by anything that moves the cursor is
+    /// dropped, never applied against the moved cursor.
+    #[test]
+    fn sync_wrapped_prompt_captures_only_when_exact() {
+        let prompt = || {
+            let mut v = hook("pre", r#"{"e":0,"n":1,"d":"C:"}"#);
+            v.extend_from_slice(b"PS C:\\> ");
+            v.extend_from_slice(PROMPT_END);
+            v
+        };
+        // One chunk.
+        let mut b = bhist(80, 24, 100);
+        let mut v = b"\x1b[?2026h".to_vec();
+        v.extend(prompt());
+        v.extend_from_slice(b"\x1b[?2026l");
+        b.advance_live(&v);
+        assert_eq!(b.block_feed.as_ref().unwrap().prompt_end, Some((0, 8)));
+        assert!(b.cursor_at_prompt_end());
+        // ESU (behind an SGR reset) in a later chunk.
+        let mut b = bhist(80, 24, 100);
+        let mut v = b"\x1b[?2026h".to_vec();
+        v.extend(prompt());
+        b.advance_live(&v);
+        assert_eq!(b.block_feed.as_ref().unwrap().prompt_end, None, "held back: not yet");
+        b.advance_live(b"\x1b[0m\x1b[?2026l");
+        assert!(b.cursor_at_prompt_end(), "captured at the ESU");
+        // Never closed: the timeout flush applies it.
+        let mut b = bhist(80, 24, 100);
+        let mut v = b"\x1b[?2026h".to_vec();
+        v.extend(prompt());
+        b.advance_live(&v);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(b.pump_sync().is_none(), "the stuck block flushed");
+        assert!(b.cursor_at_prompt_end(), "captured at the flush");
+        // Text after the 133;B inside the block: the post-ESU cursor is NOT
+        // the prompt end — the capture is dropped.
+        let mut b = bhist(80, 24, 100);
+        let mut v = b"\x1b[?2026h".to_vec();
+        v.extend(prompt());
+        v.extend_from_slice(b"typed\x1b[?2026l");
+        b.advance_live(&v);
+        assert_eq!(
+            b.block_feed.as_ref().unwrap().prompt_end,
+            None,
+            "a moved cursor never becomes the prompt end"
+        );
+    }
+
+    /// r2-07 (corpus B01-rprompt-reclaim): decoration painted right of the
+    /// cursor at a clean prompt (zsh RPROMPT) is not input, so raw-typed
+    /// text stays reclaimable; text right of the caret that the USER put
+    /// there (typed, then Home/Right) still refuses.
+    #[test]
+    fn rprompt_tail_is_not_input_but_typed_text_is() {
+        let rprompt_prompt = |b: &mut TermBackend| {
+            let mut v = hook("pre", r#"{"e":0,"n":1,"d":"/home/u"}"#);
+            v.extend_from_slice(b"u@h ~ % ");
+            v.extend_from_slice(PROMPT_END);
+            // Flush to the right margin: 12 cells ending on column 80.
+            v.extend_from_slice(b"\x1b7\x1b[69G[main] 12:00\x1b8");
+            b.advance_live(&v);
+        };
+        let mut b = bhist(80, 24, 100);
+        rprompt_prompt(&mut b);
+        b.note_input();
+        b.advance_live(b"git st");
+        assert_eq!(b.reclaim_text(), Reclaim::Text("git st".into()));
+
+        // Typed "abc", Home, Right: the caret sits after "a" with the user's
+        // "bc" to its right — that is input, never decoration.
+        let mut b = bhist(80, 24, 100);
+        rprompt_prompt(&mut b);
+        b.note_input();
+        b.advance_live(b"abc\x1b[3D"); // echo, then Home
+        b.note_input();
+        b.advance_live(b"\x1b[C"); // Right
+        assert_eq!(b.reclaim_text(), Reclaim::CursorMidLine);
+    }
+
+    /// r2-07: a 133;B parsed on the ALT screen never becomes the primary
+    /// prompt end (it used to capture the alt grid's cursor and keep it
+    /// past the alt exit).
+    #[test]
+    fn alt_screen_prompt_end_is_ignored() {
+        let mut b = bhist(80, 24, 100);
+        let mut data = hook("pre", r#"{"e":0,"n":1,"d":"C:"}"#);
+        data.extend_from_slice(b"PS C:\\> ");
+        data.extend_from_slice(PROMPT_END);
+        b.advance_live(&data);
+        let pe = b.block_feed.as_ref().unwrap().prompt_end;
+        assert_eq!(pe, Some((0, 8)), "premise: the real prompt end");
+        b.advance_live(b"\x1b[?1049h\x1b[6;11H");
+        b.advance_live(PROMPT_END);
+        b.advance_live(b"\x1b[?1049l");
+        assert_eq!(
+            b.block_feed.as_ref().unwrap().prompt_end,
+            pe,
+            "an alt-screen 133;B never moves the primary prompt end"
+        );
+    }
+
     #[test]
     fn prompt_end_shifts_with_history_and_invalidates() {
         let mut b = bhist(80, 5, 200);
@@ -3282,12 +4925,12 @@ mod tests {
             None,
             "a dirty prompt_end is dropped on resize"
         );
-        // Saturation clears it too (drop-don't-drift).
+        // Saturation clears it too (drop-don't-drift) — r2-07: only a sync
+        // block owing more than half the ring still saturates.
         b.advance_live(PROMPT_END);
         assert!(b.block_feed.as_ref().unwrap().prompt_end.is_some());
-        for i in 0..260 {
-            b.advance_live(format!("s{i}\r\n").as_bytes());
-        }
+        b.advance_live(&sync_burst("s", 260));
+        b.advance_live(b"\x1b[?2026l");
         let f = b.block_feed.as_ref().unwrap();
         assert!(f.stale);
         assert_eq!(f.prompt_end, None);
@@ -3332,6 +4975,80 @@ mod tests {
             row_text(&b, cur.line.0 - 1),
             "fill29",
             "the previous output still sits directly above the prompt"
+        );
+    }
+
+    /// r2-07: a resize re-baselines the history tracker even when there are
+    /// NO anchors to remap. Rows pushed into history by the resize were
+    /// already accounted for (prompt_end re-derived from the post-resize
+    /// cursor, covers remapped by ordinal); a stale `last_history` made the
+    /// NEXT feed shift them all a second time — the clean prompt went
+    /// "dirty" (or vanished) on the first byte after a window shrink, and
+    /// spacers slid onto the wrong rows. Fresh shells (no command run yet)
+    /// and cold-attach seeds hit this on every shrink.
+    #[test]
+    fn resize_rebaselines_history_without_anchors() {
+        let mut b = bhist(80, 10, 200);
+        for i in 0..8 {
+            b.advance_live(format!("fill{i}\r\n").as_bytes());
+        }
+        // An empty-Enter at a bare prompt mints a spacer (no exec ⇒ no
+        // anchor), then the fresh prompt is captured clean.
+        b.advance_live(&prompt_frame(1));
+        let mut d = b"\r\n".to_vec();
+        d.extend(prompt_frame(2));
+        b.advance_live(&d);
+        assert!(anchors(&b).is_empty(), "premise: no anchors to remap");
+        assert!(b.cursor_at_prompt_end(), "premise: clean prompt");
+        let spacer_row = b.cursor_line() - 1;
+        assert_eq!(
+            b.healthy_covers().iter().map(|c| c.line).collect::<Vec<_>>(),
+            vec![spacer_row],
+            "premise: the superseded prompt is a spacer"
+        );
+        let h0 = b.history_size();
+        // Shrink 10 → 4 rows: the cursor sits at the bottom, so rows move
+        // into history during the resize itself.
+        b.resize_to(egui::vec2(80.0 * 8.0, 4.0 * 16.0), egui::vec2(8.0, 16.0));
+        assert!(b.history_size() > h0, "premise: the resize grew history");
+        assert!(b.cursor_at_prompt_end(), "clean prompt survives the resize");
+        // The next byte that moves nothing (an SGR reset) must not shift
+        // the already-remapped coordinates again.
+        b.advance_live(b"\x1b[0m");
+        assert!(
+            b.cursor_at_prompt_end(),
+            "the first feed after a resize must not shift prompt_end twice"
+        );
+        assert_eq!(
+            b.healthy_covers().iter().map(|c| c.line).collect::<Vec<_>>(),
+            vec![b.cursor_line() - 1],
+            "the spacer stays on the superseded prompt row"
+        );
+    }
+
+    /// r2-07: a rows-GROW keeps a live selection on its text. alacritty's
+    /// `Term::resize` rotates the selection down by the rows it pulls out
+    /// of scrollback; the conhost-parity grow then pushes those rows back
+    /// (content stays put) without rotating the selection back, so every
+    /// maximize / taller drag / strip collapse slid the highlight — and
+    /// the copied text — down by up to the growth.
+    #[test]
+    fn rows_grow_keeps_selection_on_its_text() {
+        let mut b = bhist(80, 10, 200);
+        for i in 0..30 {
+            b.advance_live(format!("fill{i}\r\n").as_bytes());
+        }
+        b.advance_live(b"PS> ");
+        // Select the whole "fill27" row (screen row 7 of 10).
+        let row = (0..10).find(|&l| row_text(&b, l) == "fill27").unwrap();
+        b.start_selection(SelectionType::Lines, 0.0, row as f32 * 16.0 + 1.0);
+        assert_eq!(b.selection_text().as_deref(), Some("fill27"), "premise");
+        b.resize_to(egui::vec2(80.0 * 8.0, 24.0 * 16.0), egui::vec2(8.0, 16.0));
+        assert_eq!(row_text(&b, row), "fill27", "premise: content stayed put");
+        assert_eq!(
+            b.selection_text().as_deref(),
+            Some("fill27"),
+            "the selection still names the text it was made on"
         );
     }
 
@@ -3518,10 +5235,10 @@ mod tests {
         assert_eq!(mid.len(), 1, "cover shifted with content, still verified");
         assert_eq!(mid[0].cmd.as_deref(), Some("ls"));
         assert!(mid[0].line < 0, "the submitted row scrolled into history");
-        // Saturate the ring: covers drop (drop-don't-drift, stale).
-        for i in 0..60 {
-            b.advance_live(format!("\r\ns{i}").as_bytes());
-        }
+        // Saturate the ring: covers drop (drop-don't-drift, stale). r2-07:
+        // only a sync block owing more than half the ring still saturates.
+        b.advance_live(&sync_burst("s", 60));
+        b.advance_live(b"\x1b[?2026l");
         assert!(b.healthy_covers().is_empty(), "saturation clears covers");
     }
 
@@ -3577,6 +5294,84 @@ mod tests {
             b.healthy_covers().is_empty(),
             "a reflow the verify step can't confirm drops the covers"
         );
+    }
+
+    /// r3-10, THE LIVE RESIZE-REPAINT BUG (sandbox-reproduced: a 125% → 100%
+    /// DPI step with one long wrapped line on screen left raw `PS …>` rows
+    /// where the covers were, the exit chip a row off, one scrollback row
+    /// gone, and the composer on "Typed text at the prompt"). The widen's
+    /// reflow pulled a history row onto the screen top and kept the cursor
+    /// row; conhost's repaint (shape from the sandbox journal: `CSI H`, its
+    /// TOP-anchored viewport, cursor restored) then overwrote that row and
+    /// moved every row up one under the remapped cover and prompt end.
+    #[test]
+    fn widen_under_a_conhost_repaint_keeps_rows_covers_and_the_prompt() {
+        let mut b = bhist(20, 6, 100);
+        b.advance_live(b"h1\r\nh2\r\n");
+        b.advance_live(&[b'A'; 30]); // wraps onto two rows at 20 cols
+        b.advance_live(b"\r\n");
+        b.advance_live(&prompt_frame(1));
+        b.advance_live(b"ls");
+        b.advance_live(&exec_hook("ls"));
+        b.add_history_cover(4, 8, Some("C:\\".into()), "ls".into());
+        b.advance_live(b"\r\nout\r\n");
+        b.advance_live(&prompt_frame(2));
+        assert_eq!(row_text(&b, 3), "PS C:\\> ls", "premise: the covered row");
+        assert_eq!(b.healthy_covers().len(), 1, "premise: the cover is live");
+        assert!(b.cursor_at_prompt_end(), "premise: a clean prompt");
+        assert_eq!(b.term.grid().history_size(), 1, "premise: h1 in history");
+        // The window widens to 40 cols; conhost repaints its own reflow.
+        b.resize_to(egui::vec2(40.0 * 8.0, 6.0 * 16.0), egui::vec2(8.0, 16.0));
+        let mut repaint = b"\x1b[?25l\x1b[Hh2\x1b[K\r\n".to_vec();
+        repaint.extend_from_slice(&[b'A'; 30]);
+        repaint.extend_from_slice(b"\x1b[K\r\nPS C:\\> ls\x1b[K\r\nout\x1b[K\r\nPS C:\\>\x1b[K\r\n\x1b[K\x1b[5;9H\x1b[?25h");
+        b.advance_live(&repaint);
+        let hist = b.term.grid().history_size() as i32;
+        let all: Vec<String> = (-hist..6).map(|l| row_text(&b, l)).collect();
+        for row in ["h1", "h2", "PS C:\\> ls", "out"] {
+            assert_eq!(
+                all.iter().filter(|r| r.as_str() == row).count(),
+                1,
+                "`{row}` exactly once — never lost, never doubled: {all:?}"
+            );
+        }
+        let covers = b.healthy_covers();
+        assert_eq!(covers.len(), 1, "the cover survives the repaint: {all:?}");
+        assert_eq!(row_text(&b, covers[0].line), "PS C:\\> ls", "on its own row");
+        assert!(b.cursor_at_prompt_end(), "the prompt end follows: the composer stays armed");
+    }
+
+    /// r3-10 (Neon 10 #3): a resize's conhost repaint split across Output
+    /// frames. The first frame ends right after its `CSI H` — the cursor
+    /// "jumped up" to row 0 and the stale-cover prune dropped every cover on
+    /// the screen, mid-repaint, though the repaint rewrites those rows with
+    /// exactly what they show. The prune now waits for the repaint.
+    #[test]
+    fn a_split_resize_repaint_keeps_the_covers() {
+        let mut b = bhist(40, 6, 100);
+        b.advance_live(&prompt_frame(1));
+        b.advance_live(b"ls");
+        b.advance_live(&exec_hook("ls"));
+        b.add_history_cover(0, 8, Some("C:\\".into()), "ls".into());
+        b.advance_live(b"\r\nout\r\n");
+        b.advance_live(&prompt_frame(2));
+        assert_eq!(b.healthy_covers().len(), 1, "premise: the cover is live");
+        b.resize_to(egui::vec2(40.0 * 8.0, 8.0 * 16.0), egui::vec2(8.0, 16.0));
+        // The window is wall-clock; a test thread starved on a loaded box
+        // must not outlive it (the frames below are microseconds apart in
+        // real use).
+        let guard = b.block_feed.as_mut().unwrap().resize_repaint.as_mut();
+        guard.expect("the resize arms the repaint guard").1 += Duration::from_secs(3600);
+        b.advance_live(b"\x1b[?25l\x1b[H");
+        b.advance_live(
+            b"PS C:\\> ls\x1b[K\r\nout\x1b[K\r\nPS C:\\>\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[3;9H\x1b[?25h",
+        );
+        let covers = b.healthy_covers();
+        assert_eq!(covers.len(), 1, "the cover outlives the split repaint");
+        assert_eq!(row_text(&b, covers[0].line), "PS C:\\> ls");
+        // The guard ends with the repaint: a real rewrite after it prunes.
+        b.advance_live(b"\x1b[H");
+        assert!(b.healthy_covers().is_empty(), "a later up-move still prunes");
     }
 
     /// F2: the stale-cover prune. A cover the cursor jumps back UP to (cls,
@@ -3767,6 +5562,31 @@ mod tests {
             b.term.selection.is_some(),
             "a scrolled-up selection is never touched by output"
         );
+    }
+
+    /// r2-07: a selection being DRAGGED over a streaming primary screen
+    /// survives the output that lands mid-drag; once released, the live
+    /// policy applies again.
+    #[test]
+    fn held_selection_survives_streaming_output() {
+        let mut b = bhist(40, 4, 100);
+        for i in 0..8 {
+            b.advance_live(format!("l{i}\r\n").as_bytes());
+        }
+        b.selection_held = true; // the view's drag latch
+        // Press on screen row 2: one scrolled line later it is still on a
+        // live row (line ≥ 0), squarely inside the clear policy.
+        b.start_selection(SelectionType::Simple, 0.0, 2.0 * 16.0 + 1.0);
+        b.update_selection(10.0 * 8.0, 2.0 * 16.0 + 1.0); // dragging…
+        b.advance_live(b"tick\r\n"); // a log line lands mid-drag
+        b.update_selection(20.0 * 8.0, 2.0 * 16.0 + 1.0);
+        assert!(
+            b.selection_text().is_some_and(|t| !t.is_empty()),
+            "the drag kept its selection through the output"
+        );
+        b.selection_held = false; // released
+        b.advance_live(b"tock\r\n");
+        assert!(b.term.selection.is_none(), "released: the live policy applies again");
     }
 
     /// The alt-screen exemption (the copy-out-of-claude fix): a full-screen
@@ -4098,12 +5918,12 @@ mod tests {
         b.advance_live(&prompt_frame(1)); // prompt_end on row 2
         b.advance_live(b"\x1b[1;1H"); // cursor to row 0
         assert_eq!(b.reclaim_text(), Reclaim::Unavailable);
-        // Stale feed (saturated ring).
+        // Stale feed (saturated ring — r2-07: by a sync block owing more
+        // than half of it; plain output frees the oldest rows instead).
         let mut b = bhist(80, 5, 40);
         b.advance_live(&prompt_frame(1));
-        for i in 0..60 {
-            b.advance_live(format!("s{i}\r\n").as_bytes());
-        }
+        b.advance_live(&sync_burst("s", 60));
+        b.advance_live(b"\x1b[?2026l");
         assert!(b.block_feed.as_ref().unwrap().stale);
         assert_eq!(b.reclaim_text(), Reclaim::Unavailable);
     }
@@ -4484,5 +6304,227 @@ mod tests {
         b.start_selection(SelectionType::Semantic, 2.0, 2.0);
         assert!(b.term.selection.as_ref().is_some_and(|s| !s.is_empty()));
         assert_eq!(b.selection_text().as_deref(), Some("alpha"));
+    }
+
+    // ── r3-06: the dashboard preview presents the grid like the main view ──
+
+    fn texts(rows: &[PreviewRow]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                PreviewRow::Command(c) => format!("\u{276f} {c}"),
+                PreviewRow::Text(_) => r.text(),
+            })
+            .collect()
+    }
+
+    /// A hooked session: `ls` submitted (covered), its output, a second
+    /// command `git status` (covered, newest), its output, then the fresh
+    /// prompt `PS C:\> ` with nothing typed.
+    fn two_commands() -> TermBackend {
+        let mut b = bhist(40, 10, 100);
+        b.advance_live(&prompt_frame(1));
+        b.advance_live(b"ls");
+        b.add_history_cover(0, 8, Some("C:\\".into()), "ls".into());
+        let mut d = b"\r\n".to_vec();
+        d.extend(exec_hook("ls"));
+        d.extend_from_slice(b"out1\r\nout2\r\n");
+        d.extend(prompt_frame(2));
+        b.advance_live(&d);
+        b.advance_live(b"git status");
+        let row = b.cursor_line();
+        b.add_history_cover(row, 8, Some("C:\\".into()), "git status".into());
+        let mut d = b"\r\n".to_vec();
+        d.extend(exec_hook("git status"));
+        d.extend_from_slice(b"clean\r\n");
+        d.extend(prompt_frame(3));
+        b.advance_live(&d);
+        b
+    }
+
+    /// The judges' defect: raw `PS C:\…>` rows on every card. Covered
+    /// command rows read `❯ cmd`, the live prompt row is gone.
+    #[test]
+    fn dashboard_preview_presents_covers_and_hides_the_live_prompt() {
+        let b = two_commands();
+        // Premise: the raw grid really holds the prompts.
+        let raw = b.preview_lines(10);
+        assert_eq!(raw.last().map(String::as_str), Some("PS C:\\>"), "{raw:?}");
+        assert!(raw.iter().any(|l| l == "PS C:\\> ls"), "{raw:?}");
+        assert_eq!(
+            texts(&b.dashboard_preview(10, None, None)),
+            vec!["\u{276f} ls", "out1", "out2", "\u{276f} git status", "clean"],
+        );
+    }
+
+    /// The newest command row is dropped when the card header names it —
+    /// only the NEWEST: an older run of the same command stays.
+    #[test]
+    fn dashboard_preview_skips_only_the_newest_command_named_by_the_header() {
+        let b = two_commands();
+        assert_eq!(
+            texts(&b.dashboard_preview(10, None, Some("git status"))),
+            vec!["\u{276f} ls", "out1", "out2", "clean"],
+        );
+        // An older command with the header's text is not the newest row.
+        assert_eq!(
+            texts(&b.dashboard_preview(10, None, Some("ls"))),
+            vec!["\u{276f} ls", "out1", "out2", "\u{276f} git status", "clean"],
+        );
+        // A multi-line command record compares by its first line.
+        assert_eq!(
+            texts(&b.dashboard_preview(10, None, Some("git status\nmore"))),
+            vec!["\u{276f} ls", "out1", "out2", "clean"],
+        );
+    }
+
+    /// Neon 06 F1.3: an asleep or exited terminal has no live prompt
+    /// capture (no session answers PromptState), so its last row, the bare
+    /// `PS C:\>`, used to show. A raw row that is exactly a prompt string
+    /// this shell has shown (left of a verified cover) is a bare prompt.
+    #[test]
+    fn dashboard_preview_drops_a_bare_prompt_without_a_capture() {
+        let mut b = two_commands();
+        b.block_feed.as_mut().unwrap().prompt_end = None;
+        assert_eq!(
+            texts(&b.dashboard_preview(10, None, None)),
+            vec!["\u{276f} ls", "out1", "out2", "\u{276f} git status", "clean"],
+        );
+        // Output that merely CONTAINS the prompt string stays.
+        b.advance_live(b"\r\nPS C:\\> is my prompt\r\n");
+        let rows = texts(&b.dashboard_preview(10, None, None));
+        assert_eq!(rows.last().map(String::as_str), Some("PS C:\\> is my prompt"), "{rows:?}");
+    }
+
+    /// Neon 06 F11: over a full-screen app the covers and the prompt
+    /// capture (primary-screen rows) are not applied to its rows.
+    #[test]
+    fn dashboard_preview_leaves_the_alt_screen_alone() {
+        let mut b = two_commands();
+        let (pl, _) = b.block_feed.as_ref().unwrap().prompt_end.expect("premise: at a prompt");
+        let mut d = b"\x1b[?1049h\x1b[H".to_vec();
+        for _ in 0..pl {
+            d.extend_from_slice(b"~\r\n");
+        }
+        d.extend_from_slice(b"ls -la  editor text");
+        b.advance_live(&d);
+        let rows = b.dashboard_preview(1, None, None);
+        assert_eq!(rows, vec![PreviewRow::Text(vec![("ls -la  editor text".into(), None)])]);
+    }
+
+    /// An exited terminal whose last command echo was never covered (no
+    /// anchor for it): the header names the command, so `PS C:\> exit` is
+    /// the newest command row and goes — the prompt with it. Output that
+    /// merely ends with the command's text stays.
+    #[test]
+    fn dashboard_preview_drops_an_uncovered_echo_of_the_newest_command() {
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance(b"said exit\r\nPS C:\\> exit\r\n");
+        assert_eq!(texts(&b.dashboard_preview(5, None, Some("exit"))), vec!["said exit"]);
+        assert_eq!(
+            texts(&b.dashboard_preview(5, None, None)),
+            vec!["said exit", "PS C:\\> exit"],
+            "without the header's command nothing is guessed"
+        );
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance(b"we said exit\r\n");
+        assert_eq!(texts(&b.dashboard_preview(5, None, Some("exit"))), vec!["we said exit"]);
+    }
+
+    /// `max` keeps the NEWEST presented rows; dropped rows never count.
+    #[test]
+    fn dashboard_preview_budget_counts_shown_rows_only() {
+        let b = two_commands();
+        assert_eq!(
+            texts(&b.dashboard_preview(2, None, None)),
+            vec!["\u{276f} git status", "clean"],
+            "the hidden prompt row does not eat the budget"
+        );
+        assert!(b.dashboard_preview(0, None, None).is_empty());
+    }
+
+    /// Text typed at the prompt and not sent is shown as the command it is
+    /// becoming; the prompt string itself never is.
+    #[test]
+    fn dashboard_preview_shows_unsent_input_without_the_prompt() {
+        let mut b = two_commands();
+        b.advance_live(b"cargo t");
+        let rows = texts(&b.dashboard_preview(10, None, None));
+        assert_eq!(rows.last().map(String::as_str), Some("\u{276f} cargo t"), "{rows:?}");
+        assert!(!rows.iter().any(|r| r.contains("PS C:")), "{rows:?}");
+    }
+
+    /// The caller's composer may blank another row (its heuristic prompt in
+    /// a hookless nested shell): that row is dropped too. A hookless grid is
+    /// otherwise raw.
+    #[test]
+    fn dashboard_preview_drops_the_callers_blank_row_and_keeps_hookless_raw() {
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance(b"build ok\r\nroot@vps:~# ");
+        let line = b.cursor_line();
+        assert_eq!(texts(&b.dashboard_preview(5, None, None)), vec!["build ok", "root@vps:~#"]);
+        assert_eq!(texts(&b.dashboard_preview(5, Some(line), None)), vec!["build ok"]);
+    }
+
+    /// A long command wraps: its continuation row is part of the covered
+    /// command, never a stray half-command line under `❯ cmd`.
+    #[test]
+    fn dashboard_preview_drops_a_covered_commands_wrapped_tail() {
+        let mut b = bhist(20, 8, 100);
+        b.advance_live(&prompt_frame(1)); // "PS C:\> " = 8 cols
+        let cmd = "echo aaaaaaaaaaaaaaaaaa"; // 23 chars: wraps the 20-col row
+        b.advance_live(cmd.as_bytes());
+        b.add_history_cover(0, 8, None, cmd.into());
+        let mut d = b"\r\n".to_vec();
+        d.extend(exec_hook("echo"));
+        d.extend_from_slice(b"aaaa\r\n");
+        b.advance_live(&d);
+        assert_eq!(b.preview_lines(8).len(), 3, "premise: echo row, its wrap, output");
+        assert_eq!(
+            texts(&b.dashboard_preview(8, None, None)),
+            vec![format!("\u{276f} {cmd}"), "aaaa".to_string()],
+        );
+    }
+
+    /// Colour survives: SGR red stays red (the theme's DANGER slot), bold
+    /// green is the bright slot, default text is `None` (the card's tone),
+    /// and spaces never split a run.
+    #[test]
+    fn dashboard_preview_keeps_cell_colours() {
+        use alacritty_terminal::vte::ansi::{Color, NamedColor};
+        let mut b = TermBackend::new(GridSize::default());
+        b.advance(b"test x ... \x1b[31mFAILED  now\x1b[0m ok \x1b[1;32mpass\x1b[0m");
+        let rows = b.dashboard_preview(1, None, None);
+        let PreviewRow::Text(runs) = &rows[0] else { panic!("{rows:?}") };
+        let red = b.theme.get_color(Color::Named(NamedColor::Red));
+        let bgreen = b.theme.get_color(Color::Named(NamedColor::BrightGreen));
+        assert_eq!(
+            runs,
+            &vec![
+                ("test x ... ".to_string(), None),
+                // A blank rides the run before it (its colour paints nothing).
+                ("FAILED  now ".to_string(), Some(red)),
+                ("ok ".to_string(), None),
+                ("pass".to_string(), Some(bgreen)),
+            ]
+        );
+    }
+
+    /// A cover minted after its echo (no new byte) must re-key a cached
+    /// preview.
+    #[test]
+    fn preview_presentation_key_moves_with_covers_and_prompts() {
+        let mut b = bhist(40, 6, 100);
+        b.advance_live(&prompt_frame(1));
+        let k0 = b.preview_presentation_key();
+        b.advance_live(b"ls");
+        let g = b.feed_gen;
+        let k1 = b.preview_presentation_key();
+        b.add_history_cover(0, 8, None, "ls".into());
+        assert_eq!(b.feed_gen, g, "premise: no byte arrived");
+        assert_ne!(b.preview_presentation_key(), k1, "a new cover re-keys");
+        let mut d = b"\r\n".to_vec();
+        d.extend(exec_hook("ls"));
+        b.advance_live(&d);
+        assert_ne!(b.preview_presentation_key(), k0, "exec dropped the prompt capture");
     }
 }

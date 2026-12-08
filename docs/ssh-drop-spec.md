@@ -81,7 +81,7 @@ pipeline → failure/toast table → paste → edges → files → tests/staging
 | T12 | Consent = modal on first-ever ssh drop (per user's verbatim copy), "Never show this again" = **GLOBAL** `Prefs.ssh_drop_skip_consent` | the dialog teaches a semantic ("drops upload then paste"), learned once — per-host would re-nag the same lesson; the host is restated in every progress toast anyway |
 | T13 | Uploads queue **sequentially per terminal**, parallel across terminals | paste order must equal drop order per terminal; cross-terminal independence is free |
 | T14 | No size-threshold confirm dialog | the consent dialog covers semantics; the progress toast + cancel IS the affordance for a slow accidental drop; a second modal is bloat (§11 Q3) |
-| T15 | Cancel = toast ✕ → `TerminateProcess` the child → best-effort cleanup of this job's unverified names → "upload cancelled — nothing pasted" | clean semantics: cancelled ⇒ zero side effects the user can observe; names were ours this job (inv. 6) |
+| T15 | Cancel = toast ✕ → `TerminateProcess` the child → best-effort cleanup of this job's unverified names → "Upload cancelled — nothing was pasted" | clean semantics: cancelled ⇒ zero side effects the user can observe; names were ours this job (inv. 6) |
 | T16 | New pure logic in **new file `src/gui/ssh_drop.rs`**, toast component in **new file `src/gui/toast.rs`** | sidebar-p2 is live in mod.rs/composer.rs — new files minimize churn contact (qol precedent); mod.rs gets only the localized wiring (§8) |
 
 ---
@@ -193,8 +193,8 @@ Golden (the author's test host): `["192.0.2.14"]` →
   `stem-2.ext`, `-3`, … to `-99`, then `stem-<unix-secs>.ext` (never fails).
 - Files whose names are not valid Unicode (unpaired surrogates) or empty → refused
   pre-flight with §7 row 9 (path-less oddity, effectively never happens).
-- Directories dropped → refused pre-flight with their own toast line ("folders can't be
-  uploaded (v1)") — sftp `put` of a dir needs `-R` + remote mkdir tree; out of v1 scope
+- Directories dropped → refused pre-flight with their own toast line ("{name} — folders
+  can't be uploaded") — sftp `put` of a dir needs `-R` + remote mkdir tree; out of v1 scope
   (§11 Q4). Local drops treat dirs as paths (qol) — the asymmetry is stated in the toast.
 
 ### 3.4 Spawn hygiene
@@ -341,9 +341,9 @@ enum Event {                                   // worker → GUI
 
 ### 6.2 Enqueue (from the Ssh arm / consent Continue)
 
-Push a Job; push a Progress toast: title `uploading {name} to {host}…` (1 file) /
-`uploading {n} files to {host}…`, detail = filenames (≤4 + "+n more"), action
-CancelUpload. If a job is already running for that terminal, title prefix `queued — `
+Push a Job; push a Progress toast: title `Uploading {name} to {host}…` (1 file) /
+`Uploading {n} files to {host}…`, detail = filenames (≤4 + "+n more"), action
+CancelUpload. If a job is already running for that terminal, title prefix `Queued — `
 until it starts. Start the worker if none running for the terminal.
 
 ### 6.3 Worker thread (std thread per running job; drop cadence — no pool needed)
@@ -380,7 +380,7 @@ feedback, inv. 7) then paste (§6.9 → §7.1 paste rules); partial ⇒ Error to
 `{k} of {n} uploaded to {host}` with per-file failure lines + paste the successes;
 all-failed ⇒ Error toast per §7. Then start the terminal's next queued job.
 `ConnFailed` ⇒ Error toast per §7 (all files listed as not uploaded). `Cancelled` ⇒
-Info toast `upload cancelled — nothing pasted` (5s).
+Info toast `Upload cancelled` / `nothing was pasted` (5s).
 
 ### 6.5 Verification is the ONLY success authority (inv. 5, T8)
 
@@ -411,7 +411,7 @@ documented).
 
 The sftp connection is transport-independent of the session (separate TCP) — the upload
 COMPLETES. At paste time the router re-checks: terminal missing/not-presented-Running ⇒
-`ctx.copy_text(paths)` + Info toast `uploaded — terminal closed, remote paths copied to
+`ctx.copy_text(paths)` + Info toast `Uploaded — terminal closed` / `remote paths copied to
 clipboard`. Never spawns, never wakes a sleeping terminal (sleep inv.: wake is a user
 act).
 
@@ -426,16 +426,16 @@ substring on the raw stderr; per-file errors matched by filename within the line
 |---|---|---|---|---|---|
 | 1 | Network timeout | `ssh: connect to host 10.255.255.1 port 22: Connection timed out` | 255 | `{host} didn't answer` | `network timeout — {n} file(s) not uploaded` |
 | 2 | Connection refused | `banner exchange: Connection to UNKNOWN port -1: Connection refused` (the `UNKNOWN port -1` is a Win32-OpenSSH cosmetic bug — match `Connection refused`) | 255 | `{host} refused the connection` | `is sshd running? — nothing uploaded` |
-| 3 | sftp.exe missing | (spawn `NotFound` — no child ran; lone-exe probe printed `CreateProcessW failed error:2` / `posix_spawn: No such file or directory`) | — | `can't upload — sftp.exe not found` | `install the Windows "OpenSSH Client" feature (looked beside {ssh path})` |
+| 3 | sftp.exe missing | (spawn `NotFound` — no child ran; lone-exe probe printed `CreateProcessW failed error:2` / `posix_spawn: No such file or directory`) | — | `Can't upload — sftp.exe not found` | `install the Windows "OpenSSH Client" feature (looked beside {ssh path})` |
 | 4 | Auth (BatchMode) | `git@github.com: Permission denied (publickey).` — password hosts read `…(password)` etc.; match `Permission denied (` | 255 | `{host}: key or agent auth required for drops` | `password prompts can't run in the background — set up a key to enable drops` |
-| 5 | DNS | `ssh: Could not resolve hostname no-such-host-zzz.invalid: No such host is known.` | 255 | `can't find {host}` | `hostname didn't resolve — nothing uploaded` |
+| 5 | DNS | `ssh: Could not resolve hostname no-such-host-zzz.invalid: No such host is known.` | 255 | `Can't find {host}` | `hostname didn't resolve — nothing uploaded` |
 | 6 | Host key untrusted | `Host key verification failed.` (BatchMode can't prompt) | 255 | `{host} isn't trusted yet` | `open the terminal and accept the host key once, then retry` |
-| 7 | mkdir denied | conn 1 exit 1; mkdir shape `remote mkdir "/home/x/.tc-drops": Permission denied`, then `Can't ls: "/home/x/.tc-drops" not found` | 1 | `couldn't create ~/.tc-drops on {host}` | `permission denied in the home directory` |
-| 8 | Remote write failed (disk full / quota / generic) | `write remote "/home/x/.tc-drops/big.bin": Failure` — SFTP v3 has only 8 error codes; ENOSPC arrives as bare `Failure`, so the text must hedge | 0¹ | `upload failed: {file}` | `{host} couldn't write it — disk full or quota?` |
-| 9 | Local file unreadable | `stat C:/gone-missing.bin: No such file or directory` (also caught pre-flight §6.3.2) | 0¹ | `can't read {file}` | `the local file is missing or locked` |
-| 10 | Remote dir denied at put (race: dir vanished/perms flipped after conn 1) | `dest open "/home/x/.tc-drops/f.txt": Permission denied` / `…: No such file or directory` | 0¹ | `upload failed: {file}` | `{host} refused the write in ~/.tc-drops` |
-| 11 | Connection lost mid-upload | conn 2 exit 255 after partial transfer (`Connection closed` trailer is universal — every 255 capture above ends with it; classify by the FIRST line) | 255 | `connection to {host} was lost` | `{files} did not finish — nothing pasted for them` |
-| 12 | Cancelled | (we killed the pid) | — | `upload cancelled` | `nothing was pasted` |
+| 7 | mkdir denied | conn 1 exit 1; mkdir shape `remote mkdir "/home/x/.tc-drops": Permission denied`, then `Can't ls: "/home/x/.tc-drops" not found` | 1 | `Couldn't create ~/.tc-drops on {host}` | `permission denied in the home directory` |
+| 8 | Remote write failed (disk full / quota / generic) | `write remote "/home/x/.tc-drops/big.bin": Failure` — SFTP v3 has only 8 error codes; ENOSPC arrives as bare `Failure`, so the text must hedge | 0¹ | `Upload failed: {file}` | `{host} couldn't write it — disk full or quota?` |
+| 9 | Local file unreadable | `stat C:/gone-missing.bin: No such file or directory` (also caught pre-flight §6.3.2) | 0¹ | `Can't read {file}` | `the local file is missing or locked` |
+| 10 | Remote dir denied at put (race: dir vanished/perms flipped after conn 1) | `dest open "/home/x/.tc-drops/f.txt": Permission denied` / `…: No such file or directory` | 0¹ | `Upload failed: {file}` | `{host} refused the write in ~/.tc-drops` |
+| 11 | Connection lost mid-upload | conn 2 exit 255 after partial transfer (`Connection closed` trailer is universal — every 255 capture above ends with it; classify by the FIRST line) | 255 | `Connection to {host} was lost` | `{files} did not finish — nothing pasted for them` |
+| 12 | Cancelled | (we killed the pid) | — | `Upload cancelled` | `nothing was pasted` |
 | 13 | SFTP subsystem disabled on host (rare sshd config) | expected `subsystem request failed on channel 0` — NOT capturable without such a host; documented from OpenSSH source, marked unverified | 255 | `{host} doesn't support file transfer` | `the server disables SFTP — uploads can't work here` |
 
 ¹ per-file rows ride `-put` ignore-prefix: overall exit stays 0; the verdict comes from
@@ -568,7 +568,7 @@ process mid-put for row 11, etc.
 | Edge | Behavior |
 |---|---|
 | Multi-file drop | one job, one consent (if due), one progress toast, sequential puts in ONE conn-2, per-file verdicts (T11) |
-| Drop while an upload runs on that terminal | queued job, `queued —` toast prefix (T13) |
+| Drop while an upload runs on that terminal | queued job, `Queued —` toast prefix (T13) |
 | Drop on a DIFFERENT ssh terminal meanwhile | parallel job, own toast |
 | Consent modal open, another drop arrives | ignored (no-op) while any modal is open (§4) |
 | remote_hooks=false session | works identically — upload is transport-level, independent of hooks (family is still Ssh; composer is Raw ⇒ paste goes to PTY) |

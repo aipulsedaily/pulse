@@ -42,24 +42,29 @@
 //!    (names starting with `.` are ordinary on Windows — PSReadLine parity).
 //!  • Budget: enumeration is synchronous only for local dirs; UNC targets
 //!    (`\\wsl.localhost\…`) run on a spawned thread with a 150ms budget —
-//!    timeout ⇒ this Tab silently no-ops (never block typing). Dirs beyond
-//!    ENUM_CAP entries complete the common prefix only, no cycle (honest).
+//!    timeout ⇒ this Tab silently no-ops (never block typing). A prefix
+//!    with more than ENUM_CAP MATCHES completes the common prefix only, no
+//!    cycle (honest) — a big directory still cycles once the prefix narrows.
 //!
-//! v1 scope notes: command-NAME completion is out; `~` completes only in the
-//! Windows namespace (Pwsh/Other render it back as typed, cmd — which has no
-//! `~` — renders the expanded home); a WSL `~` token no-ops (the distro
-//! user's home isn't knowable from here); bare `~` without a separator and
-//! drive-relative `C:foo` tokens no-op (a bare `C:` completes the drive ROOT
-//! — never drive-relative, the "C:" ≠ "C:\" trap).
+//! v1 scope notes: command-NAME completion is out; in the Windows namespace
+//! `~` renders back as typed (Pwsh/Other) or as the expanded home (cmd, which
+//! has no `~`); POSIX `~` goes to the shell that knows its home (a `~user/`
+//! path no-ops — the remote lister cannot resolve it); a bare `~` completes
+//! inside the home; drive-relative `C:foo` tokens no-op (a bare `C:`
+//! completes the drive ROOT — never drive-relative, the "C:" ≠ "C:\" trap).
+//! An `--opt=` / `NAME=` head stays as typed and the path after it completes.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::state::ShellFamily;
 
-/// One `read_dir` may report at most this many entries before the completer
-/// stops offering a cycle and degrades to common-prefix-only (honest: a 500+
-/// item cycle is noise, and the cap bounds the per-Tab work).
+/// A prefix may match at most this many entries before the completer stops
+/// offering a cycle and degrades to common-prefix-only (honest: a 500+ item
+/// cycle is noise). It counts MATCHES, not directory entries: `cd proj<Tab>`
+/// in a 3,000-file Downloads folder with two `proj*` hits must cycle those
+/// two, and a single directory hit must complete WITH its separator so the
+/// next Tab descends.
 pub const ENUM_CAP: usize = 500;
 /// Hard bound on RETAINED matches while streaming an over-cap dir — beyond
 /// this the haystack is unbounded and the Tab no-ops entirely (a common
@@ -317,6 +322,14 @@ pub(crate) fn plan(
     home: Option<&str>,
     value: &str,
 ) -> Option<Plan> {
+    // A bare `~` IS the home directory: complete inside it, like a bare
+    // drive completes its root. It used to look for names starting with `~`
+    // in the cwd and do nothing.
+    let value = match (value, fam) {
+        ("~", Family::Wsl { .. } | Family::Remote) => "~/",
+        ("~", _) => "~\\",
+        _ => value,
+    };
     match fam {
         Family::Remote => plan_remote(cwd, value),
         Family::Wsl { distro } => plan_wsl(cwd, distro.as_deref(), value),
@@ -351,8 +364,14 @@ fn plan_remote(cwd: Option<&str>, value: &str) -> Option<Plan> {
         Some(i) => (&value[..i + 1], &value[i + 1..]),
         None => ("", value),
     };
-    let req = if parent.starts_with('~') || parent.starts_with('/') {
+    let req = if parent.starts_with("~/") || parent.starts_with('/') {
         parent.to_string()
+    } else if parent.starts_with('~') {
+        // `~user/`: the shell-side lister resolves only `~` and `~/…`, so a
+        // `~ubuntu` request came back as the listing of `$PWD/~ubuntu` — an
+        // empty answer that was then cached for the real directory. No ask
+        // beats a wrong one (the honest no-op).
+        return None;
     } else {
         let c = cwd.filter(|c| c.starts_with('/'))?;
         format!("{}/{parent}", c.trim_end_matches('/'))
@@ -434,7 +453,16 @@ fn plan_win(fam: &Family, cwd: Option<&str>, home: Option<&str>, value: &str) ->
             parent.to_string()
         };
         (fs, render)
-    } else if win_shaped(parent) || parent.starts_with("\\\\") {
+    } else if win_shaped(parent) {
+        // Drive-ABSOLUTE only. A drive-relative `C:sub\` would hand
+        // read_dir a path Windows resolves against PULSE's own per-drive
+        // cwd, not the shell's, and complete names from the wrong folder —
+        // the documented honest no-op instead.
+        if !parent[2..].starts_with(['\\', '/']) {
+            return None;
+        }
+        (PathBuf::from(parent), parent.to_string())
+    } else if parent.starts_with("\\\\") {
         (PathBuf::from(parent), parent.to_string())
     } else if parent.starts_with(['/', '\\']) {
         // Root-relative: anchor at the tracked cwd's drive.
@@ -512,8 +540,8 @@ struct EnumOut {
     capped: bool,
 }
 
-/// ONE streaming read_dir: retain prefix matches only, count the total.
-/// `capped` = the dir exceeds `cap` entries (⇒ common-prefix-only mode).
+/// ONE streaming read_dir: retain prefix matches only.
+/// `capped` = more than `cap` entries MATCH (⇒ common-prefix-only mode).
 fn enum_dir(
     dir: &Path,
     prefix: &str,
@@ -524,14 +552,12 @@ fn enum_dir(
     let want_hidden = prefix.starts_with('.');
     let pfx_lc = if ci { Some(prefix.to_lowercase()) } else { None };
     let mut matches: Vec<Entry> = Vec::new();
-    let mut total = 0usize;
     let entries = std::fs::read_dir(dir).map_err(|e| match e.kind() {
         std::io::ErrorKind::PermissionDenied => LocalMiss::Denied,
         _ => LocalMiss::Unreadable,
     })?;
     for ent in entries {
         let Ok(ent) = ent else { continue };
-        total += 1;
         // Non-Unicode names can't be rendered into the draft — skip.
         let Ok(name) = ent.file_name().into_string() else {
             continue;
@@ -563,16 +589,9 @@ fn enum_dir(
             return Err(LocalMiss::Overflow); // unbounded haystack — silent no-op (honest)
         }
     }
-    // Dirs first, then files; alphabetical, case-insensitive within groups.
-    matches.sort_by(|a, b| {
-        b.dir
-            .cmp(&a.dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    Ok(EnumOut {
-        matches,
-        capped: total > cap,
-    })
+    sort_entries(&mut matches);
+    let capped = matches.len() > cap;
+    Ok(EnumOut { matches, capped })
 }
 
 /// UNC targets (`\\wsl.localhost\…`, network shares) can stall for seconds —
@@ -589,11 +608,45 @@ fn enum_budgeted(
     if !dir.as_os_str().to_string_lossy().starts_with("\\\\") {
         return enum_dir(&dir, &prefix, ci, posix_hidden, cap);
     }
+    // A wedged share never answers, and every timed-out Tab left its thread
+    // blocked in the kernel: holding Tab there (key repeat) piled them up
+    // without bound. While UNC_MAX_INFLIGHT listings are still out, a new
+    // one is not started — the Tab no-ops exactly as a timeout does.
+    let Some(slot) = UncSlot::take(&UNC_INFLIGHT) else {
+        return Err(LocalMiss::TimedOut);
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let _slot = slot; // released when the listing returns, however late
         let _ = tx.send(enum_dir(&dir, &prefix, ci, posix_hidden, cap));
     });
     rx.recv_timeout(UNC_BUDGET).unwrap_or(Err(LocalMiss::TimedOut))
+}
+
+/// At most this many UNC listings in flight at once (see `enum_budgeted`).
+const UNC_MAX_INFLIGHT: usize = 2;
+static UNC_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One of the `UNC_MAX_INFLIGHT` listing slots of `counter`; dropping it
+/// frees it.
+struct UncSlot(&'static std::sync::atomic::AtomicUsize);
+
+impl UncSlot {
+    fn take(counter: &'static std::sync::atomic::AtomicUsize) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        if counter.fetch_add(1, Ordering::AcqRel) < UNC_MAX_INFLIGHT {
+            Some(UncSlot(counter))
+        } else {
+            counter.fetch_sub(1, Ordering::AcqRel);
+            None
+        }
+    }
+}
+
+impl Drop for UncSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// Why a LOCAL listing produced nothing.
@@ -622,10 +675,22 @@ fn local_miss_asks(miss: LocalMiss) -> bool {
     miss == LocalMiss::Denied
 }
 
-/// remote-completion: the same filter/order over a listing the shell already
-/// sent. No IO, no budget, no thread — the round trip happened before the
-/// Tab, which is the whole point of the prefetch lane.
-fn enum_remote(l: &RemoteListing, prefix: &str, posix_hidden: bool) -> EnumOut {
+/// Dirs first, then files; alphabetical, case-insensitive within groups, and
+/// the exact name last so a POSIX `Makefile` / `makefile` pair cycles in the
+/// same order every time (not in whatever order `readdir` returned them).
+fn sort_entries(v: &mut [Entry]) {
+    v.sort_by(|a, b| {
+        b.dir
+            .cmp(&a.dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// remote-completion: the same filter/order/cap over a listing the shell
+/// already sent. No IO, no budget, no thread — the round trip happened before
+/// the Tab, which is the whole point of the prefetch lane.
+fn enum_remote(l: &RemoteListing, prefix: &str, posix_hidden: bool, cap: usize) -> EnumOut {
     if l.trunc {
         // The shell dropped the listing rather than send a subset.
         return EnumOut {
@@ -641,15 +706,9 @@ fn enum_remote(l: &RemoteListing, prefix: &str, posix_hidden: bool) -> EnumOut {
         .filter(|e| e.name.starts_with(prefix))
         .cloned()
         .collect();
-    matches.sort_by(|a, b| {
-        b.dir
-            .cmp(&a.dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    EnumOut {
-        matches,
-        capped: false,
-    }
+    sort_entries(&mut matches);
+    let capped = matches.len() > cap;
+    EnumOut { matches, capped }
 }
 
 /// What enumerating a plan produced.
@@ -673,7 +732,7 @@ fn enumerate(
 ) -> Enumerated {
     let ask = |dir: &str| match remote {
         Some(r) => match r.listing(dir) {
-            Some(l) => Enumerated::Found(enum_remote(&l, &plan.prefix, plan.posix_hidden)),
+            Some(l) => Enumerated::Found(enum_remote(&l, &plan.prefix, plan.posix_hidden, cap)),
             None if r.declined(dir) => Enumerated::Nothing,
             None => Enumerated::Ask(dir.to_string()),
         },
@@ -714,6 +773,18 @@ pub(crate) fn render_token(plan: &Plan, fam: &Family, name: &str, is_dir: bool) 
     let mut t = String::with_capacity(plan.render_parent.len() + name.len() + 1);
     t.push_str(&plan.render_parent);
     t.push_str(name);
+    if is_dir && plan.sep == '\\' && matches!(fam, Family::Cmd | Family::Other) {
+        // A `"…"`-quoted directory takes its separator OUTSIDE the quotes:
+        // `"C:\Program Files"\`. Inside them the `\"` escaped the closing
+        // quote for every program that parses its command line the MSVC way
+        // (git, python, node…), gluing the rest of the line into one broken
+        // argument. cmd itself reads both forms the same, and the tokenizer
+        // still sees one token ending in `\`, so the next Tab descends.
+        let q = quote_token(fam, &t);
+        if q.ends_with('"') {
+            return format!("{q}\\");
+        }
+    }
     if is_dir {
         t.push(plan.sep);
     }
@@ -876,6 +947,35 @@ pub(crate) enum Start {
     None,
 }
 
+/// The path part of an `option=value` / `NAME=value` token: `--config=src/se`
+/// and `OUT=bu` complete the text after the FIRST `=`, and the replacement
+/// starts there, so the `--config=` stays as typed. Before, the whole token
+/// was the path and `--config=src/` named a directory nobody has: a silent
+/// no-op on one of the most common shapes a CLI argument takes.
+///
+/// Only when the text before the `=` is a plain word — no path separator, no
+/// quote or escape (so the raw bytes and the unquoted value agree up to it):
+/// `C:\a=b\x` and `'x=y'` keep completing as the whole path they are.
+fn after_assignment(fam: &Family, draft: &str, caret: usize, tok: Tok) -> Tok {
+    let raw = &draft[tok.start..tok.end];
+    let Some(eq) = raw.find('=') else { return tok };
+    let head = &raw[..eq];
+    // A caret still inside the name half is editing the name, not the path.
+    if caret <= tok.start + eq
+        || head.is_empty()
+        || head.contains(['/', '\\', '`'])
+        || head.contains(quote_chars(fam))
+        || !tok.value.starts_with(head)
+    {
+        return tok;
+    }
+    Tok {
+        start: tok.start + eq + 1,
+        end: tok.end,
+        value: tok.value[eq + 1..].to_string(),
+    }
+}
+
 /// Resolve a fresh Tab press: tokenize at the caret (bytes), resolve the
 /// token's parent against the tracked cwd, enumerate, and build rendered
 /// candidates. `cap` is `ENUM_CAP` in production (parameterized for tests).
@@ -888,7 +988,8 @@ pub(crate) fn start(
     cap: usize,
     remote: Option<&dyn RemoteDirs>,
 ) -> Start {
-    let tok = token_at(fam, draft, caret.min(draft.len()));
+    let caret = caret.min(draft.len());
+    let tok = after_assignment(fam, draft, caret, token_at(fam, draft, caret));
     let Some(plan) = plan(fam, cwd, home, &tok.value) else {
         return Start::None;
     };
@@ -1128,8 +1229,10 @@ mod tests {
         assert_eq!(p.render_parent, r"C:\Users\z\");
         // No cwd ⇒ relative tokens can't resolve.
         assert_eq!(plan(&pwsh(), None, None, "src/"), None);
-        // Bare ~ without a separator no-ops (documented v1).
-        assert_eq!(plan(&pwsh(), None, home, "~"), None);
+        // A bare ~ is the home directory itself (r2-09; it used to no-op).
+        let p = plan(&pwsh(), None, home, "~").unwrap();
+        assert_eq!(local_of(&p), PathBuf::from(r"C:\Users\z\"));
+        assert_eq!((p.prefix.as_str(), p.render_parent.as_str()), ("", r"~\"));
     }
 
     // ── plan: WSL posix ↔ local mapping ──────────────────────────────────
@@ -1258,6 +1361,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_big_dir_still_cycles_and_descends_once_the_prefix_narrows() {
+        // The cap counts MATCHES. Six entries against a cap of 3: the bare
+        // stem is over-cap, but `proj` narrows to two (cycle) and `projects`
+        // to one directory (completed WITH its separator, so the next Tab
+        // descends) — the old dir-size cap made both an honest-looking
+        // no-op in any big folder.
+        let dir = scratch("bigdir");
+        std::fs::create_dir(dir.join("projects")).unwrap();
+        touch(&dir, "proj-notes.txt");
+        for i in 0..4 {
+            touch(&dir, &format!("zz{i}.txt"));
+        }
+        let cwd = dir.to_str().unwrap();
+        let Start::Cycle(mut c) = start(&pwsh(), Some(cwd), None, "cd proj", 7, 3, None) else {
+            panic!("two matches in a big dir must cycle");
+        };
+        assert_eq!(c.step(1).0, r"cd projects\");
+        assert_eq!(c.step(1).0, "cd proj-notes.txt");
+        match start(&pwsh(), Some(cwd), None, "cd projects", 11, 3, None) {
+            Start::Edit { draft, .. } => assert_eq!(draft, r"cd projects\"),
+            _ => panic!("a single directory match completes with its separator"),
+        }
+        // Over the cap is still common-prefix-only (here: no progress).
+        assert!(matches!(
+            start(&pwsh(), Some(cwd), None, "cd zz", 5, 3, None),
+            Start::None
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drive_relative_parent_no_ops_and_case_twins_sort_stably() {
+        // `C:sub\x` resolves against a per-process drive cwd — never ours to
+        // guess, so no plan (the documented v1 no-op).
+        assert_eq!(plan(&pwsh(), Some(r"C:\proj"), None, r"C:sub\x"), None);
+        assert_eq!(plan(&pwsh(), Some(r"C:\proj"), None, "C:sub/x"), None);
+        // Drive-absolute still plans.
+        assert!(plan(&pwsh(), None, None, r"C:\sub\x").is_some());
+        assert!(plan(&pwsh(), None, None, "c:/sub/x").is_some());
+        // POSIX case twins cycle in one fixed order, whatever the listing
+        // order was.
+        let l = RemoteListing {
+            entries: ["makefile", "Makefile", "MAKEFILE"]
+                .iter()
+                .map(|n| Entry { name: n.to_string(), dir: false })
+                .collect(),
+            trunc: false,
+        };
+        let out = enum_remote(&l, "", true, ENUM_CAP);
+        let names: Vec<&str> = out.matches.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["MAKEFILE", "Makefile", "makefile"]);
+        assert!(!out.capped);
+        // And a remote listing honours the same match cap as a local one.
+        assert!(enum_remote(&l, "", true, 2).capped);
+    }
+
     // ── cycle machine + rendering round-trips ────────────────────────────
 
     #[test]
@@ -1367,8 +1527,139 @@ mod tests {
             panic!();
         };
         assert_eq!(c.step(1).0, "cd plain\\");
-        assert_eq!(c.step(1).0, "cd \"Program Files\\\"");
+        // r2-09 (Neon #11): the separator rides OUTSIDE the quotes.
+        assert_eq!(c.step(1).0, "cd \"Program Files\"\\");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// r2-09 (Neon #11): `"…\"` ends in an escaped quote for every program
+    /// that splits its command line the MSVC way, so `git -C "Pro<Tab> log`
+    /// handed git one argument `Program Files" log`. The quoted directory now
+    /// reads `"Program Files"\`, and the next Tab still descends into it.
+    #[test]
+    fn quoted_windows_directories_never_end_in_an_escaped_quote() {
+        let dir = scratch("cmdq2");
+        std::fs::create_dir_all(dir.join("Program Files").join("Common")).unwrap();
+        let cwd = dir.to_str().unwrap();
+        for fam in [Family::Cmd, Family::Other] {
+            let Start::Edit { draft, .. } =
+                start(&fam, Some(cwd), None, "git -C Pro", 10, ENUM_CAP, None)
+            else {
+                panic!("{fam:?}: one candidate");
+            };
+            assert_eq!(draft, "git -C \"Program Files\"\\", "{fam:?}");
+            assert!(!draft.contains("\\\""), "{fam:?}: no escaped closing quote");
+            // The tokenizer reads it back as ONE token ending in the
+            // separator, so the next Tab lists inside the directory.
+            let t = token_at(&fam, &draft, draft.len());
+            assert_eq!(t.value, "Program Files\\");
+            let Start::Edit { draft, .. } =
+                start(&fam, Some(cwd), None, &draft, draft.len(), ENUM_CAP, None)
+            else {
+                panic!("{fam:?}: descends");
+            };
+            assert_eq!(draft, "git -C \"Program Files\\Common\"\\", "{fam:?}");
+        }
+        // Unquoted directories keep their plain trailing separator, and a
+        // '/' style token never needed the move.
+        std::fs::create_dir(dir.join("plain")).unwrap();
+        let Start::Edit { draft, .. } =
+            start(&Family::Cmd, Some(cwd), None, "cd pl", 5, ENUM_CAP, None)
+        else {
+            panic!();
+        };
+        assert_eq!(draft, "cd plain\\");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// r2-09 (Neon #28): UNC listings in flight are capped; a Tab past the
+    /// cap no-ops like a timeout instead of parking one more blocked thread.
+    #[test]
+    fn unc_listing_slots_are_capped_and_released() {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let a = UncSlot::take(&COUNTER).expect("first");
+        let b = UncSlot::take(&COUNTER).expect("second");
+        assert!(UncSlot::take(&COUNTER).is_none(), "at the cap");
+        drop(a);
+        let c = UncSlot::take(&COUNTER).expect("a released slot is reusable");
+        drop((b, c));
+        assert_eq!(COUNTER.load(Ordering::Relaxed), 0, "every slot returned");
+    }
+
+    /// r2-09 (Neon #16): `--opt=` / `NAME=` prefixes stay as typed and the
+    /// path after the `=` completes.
+    #[test]
+    fn completion_after_an_assignment_keeps_the_name() {
+        let dir = scratch("assign");
+        std::fs::create_dir(dir.join("src")).unwrap();
+        touch(&dir, "settings.toml");
+        let cwd = dir.to_str().unwrap();
+        let Start::Edit { draft, caret } =
+            start(&pwsh(), Some(cwd), None, "tool --config=set", 17, ENUM_CAP, None)
+        else {
+            panic!("one candidate");
+        };
+        assert_eq!(draft, "tool --config=settings.toml");
+        assert_eq!(caret, draft.chars().count());
+        let Start::Edit { draft, .. } = start(&pwsh(), Some(cwd), None, "OUT=sr", 6, ENUM_CAP, None)
+        else {
+            panic!("NAME= completes");
+        };
+        assert_eq!(draft, "OUT=src\\");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `=` split leaves paths, quoted tokens and a caret still inside
+    /// the name alone.
+    #[test]
+    fn assignment_split_only_for_a_plain_name() {
+        let f = pwsh();
+        let tok = |d: &str, caret: usize| after_assignment(&f, d, caret, token_at(&f, d, caret));
+        assert_eq!(tok("x --a=b", 7).value, "b");
+        assert_eq!(tok("x --a=b", 7).start, 6);
+        assert_eq!(tok(r"x C:\a=b\c", 10).value, r"C:\a=b\c", "a path that contains '='");
+        assert_eq!(tok("x 'a=b'", 7).value, "a=b", "quoted");
+        assert_eq!(tok("x --a=b", 4).value, "--a=b", "caret inside the name");
+        assert_eq!(tok("x =b", 4).value, "=b", "no name before the '='");
+    }
+
+    /// r2-09 (Neon #9): a bare `~` completes INSIDE the home directory (it
+    /// looked for names starting with `~` in the cwd), and a `~user/` path is
+    /// never asked of the remote lister, whose answer for it was the listing
+    /// of `$PWD/~user` — empty, and cached as if it were real.
+    #[test]
+    fn bare_tilde_is_home_and_tilde_user_is_not_asked() {
+        let home = scratch("home");
+        std::fs::create_dir(home.join("Documents")).unwrap();
+        touch(&home, "notes.txt");
+        let h = home.to_str().unwrap();
+        let Start::Cycle(mut c) = start(&pwsh(), Some("C:\\"), Some(h), "cd ~", 4, ENUM_CAP, None)
+        else {
+            panic!("home has two entries");
+        };
+        assert_eq!(c.step(1).0, "cd ~\\Documents\\");
+        // Remote: `~` is asked as the home the SHELL knows.
+        let r = FakeRemote::default();
+        assert!(matches!(
+            start(&Family::Remote, Some("/root"), None, "cd ~", 4, ENUM_CAP, Some(&r)),
+            Start::Request(d) if d == "~"
+        ));
+        let r = FakeRemote::default().with("~", &[("bots", true), ("x.log", false)]);
+        let Start::Cycle(mut c) =
+            start(&Family::Remote, Some("/root"), None, "cd ~", 4, ENUM_CAP, Some(&r))
+        else {
+            panic!("two remote entries");
+        };
+        assert_eq!(c.step(1).0, "cd ~/bots/");
+        // `~user/…`: no ask, no plan.
+        assert!(plan(&Family::Remote, Some("/root"), None, "~ubuntu/pr").is_none());
+        assert!(matches!(
+            start(&Family::Remote, Some("/root"), None, "cd ~ubuntu/", 11, ENUM_CAP, Some(&FakeRemote::default())),
+            Start::None
+        ));
+        // `~/…` is unchanged.
+        assert_eq!(remote_of(&plan(&Family::Remote, Some("/root"), None, "~/pr").unwrap()), "~");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     // ── remote-completion: the source matrix ─────────────────────────────
@@ -1661,7 +1952,17 @@ mod tests {
             };
             assert_eq!(done("cd ~/pr"), "cd ~/pr2/", "{fam:?}");
             assert_eq!(done("cd ~/my"), "cd ~/'my dir/'", "{fam:?}");
-            assert_eq!(done("cd ~dev/pr"), "cd ~dev/pr2/", "{fam:?}");
+            // r2-09: `~dev/` is never asked — the shell-side lister answers
+            // it as `$PWD/~dev` (bootstrap::COMP_FN), and `answers_query`
+            // accepted that as the reply, so the cached "listing" was empty
+            // or wrong. Even a cache holding a `~dev` entry is not consulted.
+            assert!(
+                matches!(
+                    start(&fam, Some("/home/dev"), None, "cd ~dev/pr", 10, ENUM_CAP, Some(&rem)),
+                    Start::None
+                ),
+                "{fam:?}"
+            );
         }
         assert_eq!(split_tilde("~/a b/"), ("~/", "a b/"));
         assert_eq!(split_tilde("~dev/x"), ("~dev/", "x"));

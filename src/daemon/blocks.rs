@@ -31,7 +31,12 @@ use uuid::Uuid;
 use crate::state::{journals_dir, BlockRec};
 
 /// A stuck/hostile OSC body can't grow the carry buffer unbounded.
-const BODY_CAP: usize = 16 * 1024;
+/// r2-08: 32 KiB, from 16: a `comp` listing is capped at
+/// `COMP_MAX_BYTES` by the shell BEFORE its JSON escaping, which can double
+/// it (every newline becomes `\n`), and hex doubles it again — a listing of
+/// short names under the cap overflowed 16 KiB and was dropped whole
+/// (`comp_payload_fits_the_osc_body_cap` pins the worst case).
+const BODY_CAP: usize = 32 * 1024;
 /// Records kept per terminal; oldest dropped first.
 const MAX_RECS: usize = 500;
 
@@ -113,6 +118,23 @@ pub enum HookVerb {
     /// the htok of the CURRENT spawn instead, before trusting a byte of it.
     /// `json` is the decoded payload. APPENDED last.
     Holder { verb: String, json: Vec<u8> },
+    /// r2-04 (remote history): the hooked shell's OWN history tail, reported
+    /// once per hook install from its first prompt (`bootstrap::HIST_FN`) —
+    /// read-only, nothing typed. `shell` is the family the body was written
+    /// for (`bash`/`zsh`: it decides how `list` is parsed), `user`/`host` the
+    /// world the history belongs to (`id -un`, `$HOSTNAME`/`$HOST`), `list`
+    /// the builtin's numbered listing — its newest bytes only, a cut's
+    /// first, partial line already dropped by the shell.
+    ///
+    /// Token-checked like `comp`: a spoofed `hist` never reaches the store,
+    /// so nothing a program prints can put a command into the Up arrow.
+    /// APPENDED last.
+    Hist {
+        shell: String,
+        user: String,
+        host: String,
+        list: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -197,7 +219,10 @@ impl BlockScanner {
                     } else {
                         self.in_osc = false;
                         self.body.clear();
-                        // `b` NOT consumed: ground state reprocesses it.
+                        // `b` NOT consumed: ground state reprocesses it,
+                        // after the ESC that aborted — so `ESC ]` opens the
+                        // next sequence, as it does unsplit (r2-08).
+                        self.pending_esc = true;
                     }
                     continue;
                 }
@@ -217,9 +242,13 @@ impl BlockScanner {
                             self.pending_esc = true;
                             i += 1;
                         } else {
+                            // The ESC aborts this sequence and BEGINS the
+                            // next one (ECMA-48; xterm): not consumed, so an
+                            // `ESC ]` right after an unterminated OSC (a
+                            // program killed mid-hyperlink) still opens a
+                            // hook. r2-08: consuming it lost that hook.
                             self.in_osc = false;
                             self.body.clear();
-                            i += 1;
                         }
                     }
                     _ => {
@@ -275,11 +304,13 @@ struct ExecPayload {
 
 #[derive(serde::Deserialize)]
 struct PrePayload {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_i64")]
     e: Option<i64>,
     /// PowerShell's RAW `$LASTEXITCODE` (`e` is the folded status the block
-    /// chrome uses). Absent from every other shell's hook.
-    #[serde(default)]
+    /// chrome uses). Absent from every other shell's hook. r2-08: anything
+    /// but an integer reads as unknown — a script that assigns
+    /// `$LASTEXITCODE = ''` used to cost the whole pre (its block stayed open).
+    #[serde(default, deserialize_with = "lenient_i64")]
     x: Option<i64>,
     #[serde(default)]
     n: u32,
@@ -289,6 +320,33 @@ struct PrePayload {
 
 /// remote-completion (`bootstrap::COMP_FN`): `d` = the absolute directory the
 /// shell listed, `t` = over-cap flag, `l` = `ls -A -p -L` output.
+/// r2-04 (`bootstrap::HIST_FN`): `s` shell family, `u` user, `h` host,
+/// `l` the numbered listing.
+#[derive(serde::Deserialize)]
+struct HistPayload {
+    #[serde(default)]
+    s: String,
+    #[serde(default)]
+    u: String,
+    #[serde(default)]
+    h: String,
+    #[serde(default)]
+    l: String,
+}
+
+/// r2-04: a `hist` payload as JSON text, made parseable whatever a history
+/// entry held. The emitter escapes backslash, quote, LF, CR and TAB only, so
+/// another raw control byte (a Ctrl-V'd ESC in an old command) would fail
+/// the WHOLE listing; it is turned into DEL here, and invalid UTF-8 (a
+/// latin-1 entry) into U+FFFD — both mark only their own entry, which
+/// `remote_hist::parse_listing` then drops (it could not be recalled
+/// faithfully). Raw control bytes can only ever sit inside a string here:
+/// the emitter's JSON has no whitespace between tokens.
+fn hist_json_text(json: &[u8]) -> String {
+    let clean: Vec<u8> = json.iter().map(|&b| if b < 0x20 { 0x7f } else { b }).collect();
+    String::from_utf8_lossy(&clean).into_owned()
+}
+
 #[derive(serde::Deserialize)]
 struct CompPayload {
     #[serde(default)]
@@ -396,16 +454,14 @@ fn parse_hook(body: &[u8], offset_after: usize) -> Option<BlockEvent> {
         });
     }
     let verb = match verb {
-        "init" => serde_json::from_slice::<InitPayload>(&json).ok().map(|p| HookVerb::Init {
+        "init" => payload::<InitPayload>(&json).map(|(p, _)| HookVerb::Init {
             pid: p.pid,
             shell: p.shell,
             home: p.home,
             user: p.user,
         }),
-        "exec" => serde_json::from_slice::<ExecPayload>(&json)
-            .ok()
-            .map(|p| HookVerb::Exec { cmd: p.c }),
-        "pre" => serde_json::from_slice::<PrePayload>(&json).ok().map(|p| HookVerb::Pre {
+        "exec" => payload::<ExecPayload>(&json).map(|(p, _)| HookVerb::Exec { cmd: p.c }),
+        "pre" => payload::<PrePayload>(&json).map(|(p, _)| HookVerb::Pre {
             exit: p.e,
             n: p.n,
             cwd: p.d,
@@ -417,13 +473,31 @@ fn parse_hook(body: &[u8], offset_after: usize) -> Option<BlockEvent> {
         // directory. A truncated listing arrives with `l` already empty (the
         // shell drops it); dropping it again here costs nothing and makes the
         // invariant local.
-        "comp" => serde_json::from_slice::<CompPayload>(&json)
-            .ok()
-            .filter(|p| p.d.starts_with('/'))
-            .map(|p| HookVerb::Comp {
+        // A listing that needed the byte repair keeps only the names that
+        // came through whole: a name with a replacement character in it
+        // would complete to bytes that name no file (r2-08).
+        "comp" => payload::<CompPayload>(&json)
+            .filter(|(p, _)| p.d.starts_with('/'))
+            .map(|(p, repaired)| HookVerb::Comp {
                 dir: p.d,
                 trunc: p.t != 0,
-                list: if p.t != 0 { String::new() } else { p.l },
+                list: if p.t != 0 {
+                    String::new()
+                } else if repaired {
+                    p.l.split('\n').filter(|n| !n.contains('\u{fffd}')).collect::<Vec<_>>().join("\n")
+                } else {
+                    p.l
+                },
+            }),
+        // r2-04: the shell's own history tail. Lenient like the rest: a
+        // payload the parser cannot read is dropped whole, never half-filed.
+        "hist" => serde_json::from_str::<HistPayload>(&hist_json_text(&json))
+            .ok()
+            .map(|p| HookVerb::Hist {
+                shell: p.s,
+                user: p.u,
+                host: p.h,
+                list: p.l,
             }),
         _ => None,
     };
@@ -438,6 +512,49 @@ fn parse_hook(body: &[u8], offset_after: usize) -> Option<BlockEvent> {
             None
         }
     }
+}
+
+/// An exit code: an integer, or unknown (null, a string, a float — never a
+/// reason to drop the hook that carries it).
+fn lenient_i64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    use serde::Deserialize as _;
+    Ok(serde_json::Value::deserialize(d)?.as_i64())
+}
+
+/// Decode one hook payload; the flag says the byte repair was needed.
+///
+/// r2-08: the shells' JSON escapers (`__tc_json_str` in bash and zsh, a
+/// `ConvertTo-Json` in pwsh) escape `"`, `\`, `\n`, `\r` and `\t` and print
+/// every other byte as they got it. So a cwd that is not UTF-8 (a Latin-1
+/// directory name on a server), a command with a raw control byte in it (a
+/// pasted ESC), or bash's 2000-byte cut in a C locale splitting a character,
+/// all arrived as JSON serde refuses, and the hook was DROPPED: a lost `pre`
+/// left its command's block open, so the terminal read as busy until some
+/// later prompt closed it in the wrong place. Strict JSON is tried first;
+/// only when it fails are the BYTES repaired (invalid UTF-8 becomes U+FFFD, a
+/// raw control character its `\u00XX` escape) and the parse tried once more.
+/// Every emitter writes compact JSON, so no raw control byte can sit outside
+/// a string, where the escape would be wrong. Structure is never repaired:
+/// a payload that is not JSON stays dropped.
+fn payload<T: serde::de::DeserializeOwned>(json: &[u8]) -> Option<(T, bool)> {
+    if let Ok(p) = serde_json::from_slice::<T>(json) {
+        return Some((p, false));
+    }
+    let mut fixed = String::with_capacity(json.len() + 16);
+    for ch in String::from_utf8_lossy(json).chars() {
+        if (ch as u32) < 0x20 {
+            fixed.push_str(&format!("\\u{:04x}", ch as u32));
+        } else {
+            fixed.push(ch);
+        }
+    }
+    serde_json::from_str::<T>(&fixed).ok().map(|p| (p, true))
+}
+
+/// `hex_decode`, for other modules' tests.
+#[cfg(test)]
+pub(crate) fn tests_hex_decode(s: &str) -> Option<Vec<u8>> {
+    hex_decode(s)
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
@@ -1082,6 +1199,14 @@ impl BlockStore {
                 changed += 1;
             }
         }
+        // r2-08: the store stays in STREAM order, and bounded. A record the
+        // live store opened after the re-delivery window began sits after
+        // the history appended above it in position, before it in the
+        // stream; every reader takes `recs` as sorted by `start_off` (the
+        // attach's anchor slots bisect it: an unsorted store gave the wrong
+        // block chrome and history covers) and the cap drops the FRONT as
+        // the oldest. Stable, so equal offsets keep their order.
+        self.recs.sort_by_key(|r| r.start_off);
         // 4. R11 (Astra 11): ONE command runs in front — the newest open
         //    record (by stream position). Every other open record ended
         //    where the next command began, exactly as a live exec closes a
@@ -1093,6 +1218,12 @@ impl BlockStore {
         let dangling = self.one_open_in_front();
         changed += dangling.len();
         closed.extend(dangling);
+        if self.recs.len() > MAX_RECS {
+            let drop_n = self.recs.len() - MAX_RECS;
+            self.recs.drain(..drop_n);
+            self.open = self.open.and_then(|i| i.checked_sub(drop_n));
+            self.prune_opened();
+        }
         (changed, closed)
     }
 
@@ -1998,16 +2129,41 @@ mod tests {
         assert_eq!(live.opened.get(&(live.epoch, 200)), Some(&2), "premise: stamped with the stale counter");
         prompt(&mut live, "R", 3, 210);
         live.adopt_history(&hist);
-        assert_eq!(cmds(&live), vec!["ls", "vim", "claude"]);
+        // (r2-08: in STREAM order — the adopted claude began at 100, before
+        // the live vim at 200.)
+        assert_eq!(cmds(&live), vec!["ls", "claude", "vim"]);
         assert!(!live.opened.contains_key(&(live.epoch, 200)), "a stamp taken before the merge is forgotten");
         assert_eq!(live.prompt_n.get(&shell_id("R")), Some(&7), "the history's counter is the store's");
         let mut hist = live.history_scratch();
         prompt(&mut hist, "R", 7, 399);
         shell_rec(&mut hist, "R", "claude", 400, Some((450, 8)));
         let (_, closed) = live.adopt_history(&hist);
-        assert_eq!(cmds(&live), vec!["ls", "vim", "claude"], "the adopted claude is matched again, not duplicated");
-        assert_eq!((live.recs[2].end_off, live.recs[2].n), (Some(450), 8));
+        assert_eq!(cmds(&live), vec!["ls", "claude", "vim"], "the adopted claude is matched again, not duplicated");
+        assert_eq!((live.recs[1].end_off, live.recs[1].n), (Some(450), 8));
         assert_eq!(closed.len(), 1);
+    }
+
+    /// r2-08: after an adoption the store is in stream order (what the
+    /// attach's anchor bisection and the cap's drop-the-front assume) and
+    /// within `MAX_RECS`, with `open` still naming the running command.
+    #[test]
+    fn an_adoption_keeps_the_store_sorted_and_bounded() {
+        let mut live = BlockStore::empty();
+        prompt(&mut live, "R", 1, 5);
+        for k in 0..(MAX_RECS as u64 - 1) {
+            shell_rec(&mut live, "L", "ls", 10 + k, Some((10 + k, 0)));
+        }
+        let mut hist = live.history_scratch();
+        prompt(&mut hist, "R", 4, 999);
+        shell_rec(&mut hist, "R", "make", 1_000, Some((1_100, 5)));
+        hist.open_block_from(shell_id("R"), "claude".into(), 1_200, 1);
+        live.open_block_from(shell_id("L"), "vim".into(), 5_000, 1);
+        live.adopt_history(&hist);
+        assert!(live.recs.windows(2).all(|w| w[0].start_off <= w[1].start_off), "sorted by stream position");
+        assert_eq!(live.recs.len(), MAX_RECS, "bounded");
+        assert_eq!(live.recs.last().map(|r| r.cmd.as_str()), Some("vim"));
+        let open = live.open.and_then(|i| live.recs.get(i)).map(|r| r.cmd.as_str());
+        assert_eq!(open, Some("vim"), "the newest open record is the one in front");
     }
 
     /// M8: an identity that is not certain never discards a record — an
@@ -2057,6 +2213,51 @@ mod tests {
         let body = format!("7717;0123456789abcdef;pre;{}", hex(r#"{"e":255,"n":3,"d":"/"}"#));
         let ev = parse_hook(body.as_bytes(), 0).expect("a pre parses");
         assert!(matches!(ev.verb, HookVerb::Pre { exit: Some(255), native: None, .. }));
+    }
+
+    /// r2-08: the shells' JSON escapers cover `"`, `\`, `\n`, `\r` and `\t`
+    /// only, and print the bytes they are handed. A cwd that is not UTF-8 (a
+    /// Latin-1 directory name on a server), a command carrying a raw control
+    /// byte (a pasted ESC), or a 2000-byte cut in a C locale that splits a
+    /// character all reached serde as invalid JSON, and the hook was dropped.
+    /// A dropped `pre` leaves its command's block open: the terminal reads as
+    /// busy until a later prompt closes it, at the wrong place. Each must
+    /// still parse, with the bad bytes replaced and the control byte kept.
+    #[test]
+    fn hook_payloads_survive_bytes_the_shell_escapers_leave_raw() {
+        let body = |verb: &str, json: &[u8]| format!("7717;{TOK};{verb};{}", crate::strip::hex_lower(json));
+        let mut pre = br#"{"e":2,"n":5,"d":"/srv/caf"#.to_vec();
+        pre.push(0xe9);
+        pre.extend_from_slice(br#""}"#);
+        let ev = parse_hook(body("pre", &pre).as_bytes(), 0).expect("a pre with a non-UTF-8 cwd parses");
+        assert_eq!(
+            ev.verb,
+            HookVerb::Pre { exit: Some(2), n: 5, cwd: "/srv/caf\u{fffd}".into(), native: None }
+        );
+        let exec = "{\"c\":\"printf '\x1b[31m'\x01 x\"}";
+        let ev = parse_hook(body("exec", exec.as_bytes()).as_bytes(), 0).expect("an exec with a raw control byte parses");
+        assert_eq!(ev.verb, HookVerb::Exec { cmd: "printf '\x1b[31m'\x01 x".into() });
+        let mut cut = br#"{"c":"echo "#.to_vec();
+        cut.extend_from_slice(&"\u{e9}".as_bytes()[..1]);
+        cut.extend_from_slice(br#""}"#);
+        let ev = parse_hook(body("exec", &cut).as_bytes(), 0).expect("an exec cut mid-character parses");
+        assert_eq!(ev.verb, HookVerb::Exec { cmd: "echo \u{fffd}".into() });
+        let mut init = br#"{"v":1,"pid":7,"shell":"bash","home":"/home/r"#.to_vec();
+        init.push(0xf8);
+        init.extend_from_slice(br#"","user":"r"}"#);
+        let ev = parse_hook(body("init", &init).as_bytes(), 0).expect("an init with a non-UTF-8 home parses");
+        assert!(matches!(ev.verb, HookVerb::Init { pid: 7, ref shell, .. } if shell == "bash"));
+        // A listing with one name that is not UTF-8 keeps every OTHER name:
+        // the mangled one is dropped (completing it would type bytes that
+        // name no file), never the whole directory.
+        let mut comp = br#"{"d":"/srv","t":0,"l":"alpha/\nb"#.to_vec();
+        comp.push(0xe9);
+        comp.extend_from_slice(br#"t\nnotes.txt"}"#);
+        let ev = parse_hook(body("comp", &comp).as_bytes(), 0).expect("a listing with one non-UTF-8 name parses");
+        assert_eq!(ev.verb, HookVerb::Comp { dir: "/srv".into(), trunc: false, list: "alpha/\nnotes.txt".into() });
+        // Still JSON or nothing: the fallback repairs bytes, never structure.
+        assert!(parse_hook(body("pre", b"{\"e\":1,\"d\":\"x").as_bytes(), 0).is_none());
+        assert!(parse_hook(body("exec", b"not json\x01").as_bytes(), 0).is_none());
     }
 
     fn hook(verb: &str, json: &str, token: &str) -> Vec<u8> {
@@ -2109,6 +2310,60 @@ mod tests {
         assert_eq!(collect(1), whole);
         assert_eq!(collect(7), whole);
         assert_eq!(collect(64), whole);
+    }
+
+    /// r2-04: the `hist` payload parser. A raw control byte or invalid
+    /// UTF-8 inside ONE history entry must not lose the whole listing (the
+    /// emitter escapes only backslash, quote, LF, CR, TAB): they arrive
+    /// marked, and `remote_hist::parse_listing` drops just that entry.
+    #[test]
+    fn hist_payload_parser_survives_damaged_entries() {
+        let parse = |json: &[u8]| {
+            let hex = crate::strip::hex_lower(json);
+            let mut sc = BlockScanner::new();
+            sc.feed(format!("\x1b]7717;{TOK};hist;{hex}\x07").as_bytes()).into_iter().next().map(|e| e.verb)
+        };
+        assert_eq!(
+            parse(br#"{"s":"bash","u":"root","h":"prod","t":0,"l":"    1  ls\n    2  make"}"#),
+            Some(HookVerb::Hist {
+                shell: "bash".into(),
+                user: "root".into(),
+                host: "prod".into(),
+                list: "    1  ls\n    2  make".into(),
+            })
+        );
+        let mut damaged = br#"{"s":"bash","u":"u","h":"h","t":1,"l":"    1  printf '"#.to_vec();
+        damaged.extend_from_slice(b"\x1b[31m\xff'\\n    2  ok\"}");
+        match parse(&damaged) {
+            Some(HookVerb::Hist { list, .. }) => {
+                assert_eq!(
+                    super::super::remote_hist::parse_listing("bash", &list),
+                    vec!["ok".to_string()],
+                    "only the damaged entry is lost"
+                );
+            }
+            other => panic!("a damaged entry lost the whole listing: {other:?}"),
+        }
+    }
+
+    /// r2-04: a maximal `hist` report fits the OSC body cap — the cap
+    /// (`HIST_MAX_BYTES`) with an entry every 25 bytes (one `\n` escape
+    /// each) and one byte in eight a quote, the longest world names.
+    #[test]
+    fn hist_payload_fits_the_osc_body_cap() {
+        let cap = super::super::bootstrap::HIST_MAX_BYTES;
+        let mut l = String::new();
+        let mut i = 0usize;
+        while l.len() < cap {
+            l.push(if i % 25 == 24 { '\n' } else if i.is_multiple_of(8) { '"' } else { 'x' });
+            i += 1;
+        }
+        let esc = l.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+        let json = format!(r#"{{"s":"bash","u":"{}","h":"{}","t":1,"l":"{esc}"}}"#, "u".repeat(32), "h".repeat(64));
+        let body = 5 + TOK.len() + 1 + "hist".len() + 1 + json.len() * 2;
+        assert!(body < BODY_CAP, "a maximal hist body is {body} bytes, over the {BODY_CAP}-byte cap");
+        let mut sc = BlockScanner::new();
+        assert_eq!(sc.feed(&hook("hist", &json, TOK)).len(), 1, "a maximal report must survive the scanner");
     }
 
     /// remote-completion: the `comp` payload parser — every shape the wire
@@ -2179,7 +2434,14 @@ mod tests {
     #[test]
     fn comp_payload_fits_the_osc_body_cap() {
         let dir = "/".to_string() + &"d".repeat(1024); // a maximal-ish path
-        let list = "x".repeat(super::super::bootstrap::COMP_MAX_BYTES);
+        // r2-08: the WORST listing, not a plain one — the shell caps the
+        // RAW bytes, and its JSON escaper then doubles every newline and
+        // backslash: 3000 one-backslash names (`\` + `\n`) are 6000 raw bytes
+        // and 12000 escaped. ("x" * 6000 had nothing to escape; a listing of
+        // short names overflowed the old 16 KiB cap and was dropped whole.)
+        let raw = "\\\n".repeat(super::super::bootstrap::COMP_MAX_BYTES / 2);
+        assert_eq!(raw.len(), super::super::bootstrap::COMP_MAX_BYTES);
+        let list = raw.replace('\\', "\\\\").replace('\n', "\\n");
         let json = format!(r#"{{"d":"{dir}","t":0,"l":"{list}"}}"#);
         // The body is `7717;<token>;comp;<hex(json)>` — hex doubles it.
         let body = 5 + TOK.len() + 1 + "comp".len() + 1 + json.len() * 2;
@@ -2191,6 +2453,49 @@ mod tests {
         let mut sc = BlockScanner::new();
         let evs = sc.feed(&hook("comp", &json, TOK));
         assert_eq!(evs.len(), 1, "a maximal listing must survive the scanner");
+        assert!(matches!(&evs[0].verb, HookVerb::Comp { list, .. } if *list == raw), "and arrive whole");
+    }
+
+    /// r2-08: an ESC inside an OSC aborts it AND begins the next sequence
+    /// (ECMA-48; what xterm does): an `ESC ]` right after an unterminated
+    /// OSC — a program killed mid-hyperlink, a truncated title — opens the
+    /// next one. The scanner consumed that ESC, so the `]` fell to ground
+    /// state and the hook right after was lost (a lost `pre` leaves its
+    /// block open). At every chunk size, split or not.
+    #[test]
+    fn an_esc_that_aborts_an_osc_opens_the_next_one() {
+        let mut data = b"\x1b]8;;https://example.com/cut".to_vec();
+        data.extend(hook("pre", r#"{"e":0,"n":2,"d":"/"}"#, TOK));
+        data.extend_from_slice(b"\x1b]0;a title\x1b]133;B\x07");
+        let collect = |chunk: usize| -> Vec<HookVerb> {
+            let mut sc = BlockScanner::new();
+            data.chunks(chunk).flat_map(|c| sc.feed(c)).map(|e| e.verb).collect()
+        };
+        let whole = collect(data.len());
+        assert_eq!(
+            whole,
+            vec![HookVerb::Pre { exit: Some(0), n: 2, cwd: "/".into(), native: None }, HookVerb::PromptEnd],
+            "the hook after an aborted OSC must arrive"
+        );
+        for chunk in [1, 2, 3, 5, 7, 64] {
+            assert_eq!(collect(chunk), whole, "divergence at chunk size {chunk}");
+        }
+    }
+
+    /// r2-08: an exit that is not an integer is unknown, never a reason to
+    /// drop the pre that carries it (`$LASTEXITCODE = ''` in a script).
+    #[test]
+    fn a_non_integer_exit_is_unknown_not_a_dropped_pre() {
+        let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        for (json, exit, native) in [
+            (r#"{"e":1,"x":"","n":3,"d":"C:\\"}"#, Some(1), None),
+            (r#"{"e":"oops","x":2.5,"n":3,"d":"C:\\"}"#, None, None),
+            (r#"{"e":null,"x":-1,"n":3,"d":"C:\\"}"#, None, Some(-1)),
+        ] {
+            let body = format!("7717;0123456789abcdef;pre;{}", hex(json));
+            let ev = parse_hook(body.as_bytes(), 0).unwrap_or_else(|| panic!("{json} must parse"));
+            assert_eq!(ev.verb, HookVerb::Pre { exit, n: 3, cwd: "C:\\".into(), native }, "{json}");
+        }
     }
 
     #[test]

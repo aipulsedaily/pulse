@@ -9,6 +9,9 @@ mod bindings;
 /// `gate()` against real session bytes (pure logic, GUI-free).
 pub mod complete;
 pub mod composer;
+/// r2-02: interactive-prompt detection (y/N, passwords, host keys, press-any-key)
+/// and the lane's quick answers. Pure classifiers plus one bounded grid probe.
+pub(crate) mod prompt_detect;
 /// QOL §4: pure drop translation/quoting/routing. ssh-drop (#26) shares its
 /// `bash_single_quote` and replaces the one Ssh arm in `route_file_drop`.
 pub mod drop;
@@ -35,6 +38,14 @@ mod r14_e_tests;
 mod r15_e_tests;
 #[cfg(test)]
 mod r16_e_tests;
+#[cfg(test)]
+mod r3_09_tests;
+#[cfg(test)]
+mod final_c_tests;
+// r2-05: the detection corpus (every shell/TUI/REPL/prompt state through
+// the real detectors; known-bug ratchet).
+#[cfg(test)]
+mod detect_corpus_tests;
 /// Public within the crate: the launcher_claude_cwd probe composes its
 /// Claude-kind create through the REAL `claude_dir_spec` path.
 pub mod launcher;
@@ -167,6 +178,9 @@ pub(crate) fn undelivered_toast(n: u64, name: &str, reason: &str) -> toast::Toas
 // Zero-behavior splits of this file (round-3 cleanup): same `gui` scope,
 // `pub(super)` items, glob-reimported below so sibling modules and tests keep
 // their `super::` paths.
+/// r3-04 (S1): the one attention and state model every surface reads.
+pub(crate) mod attention;
+pub(crate) mod display;
 mod central;
 mod consent;
 mod icons;
@@ -176,7 +190,10 @@ pub mod lifecycle_ui;
 mod modals;
 /// Hover-peek for the collapsed rail: pure state machine + flyout overlay.
 mod rail_peek;
+mod row_list;
 mod settings;
+/// DEV-ONLY: screenshot staging for scripts/polish-shots.ps1 (sandbox only).
+mod shot_stage;
 mod sidebar;
 /// #34: Velopack update engine + sidebar update surface + backups.
 mod update;
@@ -231,6 +248,10 @@ const SURFACE_3: Color32 = Color32::from_rgb(0x22, 0x26, 0x34); // modal fill/pr
 /// de-stroke pass left those hovers painting SURFACE_3-on-SURFACE_3 —
 /// invisible; hover must always read as a fill shift (never a stroke).
 const SURFACE_4: Color32 = Color32::from_rgb(0x2C, 0x31, 0x41);
+/// A control's own hover fill when it already rests inside a hovered
+/// SURFACE_4 row (settings toggles, steppers, row buttons): one clear step
+/// above it.
+const CONTROL_HOVER: Color32 = Color32::from_rgb(0x39, 0x3F, 0x52);
 
 // Overlays (D5)
 const OV_HOVER: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
@@ -243,18 +264,23 @@ const TITLEBAR_H: f32 = 36.0;
 /// The one hover-fade duration (rows, icon buttons, glyphs, captions):
 /// chrome that appears at one rate everywhere reads as one surface.
 const HOVER_T: f32 = 0.12;
+/// The terminal font-size range: ont_step's clamp, and where the
+/// sidebar and settings steppers render their ends disabled.
+const FONT_MIN: f32 = 8.0;
+const FONT_MAX: f32 = 28.0;
 /// Pixels the inline scrollback-search cluster consumes when open (field +
 /// count + 3 icon buttons); pre-reserved out of the name/cwd text budget.
 const SEARCH_CLUSTER_W: f32 = 330.0;
-/// Drag-region goal: the free middle of the bar must stay a generous drag
-/// handle (frameless window — dragging is load-bearing).
-const DRAG_FRACTION: f32 = 0.40;
-/// Hard drag floor below typical window widths.
+/// The drag floor: the free middle of the bar the name/cwd never take
+/// (frameless window — dragging is load-bearing).
 const MIN_DRAG_PX: f32 = 120.0;
 /// The terminal name never ellipsizes below this (readability floor).
 const MIN_NAME_PX: f32 = 90.0;
 /// Gap between the name and the dimmed cwd.
 const NAME_CWD_GAP: f32 = 8.0;
+/// r3-09: the titlebar cwd middle-ellipsizes down to this before it hides
+/// (about a dozen characters: `C:\pu…server` still says where).
+const MIN_CWD_PX: f32 = 80.0;
 
 // Borders (D6)
 // BORDER/BORDER_STRONG deleted in the doctrine stroke sweep (2026-07-03):
@@ -264,7 +290,12 @@ const NAME_CWD_GAP: f32 = 8.0;
 // Text (D7) — never pure white.
 const TEXT: Color32 = Color32::from_rgb(0xE7, 0xE9, 0xEF);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA9, 0xAF, 0xC0);
-const TEXT_MUTED: Color32 = Color32::from_rgb(0x6B, 0x71, 0x85);
+/// Readable secondary copy (helper text, meta, placeholders): WCAG AA
+/// 4.5:1 on BG, SURFACE, SURFACE_2 and the SURFACE_3 dialog card (r3-08;
+/// the old #6B7185 sat at 3.1:1 on the card — pinned by
+/// `icons::tests::text_tokens_meet_wcag_aa`). TEXT_FAINT is for decoration
+/// and disabled glyphs only, never for words someone must read.
+const TEXT_MUTED: Color32 = Color32::from_rgb(0x8A, 0x8F, 0xA2);
 const TEXT_FAINT: Color32 = Color32::from_rgb(0x4A, 0x4F, 0x60);
 
 // Accent (D8)
@@ -349,6 +380,10 @@ const CLI_ATTENTION_QUIET: Duration = Duration::from_secs(3);
 /// attention episode: attach-resize conhost repaints and respawn banners
 /// would otherwise light every reopened CLI terminal amber at boot.
 const CLI_ATTACH_SUPPRESS: Duration = Duration::from_secs(5);
+/// r3-10 → r3-04: output this soon after a PTY resize is the resize's
+/// conhost repaint, not the program — it never arms an unread or CLI
+/// streaming episode (it rides `cli_suppress_until`).
+const RESIZE_SUPPRESS: Duration = Duration::from_millis(600);
 /// Unread ack machine: a live-output episode on an unselected terminal only
 /// QUEUES an unread check; the verdict runs once the stream has been quiet
 /// this long, by comparing the grid against the acked baseline
@@ -803,8 +838,13 @@ fn build_sidebar_rows(state: &SharedState, gen: u64) -> SidebarRows {
 /// See `App::previews`.
 #[derive(Default)]
 struct PreviewCache {
-    key: Option<(u64, u16, u16, usize)>,
-    text: String,
+    /// r3-06: a hash of everything the cut depends on (`preview_key`, the
+    /// backend's presentation key, the blanked row, the newest command, the
+    /// row budget) — see `App::card_preview`.
+    key: Option<u64>,
+    /// r3-06: the rows as the card paints them (colours, `❯ cmd`), already
+    /// cut to the card's width.
+    rows: Vec<term_backend::PreviewRow>,
     /// Laid-out preview text (r4 perf-gui L2): `painter.text` re-CLONES and
     /// re-hashes the ~6-line String per card per frame (egui caches the
     /// galley, not the `impl ToString` copy). Rebuilt on key drift or a
@@ -912,6 +952,37 @@ struct ActivityState {
     /// deselection-edge capture skip the O(rows×cols) digest when nothing
     /// was consumed since the baseline was taken.
     unread_base_gen: u64,
+    /// r2-03 wiring: the backend's agent status (OSC 7501, claude's own
+    /// report), sampled each `update_activity` pass so the meta-only
+    /// `activity_for` path sees it too. `agent_live`: an agent is reporting
+    /// (a CLI, attributed or not). `agent_working`: it says a turn is
+    /// running — Working without guessing from output gaps.
+    agent_live: bool,
+    agent_working: bool,
+    /// r2-03 wiring: the cached `screen_shows_agent_working` verdict (rescanned
+    /// with `prompt_sig`, on consumed bytes only).
+    screen_working: bool,
+    /// r2-03 wiring: the backend's hook `pre_seen` count when an agent's
+    /// spinner was last seen on screen — the terminal counts as a CLI while
+    /// the count has not moved (no shell prompt has returned since). The
+    /// unattributable case it exists for: claude in a `sudo su` the hooks
+    /// never reached.
+    agent_seen_at_pre: Option<u64>,
+    /// That verdict for the current frame (read by `activity_for`).
+    agent_seen: bool,
+    /// r3-04 (S1): the cursor's `prompt_detect` classification, rescanned
+    /// with `prompt_sig` (on consumed bytes only); the gates and the quiet
+    /// clock are applied every pass (`attention::ask_verdict`).
+    ask_class: Option<prompt_detect::Prompt>,
+    /// The grid size at that scan (r3-04, Neon #21: a reflow rescans).
+    scanned_size: (u16, u16),
+    /// r3-04 (Neon #4): when the user's input last re-armed the latch, and
+    /// `feed_gen` then — until a byte is consumed after it (the echo), a
+    /// viewing frame must not ack the stale screen and disarm.
+    armed_at: Option<(Instant, u64)>,
+    /// r3-04 (S1): this pass's verdict — a running program is asking this
+    /// (read by `App::asking`; feeds the NeedsYou latch).
+    asking: Option<prompt_detect::Prompt>,
 }
 
 impl ActivityState {
@@ -933,6 +1004,15 @@ impl ActivityState {
             unread_adopt: false,
             unread_base: None,
             unread_base_gen: u64::MAX,
+            agent_live: false,
+            agent_working: false,
+            screen_working: false,
+            agent_seen_at_pre: None,
+            agent_seen: false,
+            ask_class: None,
+            asking: None,
+            scanned_size: (0, 0),
+            armed_at: None,
         }
     }
 }
@@ -1027,17 +1107,64 @@ fn activity_for(meta: Option<&TerminalMeta>, sig: Option<&ActivityState>) -> Act
         matches!(t.kind, crate::state::TermKind::Claude { .. }) || t.inner_cli.is_some()
     });
     match sig {
+        // r2-03 wiring: `agent_quiet` / `cli_stream && !agent_live` — see
+        // update_activity (the two paths must not drift).
+        // r3-04 (S1): a program asking right now is NeedsYou on every
+        // surface, viewed or not. The LATCH (`needs_you`) is the alert —
+        // the "N waiting" pill and the taskbar flash — and viewing acks it;
+        // the question itself stays amber until it is answered (the cursor
+        // moves on, so a stale painted question can never hold it).
         Some(s) => derive_activity(
             dead,
             asleep,
-            s.needs_you,
-            s.last_output.elapsed(),
-            is_cli,
-            s.cli_stream,
+            s.needs_you || s.asking.is_some(),
+            agent_quiet(s),
+            is_cli || s.agent_live || s.agent_seen,
+            s.cli_stream && !s.agent_live,
         ),
         None if asleep => Activity::Asleep,
         None if dead => Activity::Dead,
         None => Activity::Idle,
+    }
+}
+
+/// r2-03 wiring (pure, unit-tested): is the agent in this terminal mid-turn?
+/// Its own report decides when there is one (OSC 7501 `working`); without a
+/// report, its spinner line on screen (`screen_working`) does — while the
+/// stream still backs it: a spinner frozen past the stale window is a dead
+/// program's last frame.
+fn agent_working(
+    reported: Option<crate::daemon::program_status::AgentState>,
+    screen_working: bool,
+    quiet: Duration,
+) -> bool {
+    match reported {
+        Some(s) => s == crate::daemon::program_status::AgentState::Working,
+        None => screen_working && quiet < term_backend::AGENT_WORKING_STALE,
+    }
+}
+
+/// r2-03 wiring (pure, unit-tested): the "agent seen on screen" latch. A
+/// spinner seen now stamps the current hook `pre` count; the terminal stays
+/// a CLI session while that count holds — the next hooked shell prompt ends
+/// it. (An unhooked nested shell never moves the count: there the latch
+/// lasts until the terminal resets, which costs only an output-gap alert on
+/// later commands the user is not watching.)
+fn agent_seen_step(seen_at_pre: &mut Option<u64>, screen_working: bool, pre_seen: u64) -> bool {
+    if screen_working {
+        *seen_at_pre = Some(pre_seen);
+    }
+    *seen_at_pre == Some(pre_seen)
+}
+
+/// r2-03 wiring: the quiet time `derive_activity` sees. An agent that
+/// REPORTS a running turn (OSC 7501 `working`) is Working however long its
+/// output pauses; everything else keeps the output clock.
+fn agent_quiet(s: &ActivityState) -> Duration {
+    if s.agent_working {
+        Duration::ZERO
+    } else {
+        s.last_output.elapsed()
     }
 }
 
@@ -1074,14 +1201,26 @@ fn step_attention(
         }
     }
     if viewing {
+        // r2-03 (Neon 03 #1): the persistent ack (disarm) is taken only
+        // when there is something to acknowledge — a latch, a painted
+        // prompt signature, a bell — or the terminal is at rest. Typing
+        // needs the terminal focused, so a disarm on EVERY viewing frame
+        // acked each turn the frame after Enter: a user who sent claude a
+        // prompt and switched tabs never got its done/permission amber.
+        // A live response being watched is not an ack; the loop killers
+        // (a still-painted signature, idle repaints after an ack) still
+        // die because both are acked here the moment they are seen.
+        let ack = st.needs_you || bell || prompt_sig || quiet >= CLI_ATTENTION_QUIET;
         st.needs_you = false;
         st.bursts = 0;
-        // Viewing consumes any in-flight CLI episode too — typing
-        // (input) requires selection+focus, so a mid-stream glance
-        // means completion never alerts unless input follows.
+        // Viewing consumes any in-flight CLI episode too — the response
+        // bytes re-arm it while they keep coming, so an episode the user
+        // stops watching mid-stream still alerts when it goes quiet.
         st.cli_stream = false;
-        // Persistent ack: amber stays off until the user sends input.
-        st.armed = false;
+        if ack {
+            // Persistent ack: amber stays off until the user sends input.
+            st.armed = false;
+        }
     }
 }
 
@@ -1097,6 +1236,9 @@ struct SearchState {
     /// arbitrary rows while output streams. Drift ⇒ debounced recompute;
     /// until it runs the current-match highlight is withheld.
     matches_history: usize,
+    /// The query `matches` were built for (r2-07): a rebuild for the same
+    /// query keeps `current` on the same match.
+    matches_query: String,
     last_build: Instant,
     /// Last user-driven search interaction (query edit / match step): keys
     /// the adaptive drift debounce — engaged users get the snappy rebuild,
@@ -1113,10 +1255,33 @@ impl SearchState {
             matches: Vec::new(),
             current: 0,
             matches_history: 0,
+            matches_query: String::new(),
             last_build: Instant::now(),
             last_user: Instant::now(),
         }
     }
+}
+
+/// r2-07: the index of the match in `matches` that is the old current match
+/// `old` (a match start, built when history held `old_hist` rows) after the
+/// grid moved to `hist` rows: growth shifted every line up by the delta; a
+/// shrink (a trim or a clear) renumbers nothing. Nearest by line, then
+/// column — exact when nothing else moved, the closest survivor otherwise.
+fn nearest_match(
+    matches: &[Match],
+    old: alacritty_terminal::index::Point,
+    old_hist: usize,
+    hist: usize,
+) -> Option<usize> {
+    let target = old.line.0 - hist.saturating_sub(old_hist) as i32;
+    matches
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, m)| {
+            let p = m.start();
+            ((p.line.0 - target).unsigned_abs(), p.column.0.abs_diff(old.column.0))
+        })
+        .map(|(i, _)| i)
 }
 
 /// One terminal's mirrored block records (P2).
@@ -1169,6 +1334,11 @@ struct BlocksPanel {
     /// panel stops lowercasing all 500 recs at 60fps (LOW-12).
     cache_key: (String, bool, u64),
     rows: Vec<usize>,
+    /// Whole-row scroll from the top (newest first; S4, r3-07). Back to the
+    /// top when the filter or the Failures toggle changes the list.
+    scroll: row_list::RowScroll,
+    /// The open frame's focus grab is still owed (see `blocks_panel_ui`).
+    needs_focus: bool,
 }
 
 impl BlocksPanel {
@@ -1179,8 +1349,67 @@ impl BlocksPanel {
             // Impossible stamp ⇒ first frame always computes.
             cache_key: (String::new(), false, u64::MAX),
             rows: Vec::new(),
+            scroll: row_list::RowScroll::default(),
+            needs_focus: true,
         }
     }
+}
+
+/// Blocks panel geometry (r3-07): the inner margin, the ONE text column the
+/// filter's text and every command share, the row pitch, and the rows shown
+/// before the list scrolls (10 × 30 = the old 300-odd-point list, now whole
+/// rows).
+const BLK_PAD: f32 = 10.0;
+const BLK_TEXT_X: f32 = 10.0;
+const BLK_PITCH: f32 = 30.0;
+const BLK_ROWS: usize = 10;
+
+/// The Blocks panel's right edge: 8pt past the titlebar button that opens
+/// it, kept inside the content area (12pt margins); the content edge when
+/// the button has not painted.
+fn blocks_panel_right(central: Rect, btn: Option<Rect>, width: f32) -> f32 {
+    let lo = central.min.x + 12.0 + width;
+    let hi = (central.max.x - 12.0).max(lo);
+    btn.map(|b| b.max.x + 8.0).unwrap_or(hi).clamp(lo, hi)
+}
+
+/// A Blocks row's right-side meta: `✕ 101 · 26 ms · just now`. The status
+/// leads only when it says something (failed in red, still running in the
+/// accent); the absence of red is success. r3-07: the code used to sit
+/// LEFT of the command as a prefix, breaking the command column, and the
+/// duration ran into the age.
+fn block_meta_job(r: &BlockRec, ago: String) -> egui::text::LayoutJob {
+    let f = FontId::proportional(11.0);
+    let fmt = |c: Color32| egui::text::TextFormat::simple(f.clone(), c);
+    let sep = " \u{00b7} ";
+    let mut job = egui::text::LayoutJob::default();
+    match (r.end_off, r.exit) {
+        (None, _) => {
+            job.append("running\u{2026}", 0.0, fmt(ACCENT));
+            job.append(sep, 0.0, fmt(TEXT_MUTED));
+        }
+        (Some(_), Some(code)) if code != 0 => {
+            job.append(&format!("\u{2715} {code}"), 0.0, fmt(DANGER));
+            job.append(sep, 0.0, fmt(TEXT_MUTED));
+        }
+        _ => {}
+    }
+    if let Some(e) = r.ended_ms {
+        job.append(
+            &term_view::fmt_duration(e.saturating_sub(r.started_ms)),
+            0.0,
+            fmt(TEXT_MUTED),
+        );
+        job.append(sep, 0.0, fmt(TEXT_MUTED));
+    }
+    if r.truncated {
+        // Journal compaction cut this block's output; Copy output will be
+        // partial.
+        job.append("trimmed", 0.0, fmt(TEXT_FAINT));
+        job.append(sep, 0.0, fmt(TEXT_MUTED));
+    }
+    job.append(&ago, 0.0, fmt(TEXT_MUTED));
+    job
 }
 
 /// Cross-session history popup state (P4 §3.3), anchored above the composer
@@ -1199,8 +1428,9 @@ struct HistoryPopup {
     /// force O(total recs) work under the user's pointer while they read the
     /// list (LOW-13). The first build (built == u64::MAX) is never delayed.
     built_at: Instant,
-    /// A keyboard move this frame: nudge the scroll so `sel` stays visible.
-    kb_moved: bool,
+    /// Whole-row scroll, anchored at the bottom: S2 puts the newest entry
+    /// nearest the input, and S4 never shows half a row (r3-07).
+    scroll: row_list::RowScroll,
 }
 
 impl HistoryPopup {
@@ -1212,9 +1442,82 @@ impl HistoryPopup {
             entries: Vec::new(),
             built: u64::MAX, // != any stamp ⇒ first frame builds
             built_at: Instant::now(),
-            kb_moved: false,
+            scroll: row_list::RowScroll::bottom(),
         }
     }
+}
+
+/// Rows the History popup shows at most before it scrolls (S2: the same
+/// cap as the Ctrl-R overlay).
+const HIST_ROWS: usize = 8;
+
+/// History popup arrow keys (r3-07, S2). The list reads bottom-up, newest
+/// nearest the input, while `sel` indexes the hits best-first. So Up (toward
+/// older entries, visually up) is `sel + 1`, and Down is `sel - 1`. Round 2
+/// listed newest at the top, where Up meant `sel - 1`.
+fn hist_key_nav(sel: usize, n: usize, up: bool, down: bool) -> usize {
+    let mut s = sel.min(n.saturating_sub(1));
+    if up && s + 1 < n {
+        s += 1;
+    }
+    if down && s > 0 {
+        s -= 1;
+    }
+    s
+}
+
+/// Commands not worth recalling: retyping `exit` is quicker than finding
+/// it. r3-07: the dead `scratch` tab's `exit` was the popup's TOP
+/// suggestion, highlighted, the first thing Enter would insert.
+fn hist_is_noise(cmd: &str) -> bool {
+    matches!(
+        cmd.trim().to_ascii_lowercase().as_str(),
+        "exit" | "logout" | "clear" | "cls" | "exit 0"
+    )
+}
+
+/// A History row's right-side meta: `✕ 101 · build-box ×2 · 2m ago`. The
+/// status leads only when it says something (failed, or still running);
+/// the terminal name is dimmed when that terminal is gone. `max_w` caps the
+/// whole line (the terminal name is cut first).
+/// `waiting`: the entry's terminal is asking a question now (S1 NeedsYou) —
+/// its open command reads "waiting" in amber, as the sidebar says, never
+/// "running".
+fn hist_meta_job(e: &history::HistEntry, max_w: f32, waiting: bool) -> egui::text::LayoutJob {
+    let f = FontId::proportional(11.0);
+    let fmt = |c: Color32| egui::text::TextFormat::simple(f.clone(), c);
+    let sep = " \u{00b7} ";
+    let mut job = egui::text::LayoutJob::default();
+    if e.open && waiting {
+        let s = attention::TermState::NeedsYou;
+        job.append(s.word(), 0.0, fmt(s.colour()));
+        job.append(sep, 0.0, fmt(TEXT_MUTED));
+    } else if e.open {
+        job.append("running", 0.0, fmt(ACCENT));
+        job.append(sep, 0.0, fmt(TEXT_MUTED));
+    } else if let Some(code) = e.exit.filter(|&x| x != 0) {
+        // Wide codes (NTSTATUS -1073741510, a Ctrl+C) say nothing a bare ✕
+        // does not.
+        let txt = if (-99..=999).contains(&code) {
+            format!("\u{2715} {code}")
+        } else {
+            "\u{2715}".to_string()
+        };
+        job.append(&txt, 0.0, fmt(DANGER));
+        job.append(sep, 0.0, fmt(TEXT_MUTED));
+    }
+    job.append(
+        &middle_ellipsize(&e.term_name, 28),
+        0.0,
+        fmt(if e.term_dead { TEXT_FAINT } else { TEXT_MUTED }),
+    );
+    if e.count > 1 {
+        job.append(&format!(" \u{00d7}{}", e.count), 0.0, fmt(TEXT_MUTED));
+    }
+    job.append(sep, 0.0, fmt(TEXT_MUTED));
+    job.append(&time_ago_ms(e.last_ms), 0.0, fmt(TEXT_MUTED));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w.max(40.0));
+    job
 }
 
 /// What the central panel is showing (V-C).
@@ -1223,6 +1526,52 @@ enum CentralView {
     Terminal,
     /// A card dashboard scoped to one folder, or all terminals when `None`.
     Dashboard(Option<Uuid>),
+}
+
+/// final-c: the launcher card's depth — a soft shadow that reaches past
+/// its sides (spread + a wide blur), so the output it floats over dims
+/// toward its edges instead of being hard-cut (the round-3 card read as
+/// flat: 28pt of blur and no spread vanished on the near-black terminal).
+const LAUNCHER_SHADOW: egui::epaint::Shadow = egui::epaint::Shadow {
+    offset: [0, 8],
+    blur: 40,
+    spread: 4,
+    color: Color32::from_black_alpha(190),
+};
+
+/// final-c: the History popup's query column — the first grid column (two
+/// cells in at least, Ctrl-R's) whose caret clears the magnifier painted in
+/// cell 0 by 6pt (two cells left the caret welded to the glass: `Q|search`).
+pub(crate) fn hist_query_x(lane_x: f32, cell_w: f32) -> f32 {
+    // The 12pt magnifier's right edge (centered at half a cell + 1).
+    let glass_r = lane_x + cell_w * 0.5 + 1.0 + 6.0;
+    let mut cells = 2.0;
+    while lane_x + cells * cell_w < glass_r + 6.0 {
+        cells += 1.0;
+    }
+    lane_x + cells * cell_w
+}
+
+/// S2/S4 (r3 integration): the top padding that drops a bottom-anchored
+/// card's top edge (`card_top`, before padding) UP onto the grid row
+/// boundary at or above it — the same snap r3-03 gives Ctrl-R.
+pub(crate) fn hist_card_top_pad(grid: Rect, cell_h: f32, card_top: f32) -> f32 {
+    (card_top - composer::grid_row_floor(grid, cell_h, card_top)).max(0.0)
+}
+
+/// r3-07 (integrated): the launcher's target folder when the entry point
+/// named none — an explicit folder wins; else the folder dashboard on screen
+/// (`view`: `Some(folder)` while a dashboard shows; the all-terminals one is
+/// `Some(None)`, i.e. Ungrouped); else the selected terminal's folder.
+pub(crate) fn launcher_default_folder(
+    explicit: Option<Uuid>,
+    view: Option<Option<Uuid>>,
+    selected_folder: Option<Uuid>,
+) -> Option<Uuid> {
+    explicit.or(match view {
+        Some(f) => f,
+        None => selected_folder,
+    })
 }
 
 /// What a dashboard-card click asked for (§6.2).
@@ -1601,6 +1950,18 @@ fn is_windows_profile_dir(cwd: &Path, home: Option<&Path>) -> bool {
         && !parts[2].is_empty()
 }
 
+/// The `recent_spawns` MRU ring of 8: `spec` moves to the front, replacing
+/// whatever was the SAME suggestion. r2-09 (integrated): "same" is
+/// `launcher::same_spawn` — Windows directories compared the way Windows
+/// does, and a custom command also by program and arguments. The old exact
+/// (kind_tag, cwd) key let `python bot.py` evict `node dash.js` run from
+/// the same folder, and kept `C:\Dev` and `c:\dev\` as two rows.
+fn note_recent_spawn(ring: &mut Vec<SpawnSpec>, spec: &SpawnSpec) {
+    ring.retain(|s| !launcher::same_spawn(s, spec));
+    ring.insert(0, spec.clone());
+    ring.truncate(8);
+}
+
 /// One-time (idempotent, every load) heal of persisted WSL spawn rows whose
 /// cwd is the WINDOWS profile dir: the pre-v0.1.1 default recorded
 /// `C:\Users\<u>` into `last_spawn`/`recent_spawns` for WSL tags, and
@@ -1677,11 +2038,21 @@ pub struct App {
     /// listings (`CompCache`). Empty for every purely local terminal — a
     /// Windows or WSL plan answers from `read_dir` and never looks here.
     comp_cache: HashMap<Uuid, CompCache>,
+    /// r2-04: per-terminal shell worlds from the daemon (`D2C::ShellHistory`)
+    /// — which shell is in front and each world's own history — that the
+    /// composer scopes its Up arrow by. Absent for a terminal none of whose
+    /// shells reported a world (PowerShell, cmd): its walk is unscoped.
+    shell_hist: HashMap<Uuid, std::sync::Arc<crate::protocol::ShellHistView>>,
     /// The blocks recall panel (P2), open for the selected terminal only.
     blocks_panel: Option<BlocksPanel>,
     /// This frame's header Blocks-button rect: click-outside panel closing
     /// must exempt it, or the toggle would close-on-press + reopen-on-release.
     blocks_btn_rect: Option<Rect>,
+    /// r3-09: this frame's titlebar sidebar-toggle rect (the one toggle, in
+    /// every layout). The rail peek counts a press on it as ON the peek
+    /// (sidebar.rs `rail_peek_step`), so pinning from an open flyout never
+    /// starts folding it on mouse-down.
+    pub(super) sidebar_toggle_rect: Option<Rect>,
     /// Cross-session history popup (P4), open for the selected terminal only.
     /// None ⇒ zero cost, no index, no memory.
     history: Option<HistoryPopup>,
@@ -1706,6 +2077,14 @@ pub struct App {
     /// #34 lifecycle: the one-time first-run welcome card (Velopack
     /// on_first_run latch). Dismiss = gone forever.
     welcome_card: bool,
+    /// polish-10 (for section 08): the daemon's first state snapshot has
+    /// been applied this process. Until then an empty `state` means "not
+    /// known yet", not "no terminals" — a cold start must not flash the
+    /// "Start a terminal" empty state (or an empty dashboard) for the
+    /// moment before the terminals arrive. Set once, never cleared: a
+    /// reconnect keeps the last known state on screen. Child modules
+    /// (central.rs) read the field directly.
+    first_snapshot_applied: bool,
     selected: Option<Uuid>,
     unread: HashSet<Uuid>,
     /// Per-terminal activity bookkeeping (V-A).
@@ -1713,6 +2092,10 @@ pub struct App {
     /// Terminals we have already flashed the taskbar for while unfocused, so a
     /// single NeedsYou event fires RequestUserAttention exactly once (V-D).
     attention_flashed: HashSet<Uuid>,
+    /// final-c: terminals whose running command the last service restart
+    /// stopped (`restart_casualties`), until a newer command starts there
+    /// or the terminal goes away. Read via `App::stopped_by_restart`.
+    stopped_by_restart: HashMap<Uuid, StoppedByRestart>,
     /// Snapshot generation: bumped whenever `self.state` is replaced —
     /// `apply_snapshot` is the ONLY mutation site for state.terminals /
     /// state.folders. Keys the sidebar row cache below.
@@ -1739,6 +2122,9 @@ pub struct App {
     modal: Option<Modal>,
     /// Sandbox verification: the session list was opened (see `apply_snapshot`).
     sandbox_sessions_opened: bool,
+    /// DEV-ONLY screenshot staging (`shot_stage`): None unless both
+    /// PULSE_SHOT_STAGE and TC_DATA_DIR are set.
+    shot: Option<shot_stage::ShotStage>,
     /// R14-E: per terminal, the latest discard event (`discard_news`) of the
     /// daemon run it came from. None until the first snapshot (seeded
     /// silently: a count from before this GUI is not news).
@@ -1935,7 +2321,7 @@ struct GuiPerf {
 }
 
 /// Milliseconds since `gui::run` began (0 if it never marked — tests).
-/// Is the generic "Daemon unreachable — reconnecting…" banner kept down?
+/// Is the generic "Lost connection…" banner (`DOWN_LINE`) kept down?
 /// While connected; while a connect refusal is being SAID instead (an older
 /// or wedged service, and R12-E: an update's handoff holding starts, "an
 /// update is being applied (vA to vB)…", or an unended start: the
@@ -1943,6 +2329,17 @@ struct GuiPerf {
 /// connect is still under way.
 pub(crate) fn disconnected_banner_hidden(connected: bool, refusal_said: bool, first_connect_pending: bool) -> bool {
     connected || refusal_said || first_connect_pending
+}
+
+/// r3-09 (pure): is the link to Pulse's background service DOWN — nothing
+/// typed or clicked can reach any terminal? True whenever the client is not
+/// connected, including while a skew refusal is said instead of the generic
+/// banner (that link is down just the same); false only while the very
+/// first connect is still under way (no terminal is shown yet). The one
+/// truth the titlebar dot (S1 `Disconnected`), the composer's disarm (02/03)
+/// and every other status dot read — `App::disconnected`.
+pub(crate) fn link_disconnected(connected: bool, first_connect_pending: bool) -> bool {
+    !connected && !first_connect_pending
 }
 
 /// R14-E (pure): the disconnected banner's line, as of `now` (FILETIME
@@ -1953,7 +2350,122 @@ pub(crate) fn disconnected_banner_hidden(connected: bool, refusal_said: bool, fi
 pub(crate) fn disconnected_line(starting: Option<&daemon_gate::StartUnderWay>, now: u64) -> (String, bool) {
     match starting {
         Some(s) => ipc::start_notice(s, now),
-        None => ("Daemon unreachable \u{2014} reconnecting\u{2026}".into(), true),
+        None => (DOWN_LINE.into(), true),
+    }
+}
+
+/// r3-09: the banners say what the user sees, in the user's words — the
+/// one name the app's other notices already use ("the Pulse service"),
+/// never "daemon" or "journal".
+pub(crate) const DOWN_LINE: &str = "Lost connection to the Pulse service \u{2014} reconnecting\u{2026}";
+/// A different service pid answered: the service restarted and brought the
+/// terminals back (exited ones stay exited — the daemon's boot restore).
+pub(crate) const BACK_LINE: &str = "Reconnected \u{2014} your terminals were restored.";
+
+/// r3-09 (pure, Neon 09 #20): the restart notice — no "terminals restored"
+/// claim when there were none.
+pub(crate) fn back_line(no_terminals: bool) -> &'static str {
+    if no_terminals {
+        "Reconnected to the Pulse service."
+    } else {
+        BACK_LINE
+    }
+}
+
+/// final-c: a terminal whose running command a service restart stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoppedByRestart {
+    /// The stopped program's short name (`prompt_detect::asker`: no path,
+    /// no env assignments, no arguments, so nothing secret rides along).
+    pub(crate) name: String,
+    /// The stopped record's start offset: a record starting after it is a
+    /// new command, and the mark clears.
+    pub(crate) start_off: u64,
+}
+
+/// final-c (pure): the restart notice when the restart stopped programs,
+/// naming them instead of claiming everything was restored. `None` when
+/// nothing was stopped (the plain `back_line` stands).
+pub(crate) fn stopped_line(names: &[&str]) -> Option<String> {
+    const SHOWN: usize = 3;
+    let n = names.len();
+    if n == 0 {
+        return None;
+    }
+    let mut list = names.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
+    if n > SHOWN {
+        list.push_str(&format!(" and {} more", n - SHOWN));
+    }
+    let head = if n == 1 {
+        "1 program was stopped by the restart".to_string()
+    } else {
+        format!("{n} programs were stopped by the restart")
+    };
+    Some(format!("Reconnected \u{2014} {head}: {list}"))
+}
+
+/// final-c (pure): what a service restart stopped in one terminal: its
+/// open (still running) record, unless the restart does not stop it (an
+/// asleep terminal, a held remote session whose holder keeps the program
+/// running, or an agent CLI the restore resumes via `inner_cli`).
+pub(crate) fn restart_casualty(t: &TerminalMeta, recs: &[BlockRec]) -> Option<StoppedByRestart> {
+    if t.asleep || t.inner_cli.is_some() || t.persist.as_ref().is_some_and(|p| p.held) {
+        return None;
+    }
+    let open = recs.last().filter(|r| r.end_off.is_none())?;
+    let name = prompt_detect::asker(&open.cmd)?;
+    Some(StoppedByRestart { name, start_off: open.start_off })
+}
+
+/// final-c (pure): does this Blocks list hold a command newer than the one
+/// the restart stopped? Then the "stopped by restart" mark is history.
+fn newer_command_started(recs: &[BlockRec], stopped: &StoppedByRestart) -> bool {
+    recs.last().is_some_and(|r| r.start_off > stopped.start_off)
+}
+
+/// How long a transient notice (R8a restart, block copy) stays up.
+const NOTICE_TTL: Duration = Duration::from_secs(6);
+/// How long a daemon error (R4) stays up unless dismissed.
+const ERROR_TTL: Duration = Duration::from_secs(10);
+/// Banner pill fade-in, seconds (egui animation) and as a Duration.
+const BANNER_FADE_IN: f32 = 0.15;
+const BANNER_FADE_IN_DUR: Duration = Duration::from_millis(150);
+/// A timed banner pill's fade-out at the end of its life.
+const BANNER_FADE_OUT_DUR: Duration = Duration::from_millis(300);
+
+/// Which banner a floating status pill carries (`App::banner_overlay_ui`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BannerKind {
+    /// Daemon unreachable (danger dot).
+    Down,
+    /// A service start under way (spinner).
+    Starting,
+    /// A notice: transient (restart, copy) or the standing skew refusal.
+    Notice,
+    /// A daemon error: dismissable.
+    Error,
+}
+
+/// polish-10 (pure): a timed banner pill's opacity `elapsed` into a `ttl`
+/// life — fades in over BANNER_FADE_IN_DUR, out over the last
+/// BANNER_FADE_OUT_DUR, fully up in between, 0 once the life is over.
+pub(crate) fn banner_alpha(elapsed: Duration, ttl: Duration) -> f32 {
+    let fade_in = elapsed.as_secs_f32() / BANNER_FADE_IN_DUR.as_secs_f32();
+    let left = ttl.saturating_sub(elapsed);
+    let fade_out = left.as_secs_f32() / BANNER_FADE_OUT_DUR.as_secs_f32();
+    fade_in.min(fade_out).clamp(0.0, 1.0)
+}
+
+/// polish-10 (pure): the titlebar search's match count. Nothing before a
+/// query is typed (a bare "0/0" read as "searched, nothing found"); `n/total`
+/// once there are matches; "0/0" when the query found nothing.
+pub(crate) fn search_count_text(query_empty: bool, current: usize, total: usize) -> String {
+    if query_empty {
+        String::new()
+    } else if total == 0 {
+        "0/0".to_string()
+    } else {
+        format!("{current}/{total}")
     }
 }
 
@@ -2145,8 +2657,10 @@ impl App {
             blocks: HashMap::new(),
             composers: HashMap::new(),
             comp_cache: HashMap::new(),
+            shell_hist: HashMap::new(),
             blocks_panel: None,
             blocks_btn_rect: None,
+            sidebar_toggle_rect: None,
             history: None,
             history_btn_rect: None,
             blocks_stamp: 0,
@@ -2155,10 +2669,12 @@ impl App {
             update_popover: None,
             update_health_due: None,
             welcome_card: crate::FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed),
+            first_snapshot_applied: false,
             selected: None,
             unread: HashSet::new(),
             activity: HashMap::new(),
             attention_flashed: HashSet::new(),
+            stopped_by_restart: HashMap::new(),
             // Starts at 1 against the cache's gen 0, so the first frame
             // builds rows even before the first Snapshot lands.
             state_gen: 1,
@@ -2176,6 +2692,7 @@ impl App {
             search: None,
             modal: None,
             sandbox_sessions_opened: false,
+            shot: shot_stage::ShotStage::from_env(),
             undelivered_seen: None,
             deleting: HashSet::new(),
             awaited: HashMap::new(),
@@ -2233,7 +2750,7 @@ impl App {
     /// settings row / demo knob) — the single entry point so every caller
     /// gets identical prefs/persist/perf treatment.
     fn font_step(&mut self, delta: f32) {
-        let new = (self.prefs.font_size + delta).clamp(8.0, 28.0);
+        let new = (self.prefs.font_size + delta).clamp(FONT_MIN, FONT_MAX);
         if new == self.prefs.font_size {
             return;
         }
@@ -2436,6 +2953,26 @@ impl App {
         })
     }
 
+    /// Terminal `id`'s drop family. A default-distro WSL terminal (`wsl`,
+    /// no `-d`) gets its distro from its composer's family, resolved once
+    /// at composer creation (`family_complete`, no per-frame registry read),
+    /// so `\\wsl.localhost\<default>\…` drops translate instead of reading
+    /// "path not reachable from WSL".
+    fn drop_family_of(&self, id: Uuid) -> drop::DropFamily {
+        let Some(t) = self.state.terminal(id) else {
+            return drop::DropFamily::Other;
+        };
+        match drop::drop_family(&shell_family(&t.kind, &t.program, &t.args)) {
+            drop::DropFamily::Wsl { distro: None } => drop::DropFamily::Wsl {
+                distro: self.composers.get(&id).and_then(|c| match &c.fam {
+                    complete::Family::Wsl { distro } => distro.clone(),
+                    _ => None,
+                }),
+            },
+            f => f,
+        }
+    }
+
     /// Tab completion (#24): the terminal's completion family (path
     /// namespace + quoting rules), derived like `family_is_cmd` and stamped
     /// on the composer at creation. Owns the distro for WSL posix↔local
@@ -2503,7 +3040,7 @@ impl App {
         let Some(id) = self.selected else { return };
         let Some(t) = self.state.terminal(id) else { return };
         let running = presented_status(t.status, t.asleep) == PresentedStatus::Running;
-        let fam = drop::drop_family(&shell_family(&t.kind, &t.program, &t.args));
+        let fam = self.drop_family_of(id);
         let compose = self
             .composers
             .get(&id)
@@ -2528,7 +3065,7 @@ impl App {
                 let (files, refused) = ssh_drop::preflight_partition(paths);
                 if !refused.is_empty() {
                     let title = if files.is_empty() && refused.len() == 1 {
-                        "nothing to upload".to_string()
+                        "Nothing to upload".to_string()
                     } else {
                         format!(
                             "{} of {} won't upload",
@@ -2599,7 +3136,7 @@ impl App {
     /// QOL §3.2/§6.1: menu Paste + middle-click paste — the gated route
     /// (P4: one gate, no bypass surface). Compose ⇒ draft (structurally
     /// safe: multi-line buffers visibly); raw ⇒ the §5 gate, then the PTY.
-    fn route_paste(&mut self, id: Uuid, text: &str) {
+    fn route_paste(&mut self, ctx: &egui::Context, id: Uuid, text: &str) {
         if self.presented(id) != PresentedStatus::Running {
             return; // dim states / sleep inv. 5 — input never wakes
         }
@@ -2607,21 +3144,27 @@ impl App {
             .composers
             .get(&id)
             .is_some_and(|c| c.mode == ComposerMode::Compose);
-        if !compose {
-            let bracketed = self
-                .terms
-                .get(&id)
-                .is_some_and(|b| b.mode().contains(TermMode::BRACKETED_PASTE));
-            if term_view::paste_needs_confirm(text, bracketed, self.prefs.paste_warn) {
-                self.modal = Some(Modal::ConfirmPaste {
-                    id,
-                    text: text.to_string(),
-                    dont_warn: false,
-                });
-                return;
+        if compose {
+            // A paste lands where Ctrl+V would: at the caret / over the
+            // selection (a drop's append-with-space is for file paths).
+            if let Some(st) = self.composers.get_mut(&id) {
+                st.insert_at_caret(ctx, id, text);
             }
+            return;
         }
-        self.insert_text_routed(id, text);
+        let bracketed = self
+            .terms
+            .get(&id)
+            .is_some_and(|b| b.mode().contains(TermMode::BRACKETED_PASTE));
+        if term_view::paste_needs_confirm(text, bracketed, self.prefs.paste_warn) {
+            self.modal = Some(Modal::ConfirmPaste {
+                id,
+                text: text.to_string(),
+                dont_warn: false,
+            });
+            return;
+        }
+        self.send_paste(id, text);
     }
 
     /// Ship paste-semantics bytes to the PTY, encoding decided AT SEND TIME
@@ -2643,6 +3186,10 @@ impl App {
 
     // ───────────────────── ssh-drop (#26): upload → paste ─────────────────────
 
+    /// The title prefix of an upload toast whose job waits behind another
+    /// on the same terminal; `start_next_upload` strips exactly this.
+    const QUEUED_PREFIX: &str = "Queued \u{2014} ";
+
     /// Queue a consented (or consent-exempt) drop batch (§6.2): one job, one
     /// sticky Progress toast whose ✕ cancels. Sequential per terminal (T13 —
     /// paste order == drop order), parallel across terminals.
@@ -2660,12 +3207,12 @@ impl App {
             .collect();
         let n = names.len();
         let mut title = if n == 1 {
-            format!("uploading {} to {host}\u{2026}", names[0])
+            format!("Uploading {} to {host}\u{2026}", names[0])
         } else {
-            format!("uploading {n} files to {host}\u{2026}")
+            format!("Uploading {n} files to {host}\u{2026}")
         };
         if self.uploads.busy(id) {
-            title = format!("queued \u{2014} {title}");
+            title = format!("{}{title}", Self::QUEUED_PREFIX);
         }
         let mut detail: Vec<String> = names.iter().take(4).cloned().collect();
         if n > 4 {
@@ -2749,7 +3296,6 @@ impl App {
                             format!("{} of {} uploaded to {}", ok.len(), total, host);
                         let detail: Vec<String> = failed
                             .iter()
-                            .take(5)
                             .map(|(name, err)| ssh_drop::file_err_line(name, err, &host))
                             .collect();
                         self.toasts.update(job.toast, |t| {
@@ -2807,7 +3353,7 @@ impl App {
     fn cancelled_toast(&mut self, id: toast::ToastId) {
         self.toasts.update(id, |t| {
             t.kind = toast::ToastKind::Info;
-            t.title = "upload cancelled".into();
+            t.title = "Upload cancelled".into();
             t.detail = vec!["nothing was pasted".into()];
             t.ttl = Some(Duration::from_secs(5));
             t.action = None;
@@ -2831,8 +3377,8 @@ impl App {
         } else {
             ctx.copy_text(text);
             self.toasts.push(toast::Toast {
-                kind: toast::ToastKind::Info,
-                title: "uploaded \u{2014} terminal closed".into(),
+                kind: toast::ToastKind::Success,
+                title: "Uploaded \u{2014} terminal closed".into(),
                 detail: vec!["remote paths copied to clipboard".into()],
                 ttl: Some(Duration::from_secs(5)),
                 action: None,
@@ -2844,7 +3390,7 @@ impl App {
     fn start_next_upload(&mut self, terminal: Uuid) {
         if let Some(tid) = self.uploads.start_next(terminal) {
             self.toasts.update(tid, |t| {
-                if let Some(rest) = t.title.strip_prefix("queued \u{2014} ") {
+                if let Some(rest) = t.title.strip_prefix(Self::QUEUED_PREFIX) {
                     t.title = rest.to_string();
                 }
             });
@@ -2856,18 +3402,36 @@ impl App {
     /// Dispatches the one action a click requested.
     fn toasts_ui(&mut self, ctx: &egui::Context) {
         let Some(mut anchor) = self.central_rect else { return };
+        // polish-10: lift over the strip exactly when the layout reserved
+        // it (`layout_for`'s rule), not on `hooked`: a collapsed strip (a
+        // full-screen TUI) left toasts floating over empty space, and an
+        // unhooked terminal that still shows its strip (session ended,
+        // reconnecting) had toasts over the strip's buttons.
         if self.central_view == CentralView::Terminal
-            && self.selected.is_some_and(|id| self.hooked(id))
+            && self
+                .selected
+                .is_some_and(|id| self.strip_eligible(id) && !self.strip_collapsed(id))
         {
             anchor.max.y -= composer::STRIP_H;
         }
-        let interactive = self.modal.is_none();
+        // Not under a dialog or the Settings page (an egui Modal of its own).
+        let interactive = self.modal.is_none() && self.settings.is_none();
         match self.toasts.show(ctx, anchor, interactive) {
             Some(toast::ToastAction::CancelUpload(job)) => {
                 // A queued job dies right here (no worker to speak for it);
                 // a running one is killed and its worker reports Cancelled.
+                let running = self.uploads.running_job(job).map(|r| (r.toast, r.host.clone()));
                 if let Some(tid) = self.uploads.cancel(job) {
                     self.cancelled_toast(tid);
+                } else if let Some((tid, host)) = running {
+                    // The worker's cleanup connection can take seconds:
+                    // answer the click at once (the spinner keeps turning),
+                    // and the Cancelled event lands "Upload cancelled".
+                    self.toasts.update(tid, |t| {
+                        t.title = format!("Cancelling upload to {host}\u{2026}");
+                        t.detail.clear();
+                        t.action = None;
+                    });
                 }
             }
             None => {}
@@ -2928,11 +3492,7 @@ impl App {
         }
         // Alive means connected AND recently heard from: a half-open socket that
         // has gone quiet for >30s is treated as dead so we force a reconnect (R7).
-        let alive = self
-            .ipc
-            .as_ref()
-            .is_some_and(|c| c.is_connected() && c.silent_secs() <= 30);
-        if alive {
+        if self.ipc_connected() {
             return;
         }
         // M4: a connect in flight is polled, never waited on.
@@ -2956,6 +3516,33 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(200));
     }
 
+    /// final-c: on a service restart, mark every terminal whose running
+    /// command it stopped and return the honest restart notice.
+    fn mark_restart_casualties(&mut self) -> String {
+        self.stopped_by_restart.clear();
+        for t in &self.state.terminals {
+            let recs = self.blocks.get(&t.id).map_or(&[][..], |b| &b.recs[..]);
+            if let Some(s) = restart_casualty(t, recs) {
+                self.stopped_by_restart.insert(t.id, s);
+            }
+        }
+        let names: Vec<&str> = self
+            .state
+            .terminals
+            .iter()
+            .filter_map(|t| self.stopped_by_restart.get(&t.id))
+            .map(|s| s.name.as_str())
+            .collect();
+        stopped_line(&names).unwrap_or_else(|| back_line(self.state.terminals.is_empty()).into())
+    }
+
+    /// final-c: the program a service restart stopped in this terminal
+    /// (its short name), until a newer command starts there. The sidebar
+    /// shows "stopped by restart" from it.
+    pub(crate) fn stopped_by_restart(&self, id: Uuid) -> Option<&str> {
+        self.stopped_by_restart.get(&id).map(|s| s.name.as_str())
+    }
+
     /// The result of a connect (see `reconnect_if_needed`).
     fn apply_connect(&mut self, ctx: &egui::Context, res: anyhow::Result<ipc::IpcClient>) {
         self.last_connect = Instant::now();
@@ -2972,10 +3559,10 @@ impl App {
                 // were restored from journals (R8a).
                 if let Some(prev) = self.last_daemon_pid {
                     if prev != client.pid {
-                        self.notice = Some((
-                            "Daemon restarted \u{2014} sessions restored from journal.".into(),
-                            Instant::now(),
-                        ));
+                        // final-c: read what was running BEFORE the clears
+                        // below drop the old connection's blocks.
+                        let line = self.mark_restart_casualties();
+                        self.notice = Some((line, Instant::now()));
                     }
                 }
                 self.last_daemon_pid = Some(client.pid);
@@ -2989,6 +3576,21 @@ impl App {
                 self.unread.clear();
                 self.activity.clear();
                 self.attention_flashed.clear();
+                // r2-07: everything else keyed to the old connection's grids
+                // and sessions goes with them. A Delete still in flight when
+                // the connection died may never have reached the daemon —
+                // left in `deleting`, a terminal the new snapshot still has
+                // was attached and shown yet refused every later Reset
+                // (`wants_attached`) for the rest of the GUI's life. Search
+                // matches index grids that no longer exist; the remote
+                // listings describe shells a restarted daemon re-spawned;
+                // the blocks panel lists records just cleared; the preview
+                // cache keys would collide with the fresh grids' counters.
+                self.deleting.clear();
+                self.search = None;
+                self.blocks_panel = None;
+                self.comp_cache.clear();
+                self.previews.clear();
                 // Composers are NOT cleared — drafts survive a reconnect
                 // (D8) — but every latch resets so arming waits for live
                 // hooks from the new connection.
@@ -3092,6 +3694,12 @@ impl App {
             }
             match msg {
                 D2C::Snapshot { state } => self.apply_snapshot(state),
+                // r2-04: the whole view; the newest frame wins. Kept across
+                // exits and relaunches on purpose — an old shell's world is
+                // what scopes the records it left behind.
+                D2C::ShellHistory { id, view } => {
+                    self.shell_hist.insert(id, std::sync::Arc::new(view));
+                }
                 D2C::RemoteSessions { id, host, sessions, error, incomplete } => {
                     if let Some(Modal::RemoteSessions { id: mid, host: h, list, error: e, incomplete: inc, confirm_end }) = self.modal.as_mut() {
                         if *mid == id {
@@ -3167,7 +3775,7 @@ impl App {
                             fp.last_activity = Instant::now();
                         }
                     }
-                    let selected = self.selected;
+                    let selected = self.shown_terminal();
                     let counters = if let Some(backend) = self.terms.get_mut(&id) {
                         // Live path: parse + block-scan + offset-count (P2).
                         // Replay stays advance() — a reconstruction contains
@@ -3305,6 +3913,15 @@ impl App {
                         }
                     }
                     list.dirty = true;
+                    // final-c: a newer command in a tab the restart stopped
+                    // ends its "stopped by restart" mark.
+                    if self
+                        .stopped_by_restart
+                        .get(&id)
+                        .is_some_and(|s| newer_command_started(&list.recs, s))
+                    {
+                        self.stopped_by_restart.remove(&id);
+                    }
                     // History-index invalidation (P4 D11): one integer bump
                     // per Blocks frame — the popup rebuilds lazily on drift.
                     self.blocks_stamp = self.blocks_stamp.wrapping_add(1);
@@ -3641,11 +4258,23 @@ impl App {
         // Bug A: a fresh session may alert once (respawn is a deliberate user
         // act, like boot).
         ast.armed = true;
+        // r3-04 (Neon #8): the old world's live readings die with it. The
+        // fresh backend's hook count restarts at 0, so an agent seen at
+        // `pre` 0 in the old one would otherwise mark the new shell a CLI.
+        ast.prompt_sig = false;
+        ast.ask_class = None;
+        ast.asking = None;
+        ast.agent_seen_at_pre = None;
+        ast.agent_seen = false;
+        ast.agent_working = false;
+        ast.screen_working = false;
+        ast.armed_at = None;
     }
 
     fn apply_snapshot(&mut self, state: SharedState) {
         self.state = state;
         self.state_gen += 1;
+        self.first_snapshot_applied = true;
         // R15-E: a delete this window asked for is over once the terminal
         // has left the snapshot (its id is never reused).
         let present: HashSet<Uuid> = self.state.terminals.iter().map(|t| t.id).collect();
@@ -3766,6 +4395,9 @@ impl App {
         // for the GUI's lifetime.
         self.activity.retain(|id, _| ids.contains(id));
         self.attention_flashed.retain(|id| ids.contains(id));
+        self.stopped_by_restart.retain(|id, _| ids.contains(id));
+        // r2-07: the same leak class for the remote-completion listings.
+        self.comp_cache.retain(|id, _| ids.contains(id));
         // r4 perf-gui L3: a snapshot can change a terminal's program/args/
         // inner_cli (its consent lane) — drop the settled skip cache and let
         // the next scan re-derive it (one linear pass, snapshots are rare).
@@ -3779,6 +4411,7 @@ impl App {
             self.blocks_stamp = self.blocks_stamp.wrapping_add(1);
         }
         self.composers.retain(|id, _| ids.contains(id));
+        self.shell_hist.retain(|id, _| ids.contains(id));
         // r2-M1: asleep/dead grids keep a full 10k-line history that the
         // wake/restart Reset discards anyway (fresh backend, replay-rebuilt)
         // — shrink them to the replay ceiling and truly free the rows
@@ -3978,7 +4611,12 @@ impl App {
     /// disarms further latching until user input (Bug A ack, `step_attention`);
     /// a newly-latched terminal flashes the taskbar once while unfocused (V-D).
     fn update_activity(&mut self, ctx: &egui::Context, focused: bool) {
-        let selected = self.selected;
+        // r2-07: the terminal the user can actually SEE. On the dashboard
+        // the selected terminal is only a card like every other — treating
+        // it as viewed acked its amber and swallowed its unread dot every
+        // frame, so the one terminal the user had just left never alerted
+        // on the very screen built to watch them all.
+        let selected = self.shown_terminal();
         let mut flash = false;
         // ONE fleet pass, in cached sidebar order: latch updates first, then
         // the per-terminal verdict feeds the frame's aggregates (any_working,
@@ -4014,33 +4652,151 @@ impl App {
                 // Bug A: wake requires a deliberate user act, so a woken
                 // session behaves like a fresh one — may alert once.
                 st.armed = true;
+                st.asking = None;
                 let _ = std::mem::take(&mut backend.bell);
                 self.unread.remove(&id);
                 self.attention_flashed.remove(&id);
                 continue;
             }
+            // r2-03 wiring: the agent's own OSC 7501 status, sampled once.
+            let agent = backend.agent_status().map(|a| a.state);
+            st.agent_live = agent.is_some();
             // task #22 CLI attention: claude-kind terminals and shells whose
-            // tracker reports a known inner CLI.
-            let is_cli = matches!(t.kind, crate::state::TermKind::Claude { .. })
-                || t.inner_cli.is_some();
+            // tracker reports a known inner CLI — and (r2-03) any terminal
+            // whose agent reports its own status, attributed or not.
+            // r3-04 (Neon #20): plus the stream's own witness (an exec hook
+            // that launched an agent CLI) — central's `cli_session` reads it
+            // too, and the daemon's `inner_cli` lags it by a round-trip.
+            let attributed = matches!(t.kind, crate::state::TermKind::Claude { .. })
+                || t.inner_cli.is_some()
+                || st.agent_live
+                || backend.cli_live();
+            // Prompt-signature scan only when the backend consumed bytes
+            // since the last scan (UX HIGH-3); the cached verdict keeps the
+            // exact per-frame latch semantics of the unconditional scan.
+            // r3-04 (Neon #21): a resize reflows the grid without consuming
+            // a byte, so the size keys the scan too.
+            let counters = backend.hook_counters();
+            let pre_seen = counters.pre_seen;
+            let size = (backend.size.cols, backend.size.rows);
+            if st.scanned_gen != backend.feed_gen || st.scanned_size != size {
+                st.scanned_gen = backend.feed_gen;
+                st.scanned_size = size;
+                st.prompt_sig = backend.looks_like_prompt();
+                // r2-03 wiring: the heuristic Working cue (an agent's
+                // spinner line on screen) — for CLI terminals, and inside a
+                // nested episode (`sudo su` over ssh), where an agent the
+                // hooks never reached cannot be attributed any other way.
+                st.screen_working = (attributed || t.nested_chain.is_some())
+                    && backend.screen_shows_agent_working();
+                // r3-04 (S1): what the cursor row asks, if anything (the
+                // composer's own classifier — one definition of a question).
+                st.ask_class = prompt_detect::classify(&prompt_detect::probe(backend));
+            }
+            // r2-03 wiring: an agent SEEN working keeps this terminal a CLI
+            // session until a hooked shell prompt returns (pre count moves).
+            st.agent_seen = agent_seen_step(&mut st.agent_seen_at_pre, st.screen_working, pre_seen);
+            let is_cli = attributed || st.agent_seen;
             let was = st.needs_you;
             // Drain the bell unconditionally (it must not pile up while
             // disarmed); step_attention decides whether it latches.
             let bell = std::mem::take(&mut backend.bell);
-            // Prompt-signature scan only when the backend consumed bytes
-            // since the last scan (UX HIGH-3); the cached verdict keeps the
-            // exact per-frame latch semantics of the unconditional scan.
-            if st.scanned_gen != backend.feed_gen {
-                st.scanned_gen = backend.feed_gen;
-                st.prompt_sig = backend.looks_like_prompt();
-            }
+            // r2-03 wiring: no status report ⇒ a spinner on screen is the
+            // Working evidence (agents in ConPTY tabs never report) — while
+            // it still animates: a spinner frozen past the stale window is a
+            // dead program's last frame.
+            st.agent_working = agent_working(agent, st.screen_working, st.last_output.elapsed());
             // Bug A: latch + view-ack live in the pure step (unit-tested);
             // all three sources are gated on `st.armed` so an acked terminal
             // stays quiet until the user sends input (`rearm_attention`).
             let viewing = selected == Some(id) && focused;
-            let sig = st.prompt_sig;
+            // r3-04 (S1): a running program ASKING (prompt_detect's verdict
+            // under the attention gates, `attention::ask_verdict`) latches
+            // NeedsYou exactly like the agents' prompt signature — for every
+            // terminal, shown or not. Before, only the signature table did,
+            // so `Read-Host '…[y/N]'` (its `: ` tail), sudo's password,
+            // ssh's host key and `read -p` never lit amber anywhere while
+            // the composer's lane said "deploy is asking".
+            let dead = t.status == TermStatus::Dead;
+            let gate = attention::AskGate::from_counters(
+                !dead,
+                backend.mode().contains(TermMode::ALT_SCREEN),
+                counters,
+                // The open record is the newest (records sort by start); a
+                // bounded look, never the whole history per frame.
+                self.blocks.get(&id).is_some_and(|b| {
+                    b.recs.iter().rev().take(4).any(|r| r.end_off.is_none())
+                }),
+                is_cli,
+                st.agent_live,
+            );
+            // Nothing on the cursor row ⇒ nothing to gate (the common case).
+            let asked_before = st.asking;
+            st.asking = None;
+            if st.ask_class.is_some() {
+                let now = Instant::now();
+                match attention::ask_verdict(st.ask_class, gate, backend.last_output_at(), now) {
+                    prompt_detect::Verdict::Yield(p) => st.asking = Some(p),
+                    prompt_detect::Verdict::Pending(at) => {
+                        // An idle app makes no frames: wake for the verdict.
+                        ctx.request_repaint_after(at.saturating_duration_since(now));
+                    }
+                    prompt_detect::Verdict::None => {}
+                }
+            }
+            // r3-04 (r3-02's request, its Neon #15): a question appearing,
+            // changing or going away repaints at once — the lane's quick
+            // answers for a second prompt in a row stayed hidden until some
+            // unrelated repaint, because this pass runs in `logic()` and an
+            // idle terminal schedules no frame of its own.
+            if st.asking != asked_before {
+                ctx.request_repaint();
+            }
+            // r3-04 (Neon #11): a hooked shell back at its OWN prompt runs
+            // nothing, so nothing in it is asking. The phrase scan's eight
+            // rows can still hold a question the user answered with a bare
+            // Enter (no echo) — now that `Read-Host`'s `: ` tail matches, the
+            // next command run there would light a stale amber.
+            let at_own_prompt = !gate.pre_shell && !gate.busy && !is_cli;
+            let sig = (st.prompt_sig && !at_own_prompt) || st.asking.is_some();
             let quiet = st.last_output.elapsed();
-            step_attention(st, bell, sig, is_cli, quiet, viewing);
+            // r3-04 (Neon #4): the user's input re-armed the latch, and its
+            // echo has not arrived yet (nothing consumed since, under the
+            // CLI quiet). A viewing frame in that gap acked the STALE screen
+            // — the old quiet, the question just answered — and disarmed the
+            // latch before the command even started: over ssh, or behind
+            // the composer's whole-line send, the very question or turn end
+            // the user switched tabs to wait for never alerted.
+            let awaiting_echo = st
+                .armed_at
+                .is_some_and(|(at, gen)| gen == backend.feed_gen && at.elapsed() < CLI_ATTENTION_QUIET);
+            let armed_before = st.armed;
+            if dead {
+                // r3-04 (Neon #9): an exited program is asking nothing; a
+                // prompt left on its last screen never latches or flashes.
+                st.needs_you = false;
+                st.cli_stream = false;
+                if viewing {
+                    st.bursts = 0;
+                }
+            } else {
+                // r2-03 wiring: a reporting agent's done/blocked arrive as
+                // `sig` (looks_like_prompt); the output-quiet guess is only
+                // the fallback for CLIs that do not report — and is held off
+                // while the agent is evidently mid-turn (a quiet pause in a
+                // long tool call is not "done").
+                step_attention(
+                    st,
+                    bell,
+                    sig,
+                    is_cli && !st.agent_live && !st.agent_working,
+                    quiet,
+                    viewing,
+                );
+            }
+            if awaiting_echo {
+                st.armed = armed_before;
+            }
             if st.needs_you && !was && !focused && !self.attention_flashed.contains(&id) {
                 flash = true;
                 self.attention_flashed.insert(id);
@@ -4094,14 +4850,21 @@ impl App {
                 t.status == TermStatus::Dead,
                 false, // asleep handled above
                 st.needs_you,
-                st.last_output.elapsed(),
+                agent_quiet(st), // r2-03 wiring
                 is_cli,
-                st.cli_stream,
+                st.cli_stream && !st.agent_live, // r2-03 wiring
             ) {
                 Activity::Working => any_working = true,
                 Activity::NeedsYou => waiting.push(id),
                 _ => {}
             }
+        }
+        // r3-04 (Neon #10): with no link, nothing is known to be working or
+        // waiting — every dot reads Disconnected (attention::term_state),
+        // and the pill and the pulse stand down with them.
+        if self.disconnected() {
+            any_working = false;
+            waiting.clear();
         }
         self.any_working = any_working;
         self.waiting = waiting;
@@ -4125,23 +4888,23 @@ impl App {
         if let Some(st) = self.activity.get_mut(&id) {
             st.armed = true;
             st.cli_stream = false;
+            let now = Instant::now();
+            // r3-04 (Neon #4): hold the arm until the echo lands.
+            st.armed_at = self.terms.get(&id).map(|b| (now, b.feed_gen));
+            // r3-04 (Neon #14): output after the user's own input is a
+            // response, not an attach repaint — a CLI turn sent in the first
+            // seconds after boot must still alert when it ends.
+            st.cli_suppress_until = st.cli_suppress_until.min(now);
         }
     }
 
-    /// Relative idle time for a terminal's second sidebar line, e.g. "2m".
-    fn idle_label(&self, id: Uuid) -> String {
-        let secs = self
-            .activity
-            .get(&id)
-            .map(|s| s.last_output.elapsed().as_secs())
-            .unwrap_or(0);
-        match secs {
-            0..=9 => "active".into(),
-            10..=59 => format!("{secs}s"),
-            60..=3599 => format!("{}m", secs / 60),
-            3600..=86399 => format!("{}h", secs / 3600),
-            _ => format!("{}d", secs / 86400),
-        }
+
+    /// The selected terminal while its grid is on screen (the Terminal
+    /// view), else None — the dashboard shows it only as one card among the
+    /// rest. The attention/unread machine's "is the user looking at it".
+    fn shown_terminal(&self) -> Option<Uuid> {
+        self.selected
+            .filter(|_| self.central_view == CentralView::Terminal)
     }
 
     /// Select a terminal: clear its unread/burst signals, leave any dashboard,
@@ -4166,7 +4929,13 @@ impl App {
         // edge — the delete paths (apply_snapshot prune, delete-modal
         // neighbor hop) lose the backend anyway, and the auto-select
         // fallback has no previous terminal.
-        if let Some(prev) = self.selected.filter(|&p| p != id) {
+        //
+        // r2-07: only a terminal that was ON SCREEN is acked here. From the
+        // dashboard the previous selection was already re-based when the
+        // dashboard opened (`enter_dashboard`); re-basing again now would
+        // bake the output it produced unseen behind the dashboard into
+        // "what the user saw" and swallow its pending unread verdict.
+        if let Some(prev) = self.shown_terminal().filter(|&p| p != id) {
             if let (Some(backend), Some(st)) =
                 (self.terms.get(&prev), self.activity.get_mut(&prev))
             {
@@ -4200,6 +4969,30 @@ impl App {
         }
     }
 
+    /// r2-07 Neon #14 (integrated at round 2): a dialog that owns the
+    /// keyboard — a modal, Settings, an inline rename, the launcher palette.
+    /// The chrome fields (the titlebar's scrollback search, the blocks panel,
+    /// the history popup) stand down under it: they re-requested focus every
+    /// frame and read Esc/Enter first, so the Esc meant for Settings or a
+    /// rename closed the search or the panel, and Enter stepped a search.
+    fn dialog_owns_keys(&self) -> bool {
+        self.modal.is_some()
+            || self.settings.is_some()
+            || self.renaming.is_some()
+            || self.launcher.as_ref().is_some_and(|l| !l.embedded)
+    }
+
+    /// Back from the dashboard to the selected terminal (← Back, Esc, the
+    /// titlebar toggle). r2-07/r2-09 (integrated): through `select_terminal`,
+    /// so the terminal's armed composer takes focus and the popups the
+    /// dashboard closed stay closed — a bare `central_view = Terminal` left
+    /// the keyboard nowhere until the user clicked.
+    pub(super) fn leave_dashboard(&mut self) {
+        match self.selected {
+            Some(id) => self.select_terminal(id),
+            None => self.central_view = CentralView::Terminal,
+        }
+    }
     // ─────────────────────── inline rename (§5.4) ───────────────────────
 
     /// Begin an inline rename. Entry points: hover ✏ (terminal + folder
@@ -4648,7 +5441,7 @@ impl App {
             let l = self.layout_for(id, base);
             if let Some(b) = self.terms.get_mut(&id) {
                 if let Some((cols, rows)) = b.resize_to(l, cell) {
-                    self.send(C2D::Resize { id, cols, rows });
+                    self.send_resize(id, cols, rows);
                 }
             }
         }
@@ -4754,7 +5547,7 @@ impl App {
             self.send(C2D::BlockText { id, start_off });
         } else {
             self.notice = Some((
-                "Restart the daemon from this build to copy block output.".into(),
+                "Copying block output needs a newer Pulse service \u{2014} restart Pulse.".into(),
                 Instant::now(),
             ));
         }
@@ -4771,9 +5564,22 @@ impl App {
         if self.blocks_panel.is_none() {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.blocks_panel = None;
-            return;
+        // r2-07 Neon #14: a dialog above owns Esc and the keyboard.
+        let yield_keys = self.dialog_owns_keys();
+        // r3-07 (Neon #14): Esc peels one layer, like the launcher's: a
+        // typed filter first, then the panel, whose keyboard goes back to the
+        // composer. Consumed, so the composer under it never sees it too.
+        if !yield_keys
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            match self.blocks_panel.as_mut() {
+                Some(p) if !p.filter.is_empty() => p.filter.clear(),
+                _ => {
+                    self.blocks_panel = None;
+                    self.refocus_composer();
+                    return;
+                }
+            }
         }
         enum Act {
             CopyOut(u64),
@@ -4789,8 +5595,11 @@ impl App {
             .map(|b| -(b.term.grid().display_offset() as i32))
             .unwrap_or(0);
         let btn_rect = self.blocks_btn_rect;
-        let width = 440.0;
-        let pos = Pos2::new(central.max.x - width - 12.0, central.min.y + 4.0);
+        let width = 440.0_f32.min(central.width() - 24.0).max(260.0);
+        // r3-07 (Neon #15): the panel hangs under the titlebar button that
+        // opened it (its right edge 8pt past the button's), instead of at the
+        // window's far edge ~160pt away; clamped inside the content area.
+        let pos = Pos2::new(blocks_panel_right(central, btn_rect, width) - width, central.min.y + 4.0);
         {
             let Some(panel) = self.blocks_panel.as_mut() else { return };
             let Some(list) = self.blocks.get_mut(&id) else { return };
@@ -4829,6 +5638,10 @@ impl App {
             // change or new Blocks frames only (LOW-12).
             let key = (panel.filter.clone(), panel.failed_only, self.blocks_stamp);
             if panel.cache_key != key {
+                if panel.cache_key.0 != key.0 || panel.cache_key.1 != key.1 {
+                    // A different list: start at its newest row.
+                    panel.scroll = row_list::RowScroll::default();
+                }
                 let filter_lc = panel.filter.to_lowercase();
                 panel.rows = list
                     .recs
@@ -4863,236 +5676,292 @@ impl App {
                         spread: 0,
                         color: Color32::from_black_alpha(140),
                     })
-                    .inner_margin(Margin::same(10))
+                    .inner_margin(Margin::same(BLK_PAD as i8))
                     .show(ui, |ui| {
-                        ui.set_width(width - 20.0);
-                        ui.horizontal(|ui| {
-                            let te = ui.add(
-                                egui::TextEdit::singleline(&mut panel.filter)
-                                    .desired_width(170.0)
-                                    .hint_text("Filter commands")
-                                    .font(FontId::proportional(12.0))
-                                    .margin(Margin::symmetric(8, 5)),
+                        let inner_w = width - 2.0 * BLK_PAD;
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        // ── header: [filter ........] [● Failures 1] [^][v]
+                        // r3-07: the filter spans the header (it was a 170pt
+                        // pill in a 440pt panel), its text on the SAME
+                        // column as the commands below it.
+                        let (hrect, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, 28.0), Sense::hover());
+                        let nav_w = 2.0 * 28.0 + 4.0;
+                        let chip_txt = if failed_total > 0 {
+                            format!("Failures {failed_total}")
+                        } else {
+                            "Failures".into()
+                        };
+                        // r3 integration (S3): THE compact Secondary token —
+                        // TEXT_SECONDARY at rest, DANGER-toned (the armed red
+                        // wash) while it filters. The red dot rides in front
+                        // of the label while there are failures.
+                        let chip_spec = icons::BtnSpec {
+                            tone: if panel.failed_only { DANGER } else { TEXT_SECONDARY },
+                            ..icons::BtnSpec::new(icons::BtnKind::Secondary, icons::BtnSize::Compact)
+                        };
+                        let dot_w = if failed_total > 0 { 10.0 } else { 0.0 };
+                        let chip_sz = icons::btn_size(ui, chip_spec.kind, chip_spec.size, &chip_txt);
+                        let chip_w = chip_sz.x + dot_w;
+                        let chip_rect = Rect::from_min_size(
+                            Pos2::new(hrect.max.x - nav_w - 8.0 - chip_w, hrect.center().y - chip_sz.y / 2.0),
+                            Vec2::new(chip_w, chip_sz.y),
+                        );
+                        let well = Rect::from_min_max(
+                            hrect.min,
+                            Pos2::new(chip_rect.min.x - 8.0, hrect.max.y),
+                        );
+                        ui.painter().rect_filled(well, CornerRadius::same(6), SURFACE_2);
+                        let te_rect = Rect::from_min_max(
+                            Pos2::new(well.min.x + BLK_TEXT_X, well.min.y),
+                            Pos2::new(well.max.x - 8.0, well.max.y),
+                        );
+                        let mut tui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(te_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        let te = tui.add(
+                            egui::TextEdit::singleline(&mut panel.filter)
+                                .font(FontId::proportional(12.0))
+                                .frame(egui::Frame::NONE)
+                                .margin(Margin::ZERO)
+                                .desired_width(te_rect.width()),
+                        );
+                        if panel.filter.is_empty() {
+                            launcher::paint_placeholder(
+                                ui.painter(),
+                                te.rect,
+                                "Filter commands\u{2026}",
+                                FontId::proportional(12.0),
                             );
+                        }
+                        // Take focus when nothing holds it (Neon #14; the
+                        // history popup's polish-10 rule): re-requesting it
+                        // every frame fought every other field and IME.
+                        // The first frame takes it from wherever it was (the
+                        // composer), like the history popup's open-frame
+                        // grab.
+                        if !yield_keys
+                            && !te.has_focus()
+                            && (std::mem::take(&mut panel.needs_focus)
+                                || ui.ctx().memory(|m| m.focused().is_none()))
+                        {
                             te.request_focus();
-                            let chip_label = if failed_total > 0 {
-                                format!("Failures {failed_total}")
+                        }
+                        // The Failures toggle as a CHIP (r3-07): a pill with
+                        // a red dot while there are failures, a red wash
+                        // while it filters, a lift on hover. It was bare
+                        // text that read as a counter, not a control (the
+                        // S3 Secondary/tone look; see the report).
+                        let cresp = ui
+                            .interact(chip_rect, Id::new(("blocks_fail_chip", id)), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(if panel.failed_only {
+                                "Show every command"
                             } else {
-                                "Failures".into()
-                            };
-                            if ui
-                                .selectable_label(
-                                    panel.failed_only,
-                                    RichText::new(chip_label).size(11.0),
-                                )
-                                .clicked()
-                            {
-                                panel.failed_only = !panel.failed_only;
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if nav_icon_button(
-                                    ui,
-                                    Icon::ChevronDown,
-                                    next_fail.is_some(),
-                                    "Next failed command",
-                                    "No failed commands in view history",
-                                ) {
-                                    if let Some((off, l)) = next_fail {
-                                        acts.push(Act::Jump(off, l));
-                                    }
-                                }
-                                if nav_icon_button(
-                                    ui,
-                                    Icon::ChevronUp,
-                                    prev_fail.is_some(),
-                                    "Previous failed command",
-                                    "No failed commands in view history",
-                                ) {
-                                    if let Some((off, l)) = prev_fail {
-                                        acts.push(Act::Jump(off, l));
-                                    }
-                                }
+                                "Show only failed commands"
                             });
-                        });
-                        ui.add_space(8.0);
-                        egui::ScrollArea::vertical().max_height(360.0).show_rows(
-                            ui,
-                            34.0,
-                            rows.len(),
-                            |ui, range| {
-                                for &ri in &rows[range] {
-                                    let r = &list.recs[ri];
-                                    let anchor_line = in_grid
-                                        .then(|| {
-                                            anchors
-                                                .binary_search_by_key(&r.start_off, |a| {
-                                                    a.start_off
-                                                })
-                                                .ok()
-                                                .map(|ai| anchors[ai].line)
-                                        })
-                                        .flatten();
-                                    let (rect, rowresp) = ui.allocate_exact_size(
-                                        Vec2::new(ui.available_width(), 34.0),
+                        icons::paint_btn(ui, chip_rect, &cresp, chip_spec, &chip_txt);
+                        if failed_total > 0 {
+                            // The label is centred in the widened rect: the
+                            // dot sits just before its first glyph.
+                            let label_l = chip_rect.center().x - (chip_sz.x - 20.0) / 2.0;
+                            ui.painter().circle_filled(
+                                Pos2::new(label_l - 7.0, chip_rect.center().y),
+                                3.0,
+                                DANGER,
+                            );
+                        }
+                        if cresp.clicked() {
+                            panel.failed_only = !panel.failed_only;
+                        }
+                        let mut nui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(Rect::from_min_max(
+                                    Pos2::new(hrect.max.x - nav_w, hrect.min.y),
+                                    hrect.max,
+                                ))
+                                .layout(Layout::right_to_left(Align::Center)),
+                        );
+                        if nav_icon_button(
+                            &mut nui,
+                            Icon::ChevronDown,
+                            next_fail.is_some(),
+                            "Next failed command",
+                            "No failed commands in view history",
+                        ) {
+                            if let Some((off, l)) = next_fail {
+                                acts.push(Act::Jump(off, l));
+                            }
+                        }
+                        if nav_icon_button(
+                            &mut nui,
+                            Icon::ChevronUp,
+                            prev_fail.is_some(),
+                            "Previous failed command",
+                            "No failed commands in view history",
+                        ) {
+                            if let Some((off, l)) = prev_fail {
+                                acts.push(Act::Jump(off, l));
+                            }
+                        }
+                        ui.add_space(6.0);
+                        if rows.is_empty() {
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(inner_w, BLK_PITCH), Sense::hover());
+                            ui.painter().text(
+                                Pos2::new(r.min.x + BLK_TEXT_X, r.center().y),
+                                Align2::LEFT_CENTER,
+                                if list.recs.is_empty() {
+                                    "No commands yet"
+                                } else {
+                                    "No matching commands"
+                                },
+                                FontId::proportional(11.0),
+                                TEXT_MUTED,
+                            );
+                            return;
+                        }
+                        // S4: whole rows only, a fade where the list goes on.
+                        let n = rows.len();
+                        let spec = row_list::ListSpec {
+                            n,
+                            visible: row_list::visible_rows(n, BLK_ROWS, f32::INFINITY, BLK_PITCH),
+                            pitch: BLK_PITCH,
+                            width: inner_w,
+                            host: SURFACE,
+                        };
+                        row_list::show(ui, &mut panel.scroll, spec, |ui, d, rect| {
+                            let r = &list.recs[rows[d]];
+                            let anchor_line = in_grid
+                                .then(|| {
+                                    anchors
+                                        .binary_search_by_key(&r.start_off, |a| a.start_off)
+                                        .ok()
+                                        .map(|ai| anchors[ai].line)
+                                })
+                                .flatten();
+                            let rowresp = ui.interact(
+                                rect,
+                                ui.id().with(("blkrow_r", r.start_off)),
+                                Sense::click(),
+                            );
+                            let hovered = ui.rect_contains_pointer(rect);
+                            let p = ui.painter().clone();
+                            if hovered {
+                                p.rect_filled(rect, CornerRadius::same(6), SURFACE_2);
+                            }
+                            let failed = r.end_off.is_some() && r.exit.is_some_and(|e| e != 0);
+                            if failed {
+                                // The grid's failure gutter, in miniature:
+                                // failures scan from the left edge while the
+                                // commands keep ONE column (r3-07: the old
+                                // `✕ 101` prefix pushed failed commands 4px
+                                // right of the rest, and left a blank 36px
+                                // gutter on every other row).
+                                p.rect_filled(
+                                    Rect::from_min_max(
+                                        Pos2::new(rect.min.x + 2.0, rect.min.y + 6.0),
+                                        Pos2::new(rect.min.x + 4.0, rect.max.y - 6.0),
+                                    ),
+                                    CornerRadius::same(1),
+                                    DANGER,
+                                );
+                            }
+                            let cmd_right = if hovered {
+                                // Mini action cluster, mirroring the in-grid
+                                // toolbar.
+                                let kinds = [
+                                    (Icon::Copy, "Copy command"),
+                                    (Icon::CopyLines, "Copy output"),
+                                    (Icon::Rerun, if can_rerun { "Run again" } else { "Shell is busy" }),
+                                ];
+                                for (k, (icon, tip)) in kinds.into_iter().enumerate() {
+                                    let bx = rect.max.x - 8.0 - (3 - k) as f32 * 22.0;
+                                    let brect = Rect::from_min_size(
+                                        Pos2::new(bx, rect.center().y - 9.0),
+                                        Vec2::splat(18.0),
+                                    );
+                                    let bresp = ui.interact(
+                                        brect,
+                                        ui.id().with(("blkrow", r.start_off, k)),
                                         Sense::click(),
                                     );
-                                    let hovered = rowresp.hovered();
-                                    let p = ui.painter().clone();
-                                    if hovered {
-                                        p.rect_filled(rect, CornerRadius::same(6), SURFACE_2);
+                                    let dim = k == 2 && !can_rerun;
+                                    if bresp.hovered() && !dim {
+                                        p.rect_filled(brect, CornerRadius::same(4), OV_HOVER);
                                     }
-                                    let failed = r.end_off.is_some()
-                                        && r.exit.is_some_and(|e| e != 0);
-                                    let open = r.end_off.is_none();
-                                    // Status glyph: quiet for success — the
-                                    // absence of red IS the success state.
-                                    if open {
-                                        p.circle_filled(
-                                            Pos2::new(rect.min.x + 16.0, rect.center().y),
-                                            3.0,
-                                            ACCENT,
-                                        );
-                                    } else if failed {
-                                        p.text(
-                                            Pos2::new(rect.min.x + 8.0, rect.center().y),
-                                            Align2::LEFT_CENTER,
-                                            format!("\u{2715} {}", r.exit.unwrap_or(0)),
-                                            FontId::proportional(10.0),
-                                            DANGER,
-                                        );
-                                    } else if r.exit.is_none() {
-                                        p.text(
-                                            Pos2::new(rect.min.x + 12.0, rect.center().y),
-                                            Align2::LEFT_CENTER,
-                                            "\u{2014}",
-                                            FontId::proportional(10.0),
-                                            TEXT_FAINT,
-                                        );
-                                    }
-                                    // Command, ellipsized into its lane.
-                                    let cmd_col =
-                                        if anchor_line.is_some() { TEXT } else { TEXT_MUTED };
-                                    let cmd_one = r.cmd.replace(['\r', '\n'], " ");
-                                    let lane_w = rect.width() - 40.0 - 130.0;
-                                    let galley = p.layout_no_wrap(
-                                        cmd_one,
-                                        FontId::monospace(12.0),
-                                        cmd_col,
+                                    draw_icon(
+                                        &p,
+                                        brect.shrink(2.0),
+                                        icon,
+                                        if dim {
+                                            TEXT_FAINT
+                                        } else if bresp.hovered() {
+                                            TEXT
+                                        } else {
+                                            TEXT_SECONDARY
+                                        },
                                     );
-                                    let cp = p.with_clip_rect(Rect::from_min_max(
-                                        Pos2::new(rect.min.x + 40.0, rect.min.y),
-                                        Pos2::new(rect.min.x + 40.0 + lane_w, rect.max.y),
-                                    ));
-                                    cp.galley(
-                                        Pos2::new(
-                                            rect.min.x + 40.0,
-                                            rect.center().y - galley.size().y / 2.0,
-                                        ),
-                                        galley,
-                                        cmd_col,
-                                    );
-                                    if hovered {
-                                        // Mini action cluster, mirroring the
-                                        // in-grid toolbar.
-                                        let kinds = [
-                                            (Icon::Copy, "Copy command"),
-                                            (Icon::CopyLines, "Copy output"),
-                                            (Icon::Rerun, if can_rerun { "Run again" } else { "Shell is busy" }),
-                                        ];
-                                        for (k, (icon, tip)) in kinds.into_iter().enumerate() {
-                                            let bx = rect.max.x
-                                                - 8.0
-                                                - (3 - k) as f32 * 22.0;
-                                            let brect = Rect::from_min_size(
-                                                Pos2::new(bx, rect.center().y - 9.0),
-                                                Vec2::splat(18.0),
-                                            );
-                                            let bresp = ui.interact(
-                                                brect,
-                                                ui.id().with(("blkrow", r.start_off, k)),
-                                                Sense::click(),
-                                            );
-                                            let dim = k == 2 && !can_rerun;
-                                            if bresp.hovered() && !dim {
-                                                p.rect_filled(
-                                                    brect,
-                                                    CornerRadius::same(4),
-                                                    OV_HOVER,
-                                                );
-                                            }
-                                            draw_icon(
-                                                &p,
-                                                brect.shrink(2.0),
-                                                icon,
-                                                if dim {
-                                                    TEXT_FAINT
-                                                } else if bresp.hovered() {
-                                                    TEXT
-                                                } else {
-                                                    TEXT_SECONDARY
-                                                },
-                                            );
-                                            if bresp.on_hover_text(tip).clicked() {
-                                                match k {
-                                                    0 => ui.ctx().copy_text(r.cmd.clone()),
-                                                    1 => acts.push(Act::CopyOut(r.start_off)),
-                                                    _ if !dim => {
-                                                        acts.push(Act::Rerun(r.start_off))
-                                                    }
-                                                    _ => {}
-                                                }
-                                            }
+                                    let bresp = if dim { bresp } else { bresp.on_hover_cursor(egui::CursorIcon::PointingHand) };
+                                    if bresp.on_hover_text(tip).clicked() {
+                                        match k {
+                                            0 => ui.ctx().copy_text(r.cmd.clone()),
+                                            1 => acts.push(Act::CopyOut(r.start_off)),
+                                            _ if !dim => acts.push(Act::Rerun(r.start_off)),
+                                            _ => {}
                                         }
-                                    } else {
-                                        let dur = r
-                                            .ended_ms
-                                            .map(|e| {
-                                                term_view::fmt_duration(
-                                                    e.saturating_sub(r.started_ms),
-                                                )
-                                            })
-                                            .unwrap_or_else(|| "running\u{2026}".into());
-                                        let right =
-                                            format!("{dur} · {}", time_ago_ms(r.started_ms));
-                                        let rg = p.layout_no_wrap(
-                                            right,
-                                            FontId::proportional(10.0),
-                                            TEXT_MUTED,
-                                        );
-                                        let rx = rect.max.x - 8.0 - rg.size().x;
-                                        p.galley(
-                                            Pos2::new(
-                                                rx,
-                                                rect.center().y - rg.size().y / 2.0,
-                                            ),
-                                            rg,
-                                            TEXT_MUTED,
-                                        );
-                                        if r.truncated {
-                                            // Journal compaction cut this
-                                            // block's output; Copy output
-                                            // will be partial.
-                                            p.text(
-                                                Pos2::new(rx - 6.0, rect.center().y),
-                                                Align2::RIGHT_CENTER,
-                                                "trimmed",
-                                                FontId::proportional(10.0),
-                                                TEXT_FAINT,
-                                            );
-                                        }
-                                    }
-                                    if let Some(line) = anchor_line {
-                                        if rowresp.clicked() {
-                                            acts.push(Act::Jump(r.start_off, line));
-                                        }
-                                    } else {
-                                        rowresp.on_hover_text(
-                                            "Not in view \u{2014} ran before this window attached (or scrolled past tracking)",
-                                        );
                                     }
                                 }
-                            },
-                        );
+                                rect.max.x - 8.0 - 3.0 * 22.0 - 8.0
+                            } else {
+                                let mg = p.layout_job(block_meta_job(r, time_ago_ms(r.started_ms)));
+                                let mx = rect.max.x - 8.0 - mg.size().x;
+                                p.galley(
+                                    Pos2::new(mx, rect.center().y - mg.size().y / 2.0),
+                                    mg,
+                                    TEXT_MUTED,
+                                );
+                                mx - 12.0
+                            };
+                            // Command on the filter's text column, clipped
+                            // before the right side. Rows without an anchor
+                            // dim (the honest degraded mode).
+                            let cmd_col = if anchor_line.is_some() { TEXT } else { TEXT_MUTED };
+                            // Secrets never reach permanent chrome
+                            // (final-b): the masked line is what shows.
+                            let galley = p.layout_no_wrap(
+                                display::display_cmd(&r.cmd).replace(['\r', '\n'], " "),
+                                FontId::monospace(12.0),
+                                cmd_col,
+                            );
+                            p.with_clip_rect(Rect::from_min_max(
+                                rect.min,
+                                Pos2::new(cmd_right, rect.max.y),
+                            ))
+                            .galley(
+                                Pos2::new(
+                                    rect.min.x + BLK_TEXT_X,
+                                    rect.center().y - galley.size().y / 2.0,
+                                ),
+                                galley,
+                                cmd_col,
+                            );
+                            if let Some(line) = anchor_line {
+                                if rowresp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    acts.push(Act::Jump(r.start_off, line));
+                                }
+                            } else {
+                                rowresp.on_hover_text(
+                                    "Not in view \u{2014} ran before this window attached (or scrolled past tracking)",
+                                );
+                            }
+                        });
                     });
             });
             // A primary press outside the panel (and off the header toggle)
@@ -5135,6 +6004,7 @@ impl App {
         &mut self,
         ctx: &egui::Context,
         strip_rect: Rect,
+        grid: Option<(Rect, f32)>,
         id: Uuid,
         prompt_cwd: Option<&str>,
     ) {
@@ -5142,15 +6012,29 @@ impl App {
             return;
         }
         // Escape closes one layer (P4 §3.6). Search never coexists with the
-        // popup (§3.5 exclusion), but guard anyway: search-Esc wins.
-        if self.search.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.history = None;
-            if let Some(st) = self.composers.get_mut(&id) {
-                if st.mode == ComposerMode::Compose {
-                    st.want_focus = true; // focus returns to the composer
+        // popup (§3.5 exclusion), but guard anyway: search-Esc wins. r2-07
+        // Neon #14: a dialog above owns Esc, Enter and the arrows.
+        let yield_keys = self.dialog_owns_keys();
+        // r3-07 (Neon #19): a typed query is the first layer (the
+        // launcher's grammar); consumed, so nothing under the popup sees it.
+        if !yield_keys
+            && self.search.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            if let Some(h) = self.history.as_mut().filter(|h| !h.query.is_empty()) {
+                h.query.clear();
+                h.hits = history::filter(&h.entries, "");
+                h.sel = 0;
+                h.scroll = row_list::RowScroll::bottom();
+            } else {
+                self.history = None;
+                if let Some(st) = self.composers.get_mut(&id) {
+                    if st.mode == ComposerMode::Compose {
+                        st.want_focus = true; // focus returns to the composer
+                    }
                 }
+                return;
             }
-            return;
         }
 
         // Rebuild the index on stamp drift (open frame, Blocks frames while
@@ -5177,7 +6061,10 @@ impl App {
                         bl.recs.as_slice(),
                     ));
                 }
-                history::build_index(&lists)
+                let mut entries = history::build_index(&lists);
+                // r3-01 follow-up: a secret-shaped command is never offered.
+                entries.retain(|e| !hist_is_noise(&e.cmd) && composer::recallable(&e.cmd));
+                entries
             };
             let stamp = self.blocks_stamp;
             if let Some(h) = self.history.as_mut() {
@@ -5192,13 +6079,17 @@ impl App {
         // Consume nav keys BEFORE the search TextEdit shows (the P3
         // consume-before-show pattern): a leaked arrow reaching the composer
         // recall or a leaked Enter reaching submit is a keystroke-loss bug.
-        let (up, down, enter) = ctx.input_mut(|i| {
-            (
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-            )
-        });
+        let (up, down, enter) = if yield_keys {
+            (false, false, false)
+        } else {
+            ctx.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                )
+            })
+        };
 
         // Run gate for the SELECTED terminal (D10) + its disabled reason.
         let running =
@@ -5239,23 +6130,53 @@ impl App {
         let mut acts: Vec<HistAct> = Vec::new();
         let mut close = false;
         let btn_rect = self.history_btn_rect;
-        let width = 640.0_f32.min(strip_rect.width());
+        // S2 (r3-07, agreed with r3-03's Ctrl-R overlay): ONE shape for both
+        // history surfaces. The card spans the composer strip (its left edge
+        // 8pt before the grid's text column, its right edge 4pt inside the
+        // strip) and grows up from 6pt above it. Its rows are one line at the
+        // terminal font's row height + 6, with the command ON the grid's text
+        // column, newest nearest the input. Its query row sits at the bottom,
+        // where Ctrl-R's query lives (the strip). Round 2 had a 640pt card
+        // hung off the clock button, two-line rows, newest at the TOP and a
+        // 240pt search pill: the opposite of Ctrl-R in every respect.
+        let font = FontId::monospace(self.prefs.font_size);
+        let (row_h, cell_w) =
+            ctx.fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, 'm')));
+        let pitch = (row_h + 6.0).round();
+        let lane_x = strip_rect.min.x + term_view::PAD_L;
+        let pop_l = lane_x - 8.0;
+        let pop_r = strip_rect.max.x - 4.0;
+        let inner_w = (pop_r - pop_l - 8.0).max(80.0);
+        // Whole rows that fit between the titlebar and the query row.
+        let room = strip_rect.min.y - 6.0 - 8.0 - pitch - 4.0 - (ctx.content_rect().min.y + 48.0);
+        // final-c (S1): the terminals asking a question now — their open
+        // command's meta says "waiting", as the sidebar does.
+        let waiting: HashSet<Uuid> = self
+            .state
+            .terminals
+            .iter()
+            .filter(|t| self.term_state(t) == attention::TermState::NeedsYou)
+            .map(|t| t.id)
+            .collect();
 
         {
             let Some(popup) = self.history.as_mut() else { return };
-            let kb_moved = {
-                let mut moved = false;
-                if up && popup.sel > 0 {
-                    popup.sel -= 1;
-                    moved = true;
-                }
-                if down && popup.sel + 1 < popup.hits.len() {
-                    popup.sel += 1;
-                    moved = true;
-                }
-                moved
-            };
-            popup.kb_moved = kb_moved;
+            let n = popup.hits.len();
+            let visible = row_list::visible_rows(n, HIST_ROWS, room, pitch);
+            // S4 for the output BEHIND the card (r3 integration; Ctrl-R's
+            // rule): the card's top edge lands on a grid row boundary — the
+            // slack becomes the card's own top padding — so the terminal row
+            // above it is never sliced. Card: margin 4 + list + 4 + query row
+            // + margin 4, its bottom 6pt above the strip.
+            let list_h = if n == 0 { pitch } else { visible as f32 * pitch };
+            let card_top = strip_rect.top() - 6.0 - (list_h + 4.0 + pitch + 8.0);
+            let top_pad = grid.map_or(0.0, |(g, cell_h)| hist_card_top_pad(g, cell_h, card_top));
+            let new_sel = hist_key_nav(popup.sel, n, up, down);
+            if new_sel != popup.sel && n > 0 {
+                popup.sel = new_sel;
+                // Display rows run oldest (top) to newest (bottom).
+                popup.scroll.reveal(n - 1 - new_sel, n, visible);
+            }
             if enter {
                 if let Some(&hit) = popup.hits.get(popup.sel) {
                     acts.push(HistAct::Insert(hit));
@@ -5265,7 +6186,7 @@ impl App {
             let area = egui::Area::new(Id::new(("history_popup", id)))
                 .order(egui::Order::Foreground)
                 .pivot(Align2::LEFT_BOTTOM)
-                .fixed_pos(Pos2::new(strip_rect.left(), strip_rect.top() - 6.0));
+                .fixed_pos(Pos2::new(pop_l, strip_rect.top() - 6.0));
             let aresp = area.show(ctx, |ui| {
                 // Depth by shadow + surface, never stroke (seamless doctrine).
                 egui::Frame::new()
@@ -5277,190 +6198,76 @@ impl App {
                         spread: 0,
                         color: Color32::from_black_alpha(150),
                     })
-                    .inner_margin(Margin::same(10))
+                    .inner_margin(Margin::same(4))
                     .show(ui, |ui| {
-                        ui.set_width(width - 20.0);
-                        // Header: search field + entry count.
-                        ui.horizontal(|ui| {
-                            let te = ui.add(
-                                egui::TextEdit::singleline(&mut popup.query)
-                                    // Stable id so the open-frame focus grab
-                                    // (LOW-9) can target it before this
-                                    // widget exists.
-                                    .id(Id::new(("history_query", id)))
-                                    .desired_width(240.0)
-                                    .hint_text("Search command history")
-                                    .font(FontId::proportional(12.0))
-                                    .margin(Margin::symmetric(8, 5)),
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        ui.add_space(top_pad);
+                        if n == 0 {
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(inner_w, pitch), Sense::hover());
+                            ui.painter().text(
+                                Pos2::new(lane_x, r.center().y),
+                                Align2::LEFT_CENTER,
+                                if popup.entries.is_empty() {
+                                    "No commands yet \u{2014} hooked terminals record their history here"
+                                } else {
+                                    "No matches"
+                                },
+                                FontId::proportional(11.0),
+                                TEXT_MUTED,
                             );
-                            te.request_focus();
-                            if te.changed() {
-                                popup.hits = history::filter(&popup.entries, &popup.query);
-                                popup.sel = 0;
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} of {}",
-                                        popup.hits.len(),
-                                        popup.entries.len()
-                                    ))
-                                    .size(10.0)
-                                    .color(TEXT_MUTED),
-                                );
-                            });
-                        });
-                        ui.add_space(6.0);
-                        if popup.entries.is_empty() {
-                            ui.add_space(18.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new(
-                                        "No commands yet \u{2014} hooked terminals record their history here",
-                                    )
-                                    .size(12.0)
-                                    .color(TEXT_FAINT),
-                                );
-                            });
-                            ui.add_space(18.0);
-                            return;
-                        }
-                        if popup.hits.is_empty() {
-                            ui.add_space(18.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new("No matches")
-                                        .size(12.0)
-                                        .color(TEXT_FAINT),
-                                );
-                            });
-                            ui.add_space(18.0);
-                            return;
-                        }
-                        const ROW_H: f32 = 44.0;
-                        let mut scroll = egui::ScrollArea::vertical().max_height(420.0);
-                        if popup.kb_moved {
-                            // Keep the keyboard selection in view: show_rows
-                            // renders only visible rows, so an off-screen sel
-                            // can't scroll_to_me — steer the offset instead.
-                            let target =
-                                (popup.sel as f32 * ROW_H - 180.0).max(0.0);
-                            scroll = scroll.vertical_scroll_offset(target);
-                        }
-                        scroll.show_rows(ui, ROW_H, popup.hits.len(), |ui, range| {
-                            for ri in range {
-                                let e = &popup.entries[popup.hits[ri] as usize];
-                                let (rect, rowresp) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), ROW_H),
+                        } else {
+                            let entries = &popup.entries;
+                            let hits = &popup.hits;
+                            let query = &popup.query;
+                            let sel = popup.sel;
+                            let spec = row_list::ListSpec {
+                                n,
+                                visible,
+                                pitch,
+                                width: inner_w,
+                                host: SURFACE,
+                            };
+                            row_list::show(ui, &mut popup.scroll, spec, |ui, d, rect| {
+                                let ri = n - 1 - d;
+                                let hit = hits[ri];
+                                let e = &entries[hit as usize];
+                                let rowresp = ui.interact(
+                                    rect,
+                                    ui.id().with(("histrow", ri)),
                                     Sense::click(),
                                 );
-                                let hovered = rowresp.hovered();
+                                // polish-10 (polish-03 #1): containment, not
+                                // `rowresp.hovered()`: over the Copy/Run
+                                // buttons (their own widgets) the row stops
+                                // counting as hovered, and the cluster used to
+                                // vanish under the pointer.
+                                let hovered = ui.rect_contains_pointer(rect);
                                 let p = ui.painter().clone();
-                                // Selection/hover = background shift only.
-                                if ri == popup.sel {
-                                    p.rect_filled(rect, CornerRadius::same(6), ACCENT_SUBTLE);
+                                if ri == sel {
+                                    p.rect_filled(rect, CornerRadius::same(4), SURFACE_2);
+                                } else if hovered {
+                                    p.rect_filled(rect, CornerRadius::same(4), OV_HOVER);
                                 }
-                                if hovered {
-                                    p.rect_filled(rect, CornerRadius::same(6), SURFACE_2);
-                                }
-                                let line1_y = rect.min.y + 14.0;
-                                let line2_y = rect.max.y - 12.0;
-                                // Status glyph: open ⇒ accent dot; failed ⇒
-                                // ✕ code; success/None ⇒ nothing (absence of
-                                // red IS success).
-                                if e.open {
-                                    p.circle_filled(
-                                        Pos2::new(rect.min.x + 14.0, line1_y),
-                                        3.0,
-                                        ACCENT,
-                                    );
-                                } else if e.exit.is_some_and(|x| x != 0) {
-                                    // Wide codes (e.g. NTSTATUS -1073741510,
-                                    // Ctrl+C) overflow the glyph lane into
-                                    // the command text — cap to a bare ✕.
-                                    let code = e.exit.unwrap_or(0);
-                                    let txt = if (-99..=999).contains(&code) {
-                                        format!("\u{2715} {code}")
-                                    } else {
-                                        "\u{2715}".to_string()
-                                    };
-                                    p.text(
-                                        Pos2::new(rect.min.x + 6.0, line1_y),
-                                        Align2::LEFT_CENTER,
-                                        txt,
-                                        FontId::proportional(10.0),
-                                        DANGER,
-                                    );
-                                }
-                                // Command, single-line-ified, clipped lane.
-                                let cmd_one = e.cmd.replace(['\r', '\n'], " ");
-                                let lane_r = rect.max.x - if hovered { 60.0 } else { 76.0 };
-                                let galley = p.layout_no_wrap(
-                                    cmd_one,
-                                    FontId::monospace(12.0),
-                                    TEXT,
-                                );
-                                let cp = p.with_clip_rect(Rect::from_min_max(
-                                    Pos2::new(rect.min.x + 32.0, rect.min.y),
-                                    Pos2::new(lane_r, rect.max.y),
-                                ));
-                                cp.galley(
-                                    Pos2::new(
-                                        rect.min.x + 32.0,
-                                        line1_y - galley.size().y / 2.0,
-                                    ),
-                                    galley,
-                                    TEXT,
-                                );
-                                // Line 2: terminal (dimmed when dead) · cwd,
-                                // ×N badge when deduped.
-                                let name_col =
-                                    if e.term_dead { TEXT_FAINT } else { TEXT_MUTED };
-                                let mut sub = e.term_name.clone();
-                                if let Some(cwd) = &e.cwd {
-                                    sub.push_str(" \u{00b7} ");
-                                    sub.push_str(&middle_ellipsize(
-                                        &cwd.to_string_lossy(),
-                                        36,
-                                    ));
-                                }
-                                let sg = p.layout_no_wrap(
-                                    sub,
-                                    FontId::proportional(11.0),
-                                    name_col,
-                                );
-                                let sgw = sg.size().x;
-                                p.galley(
-                                    Pos2::new(
-                                        rect.min.x + 32.0,
-                                        line2_y - sg.size().y / 2.0,
-                                    ),
-                                    sg,
-                                    name_col,
-                                );
-                                if e.count > 1 {
-                                    p.text(
-                                        Pos2::new(rect.min.x + 40.0 + sgw, line2_y),
-                                        Align2::LEFT_CENTER,
-                                        format!("\u{00d7}{}", e.count),
-                                        FontId::proportional(10.0),
-                                        TEXT_MUTED,
-                                    );
-                                }
-                                if hovered {
-                                    // Hover action cluster: Copy + Run.
-                                    for (k, (icon, tip)) in [
-                                        (Icon::Copy, "Copy command"),
-                                        (Icon::Rerun, run_tip),
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
+                                let base = if ri == sel { TEXT } else { TEXT_SECONDARY };
+                                // Right side: the hover Copy/Run cluster, or
+                                // at rest the meta line, `✕ 101 · build-box ·
+                                // 2m ago` (status first, only when it says
+                                // something; the absence of red is success).
+                                let cmd_right = if hovered {
+                                    let mut left = rect.max.x;
+                                    for (k, (icon, tip)) in
+                                        [(Icon::Copy, "Copy command"), (Icon::Rerun, run_tip)]
+                                            .into_iter()
+                                            .enumerate()
                                     {
                                         let bx = rect.max.x - 8.0 - (2 - k) as f32 * 24.0;
                                         let brect = Rect::from_min_size(
                                             Pos2::new(bx, rect.center().y - 9.0),
                                             Vec2::splat(18.0),
                                         );
+                                        left = left.min(brect.min.x);
                                         let bresp = ui.interact(
                                             brect,
                                             ui.id().with(("histrow", ri, k)),
@@ -5468,11 +6275,7 @@ impl App {
                                         );
                                         let dim = k == 1 && !run_ok;
                                         if bresp.hovered() && !dim {
-                                            p.rect_filled(
-                                                brect,
-                                                CornerRadius::same(4),
-                                                OV_HOVER,
-                                            );
+                                            p.rect_filled(brect, CornerRadius::same(4), OV_HOVER);
                                         }
                                         draw_icon(
                                             &p,
@@ -5486,34 +6289,135 @@ impl App {
                                                 TEXT_SECONDARY
                                             },
                                         );
+                                        let bresp = if dim { bresp } else { bresp.on_hover_cursor(egui::CursorIcon::PointingHand) };
                                         if bresp.on_hover_text(tip).clicked() {
                                             match k {
-                                                0 => acts.push(HistAct::Copy(popup.hits[ri])),
-                                                _ if !dim => {
-                                                    acts.push(HistAct::Run(popup.hits[ri]))
-                                                }
+                                                0 => acts.push(HistAct::Copy(hit)),
+                                                _ if !dim => acts.push(HistAct::Run(hit)),
                                                 _ => {}
                                             }
                                         }
                                     }
+                                    left - 8.0
                                 } else {
-                                    // At rest: relative time, right-aligned.
-                                    p.text(
-                                        Pos2::new(rect.max.x - 8.0, line1_y),
-                                        Align2::RIGHT_CENTER,
-                                        time_ago_ms(e.last_ms),
-                                        FontId::proportional(10.0),
+                                    let mg = p.layout_job(hist_meta_job(
+                                        e,
+                                        rect.width() * 0.45,
+                                        waiting.contains(&e.term),
+                                    ));
+                                    let mx = rect.max.x - 8.0 - mg.size().x;
+                                    p.galley(
+                                        Pos2::new(mx, rect.center().y - mg.size().y / 2.0),
+                                        mg,
                                         TEXT_MUTED,
                                     );
+                                    mx - 12.0
+                                };
+                                // The command on the grid's text column, its
+                                // matched characters in the accent, clipped
+                                // before the right side (indices stay true;
+                                // an ellipsis would shift the highlight).
+                                // Secrets masked (final-b); the match spans
+                                // are computed on the masked text, so a
+                                // highlight never lands on a hidden value.
+                                let cmd_one = display::display_cmd(&e.cmd).replace(['\r', '\n'], " ");
+                                let spans = launcher::match_spans(&cmd_one, query);
+                                let g = p.layout_job(launcher::highlight_job(
+                                    &cmd_one, &spans, &font, base, ACCENT,
+                                ));
+                                p.with_clip_rect(Rect::from_min_max(
+                                    rect.min,
+                                    Pos2::new(cmd_right.max(lane_x), rect.max.y),
+                                ))
+                                .galley(
+                                    Pos2::new(lane_x, rect.center().y - g.size().y / 2.0),
+                                    g,
+                                    base,
+                                );
+                                // Where it ran, on demand (it was the whole
+                                // second line of every row).
+                                let where_ = match &e.cwd {
+                                    Some(c) => format!("{} \u{00b7} {}", e.term_name, c.to_string_lossy()),
+                                    None => e.term_name.clone(),
+                                };
+                                if rowresp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(where_)
+                                    .clicked()
+                                {
+                                    acts.push(HistAct::Insert(hit));
                                 }
-                                if rowresp.clicked() {
-                                    acts.push(HistAct::Insert(popup.hits[ri]));
-                                }
-                                if popup.kb_moved && ri == popup.sel {
-                                    rowresp.scroll_to_me(Some(Align::Center));
-                                }
-                            }
-                        });
+                            });
+                        }
+                        // The query row: the search-mode cue (a magnifier on
+                        // the text column, the same one r3-03's Ctrl-R lane
+                        // shows) and the query in the terminal font two cells
+                        // in, "N of M" on the meta edge.
+                        ui.add_space(4.0);
+                        let (qr, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, pitch), Sense::hover());
+                        draw_icon(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                Pos2::new(lane_x + cell_w * 0.5 + 1.0, qr.center().y),
+                                Vec2::splat(12.0),
+                            ),
+                            Icon::Search,
+                            TEXT_MUTED,
+                        );
+                        let cg = ui.painter().layout_no_wrap(
+                            format!("{} of {}", n, popup.entries.len()),
+                            FontId::proportional(11.0),
+                            TEXT_MUTED,
+                        );
+                        let count_x = qr.max.x - 8.0 - cg.size().x;
+                        ui.painter().galley(
+                            Pos2::new(count_x, qr.center().y - cg.size().y / 2.0),
+                            cg,
+                            TEXT_MUTED,
+                        );
+                        // final-c: on a grid column clear of the glass.
+                        let qx = hist_query_x(lane_x, cell_w);
+                        let te_rect = Rect::from_min_max(
+                            Pos2::new(qx, qr.min.y),
+                            Pos2::new((count_x - 12.0).max(qx + 40.0), qr.max.y),
+                        );
+                        let mut tui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(te_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        let te = tui.add(
+                            egui::TextEdit::singleline(&mut popup.query)
+                                // Stable id so the open-frame focus grab
+                                // (LOW-9) can target it before this widget
+                                // exists.
+                                .id(Id::new(("history_query", id)))
+                                .font(font.clone())
+                                .frame(egui::Frame::NONE)
+                                .margin(Margin::ZERO)
+                                .desired_width(te_rect.width()),
+                        );
+                        if popup.query.is_empty() {
+                            launcher::paint_placeholder(
+                                ui.painter(),
+                                te.rect,
+                                "Search history\u{2026}",
+                                font.clone(),
+                            );
+                        }
+                        // polish-10 (polish-03 #2): take focus when nothing
+                        // holds it, instead of re-requesting it every frame
+                        // (which fought any other focused widget and
+                        // disturbed IME composition).
+                        if !te.has_focus() && ui.ctx().memory(|m| m.focused().is_none()) {
+                            te.request_focus();
+                        }
+                        if te.changed() {
+                            popup.hits = history::filter(&popup.entries, &popup.query);
+                            popup.sel = 0;
+                            popup.scroll = row_list::RowScroll::bottom();
+                        }
                     });
             });
             // Primary press outside the popup AND off the strip's History
@@ -5608,15 +6512,42 @@ impl App {
 
     /// Open the card dashboard scoped to `folder` (None = all terminals, V-C).
     fn enter_dashboard(&mut self, folder: Option<Uuid>) {
+        // r2-07: opening the dashboard takes the shown terminal off screen —
+        // the same deselection edge as `select_terminal` (synchronous, for
+        // the same reason): capture what the user last saw, so output it
+        // produces behind the dashboard is judged against that.
+        if let Some(prev) = self.shown_terminal() {
+            if let (Some(backend), Some(st)) =
+                (self.terms.get(&prev), self.activity.get_mut(&prev))
+            {
+                unread_rebase_on_deselect(st, backend);
+            }
+        }
         self.central_view = CentralView::Dashboard(folder);
         self.search = None;
+        // r2-07 (r2-09 request): the history popup and the blocks panel
+        // anchor to the terminal card the dashboard just replaced — they
+        // cannot render there, yet they kept the dashboard's Esc blocked
+        // and reappeared on ← Back.
+        self.history = None;
+        self.blocks_panel = None;
     }
 
     /// Rebuild the search regex + full-scrollback match list for `id` after the
     /// query changes (V4). Plain-text search: metacharacters are escaped.
     fn recompute_search(&mut self, id: Uuid) {
-        let query = match &self.search {
-            Some(s) => s.query.clone(),
+        // r2-07 (r2-09 request): a rebuild for the SAME query (the output-
+        // drift rebuild) keeps the user on the match they were on; only a
+        // new query starts again from the first match. It used to reset to
+        // match 1 on every drift rebuild — while a log streamed, the
+        // counter and the highlight kept jumping back to the top.
+        let (query, keep) = match &self.search {
+            Some(s) => (
+                s.query.clone(),
+                (s.matches_query == s.query)
+                    .then(|| s.matches.get(s.current).map(|m| (*m.start(), s.matches_history)))
+                    .flatten(),
+            ),
             None => return,
         };
         let (regex, matches) = if query.is_empty() {
@@ -5635,11 +6566,15 @@ impl App {
             }
         };
         let hist = self.terms.get(&id).map(|b| b.history_size()).unwrap_or(0);
+        let current = keep
+            .and_then(|(old, old_hist)| nearest_match(&matches, old, old_hist, hist))
+            .unwrap_or(0);
         if let Some(s) = self.search.as_mut() {
             s.regex = regex;
             s.matches = matches;
-            s.current = 0;
+            s.current = current;
             s.matches_history = hist;
+            s.matches_query = query;
             s.last_build = Instant::now();
         }
     }
@@ -5719,14 +6654,25 @@ impl App {
                 );
                 let max_rect = close_rect.translate(Vec2::new(-btn_w, 0.0));
                 let min_rect = max_rect.translate(Vec2::new(-btn_w, 0.0));
-                if caption_button(ui, min_rect, Icon::WinMin, false).clicked() {
+                // polish-10: the native captions' tooltips (a frameless
+                // window loses them with the system caption).
+                if caption_button(ui, min_rect, Icon::WinMin, false)
+                    .on_hover_text("Minimize")
+                    .clicked()
+                {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
                 let max_icon = if maximized { Icon::WinRestore } else { Icon::WinMax };
-                if caption_button(ui, max_rect, max_icon, false).clicked() {
+                if caption_button(ui, max_rect, max_icon, false)
+                    .on_hover_text(if maximized { "Restore down" } else { "Maximize" })
+                    .clicked()
+                {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
-                if caption_button(ui, close_rect, Icon::Close, true).clicked() {
+                if caption_button(ui, close_rect, Icon::Close, true)
+                    .on_hover_text("Close")
+                    .clicked()
+                {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
@@ -5763,26 +6709,70 @@ impl App {
                         .layout(Layout::right_to_left(Align::Center)),
                 );
                 rui.spacing_mut().item_spacing.x = 4.0;
-                if icon_button(&mut rui, Icon::Grid, false)
-                    .on_hover_text("Dashboard \u{2014} all terminals")
+                // r3-09 (S5): the bar's tools — sidebar toggle, blocks,
+                // search, split-+, dashboard — are chrome, not signals:
+                // invisible at rest, they fade in while the pointer is
+                // anywhere over the bar (their region; always reachable by
+                // the mouse there — hit-testing never fades). A tool whose
+                // surface is OPEN stays shown (it is a state), and signals
+                // never fade: the waiting pill, the blocks failure dot, Wake.
+                let reveal = self.titlebar_reveal(ui, ctx, rect);
+                // polish-10: the bar's toggles show when their surface is
+                // open (a resting fill shift), and the dashboard glyph is a
+                // real toggle — a second click on the all-terminals view
+                // goes back to the terminal, like the dashboard's own Back.
+                let in_all_dashboard = self.central_view == CentralView::Dashboard(None);
+                let on_dashboard = matches!(self.central_view, CentralView::Dashboard(_));
+                rui.set_opacity(tool_opacity(reveal, on_dashboard));
+                // r3-09 (Neon 09 #6): no dashboard of nothing — with zero
+                // terminals the embedded launcher is the whole screen.
+                // (Kept while ON the dashboard: it is the way back.)
+                if (!self.state.terminals.is_empty() || on_dashboard)
+                    && active_icon_button(
+                        &mut rui,
+                        Icon::Grid,
+                        on_dashboard,
+                        if in_all_dashboard && self.selected.is_some() {
+                            "Back to the terminal"
+                        } else {
+                            "Dashboard \u{2014} all terminals"
+                        },
+                    )
                     .clicked()
                 {
-                    self.enter_dashboard(None);
+                    if in_all_dashboard && self.selected.is_some() {
+                        self.leave_dashboard();
+                    } else {
+                        self.enter_dashboard(None);
+                    }
                 }
+                let launcher_open = self.launcher.as_ref().is_some_and(|l| !l.embedded);
+                rui.set_opacity(tool_opacity(reveal, launcher_open));
                 self.split_plus_button(&mut rui, ctx);
-                self.attention_pill(&mut rui);
+                rui.set_opacity(1.0);
+                // r3-09 (Neon 09 #18): no "N waiting" while the service is
+                // unreachable — every dot says Disconnected then, and no
+                // waiting terminal can be answered.
+                if !self.disconnected() {
+                    self.attention_pill(&mut rui);
+                }
                 if let Some((id, ..)) = &term_meta {
                     let id = *id;
                     rui.add_space(6.0);
+                    rui.set_opacity(tool_opacity(reveal, self.search.is_some()));
                     // Kill/Restore/Delete left the bar (task #22): lifecycle
                     // actions live on the sidebar row — its context menu
                     // (Kill/Restart + Delete) and the §5.2 hover cluster
                     // (✕ confirm, dead-row ↻). The bar keeps the read/search
                     // surfaces only.
                     // Magnifier toggle (V4): the visible entry point.
-                    if icon_button(&mut rui, Icon::Search, false)
-                        .on_hover_text("Search scrollback")
-                        .clicked()
+                    if active_icon_button(
+                        &mut rui,
+                        Icon::Search,
+                        self.search.is_some(),
+                        "Search scrollback",
+                    )
+                    .clicked()
                     {
                         if self.search.is_some() {
                             self.search = None;
@@ -5801,14 +6791,24 @@ impl App {
                             .get_mut(&id)
                             .map(|b| b.failed_count())
                             .unwrap_or(0);
-                        let resp = icon_button(&mut rui, Icon::Blocks, false)
-                            .on_hover_text("Command blocks");
+                        // A failure makes it a signal: shown at rest with
+                        // its red dot (a bare dot floating in the bar read
+                        // as nothing).
+                        rui.set_opacity(tool_opacity(reveal, self.blocks_panel.is_some() || failed > 0));
+                        let resp = active_icon_button(
+                            &mut rui,
+                            Icon::Blocks,
+                            self.blocks_panel.is_some(),
+                            "Command blocks",
+                        );
+                        // The failure dot is a signal: never faded.
+                        rui.set_opacity(1.0);
                         if failed > 0 {
-                            rui.painter().circle_filled(
-                                Pos2::new(resp.rect.max.x - 7.0, resp.rect.min.y + 7.0),
-                                3.0,
-                                DANGER,
-                            );
+                            // r3-09 (Neon 09 #9): a bar-coloured ring cuts
+                            // the dot off the glyph's top bar it sat on.
+                            let c = Pos2::new(resp.rect.max.x - 7.0, resp.rect.min.y + 7.0);
+                            rui.painter().circle_filled(c, 4.5, SURFACE);
+                            rui.painter().circle_filled(c, 3.0, DANGER);
                         }
                         self.blocks_btn_rect = Some(resp.rect);
                         if resp.clicked() {
@@ -5828,9 +6828,20 @@ impl App {
                     // Restore-slot pattern; task #22 moved Restore to the
                     // row, but Wake is the return-to-work affordance and
                     // earns the bar), dim "sleeping…" during the transient.
+                    // r3-09: a state, never faded with the tools.
+                    rui.set_opacity(1.0);
                     match self.presented(id) {
-                        PresentedStatus::Asleep => {
-                            if ghost_button_auto(&mut rui, "Wake", ACCENT).clicked() {
+                        // r3-09: no Wake while the service is unreachable —
+                        // the click could not reach it (it was dropped
+                        // silently); it returns with the connection.
+                        PresentedStatus::Asleep if !self.disconnected() => {
+                            // polish-10: the bar-sized ghost (24px, r6,
+                            // hand cursor) — the 32px dialog ghost nearly
+                            // filled the 36px bar and had no hand cursor.
+                            if row_ghost_button(&mut rui, "Wake", ACCENT)
+                                .on_hover_text("Wake this terminal")
+                                .clicked()
+                            {
                                 self.send(C2D::RestartTerminal { id });
                             }
                         }
@@ -5858,20 +6869,32 @@ impl App {
                         .layout(Layout::left_to_right(Align::Center)),
                 );
                 lui.spacing_mut().item_spacing.x = 4.0;
-                // The toggle's x=36 slot straddles the 44px rail boundary, so
-                // while railed it lives in the rail itself (sidebar_rail's
-                // centered header stack); the titlebar hosts it only at full
-                // width. Same flag flips both sites — never two toggles.
-                if !self.prefs.sidebar_collapsed
-                    && icon_button(&mut lui, Icon::Sidebar, false)
-                        .on_hover_text("Collapse sidebar")
-                        .clicked()
-                {
-                    self.prefs.sidebar_collapsed = true;
-                    self.save_prefs();
-                    // No peek under the pointer that just collapsed it.
-                    self.rail_peek.require_rearm();
+                // r3-09: the sidebar toggle has ONE place — this slot, at
+                // x=36 of the bar — whether the sidebar is expanded, railed
+                // or peeking (it used to jump to the rail header while
+                // railed and into the flyout's footer while peeking). The
+                // bar spans the rail too, so the slot straddling the 44px
+                // rail edge is invisible here; railed, the title clamps
+                // right of it (name_x below). Expanded it collapses;
+                // railed/peeking it keeps the sidebar open (pinning from an
+                // open flyout snaps it, `pin_sidebar_from_peek`).
+                // Shown while the flyout peeks: that is when "keep it open"
+                // is the next thing the hand wants.
+                lui.set_opacity(tool_opacity(reveal.max(self.rail_peek.width_t()), false));
+                let (tip, collapse) = sidebar_toggle_role(self.prefs.sidebar_collapsed);
+                let toggle = icon_button(&mut lui, Icon::Sidebar, false).on_hover_text(tip);
+                self.sidebar_toggle_rect = Some(toggle.rect);
+                if toggle.clicked() {
+                    if collapse {
+                        self.prefs.sidebar_collapsed = true;
+                        self.save_prefs();
+                        // No peek under the pointer that just collapsed it.
+                        self.rail_peek.require_rearm();
+                    } else {
+                        self.pin_sidebar_from_peek(ctx);
+                    }
                 }
+                lui.set_opacity(1.0);
 
                 // Terminal identity (dot + name + dimmed cwd + inline search)
                 // starts at the TERMINAL column — right of the sidebar
@@ -5884,7 +6907,7 @@ impl App {
                 // stays RAIL_W.
                 let sidebar_w = sidebar::sidebar_panel_width(ctx, self.prefs.sidebar_collapsed);
                 let name_x = (rect.min.x + sidebar_w + 12.0).max(lui.min_rect().max.x + 8.0);
-                if let Some((id, status, asleep, cwd, name)) = &term_meta {
+                if let Some((id, _, _, cwd, name)) = &term_meta {
                     let id = *id;
                     let nr = Rect::from_min_max(
                         Pos2::new(name_x, rect.min.y),
@@ -5896,33 +6919,48 @@ impl App {
                             .layout(Layout::left_to_right(Align::Center)),
                     );
                     lui.spacing_mut().item_spacing.x = 4.0;
+                    // polish-10: never paint past the right cluster — on a
+                    // narrow window the identity + search flow is clipped at
+                    // its own lane instead of drawing over the bar buttons.
+                    lui.set_clip_rect(nr.intersect(lui.clip_rect()));
                     // Activity dot (the old header's status dot); asleep
                     // presents the moon (SLEEP S14 — bar surface bite).
-                    let bar_presented = presented_status(*status, *asleep);
-                    let (r, _) = lui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    match bar_presented {
-                        PresentedStatus::Running => {
-                            lui.painter()
-                                .circle_filled(r.center(), 6.0, SUCCESS.gamma_multiply(0.22));
-                            lui.painter().circle_filled(r.center(), 4.0, SUCCESS);
-                        }
-                        PresentedStatus::Asleep | PresentedStatus::Sleeping => {
-                            draw_moon(lui.painter(), r.center(), 4.5, TEXT_MUTED, SURFACE);
-                        }
-                        PresentedStatus::Dead => {
-                            lui.painter().circle_filled(r.center(), 4.0, TEXT_MUTED);
-                        }
-                    }
+                    // r3-04 (S1): the sidebar's state, the sidebar's dot —
+                    // never a green "running" beside a grey idle row.
+                    let (r, dot_resp) = lui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    // final-c: a tab whose program the restart stopped
+                    // says so (until its next command), not just "Idle".
+                    let words = match self.stopped_by_restart(id) {
+                        Some(name) if !matches!(
+                            self.term_state_of(id),
+                            attention::TermState::Running | attention::TermState::NeedsYou
+                        ) => format!("Stopped by restart: {name}"),
+                        _ => self.state_words(id),
+                    };
+                    dot_resp.on_hover_text(words);
+                    attention::paint_state_dot(
+                        lui.painter(),
+                        r.center(),
+                        4.0,
+                        self.term_state_of(id),
+                        SURFACE,
+                        ctx.input(|i| i.time),
+                    );
                     lui.add_space(2.0);
 
                     // Name + cwd under a pixel budget that preserves the drag
-                    // region (bar_text_budget: name middle-ellipsizes first,
-                    // cwd hides second — unit-tested ordering).
+                    // region (bar_text_budget: the name middle-ellipsizes
+                    // first, then the cwd, and the cwd hides last —
+                    // unit-tested ordering).
                     let search_w = if self.search.is_some() { SEARCH_CLUSTER_W } else { 0.0 };
                     let span = (right_edge - 4.0 - lui.cursor().min.x - search_w).max(0.0);
                     let name_font = semibold(13.0);
-                    let cwd_font = FontId::monospace(11.0);
-                    let cwd_full = middle_ellipsize(cwd, 52);
+                    // r3-09: the UI face beside the name (a mono 11px path
+                    // next to a proportional title read as two fonts).
+                    let cwd_font = FontId::proportional(12.0);
+                    // final-c: the pixel budget below decides the cut; the
+                    // char cap only bounds a pathological path.
+                    let cwd_full = middle_ellipsize(cwd, 160);
                     let name_g = lui.painter().layout_no_wrap(
                         name.clone(),
                         name_font.clone(),
@@ -5933,8 +6971,12 @@ impl App {
                         cwd_font.clone(),
                         TEXT_MUTED,
                     );
-                    let (name_px, show_cwd) =
-                        bar_text_budget(rect.width(), span, name_g.size().x, cwd_g.size().x);
+                    // final-c: only the hard drag floor is reserved, search
+                    // open or not (the 40% goal cut the cwd short beside
+                    // ~600px of empty bar, yet showed it whole with Find open).
+                    let (name_px, cwd_px) =
+                        bar_text_budget(span, name_g.size().x, cwd_g.size().x);
+                    let show_cwd = cwd_px > 0.0;
                     let name_txt =
                         ellipsize_to_px(lui.painter(), name, &name_font, name_px);
                     // The bar title is a rename entry point (§5.4): click =
@@ -5963,11 +7005,19 @@ impl App {
                         let nresp = nresp
                             .on_hover_cursor(egui::CursorIcon::Text)
                             .on_hover_text("Rename");
-                        if nresp.hovered() {
+                        // polish-10: the fill-shift pill fades at the one
+                        // chrome rate (HOVER_T) like every other bar control,
+                        // instead of snapping on.
+                        let ht = lui.ctx().animate_bool_with_time(
+                            nresp.id,
+                            nresp.hovered(),
+                            HOVER_T,
+                        );
+                        if ht > 0.0 {
                             lui.painter().rect_filled(
                                 nr2,
-                                CornerRadius::same(4),
-                                SURFACE_2,
+                                CornerRadius::same(6),
+                                SURFACE_2.gamma_multiply(ht),
                             );
                         }
                         let tp = Pos2::new(
@@ -5975,7 +7025,9 @@ impl App {
                             nr2.center().y - ng.size().y / 2.0,
                         );
                         lui.painter().galley(tp, ng, TEXT);
-                        if nresp.clicked() {
+                        // r3-09 (Neon 09 #14): a rename typed while the
+                        // service is unreachable was dropped on Enter.
+                        if nresp.clicked() && !self.disconnected() {
                             self.start_rename(
                                 RenameTarget::Term(id),
                                 name.clone(),
@@ -5983,9 +7035,13 @@ impl App {
                             );
                         }
                     }
-                    if show_cwd {
+                    // polish-10: not while renaming in place — the editor
+                    // is wider than the name it replaces and would shove the
+                    // cwd (and an open search) toward the right cluster.
+                    if show_cwd && !renaming_bar {
                         lui.add_space(4.0);
-                        lui.label(RichText::new(cwd_full).font(cwd_font).color(TEXT_MUTED));
+                        let cwd_txt = ellipsize_path_to_px(lui.painter(), &cwd_full, &cwd_font, cwd_px);
+                        lui.label(RichText::new(cwd_txt).font(cwd_font).color(TEXT_MUTED));
                     }
 
                     // Inline scrollback search (V4), shown when the magnifier
@@ -5993,24 +7049,47 @@ impl App {
                     // identity cluster (its width is pre-reserved above).
                     if self.search.is_some() {
                         lui.add_space(8.0);
-                        // Read Enter/Shift/Esc before the field consumes them.
-                        let (enter, shift, esc) = lui.input(|i| {
-                            (
-                                i.key_pressed(egui::Key::Enter),
-                                i.modifiers.shift,
-                                i.key_pressed(egui::Key::Escape),
-                            )
-                        });
+                        // Read Enter/Shift/Esc before the field consumes them
+                        // — unless a dialog above owns them (r2-07 Neon #14:
+                        // the Esc that should close Settings or cancel a
+                        // rename closed the search, Enter stepped it).
+                        let yield_keys = self.dialog_owns_keys();
+                        let (enter, shift, esc) = if yield_keys {
+                            (false, false, false)
+                        } else {
+                            lui.input(|i| {
+                                (
+                                    i.key_pressed(egui::Key::Enter),
+                                    i.modifiers.shift,
+                                    i.key_pressed(egui::Key::Escape),
+                                )
+                            })
+                        };
                         let mut q =
                             self.search.as_ref().map(|s| s.query.clone()).unwrap_or_default();
+                        // polish-10: a custom frame — the default one draws
+                        // the 1px accent focus stroke (selection.stroke) for
+                        // as long as the field is open, a hairline in the
+                        // bar; the field reads by its fill shift instead.
+                        // polish-10: the field gives way first on a narrow
+                        // bar (180 down to 90px) so count + arrows + close
+                        // stay inside the lane (~150px besides the field).
+                        let field_w = (lui.available_width() - 150.0).clamp(90.0, 180.0);
                         let te = lui.add(
                             egui::TextEdit::singleline(&mut q)
-                                .desired_width(180.0)
+                                .desired_width(field_w)
                                 .hint_text("Search scrollback")
                                 .font(FontId::proportional(13.0))
-                                .margin(Margin::symmetric(8, 6)),
+                                .frame(
+                                    egui::Frame::new()
+                                        .fill(SURFACE_2)
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 6)),
+                                ),
                         );
-                        te.request_focus();
+                        if !yield_keys {
+                            te.request_focus();
+                        }
                         if te.changed() {
                             if let Some(s) = self.search.as_mut() {
                                 s.query = q;
@@ -6018,27 +7097,42 @@ impl App {
                             }
                             self.recompute_search(id);
                         }
-                        let (cur, total) = self
+                        let (query_empty, cur, total) = self
                             .search
                             .as_ref()
-                            .map(|s| (s.current + 1, s.matches.len()))
-                            .unwrap_or((0, 0));
-                        let count = if total == 0 {
-                            "0/0".to_string()
-                        } else {
-                            format!("{cur}/{total}")
-                        };
-                        lui.label(RichText::new(count).size(11.0).color(TEXT_MUTED));
-                        let prev = icon_button(&mut lui, Icon::ChevronUp, false)
-                            .on_hover_text("Previous match");
-                        let next = icon_button(&mut lui, Icon::ChevronDown, false)
-                            .on_hover_text("Next match");
+                            .map(|s| (s.query.is_empty(), s.current + 1, s.matches.len()))
+                            .unwrap_or((true, 0, 0));
+                        // polish-10: a fixed-width slot, so the ▲▼✕ buttons
+                        // hold still while the count grows (1/9 → 10/24
+                        // used to shove them right), and no "0/0" before
+                        // anything was typed.
+                        let count = search_count_text(query_empty, cur, total);
+                        let count_font = FontId::proportional(11.0);
+                        let slot_w = lui
+                            .painter()
+                            .layout_no_wrap("888/888".into(), count_font.clone(), TEXT_MUTED)
+                            .size()
+                            .x;
+                        let cg = lui.painter().layout_no_wrap(count, count_font, TEXT_MUTED);
+                        let (cr, _) = lui.allocate_exact_size(
+                            Vec2::new(slot_w.max(cg.size().x), 20.0),
+                            Sense::hover(),
+                        );
+                        lui.painter().galley(
+                            Pos2::new(cr.center().x - cg.size().x / 2.0, cr.center().y - cg.size().y / 2.0),
+                            cg,
+                            TEXT_MUTED,
+                        );
+                        // polish-10: the arrows go quiet (faint, no hover)
+                        // while there is nothing to step through.
+                        let prev = nav_icon_button(&mut lui, Icon::ChevronUp, total > 0, "Previous match", "No matches");
+                        let next = nav_icon_button(&mut lui, Icon::ChevronDown, total > 0, "Next match", "No matches");
                         let close =
                             icon_button(&mut lui, Icon::Close, false).on_hover_text("Close search");
-                        if next.clicked() || (enter && !shift) {
+                        if next || (enter && !shift) {
                             self.search_step(id, true);
                         }
-                        if prev.clicked() || (enter && shift) {
+                        if prev || (enter && shift) {
                             self.search_step(id, false);
                         }
                         if close.clicked() || esc {
@@ -6066,15 +7160,31 @@ impl App {
             HOVER_T,
         );
         let painter = aui.painter();
+        // polish-10: a press now reads as a press (SURFACE_3 — the old 7%
+        // OV_PRESSED overlay REPLACED the SURFACE_2 hover pill, so the pill
+        // all but vanished under the click), the radius matches the r6 icon
+        // buttons beside it, and the hovered half gets a faint extra lift so
+        // the two click zones (create / choose) read as two.
         if main.is_pointer_button_down_on() || chev.is_pointer_button_down_on() {
-            painter.rect_filled(rect, CornerRadius::same(8), OV_PRESSED);
+            painter.rect_filled(rect, CornerRadius::same(6), SURFACE_3);
         } else if t > 0.0 {
-            painter.rect_filled(rect, CornerRadius::same(8), SURFACE_2.gamma_multiply(t));
+            painter.rect_filled(rect, CornerRadius::same(6), SURFACE_2.gamma_multiply(t));
+            let (zone, cr) = if chev.hovered() {
+                (chev_zone, CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 })
+            } else {
+                (main_zone, CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 })
+            };
+            if main.hovered() || chev.hovered() {
+                painter.rect_filled(zone, cr, SURFACE_3.gamma_multiply(0.55 * t));
+            }
         }
         let fg = lerp_col(TEXT_SECONDARY, TEXT, t);
+        // r3-09 (Neon 09 #9, judges): the same 12px glyph box as every bar
+        // icon (`icon_button` draws in a 28px box shrunk by 8) — the 14px
+        // plus read heavier than its neighbours.
         let ir = Rect::from_center_size(
             Pos2::new(main_zone.center().x + 2.0, rect.center().y),
-            Vec2::splat(14.0),
+            Vec2::splat(12.0),
         );
         draw_icon(painter, ir, Icon::Plus, fg);
         let ct = aui
@@ -6128,8 +7238,17 @@ impl App {
                 .layout_no_wrap(label, FontId::proportional(12.0), ATTENTION);
         let w = galley.size().x + 34.0;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        let fill = if resp.hovered() { SURFACE_3 } else { SURFACE_2 };
+        let resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Jump to the next waiting terminal");
+        // polish-10: hover fades at HOVER_T (was a hard swap) and a press
+        // reads, like the split-+ beside it.
+        let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
+        let fill = if resp.is_pointer_button_down_on() {
+            SURFACE_4
+        } else {
+            lerp_col(SURFACE_2, SURFACE_3, t)
+        };
         ui.painter().rect_filled(rect, CornerRadius::same(12), fill);
         // Amber dot + text.
         let dot_c = Pos2::new(rect.min.x + 13.0, rect.center().y);
@@ -6166,16 +7285,21 @@ impl App {
         use egui::ResizeDirection as RD;
         const T: f32 = 6.0; // edge thickness
         const C: f32 = 12.0; // corner square
+        // polish-10: the top corners are only as tall as the top edge. A
+        // full 12px square at the top right sat over a third of the Close
+        // caption: its upper-right flipped to a resize cursor and swallowed
+        // the click. The corner stays easy to grab along the edge.
+        const TOP_C: f32 = T;
         let (l, r, t, b) = (full.min.x, full.max.x, full.min.y, full.max.y);
         let handles: [(Rect, RD, CursorIcon); 8] = [
             // Corners first (they win over edges where they overlap).
-            (Rect::from_min_max(Pos2::new(l, t), Pos2::new(l + C, t + C)), RD::NorthWest, CursorIcon::ResizeNwSe),
-            (Rect::from_min_max(Pos2::new(r - C, t), Pos2::new(r, t + C)), RD::NorthEast, CursorIcon::ResizeNeSw),
+            (Rect::from_min_max(Pos2::new(l, t), Pos2::new(l + C, t + TOP_C)), RD::NorthWest, CursorIcon::ResizeNwSe),
+            (Rect::from_min_max(Pos2::new(r - C, t), Pos2::new(r, t + TOP_C)), RD::NorthEast, CursorIcon::ResizeNeSw),
             (Rect::from_min_max(Pos2::new(l, b - C), Pos2::new(l + C, b)), RD::SouthWest, CursorIcon::ResizeNeSw),
             (Rect::from_min_max(Pos2::new(r - C, b - C), Pos2::new(r, b)), RD::SouthEast, CursorIcon::ResizeNwSe),
             // Edges (between the corners).
-            (Rect::from_min_max(Pos2::new(l, t + C), Pos2::new(l + T, b - C)), RD::West, CursorIcon::ResizeHorizontal),
-            (Rect::from_min_max(Pos2::new(r - T, t + C), Pos2::new(r, b - C)), RD::East, CursorIcon::ResizeHorizontal),
+            (Rect::from_min_max(Pos2::new(l, t + TOP_C), Pos2::new(l + T, b - C)), RD::West, CursorIcon::ResizeHorizontal),
+            (Rect::from_min_max(Pos2::new(r - T, t + TOP_C), Pos2::new(r, b - C)), RD::East, CursorIcon::ResizeHorizontal),
             (Rect::from_min_max(Pos2::new(l + C, t), Pos2::new(r - C, t + T)), RD::North, CursorIcon::ResizeVertical),
             (Rect::from_min_max(Pos2::new(l + C, b - T), Pos2::new(r - C, b)), RD::South, CursorIcon::ResizeVertical),
         ];
@@ -6192,81 +7316,232 @@ impl App {
         }
     }
 
-    fn disconnected_banner(&mut self, root: &mut egui::Ui) {
-        let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
-        // N8: the very first connect, still under way, is not "unreachable".
-        let first_pending = self.ipc.is_none() && self.connecting.is_some() && self.last_daemon_pid.is_none() && !self.first_connect_done;
-        if disconnected_banner_hidden(connected, self.skew_refused, first_pending) {
-            return;
-        }
-        let (line, danger) = disconnected_line(if connected { None } else { self.starting.as_ref() }, daemon_gate::filetime_now());
-        if self.starting.is_some() {
-            // Its seconds count up (and it escalates) while it is shown.
-            root.ctx().request_repaint_after(Duration::from_secs(1));
-        }
-        egui::Panel::top("disconnected")
-            .frame(
-                egui::Frame::new()
-                    .fill(SURFACE)
-                    .inner_margin(Margin::symmetric(12, 8)),
-            )
-            .show(root, |ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, if danger { DANGER } else { ACCENT });
-                    ui.label(RichText::new(line).size(13.0).color(TEXT_SECONDARY));
-                });
-                // Danger hairline under the banner.
-                let rect = ui.max_rect();
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(rect.min.x - 12.0, rect.max.y + 8.0),
-                        Pos2::new(rect.max.x + 12.0, rect.max.y + 8.0),
-                    ],
-                    Stroke::new(1.0, if danger { DANGER } else { ACCENT }.gamma_multiply(0.5)),
-                );
-            });
+    /// The status banners — daemon unreachable / service starting (N8,
+    /// R14-E), the restart and copy notices and the skew refusal (R8a, J14),
+    /// and daemon errors (R4) — as one stack of floating pills at the top
+    /// center of the central area.
+    ///
+    /// polish-10: they used to be `Panel::top` rows, so every banner that
+    /// came and went pushed the sidebar and the terminal down and back up:
+    /// the grid lost two rows and the PTY was resized twice for a one-line
+    /// "Block output copied.", and a daemon restart reflowed every shell
+    /// exactly while its sessions were being restored. The unreachable
+    /// banner also drew a 1px hairline (the doctrine forbids those). A pill
+    /// takes no layout row: depth by shadow, a signal dot, fade in and out,
+    /// text wraps instead of running off the window, and hovering holds a
+    /// timed one up. What is said, and for how long, is unchanged.
+    /// r3-09 (S5): the titlebar tools' reveal, 0..1 — up while the pointer
+    /// is anywhere over the bar, at the one chrome rate (HOVER_T).
+    fn titlebar_reveal(&self, ui: &egui::Ui, ctx: &egui::Context, bar: Rect) -> f32 {
+        let hot = ui.rect_contains_pointer(bar);
+        ctx.animate_bool_with_time(Id::new("titlebar-reveal"), hot, HOVER_T)
     }
 
-    /// Transient restart notice (R8a) and dismissable error banner (R4).
-    fn banners(&mut self, root: &mut egui::Ui) {
-        if let Some((msg, t)) = self.notice.clone() {
-            if t.elapsed() > Duration::from_secs(6) {
-                self.notice = None;
-            } else {
-                egui::Panel::top("notice")
-                    .frame(egui::Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(12, 8)))
-                    .show(root, |ui| {
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                            ui.painter().circle_filled(r.center(), 4.0, ACCENT);
-                            ui.label(RichText::new(msg).size(13.0).color(TEXT_SECONDARY));
-                        });
-                    });
+    /// Alive means connected AND recently heard from: a half-open socket that
+    /// has gone quiet for >30s is treated as dead so we force a reconnect
+    /// (R7). r3-09: the reconnect loop, the banner and `disconnected` read
+    /// this ONE predicate (the banner used to check only `is_connected`, so
+    /// a wedged socket was being reconnected with no banner and a live-
+    /// looking composer).
+    fn ipc_connected(&self) -> bool {
+        self.ipc.as_ref().is_some_and(|c| c.is_connected() && c.silent_secs() <= 30)
+    }
+
+    /// N8: the very first connect, still under way, is not "unreachable".
+    fn first_connect_pending(&self) -> bool {
+        self.ipc.is_none() && self.connecting.is_some() && self.last_daemon_pid.is_none() && !self.first_connect_done
+    }
+
+    /// r3-09: the link to Pulse's background service is down — nothing typed
+    /// or clicked can reach any terminal (`link_disconnected`). The ONE flag
+    /// every surface reads: the titlebar dot and all status dots (S1
+    /// `Disconnected`), and the composer, which is disarmed while it holds.
+    pub(crate) fn disconnected(&self) -> bool {
+        link_disconnected(self.ipc_connected(), self.first_connect_pending())
+    }
+
+    /// Resize a terminal's PTY. r3-10 → r3-04 (integrated): the resize's
+    /// conhost repaint (and the daemon's geometry stamp) is not the
+    /// program's output — for RESIZE_SUPPRESS it rides the attach window
+    /// (`cli_suppress_until`): it never arms a CLI streaming episode and an
+    /// unwatched terminal adopts the repainted grid instead of going unread.
+    fn send_resize(&mut self, id: Uuid, cols: u16, rows: u16) {
+        self.send(C2D::Resize { id, cols, rows });
+        let st = self.activity.entry(id).or_insert_with(ActivityState::new);
+        st.cli_suppress_until = st.cli_suppress_until.max(Instant::now() + RESIZE_SUPPRESS);
+    }
+
+    /// r3 integration: stamp `ComposerState::link_down` on EVERY composer
+    /// (shown or not) from `disconnected`, once per frame before any tick or
+    /// show — Enter/Run swallow, the pump and the disarmed strip read it.
+    pub(crate) fn stamp_link_down(&mut self) {
+        let down = self.disconnected();
+        for st in self.composers.values_mut() {
+            st.link_down = down;
+        }
+    }
+
+    fn banner_overlay_ui(&mut self, ctx: &egui::Context) {
+        // Expiry. The skew refusal's notice stays up while it is the case
+        // (each failed connect re-says it; letting it lapse in between made
+        // it blink).
+        if self.notice.as_ref().is_some_and(|(_, t)| !self.skew_refused && t.elapsed() >= NOTICE_TTL) {
+            self.notice = None;
+        }
+        if self.last_error.as_ref().is_some_and(|(_, t)| t.elapsed() >= ERROR_TTL) {
+            self.last_error = None;
+        }
+
+        // What shows, top to bottom: (kind, text, glyph colour, text colour,
+        // opacity).
+        let mut pills: Vec<(BannerKind, String, Color32, Color32, f32)> = Vec::new();
+
+        let connected = self.ipc_connected();
+        let first_pending = self.first_connect_pending();
+        // r3-09 (Neon 09 #10): not while an update is being applied — the
+        // service was stopped on purpose for the handoff (the reconnect loop
+        // already stands down then), and "lost connection" flashed red over
+        // a window about to close.
+        let down_shown = !disconnected_banner_hidden(connected, self.skew_refused, first_pending) && !self.updates.applying();
+        // Persistent pills fade in once; hidden, the animation snaps back to
+        // 0 so the next appearance fades in again.
+        let down_a = ctx.animate_bool_with_time(Id::new("banner-down"), down_shown, if down_shown { BANNER_FADE_IN } else { 0.0 });
+        if down_shown {
+            let (line, danger) = disconnected_line(if connected { None } else { self.starting.as_ref() }, daemon_gate::filetime_now());
+            if self.starting.is_some() {
+                // Its seconds count up (and it escalates) while it is shown.
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+            let kind = if danger { BannerKind::Down } else { BannerKind::Starting };
+            pills.push((kind, line, if danger { DANGER } else { ACCENT }, TEXT_SECONDARY, down_a));
+        }
+        let skew = self.skew_refused && self.notice.is_some();
+        let skew_a = ctx.animate_bool_with_time(Id::new("banner-skew"), skew, if skew { BANNER_FADE_IN } else { 0.0 });
+        if let Some((msg, t)) = &self.notice {
+            let a = if skew { skew_a } else { banner_alpha(t.elapsed(), NOTICE_TTL) };
+            pills.push((BannerKind::Notice, msg.clone(), ACCENT, TEXT_SECONDARY, a));
+        }
+        if let Some((msg, t)) = &self.last_error {
+            pills.push((BannerKind::Error, msg.clone(), DANGER, TEXT, banner_alpha(t.elapsed(), ERROR_TTL)));
+        }
+        if pills.is_empty() {
+            return;
+        }
+        let Some(central) = self.central_rect else { return };
+
+        let max_w = (central.width() - 48.0).clamp(160.0, 620.0);
+        let mut hovered: Vec<BannerKind> = Vec::new();
+        let mut dismiss = false;
+        egui::Area::new(Id::new("banner-stack"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::CENTER_TOP)
+            .fixed_pos(Pos2::new(central.center().x, central.min.y + 10.0))
+            .show(ctx, |ui| {
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for (kind, text, dot, fg, alpha) in &pills {
+                        let closable = *kind == BannerKind::Error;
+                        let fr = ui
+                            .scope(|ui| {
+                                ui.multiply_opacity(*alpha);
+                                egui::Frame::new()
+                                    .fill(SURFACE)
+                                    .corner_radius(CornerRadius::same(10))
+                                    .shadow(egui::epaint::Shadow {
+                                        offset: [0, 6],
+                                        blur: 28,
+                                        spread: 0,
+                                        color: Color32::from_black_alpha(150),
+                                    })
+                                    .inner_margin(Margin {
+                                        left: 12,
+                                        right: if closable { 8 } else { 14 },
+                                        top: 8,
+                                        bottom: 8,
+                                    })
+                                    .show(ui, |ui| {
+                                        // The copy is laid out here, wrapped at
+                                        // the pill's max width, so the pill
+                                        // hugs its text exactly.
+                                        let text_w = (max_w - 18.0 - if closable { 26.0 } else { 0.0 }).max(60.0);
+                                        let galley = ui.painter().layout(
+                                            text.clone(),
+                                            FontId::proportional(13.0),
+                                            *fg,
+                                            text_w,
+                                        );
+                                        let line_h = galley.size().y / galley.rows.len().max(1) as f32;
+                                        ui.horizontal_top(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            // Signal glyph on the first line's
+                                            // axis: a spinner while a start is
+                                            // under way (live progress), a dot
+                                            // otherwise.
+                                            let (g, _) = ui.allocate_exact_size(Vec2::new(10.0, line_h), Sense::hover());
+                                            if *kind == BannerKind::Starting {
+                                                toast::spinner(ui.painter(), g.center(), 4.5, ui.input(|i| i.time), *dot);
+                                            } else {
+                                                ui.painter().circle_filled(g.center(), 3.5, *dot);
+                                            }
+                                            let (tr, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                                            ui.painter().galley(tr.min, galley, *fg);
+                                            if closable {
+                                                let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                                let xresp = xresp
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text("Dismiss");
+                                                let xt = ui.ctx().animate_bool_with_time(xresp.id, xresp.hovered(), HOVER_T);
+                                                if xt > 0.0 {
+                                                    ui.painter().rect_filled(xr, CornerRadius::same(5), SURFACE_3.gamma_multiply(xt));
+                                                }
+                                                draw_icon(ui.painter(), xr.shrink(5.0), Icon::Close, lerp_col(TEXT_MUTED, TEXT, xt));
+                                                if xresp.clicked() {
+                                                    dismiss = true;
+                                                }
+                                            }
+                                        });
+                                    })
+                            })
+                            .inner;
+                        if ui.rect_contains_pointer(fr.response.rect) {
+                            hovered.push(*kind);
+                        }
+                    }
+                });
+            });
+
+        // Hover holds a timed pill fully up (restarts its budget just past
+        // the fade-in), like the toast stack's hover-to-hold.
+        let held = Instant::now() - BANNER_FADE_IN_DUR;
+        if hovered.contains(&BannerKind::Error) {
+            if let Some((_, t)) = &mut self.last_error {
+                *t = (*t).max(held);
             }
         }
-        if let Some((msg, t)) = self.last_error.clone() {
-            if t.elapsed() > Duration::from_secs(10) {
-                self.last_error = None;
-            } else {
-                let mut dismiss = false;
-                egui::Panel::top("error")
-                    .frame(egui::Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(12, 8)))
-                    .show(root, |ui| {
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                            ui.painter().circle_filled(r.center(), 4.0, DANGER);
-                            ui.label(RichText::new(msg).size(13.0).color(DANGER_HOVER));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ghost_button_auto(ui, "Dismiss", TEXT_SECONDARY).clicked() {
-                                    dismiss = true;
-                                }
-                            });
-                        });
-                    });
-                if dismiss {
-                    self.last_error = None;
-                }
+        if hovered.contains(&BannerKind::Notice) && !self.skew_refused {
+            if let Some((_, t)) = &mut self.notice {
+                *t = (*t).max(held);
+            }
+        }
+        if dismiss {
+            self.last_error = None;
+        }
+        // Frames while anything fades; otherwise one when the next fade-out
+        // starts.
+        // r3-09 (Neon 09 #11): a Starting pill's spinner turns every frame
+        // (it froze at the 1s countdown repaint once its fade-in ended).
+        if pills.iter().any(|p| p.4 < 1.0 || p.0 == BannerKind::Starting) {
+            ctx.request_repaint();
+        } else {
+            let next = [
+                self.notice.as_ref().filter(|_| !self.skew_refused).map(|(_, t)| NOTICE_TTL.saturating_sub(t.elapsed())),
+                self.last_error.as_ref().map(|(_, t)| ERROR_TTL.saturating_sub(t.elapsed())),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            if let Some(left) = next {
+                ctx.request_repaint_after(left.saturating_sub(BANNER_FADE_OUT_DUR));
             }
         }
     }
@@ -6299,13 +7574,9 @@ impl App {
     }
 
     /// Record a successful create into the sticky prefs: `last_spawn`
-    /// overwritten, `recent_spawns` MRU ring of 8 deduped by (kind_tag, cwd).
+    /// overwritten, `recent_spawns` MRU ring of 8 (`note_recent_spawn`).
     fn note_spawn(&mut self, spec: SpawnSpec) {
-        self.prefs
-            .recent_spawns
-            .retain(|s| !(s.kind_tag == spec.kind_tag && s.cwd == spec.cwd));
-        self.prefs.recent_spawns.insert(0, spec.clone());
-        self.prefs.recent_spawns.truncate(8);
+        note_recent_spawn(&mut self.prefs.recent_spawns, &spec);
         self.prefs.last_spawn = Some(spec);
         self.save_prefs();
     }
@@ -6330,7 +7601,10 @@ impl App {
         let name = nt.name.clone();
         self.send(C2D::CreateTerminal { spec: nt });
         self.pending_create = Some((name, Instant::now()));
-        self.note_spawn(last);
+        // r2-09 (integrated): record the cwd the spawn really used (a WSL-era
+        // `~` heals to the Windows home for a PowerShell tag), so the sticky
+        // spec converges instead of replaying the poisoned one.
+        self.note_spawn(launcher::healed_spawn(&last));
     }
 
     /// Open the launcher palette (§4.1): mutual exclusion with every other
@@ -6343,6 +7617,18 @@ impl App {
     /// "New terminal here…") used to mutate the invisible embed and read as
     /// a dead control (field report #2) — those now open the overlay.
     fn open_launcher(&mut self, ctx: &egui::Context, folder: Option<Uuid>) {
+        // r3-07 (integrated): with no folder asked for, the new terminal goes
+        // where the user is — the folder dashboard on screen, else the
+        // selected terminal's folder (opening from build-box in Build said
+        // "Ungrouped").
+        let folder = launcher_default_folder(
+            folder,
+            match self.central_view {
+                CentralView::Dashboard(f) => Some(f),
+                CentralView::Terminal => None,
+            },
+            self.selected.and_then(|id| self.state.terminal(id)).and_then(|t| t.folder),
+        );
         self.search = None;
         self.blocks_panel = None;
         self.history = None;
@@ -6472,6 +7758,13 @@ impl App {
     /// popup's exact Esc contract, §8).
     fn close_launcher(&mut self) {
         self.launcher = None;
+        self.refocus_composer();
+    }
+
+    /// An overlay (launcher, dialog, settings) just closed: hand the
+    /// keyboard back to the shown terminal's armed composer, so typing
+    /// resumes where it was without a click.
+    fn refocus_composer(&mut self) {
         if let Some(id) = self.selected {
             if let Some(st) = self.composers.get_mut(&id) {
                 if st.mode == ComposerMode::Compose {
@@ -6516,6 +7809,11 @@ impl App {
             ctx.request_repaint();
         }
 
+        // r3-08: the light palette scrim over the content pane (paint only —
+        // the palette is non-blocking, so nothing under it loses input): the
+        // full-brightness output behind its edges stops fighting it.
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, Id::new("launcher-scrim")))
+            .rect_filled(central, CornerRadius::ZERO, light_scrim(t));
         let mut st = self.launcher.take().expect("checked open");
         let keys_enabled = self.modal.is_none();
         let out = {
@@ -6535,12 +7833,7 @@ impl App {
                 egui::Frame::new()
                     .fill(SURFACE)
                     .corner_radius(CornerRadius::same(10))
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 6],
-                        blur: 28,
-                        spread: 0,
-                        color: Color32::from_black_alpha(150),
-                    })
+                    .shadow(LAUNCHER_SHADOW)
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| launcher::view(ui, &mut st, &vc))
                     .inner
@@ -6550,11 +7843,16 @@ impl App {
             // button) closes it — press origin, so drags out don't re-toggle.
             let prect = aresp.response.rect;
             let btn = self.launcher_btn_rect;
+            // The footer's folder popup may hang above the palette: a press
+            // on it is inside the launcher.
+            let menu = launcher::folder_menu_rect(ctx, &st);
             if keys_enabled
                 && ctx.input(|i| {
                     i.pointer.primary_pressed()
                         && i.pointer.press_origin().is_some_and(|p| {
-                            !prect.contains(p) && !btn.is_some_and(|b| b.contains(p))
+                            !prect.contains(p)
+                                && !btn.is_some_and(|b| b.contains(p))
+                                && !menu.is_some_and(|m| m.contains(p))
                         })
                 })
             {
@@ -6577,6 +7875,12 @@ impl eframe::App for App {
             self.save_prefs();
         }
         self.uploads.shutdown();
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(sh) = self.shot.as_mut() {
+            shot_stage::raw_input(sh, raw_input);
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -6674,6 +7978,9 @@ impl eframe::App for App {
         // like it does for the PTY-resize gate. Never set in normal use.
         let focused = ctx.input(|i| i.focused) || self.diag_assume_focus;
         self.update_activity(ctx, focused);
+        // r3 integration (r3-02/03/09): every composer learns, before this
+        // frame's tick and show, whether its keys can reach the terminal.
+        self.stamp_link_down();
 
         // Idle heartbeat (R7): ping periodically to notice a dead daemon.
         if self.last_ping.elapsed() > Duration::from_secs(10) {
@@ -6716,6 +8023,9 @@ impl eframe::App for App {
         if self.diag_open_launcher.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        if self.shot_stage_frame(&ctx) {
+            return; // DEV-ONLY staging: its forced scale lands next frame
+        }
 
         // Keep pulsing dots animating without input while anything is Working
         // (aggregate computed by update_activity's fleet pass this frame).
@@ -6741,6 +8051,7 @@ impl eframe::App for App {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
             if self.settings.is_some() {
                 self.settings = None;
+                self.refocus_composer();
             } else {
                 self.open_settings();
             }
@@ -6771,8 +8082,8 @@ impl eframe::App for App {
 
         let mut cui = ui.new_child(UiBuilder::new().max_rect(content).layout(*ui.layout()));
         self.titlebar(&mut cui, &ctx, maximized);
-        self.disconnected_banner(&mut cui);
-        self.banners(&mut cui);
+        // (The status banners float — `banner_overlay_ui` below — so they
+        // never take a layout row from the sidebar and the terminal.)
         self.sidebar(&mut cui);
         self.central(&mut cui);
 
@@ -6786,6 +8097,10 @@ impl eframe::App for App {
 
         // #34 lifecycle: the one-time first-run welcome card.
         self.welcome_card_ui(&ctx);
+
+        // Status banners (unreachable, notices, daemon errors): floating
+        // pills at the top of the central area (polish-10).
+        self.banner_overlay_ui(&ctx);
 
         // ssh-drop (#26): the toast stack paints over the panels; an open
         // modal blocks its clicks (egui modal layer + the interactive gate).
@@ -6919,13 +8234,7 @@ fn time_ago_ms(started_ms: u64) -> String {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let s = now.saturating_sub(started_ms) / 1000;
-    match s {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{}m ago", s / 60),
-        3600..=86399 => format!("{}h ago", s / 3600),
-        _ => format!("{}d ago", s / 86400),
-    }
+    launcher::age_words(now.saturating_sub(started_ms) / 1000)
 }
 
 /// Item styling inside egui-native menus/popups (the context-menu hover fix):
@@ -6934,6 +8243,43 @@ fn time_ago_ms(started_ms: u64) -> String {
 /// visuals is the entire affordance — fills, never strokes (doctrine). Call
 /// at the top of every context-menu / submenu closure (submenus build their
 /// style from the ctx, not the parent menu Ui, so each closure needs it).
+/// polish-10: a titlebar toggle — `icon_button` plus a resting SURFACE_2 fill
+/// while its surface is open (search field, blocks panel, dashboard), so the
+/// bar says which one is up. The fill goes into a shape slot reserved BEFORE
+/// the button paints, so the glyph stays on top; a background shift, never
+/// a stroke.
+fn active_icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, tip: &str) -> egui::Response {
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let resp = icon_button(ui, icon, false).on_hover_text(tip);
+    if active {
+        ui.painter().set(
+            slot,
+            egui::epaint::RectShape::filled(resp.rect, CornerRadius::same(6), SURFACE_2),
+        );
+    }
+    resp
+}
+
+/// r3-09 (S5, pure): a titlebar tool's opacity — its surface open, it is a
+/// state and fully shown; otherwise it follows the bar's hover reveal.
+fn tool_opacity(reveal: f32, open: bool) -> f32 {
+    if open {
+        1.0
+    } else {
+        reveal.clamp(0.0, 1.0)
+    }
+}
+
+/// r3-09 (pure): the one sidebar toggle's tooltip and action by layout —
+/// expanded it collapses (true); railed or peeking it expands (false).
+fn sidebar_toggle_role(collapsed: bool) -> (&'static str, bool) {
+    if collapsed {
+        ("Expand sidebar", false)
+    } else {
+        ("Collapse sidebar", true)
+    }
+}
+
 fn menu_item_style(ui: &mut egui::Ui) {
     ui.spacing_mut().button_padding = Vec2::new(8.0, 5.0);
     ui.spacing_mut().item_spacing.y = 2.0;
@@ -6943,35 +8289,71 @@ fn menu_item_style(ui: &mut egui::Ui) {
     }
 }
 
-/// Middle-ellipsize a string to at most `max` chars, keeping head and tail (D26).
 /// Pure truncation budget for the merged bar's identity cluster (task #21,
-/// unit-tested): given the bar width, the pixel span from the name's left
-/// edge to the right cluster, and the natural name/cwd widths, returns
-/// (pixels the name may render in, whether the cwd shows).
+/// unit-tested): given the pixel span from the name's left edge to the
+/// right cluster (the real right cluster is already outside it) and the
+/// natural name/cwd widths, returns (pixels the name may render in, pixels
+/// the cwd may render in — 0 hides it; less than `cwd_w` shortens it).
 ///
-/// Narrow-window order: the name middle-ellipsizes first (down to
-/// MIN_NAME_PX), then the cwd hides — and the drag-region reservation
-/// (DRAG_FRACTION of the bar at typical widths, a MIN_DRAG_PX hard floor
-/// below them) is taken off the top before any text is placed.
-fn bar_text_budget(bar_w: f32, span: f32, name_w: f32, cwd_w: f32) -> (f32, bool) {
-    let reserve = (bar_w * DRAG_FRACTION).max(MIN_DRAG_PX);
-    let mut avail = span - reserve;
-    if avail < MIN_NAME_PX {
-        // Below typical widths: keep a readable name and the hard drag floor
-        // instead of the 40% goal.
-        avail = MIN_NAME_PX.min(span - MIN_DRAG_PX);
-    }
+/// Only the hard drag floor (MIN_DRAG_PX) is reserved beside the text
+/// (final-c: a 40%-of-the-window drag goal cut the cwd short beside ~600px
+/// of empty bar). Narrow-window order (r3-09): the name middle-ellipsizes
+/// first (down to MIN_NAME_PX), then the cwd shortens (down to MIN_CWD_PX),
+/// and only then does the cwd hide.
+fn bar_text_budget(span: f32, name_w: f32, cwd_w: f32) -> (f32, f32) {
+    let avail = span - MIN_DRAG_PX;
     if avail <= 0.0 {
-        return (0.0, false);
+        return (0.0, 0.0);
     }
     if name_w + NAME_CWD_GAP + cwd_w <= avail {
-        return (name_w, true);
+        return (name_w, cwd_w);
     }
+    let name_min = name_w.min(MIN_NAME_PX);
     let name_room = avail - NAME_CWD_GAP - cwd_w;
-    if name_room >= MIN_NAME_PX {
-        return (name_room, true);
+    if name_room >= name_min {
+        return (name_room, cwd_w);
     }
-    (name_w.min(avail), false)
+    let cwd_room = avail - NAME_CWD_GAP - name_min;
+    if cwd_room >= MIN_CWD_PX.min(cwd_w) {
+        return (name_min, cwd_room);
+    }
+    // The cwd hides; the name keeps the rest inside the drag floor.
+    (name_w.min(avail), 0.0)
+}
+
+/// final-c (pure): shorten a path to `budget` (as `width` measures it),
+/// keeping its LAST segment whole — `C:\pulse…\api-server`, never
+/// `C:\pul…server` — by cutting the head. `None` when even `…\last` does
+/// not fit, or the path has no separator (the caller middle-ellipsizes).
+fn fit_path(s: &str, budget: f32, width: impl Fn(&str) -> f32) -> Option<String> {
+    if width(s) <= budget {
+        return Some(s.to_string());
+    }
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    let sep = trimmed.rfind(['\\', '/'])?;
+    let (head, tail) = s.split_at(sep);
+    let head: Vec<char> = head.chars().collect();
+    let mut keep = head.len();
+    while keep > 0 {
+        keep -= 1;
+        let cand: String = head[..keep]
+            .iter()
+            .copied()
+            .chain(['\u{2026}'])
+            .chain(tail.chars())
+            .collect();
+        if width(&cand) <= budget {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// final-c: the titlebar cwd within `budget` pixels — the last folder
+/// whole (`fit_path`), else a plain middle ellipsis.
+fn ellipsize_path_to_px(painter: &egui::Painter, s: &str, font: &FontId, budget: f32) -> String {
+    let width = |t: &str| painter.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
+    fit_path(s, budget, width).unwrap_or_else(|| ellipsize_to_px(painter, s, font, budget))
 }
 
 /// Middle-ellipsize `s` until it lays out within `budget` pixels (the merged
@@ -7004,25 +8386,6 @@ fn middle_ellipsize(s: &str, max: usize) -> String {
     out.push('\u{2026}');
     out.extend(&chars[chars.len() - tail..]);
     out
-}
-
-/// Uppercase section header (D20): 11px muted, 22px tall, 12px above / 4
-/// below. Color is caller-chosen (Bug B: the UNGROUPED header revealed
-/// mid-drag whispers at TEXT_FAINT); returns the header rect so it can
-/// register as a drop band.
-fn section_header_col(ui: &mut egui::Ui, label: &str, col: Color32) -> Rect {
-    ui.add_space(12.0);
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
-    ui.painter().text(
-        Pos2::new(rect.min.x + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label.to_uppercase(),
-        FontId::proportional(11.0),
-        col,
-    );
-    ui.add_space(4.0);
-    rect
 }
 
 /// Escape regex metacharacters so a search query matches as literal text (V4).
@@ -7215,7 +8578,18 @@ fn style(ctx: &egui::Context) {
     v.extreme_bg_color = Color32::from_rgb(0x0E, 0x10, 0x16); // inputs (D29)
     v.faint_bg_color = SURFACE_2;
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(124, 131, 255, 77); // accent@30 (D11)
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    // Zero width, not Stroke::NONE: egui draws a focused TextEdit's frame with
+    // this stroke (a 1px hairline ring — doctrine rule 1), so the width goes;
+    // but it ALSO recolours selected glyphs and selected-chip labels with the
+    // stroke's colour, and NONE's transparent colour would make selected text
+    // vanish. Focus stays visible through the caret and the input fill;
+    // selected text stays TEXT on the accent wash (ACCENT on ACCENT@30 was
+    // near-invisible).
+    v.selection.stroke = Stroke::new(0.0, TEXT);
+    // Every caret in the app is the composer's: a 2px TEXT beam, the
+    // terminal cursor's own colour (egui's default is an off-palette light
+    // blue; ACCENT fused into the ACCENT command heads it follows).
+    v.text_cursor.stroke = Stroke::new(2.0, TEXT);
     v.hyperlink_color = ACCENT;
 
     let radius = CornerRadius::same(8);
@@ -7359,7 +8733,7 @@ pub fn run() -> anyhow::Result<()> {
         log::info!("[perf] gui start pid={}", std::process::id());
     }
 
-    let mut viewport = egui::ViewportBuilder::default()
+    let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([800.0, 500.0])
         .with_title("Pulse")
@@ -7370,6 +8744,7 @@ pub fn run() -> anyhow::Result<()> {
         // with proper soak testing.
         .with_decorations(false)
         .with_resizable(true);
+    let mut viewport = shot_stage::viewport(viewport);
     // #34 phase 2: the app mark on the taskbar / alt-tab / window corner.
     if let Some(icon) = app_window_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
@@ -7689,6 +9064,36 @@ mod tests {
     /// spawning /mnt/c/Users/<u> forever (the field bug, self-reinforcing
     /// via note_spawn and surviving reinstalls with the kept data dir).
     /// The load-boundary heal rewrites exactly those rows to `~`.
+    /// r2-09 (integrated): the recent-spawns ring dedupes by
+    /// `launcher::same_spawn` — two custom commands run from one folder stay
+    /// two rows, and one Windows folder spelled two ways is one row.
+    #[test]
+    fn recent_spawns_dedupe_like_the_launcher() {
+        let custom = |prog: &str, arg: &str| SpawnSpec {
+            kind_tag: "custom".into(),
+            program: prog.into(),
+            args: vec![arg.into()],
+            cwd: PathBuf::from("C:\\Dev\\bot"),
+        };
+        let ps = |cwd: &str| SpawnSpec {
+            kind_tag: "powershell".into(),
+            program: "powershell.exe".into(),
+            args: vec![],
+            cwd: PathBuf::from(cwd),
+        };
+        let mut ring = Vec::new();
+        note_recent_spawn(&mut ring, &custom("python", "bot.py"));
+        note_recent_spawn(&mut ring, &custom("node", "dash.js"));
+        assert_eq!(ring.len(), 2, "distinct custom commands from one folder are two suggestions");
+        note_recent_spawn(&mut ring, &ps("C:\\Dev"));
+        note_recent_spawn(&mut ring, &ps("c:\\dev\\"));
+        assert_eq!(ring.len(), 3, "one Windows folder spelled two ways is one suggestion");
+        assert_eq!(ring[0].cwd, PathBuf::from("c:\\dev\\"), "the newest spelling leads");
+        // And instant-create records the cwd its spawn really used: a WSL-era
+        // `~` under a PowerShell tag is the Windows home, never `~`.
+        assert_ne!(launcher::healed_spawn(&ps("~")).cwd, PathBuf::from("~"));
+    }
+
     #[test]
     fn wsl_profile_cwd_heal() {
         let wsl = |cwd: &str| SpawnSpec {
@@ -8073,6 +9478,7 @@ mod tests {
             retry_attempt: 0,
             retry_next_s: 0,
             persist: None,
+            stays_exited_ms: None,
         };
         let mut state = SharedState {
             folders: vec![folder(f_b, "B", 2), folder(f_a, "A", 1)],
@@ -8166,6 +9572,7 @@ mod tests {
             retry_attempt: 0,
             retry_next_s: 0,
             persist: None,
+            stays_exited_ms: None,
         };
         let nt = duplicate_spec(&t, &["claude"]);
         match &nt.kind {
@@ -8204,37 +9611,65 @@ mod tests {
     /// name middle-ellipsizes first, the cwd hides second, and the name
     /// never drops below its readability floor while a cwd is shown.
     #[test]
-    fn bar_truncation_name_ellipsizes_first_cwd_hides_second() {
+    fn bar_truncation_name_ellipsizes_first_cwd_hides_last() {
         // Roomy: both render untouched.
-        assert_eq!(bar_text_budget(1440.0, 970.0, 150.0, 200.0), (150.0, true));
+        assert_eq!(bar_text_budget(970.0, 150.0, 200.0), (150.0, 200.0));
         // Tighter: the name gives way (>= MIN_NAME_PX) while the cwd stays.
-        let (w, cwd) = bar_text_budget(1000.0, 700.0, 150.0, 200.0);
-        assert!(cwd, "cwd must survive while the name can still shrink");
+        let (w, cwd) = bar_text_budget(440.0, 150.0, 200.0);
+        assert_eq!(cwd, 200.0, "cwd stays whole while the name can still shrink");
         assert!((MIN_NAME_PX..150.0).contains(&w), "name shrinks to {w}");
-        // Tighter still: the cwd hides before the name goes below its floor.
-        let (w, cwd) = bar_text_budget(1000.0, 640.0, 150.0, 200.0);
-        assert!(!cwd, "cwd hides once the name would fall below MIN_NAME_PX");
-        assert!(w >= MIN_NAME_PX, "hiding the cwd gives the name room back");
-        // Minimum window: name keeps its floor, cwd gone, no panic.
-        let (w, cwd) = bar_text_budget(800.0, 330.0, 150.0, 200.0);
-        assert!(!cwd && (w - MIN_NAME_PX).abs() < f32::EPSILON);
+        // Tighter still: the name sits at its floor and the cwd shortens.
+        let (w, cwd) = bar_text_budget(380.0, 150.0, 200.0);
+        assert!((w - MIN_NAME_PX).abs() < f32::EPSILON, "name at its floor: {w}");
+        assert!((MIN_CWD_PX..200.0).contains(&cwd), "cwd shortens, never hides here: {cwd}");
+        // r3-09: the round-2 narrow window (~330px from the name to the
+        // right cluster, a short name): the cwd shows whole, and the hard
+        // drag floor is kept.
+        let (w, cwd) = bar_text_budget(330.0, 30.0, 170.0);
+        assert_eq!((w, cwd), (30.0, 170.0), "narrow: name and cwd both shown");
+        assert!(330.0 - w - NAME_CWD_GAP - cwd >= MIN_DRAG_PX, "the drag floor holds");
+        // Minimum window: name keeps its floor, the cwd shortened to fit.
+        let (w, cwd) = bar_text_budget(330.0, 150.0, 200.0);
+        assert!((w - MIN_NAME_PX).abs() < f32::EPSILON);
+        assert!(cwd >= MIN_CWD_PX && w + NAME_CWD_GAP + cwd <= 330.0 - MIN_DRAG_PX + 0.01, "{cwd}");
+        // No room for even a short cwd: it hides; the name keeps the rest.
+        let (w, cwd) = bar_text_budget(250.0, 150.0, 200.0);
+        assert_eq!(cwd, 0.0, "cwd hides last");
+        assert!((w - 130.0).abs() < f32::EPSILON, "name gets the span minus the drag floor: {w}");
         // Degenerate span never goes negative.
-        assert_eq!(bar_text_budget(800.0, 100.0, 150.0, 200.0), (0.0, false));
+        assert_eq!(bar_text_budget(100.0, 150.0, 200.0), (0.0, 0.0));
     }
 
-    /// The drag region keeps >= DRAG_FRACTION of the bar at typical sizes:
-    /// whatever the budget grants, the leftover span (the free middle the
-    /// drag handle owns) stays above the reservation.
+    /// final-c: whatever the budget grants, the drag floor stays free, and
+    /// at typical widths the name and cwd both render whole (the round-3
+    /// bar cut `C:\pulse-sho…8\api-server` beside ~600px of empty bar).
     #[test]
-    fn bar_drag_region_reserved_at_typical_widths() {
-        for (bar_w, span) in [(1200.0, 760.0), (1440.0, 970.0), (1920.0, 1400.0)] {
-            let (w, cwd) = bar_text_budget(bar_w, span, 180.0, 260.0);
-            let used = w + if cwd { NAME_CWD_GAP + 260.0 } else { 0.0 };
-            assert!(
-                span - used >= bar_w * DRAG_FRACTION,
-                "drag region shrank below 40% at bar_w={bar_w}: span={span} used={used}"
-            );
+    fn bar_text_whole_when_it_fits_beside_the_drag_floor() {
+        for span in [570.0, 760.0, 970.0, 1400.0] {
+            let (w, cwd) = bar_text_budget(span, 180.0, 260.0);
+            assert_eq!((w, cwd), (180.0, 260.0), "whole at span={span}");
+            assert!(span - (w + NAME_CWD_GAP + cwd) >= MIN_DRAG_PX, "drag floor at span={span}");
         }
+    }
+
+    /// final-c: a shortened path keeps its last folder whole, cutting the
+    /// head instead (`C:\pulse…\api-server`); with no room even for
+    /// `…\last` it defers to the plain middle ellipsis (None).
+    #[test]
+    fn titlebar_path_keeps_its_last_segment() {
+        let w = |s: &str| s.chars().count() as f32;
+        let p = r"C:\pulse-shots-62588\api-server";
+        assert_eq!(fit_path(p, 100.0, w).as_deref(), Some(p), "fits: untouched");
+        let cut = fit_path(p, 20.0, w).unwrap();
+        assert!(cut.ends_with(r"\api-server"), "{cut}");
+        assert!(cut.starts_with(r"C:\pu") && cut.contains('\u{2026}'), "{cut}");
+        assert!(w(&cut) <= 20.0, "{cut}");
+        assert_eq!(fit_path(p, 12.0, w).as_deref(), Some("\u{2026}\\api-server"));
+        assert_eq!(fit_path(p, 8.0, w), None, "the last segment alone does not fit");
+        assert_eq!(fit_path("api-server-long-name", 8.0, w), None, "no separator");
+        // A trailing separator is not the last segment.
+        let cut = fit_path("/home/alice/projects/", 14.0, w).unwrap();
+        assert!(cut.ends_with("/projects/"), "{cut}");
     }
 
     fn rec(start_off: u64, end_off: Option<u64>, exit: Option<i64>) -> BlockRec {
@@ -8501,6 +9936,7 @@ mod tests {
             retry_attempt: 0,
             retry_next_s: 0,
             persist: None,
+            stays_exited_ms: None,
         };
         let sig = |needs_you: bool, quiet_ms: u64, cli_stream: bool| {
             let mut s = ActivityState::new();
@@ -8567,6 +10003,25 @@ mod tests {
             activity_for(fleet.iter().find(|x| x.id == ghost), acts.get(&ghost)),
             Activity::Idle,
         );
+
+        // r2-03 wiring: an agent REPORTING a running turn (OSC 7501
+        // `working`) is Working through any output pause — a plain shell
+        // terminal, no inner_cli (attribution missed it). A reporting agent
+        // in a waiting state does not get the output-gap CLI bridge.
+        let mut working = sig(false, 20_000, false);
+        working.agent_live = true;
+        working.agent_working = true;
+        assert_eq!(activity_for(Some(&fleet[1]), Some(&working)), Activity::Working);
+        let mut done = sig(false, 1_500, true);
+        done.agent_live = true;
+        assert_eq!(activity_for(Some(&fleet[1]), Some(&done)), Activity::Idle);
+        let mut plain = sig(false, 1_500, true);
+        plain.agent_live = false;
+        assert_eq!(
+            activity_for(Some(&fleet[4]), Some(&plain)),
+            Activity::Working,
+            "control: a non-reporting CLI keeps the bridge"
+        );
     }
 
     /// Bug A: the attention ack state machine (`step_attention`). Amber fires
@@ -8622,7 +10077,10 @@ mod tests {
         assert!(st.needs_you, "armed bell latches");
 
         // 6. Reset/wake re-arm: the fresh session's boot prompt alerts once.
-        step_attention(&mut st, false, false, false, ms(0), true); // ack
+        // (r2-03: an ack needs something to ack or a terminal at rest —
+        // viewing a live response is not one, see
+        // `viewing_a_live_response_keeps_the_turn_armed`.)
+        step_attention(&mut st, false, false, false, ms(5_000), true); // ack
         assert!(!st.armed);
         st.armed = true; // D2C::Reset / sleep-wake site
         step_attention(&mut st, false, true, false, ms(0), false);
@@ -8634,6 +10092,73 @@ mod tests {
         st.armed = false;
         step_attention(&mut st, false, true, false, ms(0), false);
         assert!(!st.needs_you, "pill ack is durable, not a one-frame clear");
+    }
+
+    /// r2-03 (Neon 03 #1): sending a prompt and then looking at the terminal
+    /// while the answer is still streaming must NOT ack the turn — typing
+    /// needs the terminal focused, so with a disarm on EVERY viewing frame
+    /// the alert for the turn died the frame after Enter, and a user who
+    /// switched tabs never got the done/permission amber. Viewing acks what
+    /// there is to ack (a latch, a painted prompt, a bell) or a terminal at
+    /// rest (quiet past the CLI threshold); a live response is neither.
+    #[test]
+    fn viewing_a_live_response_keeps_the_turn_armed() {
+        use std::time::Duration as D;
+        let ms = D::from_millis;
+        let mut st = ActivityState::new();
+        // Acked earlier (the previous turn), then the user types.
+        st.armed = false;
+        st.armed = true; // rearm_attention
+        st.cli_stream = false;
+        // Claude streams while the user watches for a few frames.
+        for _ in 0..30 {
+            st.cli_stream = true; // live output
+            step_attention(&mut st, false, false, true, ms(16), true);
+        }
+        assert!(st.armed, "a live response the user watched is not an ack");
+        // The user switches away; the turn ends (reported done / quiet).
+        st.cli_stream = true;
+        step_attention(&mut st, false, true, true, ms(100), false);
+        assert!(st.needs_you, "the turn's waiting signal alerts");
+        // Control: viewing a terminal AT REST still acks (loop b stays dead).
+        let mut st = ActivityState::new();
+        step_attention(&mut st, false, false, true, ms(5_000), true);
+        assert!(!st.armed, "a quiet terminal looked at is acked");
+        st.cli_stream = true; // idle repaint
+        step_attention(&mut st, false, false, true, ms(3_500), false);
+        assert!(!st.needs_you);
+    }
+
+    /// r2-03 wiring: the agent's report decides when it reports; otherwise
+    /// a live spinner on screen does, and a frozen one stops counting.
+    #[test]
+    fn agent_working_evidence() {
+        use crate::daemon::program_status::AgentState as S;
+        use std::time::Duration as D;
+        let fresh = D::from_millis(200);
+        let frozen = term_backend::AGENT_WORKING_STALE;
+        assert!(agent_working(Some(S::Working), false, frozen));
+        assert!(!agent_working(Some(S::Done), true, fresh), "the report outranks the screen");
+        assert!(agent_working(None, true, fresh), "no report: the spinner");
+        assert!(!agent_working(None, true, frozen), "a frozen spinner is not work");
+        assert!(!agent_working(None, false, fresh));
+        // A working agent never takes the output-gap "done" latch: the
+        // caller passes `is_cli && !agent_live && !agent_working`.
+        let mut st = ActivityState::new();
+        st.cli_stream = true;
+        let working = agent_working(None, true, D::from_secs(5));
+        step_attention(&mut st, false, false, !working, D::from_secs(5), false);
+        assert!(!st.needs_you, "a 5s pause mid-turn is not done");
+
+        // The seen latch: a spinner makes the terminal a CLI (claude in an
+        // unattributable `sudo su`), the spinner leaving does not end it
+        // (that is the "done" moment the latch exists for), a returning
+        // hooked prompt does.
+        let mut at = None;
+        assert!(!agent_seen_step(&mut at, false, 4));
+        assert!(agent_seen_step(&mut at, true, 4));
+        assert!(agent_seen_step(&mut at, false, 4), "turn over, still claude");
+        assert!(!agent_seen_step(&mut at, false, 5), "the shell's prompt is back");
     }
 
     /// Unread ack machine: the pure verdict table (`unread_should_mark`).
@@ -8804,5 +10329,1012 @@ mod tests {
         assert_eq!(lifecycle_menu_label(PresentedStatus::Asleep), Some("Wake"));
         assert_eq!(lifecycle_menu_label(PresentedStatus::Dead), Some("Restore"));
         assert_eq!(lifecycle_menu_label(PresentedStatus::Sleeping), None);
+    }
+
+    /// polish-10: a timed banner pill fades in, holds fully up, fades out
+    /// over its last 300ms, and is gone at (and past) the end of its life.
+    #[test]
+    fn banner_alpha_fades_in_holds_and_fades_out() {
+        let ms = Duration::from_millis;
+        let ttl = NOTICE_TTL;
+        assert_eq!(banner_alpha(ms(0), ttl), 0.0, "starts invisible: fades in, never pops");
+        let a = banner_alpha(ms(75), ttl);
+        assert!(a > 0.4 && a < 0.6, "half way through the fade-in: {a}");
+        assert_eq!(banner_alpha(ms(150), ttl), 1.0);
+        assert_eq!(banner_alpha(ms(3000), ttl), 1.0, "held fully up mid-life");
+        assert_eq!(banner_alpha(ttl - ms(300), ttl), 1.0, "the fade-out starts 300ms from the end");
+        let b = banner_alpha(ttl - ms(150), ttl);
+        assert!(b > 0.4 && b < 0.6, "half way through the fade-out: {b}");
+        assert_eq!(banner_alpha(ttl, ttl), 0.0);
+        assert_eq!(banner_alpha(ttl + ms(500), ttl), 0.0, "past its life: gone, no underflow");
+        // The hover hold sets the clock just past the fade-in: fully up.
+        assert_eq!(banner_alpha(BANNER_FADE_IN_DUR, ERROR_TTL), 1.0);
+    }
+
+    /// polish-10: the titlebar search count says nothing before a query is
+    /// typed, `n/total` with matches, "0/0" for a query that found nothing.
+    #[test]
+    fn search_count_text_table() {
+        assert_eq!(search_count_text(true, 0, 0), "");
+        assert_eq!(search_count_text(true, 1, 5), "", "an empty query never shows a count");
+        assert_eq!(search_count_text(false, 0, 0), "0/0");
+        assert_eq!(search_count_text(false, 1, 24), "1/24");
+        assert_eq!(search_count_text(false, 24, 24), "24/24");
+    }
+
+    // ─────────── r2-07: the real reducer (drain_ipc + update_activity) ───────────
+
+    fn reducer_app() -> (App, crate::gui::ipc::TestPeer, egui::Context) {
+        let ctx = egui::Context::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let updates = Box::new(crate::gui::VelopackUpdateProvider::for_restore_test(
+            crate::gui::daemon_gate::tests::temp_dir("r2-07-app-updates"),
+            tx,
+        ));
+        let mut app = App::assemble(&ctx, Prefs::default(), None, None, updates);
+        let (client, peer) = crate::gui::ipc::IpcClient::for_test(4242, crate::protocol::PROTO);
+        app.ipc = Some(client);
+        (app, peer, ctx)
+    }
+
+    /// r3-04: a shell whose process is live (the bare meta reads Dead, and
+    /// an exited program never latches attention).
+    fn live_meta(id: Uuid, order: i64) -> TerminalMeta {
+        let mut m = shell_meta(id, order);
+        m.status = TermStatus::Running;
+        m
+    }
+
+    pub(super) fn shell_meta(id: Uuid, order: i64) -> TerminalMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": "t", "folder": null, "kind": "Shell",
+            "program": "pwsh.exe", "args": [], "cwd": "C:\\",
+            "last_cols": 80, "last_rows": 24, "order": order
+        }))
+        .unwrap()
+    }
+
+    /// Two attached shells, each answered with a Replay + StreamPos, and
+    /// the post-attach suppression window already over (so live output
+    /// queues real unread verdicts and may arm CLI episodes).
+    pub(super) fn two_attached() -> (App, crate::gui::ipc::TestPeer, egui::Context, Uuid, Uuid) {
+        let (mut app, peer, ctx) = reducer_app();
+        let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![live_meta(x, 0), live_meta(y, 1)], ..Default::default() },
+        });
+        for id in [x, y] {
+            peer.deliver(D2C::Replay { id, bytes: b"PS C:\\> \r\n".to_vec() });
+            peer.deliver(D2C::StreamPos { id, off: 0 });
+        }
+        for _ in 0..6 {
+            app.drain_ipc(&ctx);
+        }
+        assert!(app.terms.contains_key(&x) && app.terms.contains_key(&y), "premise: both attached");
+        for id in [x, y] {
+            app.activity.get_mut(&id).unwrap().cli_suppress_until = Instant::now();
+        }
+        (app, peer, ctx, x, y)
+    }
+
+    /// Ages a terminal's last output past the unread settle window.
+    fn settle(app: &mut App, id: Uuid) {
+        let st = app.activity.get_mut(&id).unwrap();
+        st.last_output = Instant::now() - UNREAD_SETTLE - Duration::from_millis(10);
+    }
+
+    /// r3-06: a dashboard card shows the terminal as the main view does —
+    /// `❯ cmd` on a covered command row, never the raw `PS …>` prompt, and
+    /// not the command its header line already names. A cover minted after
+    /// its echo (the composer converting its hold: no new byte, `feed_gen`
+    /// unchanged) still re-cuts the cached preview.
+    #[test]
+    fn dashboard_card_preview_presents_the_terminal_like_the_main_view() {
+        let (mut app, _peer, _ctx, x, _y) = two_attached();
+        let hook = |verb: &str, json: &str| -> Vec<u8> {
+            let hex: String = json.bytes().map(|b| format!("{b:02x}")).collect();
+            format!("\x1b]7717;0123456789abcdef;{verb};{hex}\x07").into_bytes()
+        };
+        let prompt = |n: u32| -> Vec<u8> {
+            let mut d = hook("pre", &format!(r#"{{"e":0,"n":{n},"d":"C:"}}"#));
+            d.extend_from_slice(b"PS C:\\> \x1b]133;B\x07");
+            d
+        };
+        let now = Instant::now();
+        let row = {
+            let b = app.terms.get_mut(&x).unwrap();
+            b.enable_block_scan();
+            b.advance_live(b"\x1b[2J\x1b[H");
+            b.advance_live(&prompt(1));
+            b.advance_live(b"cargo test");
+            let row = b.cursor_line();
+            let mut d = b"\r\n".to_vec();
+            d.extend(hook("exec", r#"{"c":"cargo test"}"#));
+            d.extend_from_slice(b"test result: ok\r\n");
+            d.extend(prompt(2));
+            b.advance_live(&d);
+            row
+        };
+        let shown = |app: &App| -> Vec<String> {
+            app.previews[&x]
+                .rows
+                .iter()
+                .map(|r| match r {
+                    term_backend::PreviewRow::Command(c) => format!("\u{276f} {c}"),
+                    other => other.text(),
+                })
+                .collect()
+        };
+        app.card_preview(x, 60, 6, now);
+        assert_eq!(
+            shown(&app),
+            vec!["PS C:\\> cargo test", "test result: ok"],
+            "no cover yet: the echo row is raw; the live prompt row is never shown"
+        );
+        let gen = app.terms[&x].feed_gen;
+        app.terms.get_mut(&x).unwrap().add_history_cover(row, 8, None, "cargo test".into());
+        assert_eq!(app.terms[&x].feed_gen, gen, "premise: no byte arrived");
+        app.card_preview(x, 60, 6, now);
+        assert_eq!(shown(&app), vec!["\u{276f} cargo test", "test result: ok"]);
+        // The block record lands: the header's meta line now names
+        // `cargo test`, so the preview does not say it again.
+        let rec: BlockRec = serde_json::from_value(serde_json::json!({
+            "epoch": 1, "n": 2, "cmd": "cargo test", "cwd": "C:\\", "exit": 0,
+            "started_ms": 0, "ended_ms": 1, "start_off": 10, "end_off": 20,
+        }))
+        .unwrap();
+        app.blocks.entry(x).or_default().recs.push(rec);
+        app.card_preview(x, 60, 6, now);
+        assert_eq!(shown(&app), vec!["test result: ok"]);
+    }
+
+    /// r2-07 (attention on the dashboard): the selected terminal behind the
+    /// dashboard is one card among the rest, NOT "viewed". It used to count
+    /// as viewed every frame — its bell/prompt amber was acked (and the
+    /// latch disarmed) the frame it fired, and its output never queued an
+    /// unread verdict — so the terminal the user had just left was the one
+    /// that could never alert on the screen built to watch them all.
+    #[test]
+    fn the_dashboard_never_acks_the_selected_terminal() {
+        let (mut app, peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        // Control: on screen, a bell is acked at once (viewed).
+        peer.deliver(D2C::Output { id: x, bytes: b"\x07".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&x].needs_you, "control: a shown terminal is viewed");
+        app.rearm_attention(x); // the user typed something
+
+        app.enter_dashboard(None);
+        assert_eq!(app.selected, Some(x), "premise: still selected behind the dashboard");
+        peer.deliver(D2C::Output { id: x, bytes: b"\x07build done\r\n2 warnings\r\n3 errors\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert!(
+            app.activity[&x].needs_you,
+            "a bell behind the dashboard latches amber on the card"
+        );
+        settle(&mut app, x);
+        app.update_activity(&ctx, true);
+        assert!(app.unread.contains(&x), "output behind the dashboard marks unread");
+        assert!(app.activity[&x].needs_you, "still waiting while unseen");
+
+        // Back to the terminal (the dashboard's Back): now it IS viewed.
+        app.central_view = CentralView::Terminal;
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&x].needs_you, "viewing acks the amber");
+        assert!(!app.unread.contains(&x), "viewing clears the dot");
+    }
+
+    /// r2-07: leaving the dashboard for ANOTHER terminal must not re-base
+    /// the previously selected one — its output landed unseen behind the
+    /// dashboard, and a re-base at that click baked it into "what the user
+    /// saw" and swallowed the pending unread verdict.
+    #[test]
+    fn picking_a_card_keeps_the_unseen_verdict_of_the_old_selection() {
+        let (mut app, peer, ctx, x, y) = two_attached();
+        app.select_terminal(x);
+        app.update_activity(&ctx, true);
+        app.enter_dashboard(None);
+        peer.deliver(D2C::Output { id: x, bytes: b"step 1 ok\r\nstep 2 ok\r\nstep 3 FAILED\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true); // not settled yet
+        assert!(!app.unread.contains(&x), "premise: not settled yet");
+        app.select_terminal(y); // a card click
+        settle(&mut app, x);
+        app.update_activity(&ctx, true);
+        assert!(
+            app.unread.contains(&x),
+            "output the user never saw still marks after picking another card"
+        );
+    }
+
+    /// r2-07: opening the dashboard is a deselection edge — what the user
+    /// watched stream in on the terminal is acked there, so later chrome
+    /// drift behind the dashboard (one status row) is judged against it and
+    /// never marks; without the capture it was judged against the attach
+    /// baseline and everything the user had already read lit the dot.
+    #[test]
+    fn opening_the_dashboard_acks_what_was_on_screen() {
+        let (mut app, peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        // Watched on screen: many rows of output.
+        peer.deliver(D2C::Output { id: x, bytes: b"line a\r\nline b\r\nline c\r\nline d\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        app.enter_dashboard(None);
+        // Behind the dashboard: a single status-row repaint (chrome).
+        peer.deliver(D2C::Output { id: x, bytes: b"\x1b[1;1H\x1b[2Kstatus 12s".to_vec() });
+        app.drain_ipc(&ctx);
+        settle(&mut app, x);
+        app.update_activity(&ctx, true);
+        assert!(
+            !app.unread.contains(&x),
+            "output already read on screen never marks once the dashboard opens"
+        );
+    }
+
+    /// r2-07: a reconnect forgets everything keyed to the old connection.
+    /// The field-shaped consequence: a Delete in flight as the daemon went
+    /// away never reached it, the new snapshot still has the terminal, the
+    /// GUI attaches and shows it — and with its id left in `deleting` it
+    /// refused every later Reset (wake, restore, reconnect) for good.
+    #[test]
+    fn a_reconnect_forgets_the_old_connections_state() {
+        let (mut app, _peer, ctx, x, y) = two_attached();
+        app.deleting.insert(y); // the Delete that never arrived
+        app.search = Some(SearchState::new());
+        app.blocks_panel = Some(BlocksPanel::new());
+        app.comp_cache.entry(x).or_default();
+        app.previews.entry(x).or_default();
+
+        let (client, peer) = crate::gui::ipc::IpcClient::for_test(4243, crate::protocol::PROTO);
+        app.apply_connect(&ctx, Ok(client));
+        assert!(app.deleting.is_empty(), "no Delete survives the connection it was sent on");
+        assert!(app.search.is_none(), "matches into the dropped grids are gone");
+        assert!(app.blocks_panel.is_none());
+        assert!(app.comp_cache.is_empty(), "listings from the old shells are gone");
+        assert!(app.previews.is_empty(), "no preview of a dropped grid");
+
+        // End to end: y is still there, gets attached, and is WANTED — a
+        // Reset of it is acted on (re-attach sent), not ignored.
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![shell_meta(x, 0), shell_meta(y, 1)], ..Default::default() },
+        });
+        app.drain_ipc(&ctx);
+        assert!(app.wants_attached(y), "the surviving terminal is wanted again");
+    }
+
+    /// r2-07: a Reset swaps in a fresh grid; its prompt verdict must come
+    /// from THAT grid. The fresh backend's generation counter used to
+    /// restart at 0 and land, after its Replay, on exactly the number the
+    /// old grid's verdict was cached under — so the old screen's permission
+    /// prompt was "still there", and the re-armed latch went amber over a
+    /// clean restored prompt.
+    #[test]
+    fn a_reset_judges_the_new_grid_not_the_old_verdict() {
+        let (mut app, peer, ctx) = reducer_app();
+        let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![live_meta(x, 0), live_meta(y, 1)], ..Default::default() },
+        });
+        peer.deliver(D2C::Replay { id: x, bytes: b"PS C:\\> ".to_vec() });
+        peer.deliver(D2C::StreamPos { id: x, off: 0 });
+        peer.deliver(D2C::Replay { id: y, bytes: b"Do you want to proceed?\r\n".to_vec() });
+        peer.deliver(D2C::StreamPos { id: y, off: 0 });
+        for _ in 0..6 {
+            app.drain_ipc(&ctx);
+        }
+        assert_eq!(app.selected, Some(x), "premise: x shown, y in the background");
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].needs_you, "premise: the waiting prompt latched");
+        // The user looks at it (ack) and goes back to x.
+        app.select_terminal(y);
+        app.update_activity(&ctx, true);
+        app.select_terminal(x);
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&y].needs_you, "premise: acked");
+
+        // y's world is rewritten (a restore): the new screen is a clean prompt.
+        peer.deliver(D2C::Reset { id: y, sub: 1 });
+        app.drain_ipc(&ctx);
+        peer.deliver(D2C::Replay { id: y, bytes: b"PS C:\\> ".to_vec() });
+        peer.deliver(D2C::StreamPos { id: y, off: 0 });
+        app.drain_ipc(&ctx);
+        app.drain_ipc(&ctx);
+        assert!(app.activity[&y].armed, "premise: a Reset re-arms the latch");
+        // The fresh grid then consumes a few no-op frames (SGR resets) —
+        // with per-grid counters restarting at 0, one of them lands on the
+        // number the old verdict is cached under.
+        let old_scanned = app.activity[&y].scanned_gen;
+        for _ in 0..4 {
+            if app.terms[&y].feed_gen == old_scanned {
+                break;
+            }
+            peer.deliver(D2C::Output { id: y, bytes: b"\x1b[0m".to_vec() });
+            app.drain_ipc(&ctx);
+        }
+        app.update_activity(&ctx, true);
+        assert!(
+            !app.activity[&y].needs_you,
+            "the fresh grid shows no prompt — no amber from the old screen"
+        );
+    }
+
+    /// r2-07 (r2-09 request): opening the dashboard closes the popups that
+    /// anchor to the terminal card it replaces (they kept its Esc blocked).
+    #[test]
+    fn the_dashboard_closes_card_anchored_popups() {
+        let (mut app, _peer, _ctx, _x, _y) = two_attached();
+        app.history = Some(HistoryPopup::new());
+        app.blocks_panel = Some(BlocksPanel::new());
+        app.enter_dashboard(None);
+        assert!(app.history.is_none() && app.blocks_panel.is_none());
+    }
+
+    fn key(k: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// x's history: four commands, oldest first, one of them `exit`.
+    fn seed_history(app: &mut App, x: Uuid) {
+        let recs = ["git status", "cargo build", "exit", "cargo test"]
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mut r = rec(i as u64 * 10, Some(i as u64 * 10 + 5), Some(0));
+                r.cmd = c.to_string();
+                r.started_ms = 1_000 + i as u64 * 1_000;
+                r.ended_ms = Some(r.started_ms + 1);
+                r
+            })
+            .collect();
+        app.blocks.insert(x, BlockList { recs, epoch: 1, dirty: true, failed: 0 });
+    }
+
+    /// S2 (r3-07, agreed with r3-03): the History popup has the Ctrl-R
+    /// overlay's shape. It spans the composer strip from 8pt before the
+    /// grid's text column to 4pt inside the strip's right edge, sits 6pt
+    /// above the strip, and leaves `exit` out. Round 2: a 640pt card hung
+    /// off the clock button, `exit` its top row.
+    #[test]
+    fn history_popup_spans_the_strip_like_ctrl_r() {
+        let (mut app, _peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        seed_history(&mut app, x);
+        app.history = Some(HistoryPopup::new());
+        let strip = Rect::from_min_max(Pos2::new(250.0, 860.0), Pos2::new(1440.0, 890.0));
+        for _ in 0..3 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.history_popup_ui(ui.ctx(), strip, None, x, None)
+            });
+        }
+        let r = ctx
+            .memory(|m| m.area_rect(Id::new(("history_popup", x))))
+            .expect("the popup painted");
+        let lane_x = strip.min.x + term_view::PAD_L;
+        assert!((r.min.x - (lane_x - 8.0)).abs() < 0.5, "left {} vs {}", r.min.x, lane_x - 8.0);
+        assert!((r.max.x - (strip.max.x - 4.0)).abs() < 0.5, "right {}", r.max.x);
+        assert!((r.max.y - (strip.min.y - 6.0)).abs() < 0.5, "bottom {}", r.max.y);
+        let h = app.history.as_ref().unwrap();
+        let cmds: Vec<&str> = h.entries.iter().map(|e| e.cmd.as_str()).collect();
+        assert_eq!(cmds, ["cargo test", "cargo build", "git status"], "no `exit`");
+    }
+
+    /// S2 (r3-07): newest nearest the input, so Up walks to OLDER commands.
+    /// Enter on open inserts the newest; Up, Enter inserts the one before
+    /// it. (Round 2's list ran newest-first from the top, where Up from the
+    /// first row went nowhere.)
+    #[test]
+    fn history_popup_up_walks_to_older_commands() {
+        assert_eq!(hist_key_nav(0, 3, true, false), 1);
+        assert_eq!(hist_key_nav(2, 3, true, false), 2, "the oldest is the top");
+        assert_eq!(hist_key_nav(1, 3, false, true), 0);
+        assert_eq!(hist_key_nav(0, 3, false, true), 0, "the newest is the bottom");
+        assert_eq!(hist_key_nav(5, 0, true, false), 0);
+
+        let (mut app, _peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        seed_history(&mut app, x);
+        app.composers.entry(x).or_default();
+        let strip = Rect::from_min_max(Pos2::new(250.0, 860.0), Pos2::new(1440.0, 890.0));
+        let run = |app: &mut App, keys: Vec<egui::Event>| {
+            let raw = egui::RawInput { events: keys, ..Default::default() };
+            let _ = ctx.run_ui(raw, |ui| app.history_popup_ui(ui.ctx(), strip, None, x, None));
+        };
+        app.history = Some(HistoryPopup::new());
+        run(&mut app, vec![]);
+        run(&mut app, vec![key(egui::Key::Enter)]);
+        assert_eq!(app.composers[&x].draft, "cargo test");
+        app.composers.get_mut(&x).unwrap().draft.clear();
+        app.history = Some(HistoryPopup::new());
+        run(&mut app, vec![]);
+        run(&mut app, vec![key(egui::Key::ArrowUp)]);
+        run(&mut app, vec![key(egui::Key::Enter)]);
+        assert_eq!(app.composers[&x].draft, "cargo build");
+        // A query that matches nothing, then an arrow: no rows to walk (and
+        // no `n - 1` underflow on the way).
+        let mut hp = HistoryPopup::new();
+        hp.query = "zzqx".into();
+        hp.sel = 2;
+        app.history = Some(hp);
+        run(&mut app, vec![]);
+        run(&mut app, vec![key(egui::Key::ArrowDown)]);
+        assert!(app.history.as_ref().is_some_and(|h| h.hits.is_empty()));
+    }
+
+    /// r3-07 (Neon #14/#19): Esc peels a typed filter/query first, then
+    /// closes; the composer gets the keyboard back.
+    #[test]
+    fn esc_clears_the_query_before_it_closes_the_popups() {
+        let (mut app, _peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        seed_history(&mut app, x);
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
+        let esc = || egui::RawInput { events: vec![key(egui::Key::Escape)], ..Default::default() };
+
+        let mut bp = BlocksPanel::new();
+        bp.filter = "cargo".into();
+        app.blocks_panel = Some(bp);
+        let _ = ctx.run_ui(esc(), |ui| app.blocks_panel_ui(ui.ctx(), area, x));
+        let bp = app.blocks_panel.as_ref().expect("first Esc keeps the panel");
+        assert!(bp.filter.is_empty(), "and clears the filter");
+        let _ = ctx.run_ui(esc(), |ui| app.blocks_panel_ui(ui.ctx(), area, x));
+        assert!(app.blocks_panel.is_none(), "second Esc closes it");
+
+        let mut hp = HistoryPopup::new();
+        hp.query = "cargo".into();
+        app.history = Some(hp);
+        let _ = ctx.run_ui(esc(), |ui| app.history_popup_ui(ui.ctx(), area, None, x, None));
+        let hp = app.history.as_ref().expect("first Esc keeps the popup");
+        assert!(hp.query.is_empty());
+        let _ = ctx.run_ui(esc(), |ui| app.history_popup_ui(ui.ctx(), area, None, x, None));
+        assert!(app.history.is_none());
+    }
+
+    /// r3-07 (Neon #15): the Blocks panel hangs under its titlebar button,
+    /// inside the content area.
+    #[test]
+    fn blocks_panel_hangs_under_its_button() {
+        let central = Rect::from_min_max(Pos2::new(240.0, 36.0), Pos2::new(1440.0, 900.0));
+        let btn = Rect::from_min_max(Pos2::new(1140.0, 4.0), Pos2::new(1168.0, 32.0));
+        assert_eq!(blocks_panel_right(central, Some(btn), 440.0), 1176.0);
+        assert_eq!(blocks_panel_right(central, None, 440.0), 1428.0, "no button: the content edge");
+        let far_left = Rect::from_min_max(Pos2::new(250.0, 4.0), Pos2::new(278.0, 32.0));
+        assert_eq!(blocks_panel_right(central, Some(far_left), 440.0), 692.0, "never past the left margin");
+    }
+
+    #[test]
+    fn history_noise_is_not_recalled() {
+        for c in ["exit", " EXIT ", "logout", "clear", "cls"] {
+            assert!(hist_is_noise(c), "{c}");
+        }
+        for c in ["exit 1", "git clear-cache", "exitcode", "cargo test"] {
+            assert!(!hist_is_noise(c), "{c}");
+        }
+    }
+
+    /// r3-07: one meta grammar on the right of both lists: status first
+    /// (only when it says something), then the facts, then the age.
+    #[test]
+    fn row_meta_reads_status_then_facts() {
+        let mut r = rec(0, Some(5), Some(101));
+        r.started_ms = 0;
+        r.ended_ms = Some(26);
+        let j = block_meta_job(&r, "just now".into());
+        assert_eq!(j.text, "\u{2715} 101 \u{b7} 26 ms \u{b7} just now");
+        assert_eq!(j.sections[0].format.color, DANGER);
+        let ok = rec(0, Some(5), Some(0));
+        assert_eq!(block_meta_job(&ok, "1m ago".into()).text, "1 ms \u{b7} 1m ago");
+        let open = rec(0, None, None);
+        let j = block_meta_job(&open, "just now".into());
+        assert_eq!(j.text, "running\u{2026} \u{b7} just now");
+        assert_eq!(j.sections[0].format.color, ACCENT);
+
+        let recs: Vec<BlockRec> = (0..3)
+            .map(|i| {
+                let mut r = rec(i * 10, Some(i * 10 + 5), Some(2));
+                r.cmd = "make".into();
+                r
+            })
+            .collect();
+        let idx = history::build_index(&[(Uuid::new_v4(), "build-box".into(), false, &recs)]);
+        let t = hist_meta_job(&idx[0], 1000.0, false).text;
+        assert!(t.starts_with("\u{2715} 2 \u{b7} build-box \u{d7}3 \u{b7} "), "{t}");
+        // final-c (S1): an open command in a tab that is asking reads
+        // "waiting" in amber, never "running".
+        let open = history::build_index(&[(Uuid::new_v4(), "deploy".into(), false, &[rec(0, None, None)])]);
+        let j = hist_meta_job(&open[0], 1000.0, true);
+        assert!(j.text.starts_with("waiting \u{b7} deploy"), "{}", j.text);
+        assert_eq!(j.sections[0].format.color, ATTENTION);
+        assert!(hist_meta_job(&open[0], 1000.0, false).text.starts_with("running \u{b7} "));
+    }
+
+    /// r2-07 Neon #14 (integrated): the blocks panel and the history popup
+    /// leave Esc (and the popup Enter / arrows) to a dialog above them; with
+    /// no dialog, Esc still closes them.
+    #[test]
+    fn chrome_popups_leave_the_keys_to_an_open_dialog() {
+        let (mut app, _peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        let esc = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
+        app.modal = Some(Modal::ConfirmPaste { id: x, text: "x".into(), dont_warn: false });
+        app.blocks_panel = Some(BlocksPanel::new());
+        app.history = Some(HistoryPopup::new());
+        let _ = ctx.run_ui(esc(), |ui| {
+            app.blocks_panel_ui(ui.ctx(), area, x);
+            app.history_popup_ui(ui.ctx(), area, None, x, None);
+        });
+        assert!(app.blocks_panel.is_some(), "Esc belongs to the dialog, not the blocks panel");
+        assert!(app.history.is_some(), "nor to the history popup");
+        // Control: no dialog — Esc closes them.
+        app.modal = None;
+        let _ = ctx.run_ui(esc(), |ui| app.blocks_panel_ui(ui.ctx(), area, x));
+        assert!(app.blocks_panel.is_none());
+        let _ = ctx.run_ui(esc(), |ui| app.history_popup_ui(ui.ctx(), area, None, x, None));
+        assert!(app.history.is_none());
+    }
+
+    /// r2-07/r2-09 (integrated): Back from the dashboard (← Back, Esc, the
+    /// titlebar toggle) goes through `select_terminal`, so the selected
+    /// terminal's armed composer takes the keyboard. A bare view flip left
+    /// focus nowhere until a click.
+    #[test]
+    fn back_from_the_dashboard_focuses_the_armed_composer() {
+        let (mut app, _peer, _ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        app.enter_dashboard(None);
+        let mut st = composer::ComposerState::default();
+        st.mode = ComposerMode::Compose;
+        app.composers.insert(x, st);
+        app.leave_dashboard();
+        assert!(app.central_view == CentralView::Terminal);
+        assert!(app.composers[&x].want_focus, "the armed composer takes the keyboard");
+    }
+
+    /// r2-07 (r2-09 request): the output-drift rebuild keeps the user on
+    /// the match they stepped to (it reset to match 1 on every rebuild);
+    /// a new query still starts from the first match.
+    #[test]
+    fn a_drift_rebuild_keeps_the_current_match() {
+        let (mut app, peer, ctx, x, _y) = two_attached();
+        app.select_terminal(x);
+        peer.deliver(D2C::Output { id: x, bytes: b"foo a\r\nbar\r\nfoo b\r\nfoo c\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.search = Some(SearchState::new());
+        app.search.as_mut().unwrap().query = "foo".into();
+        app.recompute_search(x);
+        app.search_step(x, true); // → "foo b"
+        let text_of = |app: &App| {
+            let s = app.search.as_ref().unwrap();
+            let p = *s.matches[s.current].start();
+            let b = &app.terms[&x];
+            let row = &b.term.grid()[p.line];
+            (0..5).map(|c| row[alacritty_terminal::index::Column(c)].c).collect::<String>()
+        };
+        assert_eq!(text_of(&app), "foo b", "premise");
+        // Output scrolls the grid (history grows); the drift rebuild runs.
+        let more: Vec<u8> = (0..40).flat_map(|i| format!("zz{i}\r\n").into_bytes()).collect();
+        peer.deliver(D2C::Output { id: x, bytes: more });
+        app.drain_ipc(&ctx);
+        assert!(app.terms[&x].history_size() > 0, "premise: the grid scrolled");
+        app.recompute_search(x);
+        assert_eq!(text_of(&app), "foo b", "still on the same match after the rebuild");
+        // A new query starts over.
+        app.search.as_mut().unwrap().query = "zz1".into();
+        app.recompute_search(x);
+        assert_eq!(app.search.as_ref().unwrap().current, 0);
+    }
+
+    /// r2-07: a deleted terminal's remote listings die with it (the r2-M4
+    /// leak class, missed for `comp_cache`).
+    #[test]
+    fn a_deleted_terminals_listings_are_dropped() {
+        let (mut app, peer, ctx, x, y) = two_attached();
+        app.comp_cache.entry(y).or_default();
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![shell_meta(x, 0)], ..Default::default() },
+        });
+        app.drain_ipc(&ctx);
+        assert!(!app.comp_cache.contains_key(&y));
+    }
+
+    // ---- r3-04 (spec S1): attention from the prompt detector -------------
+
+    /// two_attached (both processes live).
+    fn s1_live() -> (App, crate::gui::ipc::TestPeer, egui::Context, Uuid, Uuid) {
+        two_attached()
+    }
+
+    /// The bootstrap's hook OSC (token "0", the test backends' default).
+    fn s1_hook(verb: &str, json: &str) -> Vec<u8> {
+        let hex: String = json.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("\x1b]7717;0;{verb};{hex}\x07").into_bytes()
+    }
+
+    /// y becomes a hooked terminal (epoch 1: its scanner runs) that has
+    /// returned one prompt and then started `cmd`, whose output is `then`.
+    fn s1_run_in_background(
+        app: &mut App,
+        peer: &crate::gui::ipc::TestPeer,
+        ctx: &egui::Context,
+        y: Uuid,
+        cmd: &str,
+        then: &str,
+    ) {
+        peer.deliver(D2C::Blocks { id: y, epoch: 1, full: true, recs: vec![] });
+        app.drain_ipc(ctx);
+        let mut bytes = s1_hook("pre", r#"{"e":0,"n":1,"d":"C:"}"#);
+        bytes.extend_from_slice(b"PS C:\\> ");
+        bytes.extend(s1_hook("exec", &format!(r#"{{"c":"{cmd}"}}"#)));
+        bytes.extend_from_slice(then.as_bytes());
+        peer.deliver(D2C::Output { id: y, bytes });
+        app.drain_ipc(ctx);
+        let c = app.terms[&y].hook_counters();
+        assert!(c.exec_ord > c.pre_ord, "premise: a command is running in y");
+    }
+
+    /// r3-04 (S1, the headline): a program in a BACKGROUND tab asking a
+    /// question the agents' phrase table does not know (bash `read -p`) goes
+    /// amber everywhere — the latch, the "N waiting" pill set, TermState,
+    /// and `asking` — once its quiet window passes, without ever being
+    /// shown. Round 2 left it grey while the lane said "is asking".
+    #[test]
+    fn a_background_question_needs_you() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        s1_run_in_background(&mut app, &peer, &ctx, y, "./release.sh", "\r\nShip it to prod? [y/N] ");
+        assert!(
+            !app.terms[&y].looks_like_prompt(),
+            "premise: the phrase table alone misses it"
+        );
+        // Still inside the prompt's own quiet window: not yet.
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&y].needs_you, "a line still being written is not a question");
+        std::thread::sleep(prompt_detect::SHAPE_QUIET + Duration::from_millis(30));
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].needs_you, "the question latches amber in the background");
+        assert_eq!(app.waiting, vec![y], "the titlebar pill counts it");
+        assert_eq!(app.term_state_of(y), attention::TermState::NeedsYou);
+        assert_eq!(
+            app.asking(y).map(|p| p.kind),
+            Some(prompt_detect::PromptKind::Confirm)
+        );
+        assert!(!app.activity[&x].needs_you, "the shown idle prompt never does");
+        assert_eq!(app.term_state_of(x), attention::TermState::Idle);
+        // Viewing it acks the amber; the question itself is still asked.
+        app.select_terminal(y);
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&y].needs_you, "viewing acks the alert");
+        assert!(app.waiting.is_empty(), "the pill stands down");
+        assert!(app.asking(y).is_some(), "the program is still asking");
+        assert_eq!(
+            app.term_state_of(y),
+            attention::TermState::NeedsYou,
+            "and its dot stays amber until answered (the lane says so too)"
+        );
+        // Answered: the cursor moves on, the amber goes.
+        peer.deliver(D2C::Output { id: y, bytes: b"y\r\nshipping...\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert!(app.asking(y).is_none());
+        assert_ne!(app.term_state_of(y), attention::TermState::NeedsYou);
+    }
+
+    /// r3-04 (r3-02's request, its Neon #15): a question that lands while
+    /// nothing else is drawing asks for the frame that shows it (the lane's
+    /// quick answers for a second prompt in a row waited for an unrelated
+    /// repaint).
+    #[test]
+    fn a_new_question_repaints() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        s1_run_in_background(&mut app, &peer, &ctx, y, "./release.sh", "\r\nShip it? [y/N] ");
+        std::thread::sleep(prompt_detect::SHAPE_QUIET + Duration::from_millis(30));
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        assert!(!ctx.has_requested_repaint(), "premise: nothing pending");
+        app.update_activity(&ctx, true);
+        assert!(app.asking(y).is_some(), "premise: the question is seen");
+        assert!(ctx.has_requested_repaint(), "the frame that shows it is asked for");
+    }
+
+    /// r3-04 (Neon #11): a question answered with a bare Enter (no echo)
+    /// stays on screen above the prompt that comes back; with `Read-Host`'s
+    /// `: ` tail now matching, the phrase scan would read it as still
+    /// waiting and light a stale amber on the NEXT command. A hooked shell
+    /// at its own prompt runs nothing, so nothing in it asks.
+    #[test]
+    fn an_answered_question_left_on_screen_never_relatches() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        s1_run_in_background(
+            &mut app,
+            &peer,
+            &ctx,
+            y,
+            "./deploy.ps1",
+            "\r\nDo you want to deploy release 2.14.0 to prod-bot-1? [y/N]: ",
+        );
+        // The user goes there and answers with a bare Enter.
+        app.select_terminal(y);
+        app.update_activity(&ctx, true);
+        app.rearm_attention(y);
+        let mut back = b"\r\nskipped.\r\n".to_vec();
+        back.extend(s1_hook("pre", r#"{"e":0,"n":2,"d":"C:"}"#));
+        back.extend_from_slice(b"PS C:\\> ");
+        peer.deliver(D2C::Output { id: y, bytes: back });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        // Then runs something quick and leaves.
+        app.rearm_attention(y);
+        app.select_terminal(x);
+        let mut next = s1_hook("exec", r#"{"c":"echo hi"}"#);
+        next.extend_from_slice(b"\r\nhi\r\n");
+        next.extend(s1_hook("pre", r#"{"e":0,"n":3,"d":"C:"}"#));
+        next.extend_from_slice(b"PS C:\\> ");
+        peer.deliver(D2C::Output { id: y, bytes: next });
+        app.drain_ipc(&ctx);
+        assert!(
+            app.terms[&y].looks_like_prompt(),
+            "premise: the answered question is still in the scan's rows"
+        );
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&y].needs_you, "a shell at its own prompt asks nothing");
+        assert!(app.waiting.is_empty());
+    }
+
+    /// r3-04 (Neon #4): the frame after the user's input, before its echo,
+    /// must not ack the stale screen: the latch stays armed, so the
+    /// question the command asks once the user has switched away alerts.
+    #[test]
+    fn input_keeps_the_latch_armed_until_its_echo() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(y);
+        app.activity.get_mut(&y).unwrap().last_output = Instant::now() - Duration::from_secs(10);
+        app.update_activity(&ctx, true);
+        assert!(!app.activity[&y].armed, "premise: viewing a quiet tab acks it");
+        app.rearm_attention(y); // Enter on `./release.sh`, echo in flight
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].armed, "no ack of the screen the input left behind");
+        // The user switches away; the command asks.
+        app.select_terminal(x);
+        s1_run_in_background(&mut app, &peer, &ctx, y, "./release.sh", "\r\nShip it? [y/N] ");
+        std::thread::sleep(prompt_detect::SHAPE_QUIET + Duration::from_millis(30));
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].needs_you, "the question alerts");
+        assert_eq!(app.waiting, vec![y]);
+    }
+
+    /// r3-04 (Neon #9): an exited program asks nothing — the question on
+    /// its last screen never latches or flashes.
+    #[test]
+    fn an_exited_terminal_never_latches() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        peer.deliver(D2C::Output { id: y, bytes: b"Do you want to proceed?\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        let mut dead = live_meta(y, 1);
+        dead.status = TermStatus::Dead;
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![live_meta(x, 0), dead], ..Default::default() },
+        });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, false);
+        assert!(!app.activity[&y].needs_you);
+        assert!(app.waiting.is_empty() && app.attention_flashed.is_empty());
+        assert_eq!(app.term_state_of(y), attention::TermState::Exited);
+    }
+
+    /// r3-04 (S1 / Neon #10): with the link to the background service
+    /// down, every dot reads Disconnected and nothing claims to be waiting
+    /// or working — the titlebar's green "running" dot under the
+    /// unreachable banner was the round-2 contradiction.
+    #[test]
+    fn link_down_reads_disconnected_everywhere() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        s1_run_in_background(&mut app, &peer, &ctx, y, "sudo apt upgrade", "\r\n[sudo] password for alice: ");
+        app.update_activity(&ctx, false);
+        assert_eq!(app.waiting, vec![y], "premise: waiting while connected");
+        app.ipc = None;
+        app.update_activity(&ctx, false);
+        assert!(app.waiting.is_empty(), "no pill over a dead link");
+        // r3 integration: every composer, shown or not, is disarmed.
+        app.composers.entry(x).or_default();
+        app.composers.entry(y).or_default();
+        app.stamp_link_down();
+        assert!(app.composers.values().all(|c| c.link_down), "every composer is disarmed");
+        assert!(!app.any_working);
+        for id in [x, y] {
+            assert_eq!(app.term_state_of(id), attention::TermState::Disconnected);
+        }
+    }
+
+    /// S4 (r3 integration): the History popup's card top lands on a grid
+    /// row edge like Ctrl-R's — the slack is the card's own top padding.
+    #[test]
+    fn history_card_top_snaps_to_a_grid_row() {
+        let grid = Rect::from_min_max(Pos2::new(0.0, 40.0), Pos2::new(800.0, 560.0));
+        let bottom = grid.max.y - term_view::PAD_B;
+        for top in [100.0, 233.3, 401.9, bottom - 16.0] {
+            let pad = hist_card_top_pad(grid, 16.0, top);
+            assert!((0.0..16.0).contains(&pad), "pad {pad} for {top}");
+            let edge = top - pad;
+            let rows = (bottom - edge) / 16.0;
+            assert!((rows - rows.round()).abs() < 1e-3, "{edge} is a row edge");
+        }
+    }
+
+    /// r3-10 → r3-04 (integrated): a PTY resize's repaint is not output —
+    /// a background terminal resized and then repainted does not go unread.
+    #[test]
+    fn a_resize_repaint_is_not_unread_output() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        app.update_activity(&ctx, true);
+        // Control: past the attach window, live output queues an unread check.
+        app.activity.get_mut(&y).unwrap().cli_suppress_until = Instant::now();
+        peer.deliver(D2C::Output { id: y, bytes: b"tick\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        assert!(app.activity[&y].unread_pending, "premise: live output is unread");
+        app.activity.get_mut(&y).unwrap().unread_pending = false;
+        app.send_resize(y, 100, 30);
+        // The repaint right behind it is adopted, never unread.
+        peer.deliver(D2C::Output { id: y, bytes: b"\x1b[Hrepaint".to_vec() });
+        app.drain_ipc(&ctx);
+        assert!(!app.activity[&y].unread_pending, "a resize repaint is not unread");
+        assert!(app.activity[&y].unread_adopt, "it becomes the new baseline");
+        let until = app.activity[&y].cli_suppress_until;
+        assert!(until >= Instant::now() + RESIZE_SUPPRESS - Duration::from_millis(100));
+        assert!(until <= Instant::now() + RESIZE_SUPPRESS + Duration::from_millis(5));
+        // It never SHORTENS a longer window (the attach one).
+        let long = Instant::now() + Duration::from_secs(5);
+        app.activity.get_mut(&y).unwrap().cli_suppress_until = long;
+        app.send_resize(y, 90, 30);
+        assert_eq!(app.activity[&y].cli_suppress_until, long);
+    }
+
+    /// r3-07 (integrated): a launcher opened with no folder targets where
+    /// the user is.
+    #[test]
+    fn the_launcher_defaults_to_the_folder_in_view() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        assert_eq!(launcher_default_folder(Some(a), None, Some(b)), Some(a), "explicit wins");
+        assert_eq!(launcher_default_folder(None, None, Some(b)), Some(b), "the selected terminal's folder");
+        assert_eq!(launcher_default_folder(None, None, None), None, "an ungrouped terminal: Ungrouped");
+        assert_eq!(launcher_default_folder(None, Some(Some(a)), Some(b)), Some(a), "a folder dashboard");
+        assert_eq!(launcher_default_folder(None, Some(None), Some(b)), None, "the all-terminals dashboard");
+    }
+
+    /// r3-04 (Neon #8): a Reset drops the old world's readings. Its fresh
+    /// backend counts hooks from 0 again, so an agent seen at `pre` 0
+    /// before would mark the new shell a CLI session (false done-amber on
+    /// every later quiet command).
+    #[test]
+    fn a_reset_forgets_the_agent_it_saw() {
+        let (mut app, _peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        app.update_activity(&ctx, true);
+        {
+            let st = app.activity.get_mut(&y).unwrap();
+            st.agent_seen_at_pre = Some(0);
+            st.prompt_sig = true;
+        }
+        app.apply_reset(y);
+        app.update_activity(&ctx, true);
+        let st = &app.activity[&y];
+        assert!(!st.agent_seen && st.agent_seen_at_pre.is_none(), "no CLI carried over");
+        assert!(!st.needs_you, "no stale prompt verdict carried over");
+    }
+
+    /// r3-04 (S1): a password in a background tab — sudo under a running
+    /// command, and ssh's own prompt before any hook (pre-shell) — goes
+    /// amber; a free-text-looking line in a pre-shell tab does not.
+    #[test]
+    fn passwords_need_you_and_pre_shell_needs_the_unmistakable() {
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        s1_run_in_background(&mut app, &peer, &ctx, y, "sudo apt upgrade", "\r\n[sudo] password for alice: ");
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].needs_you, "a password needs you at once");
+
+        // Pre-shell: no hook ever ran in this lifetime (ssh auth).
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        peer.deliver(D2C::Output { id: y, bytes: b"alice@prod-bot-1's password: ".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].needs_you, "ssh's password prompt needs you");
+
+        assert!(
+            prompt_detect::classify_row("Last login: what changed?", 0).is_some(),
+            "premise: the shape is a free-text question"
+        );
+        let (mut app, peer, ctx, x, y) = s1_live();
+        app.select_terminal(x);
+        peer.deliver(D2C::Output { id: y, bytes: b"Last login: what changed? ".to_vec() });
+        app.drain_ipc(&ctx);
+        std::thread::sleep(prompt_detect::QUESTION_QUIET + Duration::from_millis(30));
+        app.update_activity(&ctx, true);
+        assert!(
+            !app.activity[&y].needs_you,
+            "a free-text shape with no command running is never a question"
+        );
+    }
+
+    /// r3-04 (S1): a finished command that failed reads Failed (red) until
+    /// the next command; a Ctrl+C does not.
+    #[test]
+    fn a_failed_last_command_reads_failed() {
+        let (mut app, peer, ctx, x, _y) = s1_live();
+        app.select_terminal(x);
+        let rec = |exit: i64, off: u64| BlockRec {
+            epoch: 1,
+            n: 1,
+            cmd: ".\\scripts\\test.ps1".into(),
+            cwd: None,
+            exit: Some(exit),
+            started_ms: 0,
+            ended_ms: Some(1),
+            start_off: off,
+            end_off: Some(off + 1),
+            truncated: false,
+            shell: 0,
+        };
+        peer.deliver(D2C::Blocks { id: x, epoch: 1, full: true, recs: vec![rec(101, 0)] });
+        app.drain_ipc(&ctx);
+        app.activity.get_mut(&x).unwrap().last_output = Instant::now() - Duration::from_secs(5);
+        assert_eq!(app.term_state_of(x), attention::TermState::Failed);
+        peer.deliver(D2C::Blocks { id: x, epoch: 1, full: true, recs: vec![rec(130, 0)] });
+        app.drain_ipc(&ctx);
+        assert_eq!(app.term_state_of(x), attention::TermState::Idle, "Ctrl+C is not a failure");
+        peer.deliver(D2C::Blocks { id: x, epoch: 1, full: true, recs: vec![rec(1, 0), rec(0, 5)] });
+        app.drain_ipc(&ctx);
+        assert_eq!(app.term_state_of(x), attention::TermState::Idle, "the next success clears it");
+    }
+
+    /// Final-B: a quiet bot whose command is still running reads Busy (a
+    /// steady accent dot), never the idle grey; its exit makes it Idle.
+    #[test]
+    fn a_quiet_running_command_reads_busy() {
+        let (mut app, peer, ctx, x, _y) = s1_live();
+        app.select_terminal(x);
+        let rec = |end: Option<u64>| BlockRec {
+            epoch: 1,
+            n: 1,
+            cmd: "python3 bot.py".into(),
+            cwd: None,
+            exit: end.map(|_| 0),
+            started_ms: 0,
+            ended_ms: end,
+            start_off: 0,
+            end_off: end,
+            truncated: false,
+            shell: 0,
+        };
+        peer.deliver(D2C::Blocks { id: x, epoch: 1, full: true, recs: vec![rec(None)] });
+        app.drain_ipc(&ctx);
+        app.activity.get_mut(&x).unwrap().last_output = Instant::now() - Duration::from_secs(30);
+        assert_eq!(app.term_state_of(x), attention::TermState::Busy);
+        peer.deliver(D2C::Blocks { id: x, epoch: 1, full: true, recs: vec![rec(Some(9))] });
+        app.drain_ipc(&ctx);
+        assert_eq!(app.term_state_of(x), attention::TermState::Idle, "exited: idle");
     }
 }

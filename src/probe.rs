@@ -7173,7 +7173,7 @@ fn comp_app_lane(
 
     // ...and the parked press completes, a frame later, for real.
     let moved = comp
-        .tab_retry(Some(&cwd), Some(&cache))
+        .tab_retry(Some(&cwd), None, Some(&cache))
         .ok_or_else(|| anyhow::anyhow!("the answered Tab still did nothing"))?;
     anyhow::ensure!(comp.draft == first, "expected {first:?}, got {:?}", comp.draft);
     anyhow::ensure!(moved == comp.draft.chars().count(), "caret {moved}");
@@ -7803,6 +7803,322 @@ fn case_nested_completion() -> anyhow::Result<()> {
     c.assert_alive()?;
 
     ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, id);
+    Ok(())
+}
+
+/// r2-04: the next `D2C::ShellHistory` for `id` that `ok` accepts.
+fn await_shell_view(
+    c: &mut Conn,
+    id: Uuid,
+    secs: u64,
+    what: &str,
+    mut ok: impl FnMut(&crate::protocol::ShellHistView) -> bool,
+) -> anyhow::Result<crate::protocol::ShellHistView> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut last = None;
+    while Instant::now() < deadline {
+        if let Ok(D2C::ShellHistory { id: x, view }) = c.recv() {
+            if x == id {
+                if ok(&view) {
+                    return Ok(view);
+                }
+                last = Some(view);
+            }
+        }
+    }
+    anyhow::bail!("{what}: no such shell-history view within {secs}s (last: {last:?})")
+}
+
+/// r2-04: what the composer's Up arrow walks for terminal `id` right now —
+/// the REAL `ComposerState` with the daemon's view and records, `n` presses
+/// from an empty draft.
+fn app_up_walk(
+    ctl: &mut Conn,
+    rid: &mut u64,
+    id: Uuid,
+    view: &crate::protocol::ShellHistView,
+    n: usize,
+) -> anyhow::Result<Vec<String>> {
+    let recs = ctl_read_blocks(ctl, rid, id)?;
+    let mut st = crate::gui::composer::ComposerState::default();
+    st.shell_hist = Some(std::sync::Arc::new(view.clone()));
+    let scoped = st.scoped_recs(&recs);
+    let recs: &[crate::state::BlockRec] = scoped.as_deref().map_or(&recs, |v| v.as_slice());
+    let mut shown: Vec<String> = Vec::new();
+    for _ in 0..n {
+        st.recall_prev(recs);
+        if shown.last() != Some(&st.draft) {
+            shown.push(st.draft.clone());
+        }
+    }
+    Ok(shown)
+}
+
+/// r2-04 `remote_history` — the live pin for the composer's Up arrow in a
+/// remote shell, over a REAL ssh hop to the disposable rig ONLY
+/// (`TC_COMP_SSH_RIG`; it never runs against a real distro or host).
+///
+/// The field report: "if i ssh in a server the composer does not have my up
+/// arrow history". Asserts, end to end (the real hooks in real bash over
+/// real sshd, the real daemon, the real composer walk):
+///   - a typed `ssh` from PowerShell: the remote login shell reports its
+///     world, and Up there never offers the local PowerShell commands;
+///   - a nested shell with its own history file reports THAT history at its
+///     first prompt — and the composer's first Ups are its commands, newest
+///     first — with nothing typed, nothing visible, the history file
+///     untouched and no plumbing in the shell's own history;
+///   - `sudo su`: root's world, without the login user's commands; `exit`
+///     brings the login world back;
+///   - back at PowerShell: no remote command is offered;
+///   - a NEW ssh tab to the same host (the reconnect / next-day case): its
+///     login shell reports the server's history, which now holds what the
+///     earlier session ran — Up offers it before anything ran in the tab.
+fn case_remote_history() -> anyhow::Result<()> {
+    let opener = match std::env::var("TC_COMP_SSH_RIG") {
+        Ok(o) if !o.trim().is_empty() => o.trim().to_string(),
+        _ => return Err(skip("no TC_COMP_SSH_RIG (the disposable rig's ssh opener)".into())),
+    };
+    anyhow::ensure!(crate::daemon::tracker::nested_shell_cmd(&opener), "the opener must classify as a nested shell");
+    let rig_args: Vec<String> = opener.split_whitespace().skip(1).map(str::to_string).collect();
+    let log0 = daemon_log_len();
+    let master = master_token()?;
+    let mut c = Conn::open_v2()?;
+    let _ = c.first_snapshot()?;
+    let id = create_probe_terminal(&mut c, "__probe_remote_history__")?;
+    c.send(&C2D::Attach { id, cols: 120, rows: 30 })?;
+    let mut ctl = Conn::open_ctl(&master, None)?;
+    let mut rid = 9400u64;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 90)?;
+    // A local PowerShell command the remote walk must never offer.
+    match ctl_run_retry(&mut ctl, &mut rid, id, "echo R204_LOCAL_PWSH", Some(RunWait { timeout_ms: 30_000, tail_bytes: 1024 }), 60)? {
+        CtlBody::RunDone { .. } => {}
+        other => anyhow::bail!("the local command returned {other:?}"),
+    }
+
+    // ── typed ssh: the login shell's world ───────────────────────────────
+    c.send(&C2D::Input { id, bytes: format!("{opener}\r").into_bytes() })?;
+    let login = await_shell_view(&mut c, id, 90, "the remote login shell's report", |v| {
+        v.front_nested && v.idents.iter().any(|(s, w)| *s == v.front && w.starts_with("tester@"))
+    })?;
+    let world = login.idents.iter().find(|(s, _)| *s == login.front).map(|(_, w)| w.clone()).unwrap_or_default();
+    let host = world.trim_start_matches("tester@").to_string();
+
+    // A history file of its own for a nested shell, in /tmp of the
+    // disposable rig. Nothing here (or in Pulse) writes any account's
+    // profile, rc or history file; the rig's bash saves its OWN history on
+    // `exit`, as it always does — which the new-tab leg below relies on. (The
+    // name avoids `__pulse_`: entries naming Pulse's plumbing are never
+    // offered, `remote_hist::parse_listing`.)
+    let seed = "/tmp/r204_probe_hist";
+    let seed_body = "echo r204-seed-one\necho r204-seed-two\n";
+    match ctl_run_retry(
+        &mut ctl,
+        &mut rid,
+        id,
+        &format!("printf 'echo r204-seed-one\\necho r204-seed-two\\n' > {seed} && echo R204_SEEDED"),
+        Some(RunWait { timeout_ms: 30_000, tail_bytes: 1024 }),
+        60,
+    )? {
+        CtlBody::RunDone { output, .. } if output.lines().any(|l| l.trim() == "R204_SEEDED") => {}
+        other => anyhow::bail!("seeding returned {other:?}"),
+    }
+    let before = log_since(log0).matches("shell history reported").count();
+    c.send(&C2D::Input { id, bytes: format!("HISTFILE={seed} bash\r").into_bytes() })?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while log_since(log0).matches("shell history reported").count() <= before {
+        anyhow::ensure!(Instant::now() < deadline, "the nested shell never reported its history");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let nested = await_shell_view(&mut c, id, 30, "the nested shell's history", |v| {
+        v.front != login.front
+            && v.worlds.iter().any(|(w, e)| *w == world && e.iter().any(|c| c == "echo r204-seed-two"))
+    })?;
+    let tail = &nested.worlds.iter().find(|(w, _)| *w == world).unwrap().1;
+    anyhow::ensure!(
+        tail.ends_with(&["echo r204-seed-one".to_string(), "echo r204-seed-two".to_string()]),
+        "the nested shell's own history, in order: {tail:?}"
+    );
+    anyhow::ensure!(!tail.iter().any(|c| c.contains("__tc_") || c.contains("__pulse_")), "plumbing in the report: {tail:?}");
+    // Nothing typed, nothing written: the history file is byte-for-byte the
+    // seed, the shell's own history holds no plumbing, and the screen shows
+    // nothing of it.
+    // (The check's own line is in the history too: it is filtered out by
+    // its marker.)
+    let check = format!("cat {seed}; echo R204_CAT_END; history | grep -v R204_CAT_END | grep -c -e __tc_ -e __pulse_");
+    match ctl_run_retry(&mut ctl, &mut rid, id, &check, Some(RunWait { timeout_ms: 30_000, tail_bytes: 4096 }), 60)? {
+        CtlBody::RunDone { output, .. } => {
+            let file: String = output
+                .lines()
+                .skip_while(|l| !l.starts_with("echo r204-seed-one"))
+                .take_while(|l| l.trim() != "R204_CAT_END")
+                .map(|l| format!("{}\n", l.trim_end()))
+                .collect();
+            anyhow::ensure!(file == seed_body, "the history file changed: {file:?} (output {output:?})");
+            let count = output.lines().rev().find(|l| !l.trim().is_empty()).map(str::trim).unwrap_or("");
+            anyhow::ensure!(count == "0", "plumbing reached the shell's own history ({count}): {output:?}");
+        }
+        other => anyhow::bail!("the file check returned {other:?}"),
+    }
+    let screen = screen_lines(&mut ctl, &mut rid, id)?.join("\n");
+    anyhow::ensure!(!screen.contains("__tc_hrep"), "the report was visible: {screen}");
+
+    // The composer, in the nested shell: its own commands, newest first,
+    // then the shell's history — never the PowerShell command.
+    match ctl_run_retry(&mut ctl, &mut rid, id, "echo r204-live", Some(RunWait { timeout_ms: 30_000, tail_bytes: 1024 }), 60)? {
+        CtlBody::RunDone { .. } => {}
+        other => anyhow::bail!("the nested command returned {other:?}"),
+    }
+    let walked = app_up_walk(&mut ctl, &mut rid, id, &nested, 30)?;
+    anyhow::ensure!(walked.first().map(String::as_str) == Some("echo r204-live"), "first Up: {walked:?}");
+    let seed_at = walked.iter().position(|c| c == "echo r204-seed-two");
+    anyhow::ensure!(seed_at.is_some(), "the shell's own history is beneath: {walked:?}");
+    anyhow::ensure!(!walked.iter().any(|c| c.contains("R204_LOCAL_PWSH")), "a PowerShell command inside ssh: {walked:?}");
+
+    // ── zsh: `fc -l`, its own history, a multi-line entry dropped ────────
+    // ZDOTDIR in /tmp: an empty-but-present rc (no newuser wizard) that
+    // names its own history file — no home file of any account is touched.
+    let have_zsh = matches!(
+        ctl_run_retry(&mut ctl, &mut rid, id, "command -v zsh >/dev/null && echo HAVE-ZSH || echo NO-ZSH",
+            Some(RunWait { timeout_ms: 30_000, tail_bytes: 1024 }), 60)?,
+        CtlBody::RunDone { ref output, .. } if output.lines().any(|l| l.trim() == "HAVE-ZSH")
+    );
+    if have_zsh {
+        match ctl_run_retry(
+            &mut ctl,
+            &mut rid,
+            id,
+            "mkdir -p /tmp/r204z && printf 'HISTSIZE=100\\nHISTFILE=/tmp/r204z/hist\\n' > /tmp/r204z/.zshrc && \
+             printf 'echo z204-one\\nfor i in 1 2; do\\\\\\necho $i\\\\\\ndone\\necho z204-two\\n' > /tmp/r204z/hist && echo R204_Z",
+            Some(RunWait { timeout_ms: 30_000, tail_bytes: 1024 }),
+            60,
+        )? {
+            CtlBody::RunDone { output, .. } if output.lines().any(|l| l.trim() == "R204_Z") => {}
+            other => anyhow::bail!("the zsh setup returned {other:?}"),
+        }
+        c.send(&C2D::Input { id, bytes: b"ZDOTDIR=/tmp/r204z zsh\r".to_vec() })?;
+        let z = match await_shell_view(&mut c, id, 60, "the nested zsh's history", |v| {
+            v.worlds.iter().any(|(w, e)| *w == world && e.iter().any(|c| c == "echo z204-two"))
+        }) {
+            Ok(z) => z,
+            // What the terminal showed when zsh never reported: the one
+            // thing a CI log cannot otherwise tell.
+            Err(e) => {
+                let screen = screen_lines(&mut ctl, &mut rid, id).map(|l| l.join("\n")).unwrap_or_default();
+                anyhow::bail!("{e}\n--- screen ---\n{screen:?}");
+            }
+        };
+        let ztail = &z.worlds.iter().find(|(w, _)| *w == world).unwrap().1;
+        anyhow::ensure!(
+            ztail.ends_with(&["echo z204-one".to_string(), "echo z204-two".to_string()]),
+            "zsh's own history, the multi-line entry dropped: {ztail:?}"
+        );
+        c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+        await_shell_view(&mut c, id, 60, "bash back in front after zsh", |v| v.front == nested.front)?;
+        let _ = ctl_run_retry(&mut ctl, &mut rid, id, "rm -rf /tmp/r204z", Some(RunWait { timeout_ms: 30_000, tail_bytes: 512 }), 60)?;
+    } else {
+        println!("[probe]   (no zsh on the rig: zsh leg skipped)");
+    }
+
+    // ── sudo su: root's world, without the login user's commands ─────────
+    let sudo_free = matches!(
+        ctl_run_retry(&mut ctl, &mut rid, id, "sudo -n true >/dev/null 2>&1 && echo SUDO-FREE || echo SUDO-GATED",
+            Some(RunWait { timeout_ms: 30_000, tail_bytes: 2048 }), 60)?,
+        CtlBody::RunDone { ref output, .. } if output.lines().any(|l| l.trim() == "SUDO-FREE")
+    );
+    if sudo_free {
+        c.send(&C2D::Input { id, bytes: b"sudo su\r".to_vec() })?;
+        let root = await_shell_view(&mut c, id, 60, "root's report", |v| {
+            v.front_nested && v.idents.iter().any(|(s, w)| *s == v.front && *w == format!("root@{host}"))
+        })?;
+        let busy_until = Instant::now() + Duration::from_secs(30);
+        loop {
+            match ctl_run_retry(&mut ctl, &mut rid, id, "echo r204-root", Some(RunWait { timeout_ms: 30_000, tail_bytes: 1024 }), 60)? {
+                CtlBody::RunDone { .. } => break,
+                CtlBody::Err { code, .. } if code == "busy" && Instant::now() < busy_until => {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                other => anyhow::bail!("the root command returned {other:?}"),
+            }
+        }
+        let walked = app_up_walk(&mut ctl, &mut rid, id, &root, 30)?;
+        anyhow::ensure!(walked.first().map(String::as_str) == Some("echo r204-root"), "root's first Up: {walked:?}");
+        anyhow::ensure!(
+            !walked.iter().any(|c| c.contains("r204-live") || c.contains("r204-seed") || c.contains("R204_LOCAL_PWSH")),
+            "root's Up offered another world's commands: {walked:?}"
+        );
+        c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?;
+        let back = await_shell_view(&mut c, id, 60, "the login world back in front", |v| v.front == nested.front)?;
+        let walked = app_up_walk(&mut ctl, &mut rid, id, &back, 30)?;
+        anyhow::ensure!(!walked.iter().any(|c| c.contains("r204-root")), "root's command followed the user out: {walked:?}");
+        anyhow::ensure!(walked.iter().any(|c| c == "echo r204-live"), "the login world is back: {walked:?}");
+    }
+
+    // ── back at PowerShell ───────────────────────────────────────────────
+    c.send(&C2D::Input { id, bytes: b"exit\r".to_vec() })?; // the nested bash
+    std::thread::sleep(Duration::from_millis(800));
+    c.send(&C2D::Input { id, bytes: b"rm -f /tmp/r204_probe_hist; exit\r".to_vec() })?; // the login shell
+    let pwsh = await_shell_view(&mut c, id, 60, "PowerShell back in front", |v| {
+        !v.front_nested && !v.idents.iter().any(|(s, _)| *s == v.front)
+    })?;
+    await_hooked_prompt(&mut ctl, &mut rid, id, 60)?;
+    let walked = app_up_walk(&mut ctl, &mut rid, id, &pwsh, 30)?;
+    anyhow::ensure!(walked.iter().any(|c| c.contains("R204_LOCAL_PWSH")), "the local walk: {walked:?}");
+    anyhow::ensure!(
+        !walked.iter().any(|c| c.contains("r204-") || c.starts_with("HISTFILE=")),
+        "a remote command at the PowerShell prompt: {walked:?}"
+    );
+
+    // ── a NEW ssh tab to the same host: the server's own history ─────────
+    let args: Vec<&str> = rig_args.iter().map(String::as_str).collect();
+    let tab = create_ssh_terminal(&mut c, "__probe_remote_history_tab__", &args)?;
+    c.send(&C2D::Attach { id: tab, cols: 120, rows: 30 })?;
+    let fresh = await_shell_view(&mut c, tab, 90, "the new tab's login shell report", |v| {
+        !v.front_nested && v.idents.iter().any(|(s, w)| *s == v.front && *w == world)
+    })?;
+    let walked = app_up_walk(&mut ctl, &mut rid, tab, &fresh, 60)?;
+    anyhow::ensure!(
+        walked.iter().any(|c| c.starts_with("printf 'echo r204-seed-one")),
+        "the earlier session's commands (saved by the server's bash) must be offered: {walked:?}"
+    );
+    anyhow::ensure!(!walked.iter().any(|c| c.contains("R204_LOCAL_PWSH")), "{walked:?}");
+
+    // ── the HELD session across a daemon restart (a Pulse update) ────────
+    // The held root shell is not restarted, so it never reports again: its
+    // world and history must come back from Pulse's own record of them.
+    // Only against an isolated daemon (the restart is real).
+    let mut c = c;
+    if sudo_free && crate::state::data_dir_overridden() && log_since(log0).contains("new held session") {
+        c.send(&C2D::Input { id: tab, bytes: b"sudo su\r".to_vec() })?;
+        let held_root = await_shell_view(&mut c, tab, 60, "root in the held tab", |v| {
+            v.front_nested && v.idents.iter().any(|(s, w)| *s == v.front && *w == format!("root@{host}"))
+        })?;
+        let root_tail = held_root.worlds.iter().find(|(w, _)| *w == format!("root@{host}")).map(|(_, e)| e.clone());
+        anyhow::ensure!(
+            root_tail.as_ref().is_some_and(|e| e.iter().any(|c| c == "echo r204-root")),
+            "root's own history (saved by root's bash at the earlier `exit`): {root_tail:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2800));
+        let log_r = daemon_log_len();
+        drop(restart_isolated_daemon(c, false)?);
+        c = Conn::open_v2()?;
+        let _ = c.first_snapshot()?;
+        c.send(&C2D::Attach { id: tab, cols: 120, rows: 30 })?;
+        await_log(log_r, 120, "REATTACHED to the held session")?;
+        let after = await_shell_view(&mut c, tab, 30, "the view after the restart", |v| v.front == held_root.front)?;
+        anyhow::ensure!(after.front_nested, "the reattached front is still the root shell: {after:?}");
+        anyhow::ensure!(
+            after.worlds.iter().find(|(w, _)| *w == format!("root@{host}")).map(|(_, e)| e.clone()) == root_tail,
+            "root's history survived the restart: {after:?}"
+        );
+        ctl = Conn::open_ctl(&master_token()?, None)?;
+        let walked = app_up_walk(&mut ctl, &mut rid, tab, &after, 30)?;
+        anyhow::ensure!(walked.iter().any(|c| c == "echo r204-root"), "root's Up after the restart: {walked:?}");
+        anyhow::ensure!(!walked.iter().any(|c| c.contains("r204-seed") || c.contains("R204_LOCAL_PWSH")), "{walked:?}");
+    }
+    anyhow::ensure!(!log_since(log0).contains("remote completion query typed"), "nothing may be typed for history");
+    ensure_no_new_panics(log0)?;
+    delete_terminal(&mut c, tab);
     delete_terminal(&mut c, id);
     Ok(())
 }
@@ -14357,6 +14673,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("wsl_nested_shell", case_wsl_nested_shell),
         ("wsl_nested_hooks", case_wsl_nested_hooks),
         ("nested_completion", case_nested_completion),
+        ("remote_history", case_remote_history),
         ("pwsh_typed_nested_hooks", case_pwsh_typed_nested_hooks),
         ("wsl_hostile_prompt_command", case_wsl_hostile_prompt_command),
         ("wsl_restore", case_wsl_restore),
@@ -14408,6 +14725,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("typed_lane_off", case_typed_lane_off),
         ("nohook_after_sudo_su", case_nohook_after_sudo_su),
         ("nohook_fish", case_nohook_fish),
+        ("hook_semantics", case_hook_semantics),
         ("nohook_ash", case_nohook_ash),
         ("held_attach_only", case_held_attach_only),
         ("update_keeps_sessions", case_update_keeps_sessions),
@@ -15817,6 +16135,110 @@ fn case_generated_scripts() -> anyhow::Result<()> {
         Ok(())
     } else {
         anyhow::bail!("{} generated script check(s) failed: {}", bad.len(), bad.join("; "))
+    }
+}
+
+/// r2-08: the bash and zsh HOOK BODIES, executed in real interactive shells
+/// on the rig's pty, inside the kind of rc users have — and the stream read
+/// back through the real `BlockScanner`. Each check is a bug the hooks had:
+/// - bash: a theme in PROMPT_COMMAND that reads `$?` and rebuilds PS1
+///   (starship's shape) saw 0 after every failure, and its PS1 carried no
+///   133;A/B (the wrap ran first and was overwritten);
+/// - `(exit 3)` (no DEBUG trap fires for a subshell) had no block at all;
+/// - under stock `HISTCONTROL=ignoreboth`, a REPEATED aliased command
+///   (`ls`, aliased `ls --color=auto` on Ubuntu) had no block, nor did a
+///   space-led one (` claude`);
+/// - the user's own DEBUG trap was replaced (it must still run);
+/// - under `shopt -s extdebug` every command was SKIPPED (the trap returned
+///   non-zero);
+/// - an exported PROMPT_COMMAND made child shells print
+///   "__tc_pre: command not found" at every prompt;
+/// - with `HISTSIZE=-1` a `bind -x` key (fzf's) opened a phantom block and
+///   took the next command's;
+/// - zsh: a precmd theme rebuilding PROMPT stripped 133;A/B.
+fn case_hook_semantics() -> anyhow::Result<()> {
+    use crate::daemon::blocks::{BlockScanner, HookVerb};
+    let Some(rig) = persist_rig() else {
+        return Err(skip("no TC_PERSIST_RIG (ssh args of a disposable key-auth host with passwordless sudo)".into()));
+    };
+    const TOK: &str = "0123456789abcdef";
+    rig_script(&rig, "mkdir -p /srv/th/tester; chown tester:tester /srv/th/tester\n", true)?;
+    let put = |path: &str, body: &str| rig_exec(&rig, &format!("printf %s {} | base64 -d > {path}", crate::daemon::bootstrap::base64_encode(body.as_bytes())), b"");
+    let events = |out: &str| -> Vec<HookVerb> {
+        let mut sc = BlockScanner::new();
+        sc.feed(out.as_bytes()).into_iter().filter(|e| e.token.is_empty() || e.token == TOK).map(|e| e.verb).collect()
+    };
+    let execs = |ev: &[HookVerb], cmd: &str| ev.iter().filter(|v| matches!(v, HookVerb::Exec { cmd: c } if c == cmd)).count();
+    let mut bad: Vec<String> = Vec::new();
+    let mut check = |ok: bool, what: String| {
+        println!("[probe]   {} {what}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            bad.push(what);
+        }
+    };
+    // ── bash, inside a themed, aliased, trapped, extdebug rc ──
+    let user_rc = "HISTCONTROL=ignoreboth\nHISTSIZE=-1\nalias ls='ls --color=auto'\n\
+                   __st() { local st=$?; PS1=\"[st=$st]\\$ \"; }\nexport PROMPT_COMMAND=__st\n\
+                   __u=0; trap '__u=$((__u+1))' DEBUG\nshopt -s extdebug\n";
+    let hooks = crate::daemon::bootstrap::bash_hooks_body().replace("{TOKEN}", TOK);
+    put("/tmp/gs-hk.rc", &format!("{user_rc}{hooks}"))?;
+    let run = pty_session_raw(
+        &rig,
+        "bash --noprofile --rcfile /tmp/gs-hk.rc -i",
+        &["bind -x '\"\\C-t\": echo BOUND'".to_string()],
+        &["\x14".to_string()],
+        None,
+        &["echo AFTER-BIND".into(), "false".into(), "(exit 3)".into(), "ls /".into(), "ls /".into(), " echo SPACED-RAN".into(), "echo U=$__u".into(), "bash --norc -i".into(), "echo CHILD-ALIVE".into(), "exit".into()],
+        &[],
+    )?;
+    let ev = events(&run.out);
+    check(run.answered, format!("bash: the session ran to its end (tail {})", run.tail()));
+    check(run.out.contains("[st=1]$"), "bash: a PROMPT_COMMAND theme sees the failed command's $?".into());
+    check(run.out.contains("\x1b]133;A\x07[st="), "bash: a PS1 the theme rebuilt still carries 133;A".into());
+    let sub = ev.iter().position(|v| matches!(v, HookVerb::Exec { cmd } if cmd == "(exit 3)"));
+    check(
+        sub.is_some_and(|i| matches!(ev.get(i + 1), Some(HookVerb::Pre { exit: Some(3), .. }))),
+        "bash: a subshell line has its block, with its exit".into(),
+    );
+    // (The repeat is labelled with what bash runs — the alias expanded.)
+    let ls = execs(&ev, "ls /") + execs(&ev, "ls --color=auto /");
+    check(ls == 2, format!("bash: a repeated aliased command has a block each time ({ls})"));
+    check(execs(&ev, "echo SPACED-RAN") == 1, "bash: a space-led command under ignoreboth has its block".into());
+    // (The first `U=` is the typed line's echo; the answer is the one with digits.)
+    let u = run.out.split("U=").skip(1).find_map(|t| t.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<u32>().ok()));
+    check(u.is_some_and(|n| n >= 2), format!("bash: the user's DEBUG trap still runs, and commands run under extdebug (U={u:?})"));
+    check(!run.out.contains("__tc_pre: command not found") && !run.out.contains("__tc_arm: command not found"), "bash: a child shell of an exported PROMPT_COMMAND prints nothing of ours".into());
+    check(run.out.contains("CHILD-ALIVE"), "bash: (the child shell answered)".into());
+    check(run.out.contains("BOUND") && execs(&ev, "echo AFTER-BIND") == 1, "bash: a bind -x key under HISTSIZE=-1 takes no command's block".into());
+    check(execs(&ev, "bind -x '\"\\C-t\": echo BOUND'") == 1, "bash: and opens no phantom one".into());
+    // The history read, on bash's own expansions: entry number and text,
+    // past the flag column — `  123* cmd` marks an entry edited in place
+    // (the old `${c#*[0-9]  }` kept `123* ` in the label, or cut the text at
+    // its own first `<digit><two spaces>`).
+    let hist_fn = {
+        let at = hooks.find("\n__tc_hist() {\n").expect("__tc_hist") + 1;
+        let f = &hooks[at..];
+        f[..f.find("\n}\n").expect("its end") + 2].replace("$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)", "$__fx")
+    };
+    for (line, want) in [("  123* echo 1  hi", "123|echo 1  hi"), ("    7  ls -la", "7|ls -la"), (" 4242  a\nb", "4242|a\nb")] {
+        let script = format!("{hist_fn}\n__fx='{line}'; __tc_hist; printf '%s|%s' \"$__tc_hk\" \"$__tc_hc\"\n");
+        let b64 = crate::daemon::bootstrap::base64_encode(script.as_bytes());
+        let (_, out, err) = rig_exec(&rig, &format!("printf %s {b64} | base64 -d | bash"), b"")?;
+        check(out == want, format!("bash: history entry {line:?} reads as {want:?} (got {out:?} {:?})", err.trim()));
+    }
+    // ── zsh, inside a precmd theme ──
+    let zrc = "__zt() { local st=$?; PROMPT=\"[zst=$st]%# \"; }\nprecmd_functions+=(__zt)\n";
+    let zhooks = crate::daemon::bootstrap::zsh_hooks_body().replace("{TOKEN}", TOK);
+    rig_exec(&rig, "mkdir -p /tmp/gs-hkz", b"")?;
+    put("/tmp/gs-hkz/.zshrc", &format!("{zrc}{zhooks}"))?;
+    let run = pty_session(&rig, "env ZDOTDIR=/tmp/gs-hkz zsh -i", &[], None, &["false".into(), "true".into()], &[])?;
+    check(run.answered, format!("zsh: the session ran to its end (tail {})", run.tail()));
+    check(run.out.contains("\x1b]133;A\x07[zst=1]"), format!("zsh: a PROMPT the theme rebuilt carries 133;A, and the theme saw $? (tail {})", run.tail()));
+    rig_exec(&rig, "rm -rf /tmp/gs-hk.rc /tmp/gs-hkz", b"")?;
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{} hook check(s) failed: {}", bad.len(), bad.join("; "))
     }
 }
 

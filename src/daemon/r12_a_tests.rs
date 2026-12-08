@@ -67,11 +67,11 @@ fn a_promotion_that_does_not_exec_says_why() {
     }
 }
 
-/// R12 (A4): the note fits the promotion's line budget — R11's ≥ 800 bytes
+/// R12 (A4): the note fits the promotion's line budget — R11's ≥ 650 bytes
 /// of headroom under `NESTED_LINE_MAX` still hold for the longest one.
 #[test]
 fn the_promotion_with_its_note_keeps_line_headroom() {
     let s = bootstrap::typed_promotion_script("feedfacecafebeef", "c0ffee00c0ffee00", &spawn(), &bootstrap::TypedExtras { login_root: true, ..Default::default() });
     let longest = bootstrap::nested_injection_with(&s).payload_lines().iter().map(String::len).max().unwrap();
-    assert!(longest + 800 <= bootstrap::NESTED_LINE_MAX, "the longest promotion line is {longest} bytes");
+    assert!(longest + 650 <= bootstrap::NESTED_LINE_MAX, "the longest promotion line is {longest} bytes");
 }

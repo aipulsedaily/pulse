@@ -16,7 +16,7 @@ fn decode(f: &[u8]) -> Option<D2C> {
 /// A GUI connection of protocol `proto` (subscribed to nothing yet).
 fn gui(core: &Core, proto: u32) -> (Arc<ClientConn>, Receiver<Arc<[u8]>>) {
     let (tx, rx) = sync_channel::<Arc<[u8]>>(4096);
-    let c = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), scope: SCOPE_FULL, self_session: None, proto });
+    let c = Arc::new(ClientConn { tx, attached: Mutex::new(HashSet::new()), alive: AtomicBool::new(true), sock: None, token: None, scope: SCOPE_FULL, self_session: None, proto });
     core.clients.lock().push(c.clone());
     (c, rx)
 }

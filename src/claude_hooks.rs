@@ -44,16 +44,14 @@ pub const BEACON_SCRIPT: &str = r#"#!/bin/sh
 # Always silent, always exit 0 - claude must never see a failing hook.
 ev="${1:-SessionStart}"
 in=$(cat 2>/dev/null || true)
-sid="${CLAUDE_CODE_SESSION_ID:-}"
-if [ -z "$sid" ]; then
-  sid=$(printf '%s' "$in" | sed -n 's/.*"session_id"[^"]*"\([^"]*\)".*/\1/p' | head -n 1)
-fi
+sid=$(printf '%s' "$in" | sed -n 's/.*"session_id"[^"]*"\([^"]*\)".*/\1/p' | head -n 1)
+[ -n "$sid" ] || sid="${CLAUDE_CODE_SESSION_ID:-}"
 src=$(printf '%s' "$in" | sed -n 's/.*"source"[^"]*"\([^"]*\)".*/\1/p' | head -n 1)
 if [ -z "$src" ]; then
   src=$(printf '%s' "$in" | sed -n 's/.*"reason"[^"]*"\([^"]*\)".*/\1/p' | head -n 1)
 fi
 cwd=$(printf '%s' "$in" | sed -n 's/.*"cwd"[^"]*"\([^"]*\)".*/\1/p' | head -n 1)
-cwdhex=$(printf '%s' "$cwd" | od -An -v -tx1 2>/dev/null | tr -d ' \n')
+cwdhex=$(printf '%s' "$cwd" | od -An -v -tx1 2>/dev/null | tr -d ' \t\r\n')
 [ -n "$sid" ] || exit 0
 { printf '\033]7717;tcbeacon;%s;%s;%s;%s\007' "$ev" "${src:-unknown}" "$sid" "$cwdhex" > /dev/tty; } 2>/dev/null || true
 exit 0
@@ -379,6 +377,14 @@ mod tests {
         // od-less host degrades to an empty field = legacy 3-field behavior
         // at the parser).
         assert!(BEACON_SCRIPT.contains(r#"sed -n 's/.*"cwd"[^"]*"\([^"]*\)".*/\1/p'"#));
-        assert!(BEACON_SCRIPT.contains(r"od -An -v -tx1 2>/dev/null | tr -d ' \n'"));
+        assert!(BEACON_SCRIPT.contains(r"od -An -v -tx1 2>/dev/null | tr -d ' \t\r\n'"));
+        // r2-03 (Neon 03 #13): the hook's stdin JSON names the session the
+        // event is ABOUT (after /clear or /resume, the new one); the env var
+        // is only the fallback for a claude that sends no stdin — env-first
+        // could report the session the process STARTED in.
+        let stdin_at = BEACON_SCRIPT.find(r#"sed -n 's/.*"session_id""#).unwrap();
+        let env_at = BEACON_SCRIPT.find("CLAUDE_CODE_SESSION_ID").unwrap();
+        assert!(stdin_at < env_at, "stdin first, env fallback");
+        assert!(BEACON_SCRIPT.contains(r#"[ -n "$sid" ] || sid="${CLAUDE_CODE_SESSION_ID:-}""#));
     }
 }

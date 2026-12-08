@@ -32,10 +32,31 @@ use crate::state::{path_namespace, shell_family, PathNamespace, ShellFamily, Ter
 /// written (disk error).
 const PS_PROMPT_WRAPPER: &str = "$o=$function:prompt; function prompt { $p=$ExecutionContext.SessionState.Path.CurrentLocation.Path; [Console]::Write(([char]27+']9;9;'+$p+[char]7)); if($o){& $o}else{'PS '+$p+'> '} }";
 
+/// r2-08 (integrated): the longest a pre-armed block close waits for its
+/// 133;A anchor while output keeps arriving (see the ingest loop).
+const PRE_CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Has a close armed at `since` waited past `PRE_CLOSE_DEADLINE`?
+fn pre_close_overdue(since: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(since) >= PRE_CLOSE_DEADLINE
+}
+
 /// Dot-source statement for the bootstrap script, single-quoted with embedded
 /// quotes doubled (same escaping as the Set-Location below).
+///
+/// r2-08 (integrated): the script's TEXT is read and dot-sourced as a script
+/// block, never as a script FILE. Windows' default execution policy
+/// (Restricted, on every machine nobody changed) refuses `. '<file>.ps1'`
+/// with a PSSecurityException — a fresh pwsh tab then showed a red error and
+/// had no hooks at all (no blocks, no composer arming, no cwd). Execution
+/// policy governs script files only; a script block built from text runs
+/// under any policy, so nothing about the user's policy is touched or needs
+/// to be. The file is read as UTF-8 (the generator writes UTF-8), on 5.1 too.
 fn dot_source(script: &Path) -> String {
-    format!(". '{}'", script.to_string_lossy().replace('\'', "''"))
+    format!(
+        ". ([ScriptBlock]::Create([IO.File]::ReadAllText('{}')))",
+        script.to_string_lossy().replace('\'', "''")
+    )
 }
 
 /// PowerShell args for a restore-spawn: the bootstrap dot-source (block
@@ -1053,6 +1074,12 @@ pub fn spawn_with(
                 let mut osc = OscScanner::new(ns);
                 let mut win32_scan = crate::win32_input::ModeScanner::new();
                 let mut block_scan = super::blocks::BlockScanner::new();
+                // r3-01: the remote history report's payload never reaches
+                // the mirror, the journal or a client (see `HistRedactor`).
+                let mut hist_redact = super::remote_hist::HistRedactor::default();
+                // r2-03 wiring: OSC 7501 capability probe (claude's program
+                // status). Answered only when asked, in stream order.
+                let mut status_scan = super::program_status::Scanner::new();
                 // Rate gate: never wait below GATE bytes per WINDOW (typing
                 // stays immediate); during a proven flood accumulate ACCUM
                 // per batch. BATCH_CAP bounds memory and journal-lock holds.
@@ -1089,10 +1116,28 @@ pub fn spawn_with(
                 // reordered text frame lands well inside it on slow rigs.
                 const PRE_CLOSE_QUIESCE: std::time::Duration =
                     std::time::Duration::from_millis(40);
+                // r2-08 (integrated): ...and when the stream NEVER goes quiet
+                // (a background job printing behind a prompt whose 133;A was
+                // lost), the close still lands once it has been armed for
+                // `PRE_CLOSE_DEADLINE` — the command ended at its pre; only
+                // the finer anchor is given up. Without it the block stayed
+                // open and the terminal read busy for as long as the output.
+                let mut armed_since: Option<Instant> = None;
                 loop {
-                    let first = if ingest_core.block_pre_close_armed(id) {
+                    let armed = ingest_core.block_pre_close_armed(id);
+                    if !armed {
+                        armed_since = None;
+                    }
+                    let first = if armed {
+                        let since = *armed_since.get_or_insert_with(Instant::now);
                         match chunk_rx.recv_timeout(PRE_CLOSE_QUIESCE) {
-                            Ok(c) => c,
+                            Ok(c) => {
+                                if pre_close_overdue(since, Instant::now()) {
+                                    ingest_core.flush_block_pre_close(id);
+                                    armed_since = None;
+                                }
+                                c
+                            }
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 ingest_core.flush_block_pre_close(id);
                                 continue;
@@ -1132,6 +1177,11 @@ pub fn spawn_with(
                     // same output burst, and on_block_event substitutes the
                     // pre's empty cwd payload from Session.osc_cwd — the
                     // scanner must have seen this batch's 9;9 by then.
+                    // r2-03 wiring: replies for any OSC 7501 probe in this
+                    // batch; written ahead of the parser's own (DA1) replies
+                    // below, which is the order the asker requires.
+                    let status_replies =
+                        super::program_status::replies_for(&mut status_scan, &batch);
                     super::perf::time(&super::perf::SCAN_NS, || {
                         osc.feed(&batch, &reader_osc);
                         // vte also ignores private mode 9001 — track
@@ -1147,8 +1197,12 @@ pub fn spawn_with(
                     // twice). ≤64KiB slices keep any single journal-lock hold
                     // (the Attach serialization point) bounded and each Output
                     // frame within the granularity clients already assume.
-                    for chunk in batch.chunks(64 * 1024) {
+                    for chunk in batch.chunks_mut(64 * 1024) {
                         let events = super::perf::time(&super::perf::SCAN_NS, || block_scan.feed(chunk));
+                        // r3-01: scanned from the original bytes, ingested
+                        // redacted (same length: every offset holds).
+                        super::perf::time(&super::perf::SCAN_NS, || hist_redact.redact(chunk));
+                        let chunk: &[u8] = chunk;
                         // remote-persistence: a holder verb is handled with
                         // the mirror parsed EXACTLY up to it — a splice there
                         // hands everything the mirror held before it to the
@@ -1157,12 +1211,7 @@ pub fn spawn_with(
                         // is handled, as before, once its whole segment is in
                         // the mirror. (Without holder verbs: one segment, the
                         // whole chunk — exactly as before.)
-                        let ends: Vec<usize> = events
-                            .iter()
-                            .filter(|e| matches!(e.verb, super::blocks::HookVerb::Holder { .. }))
-                            .map(|e| e.offset_in_chunk.clamp(1, chunk.len()))
-                            .chain(std::iter::once(chunk.len()))
-                            .collect();
+                        let ends = segment_ends(&events, chunk.len());
                         // Bytes of `chunk` ingested, and `base` + i = the
                         // absolute journal offset of chunk[i] in the segment
                         // ingested last (ingest returns each segment's offset
@@ -1253,7 +1302,8 @@ pub fn spawn_with(
                                 | super::blocks::HookVerb::Beacon { .. }
                                 | super::blocks::HookVerb::PromptStart
                                 | super::blocks::HookVerb::Comp { .. }
-                                | super::blocks::HookVerb::Holder { .. } => {}
+                                | super::blocks::HookVerb::Holder { .. }
+                                | super::blocks::HookVerb::Hist { .. } => {}
                             }
                             ingest_core.on_block_event_of(id, Some(gen), ev_abs, ev);
                         }
@@ -1272,7 +1322,14 @@ pub fn spawn_with(
                     #[cfg(test)]
                     super::testpoint::hit_for("ingest-batch-done", id);
                     super::perf::time(&super::perf::RESPOND_NS, || {
-                        respond_to_queries(id, &event_rx, &ingest_term, &ingest_writer);
+                        // r2-03 wiring: `_with` = the 7501 replies first.
+                        respond_to_queries_with(
+                            id,
+                            &status_replies,
+                            &event_rx,
+                            &ingest_term,
+                            &ingest_writer,
+                        );
                     });
                 }
             }));
@@ -1351,13 +1408,32 @@ pub fn spawn_with(
 /// write exempt is the cancelled drain's startup cursor answer in the
 /// ingest (`PSEUDOCONSOLE_INHERIT_CURSOR`): that spawn was given up, and
 /// unanswered its console never lets the drain end.
+// r2-03 wiring: production calls `respond_to_queries_with`; this empty-prefix
+// form remains for the existing tests that pin the reply contract.
+#[cfg(test)]
 pub(super) fn respond_to_queries(
     id: uuid::Uuid,
     events: &mpsc::Receiver<Event>,
     term: &Arc<FairMutex<Term<EventProxy>>>,
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
 ) {
-    let mut reply = Vec::new();
+    respond_to_queries_with(id, &[], events, term, writer);
+}
+
+/// r2-03 wiring: `respond_to_queries` with `pre` — replies the raw-byte
+/// scanners produced for this batch (OSC 7501, `program_status`) — leading
+/// the parser's own, in the SAME single write. Leading is the stream order:
+/// claude asks 7501 before the DA1 it uses as its barrier, and a 7501 reply
+/// landing after the DA1 answer reads as "unsupported". Empty `pre` is
+/// byte-identical to the old behaviour.
+pub(super) fn respond_to_queries_with(
+    id: uuid::Uuid,
+    pre: &[u8],
+    events: &mpsc::Receiver<Event>,
+    term: &Arc<FairMutex<Term<EventProxy>>>,
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+) {
+    let mut reply = pre.to_vec();
     while let Ok(event) = events.try_recv() {
         match event {
             Event::PtyWrite(s) => reply.extend_from_slice(s.as_bytes()),
@@ -1397,10 +1473,38 @@ pub(super) fn respond_to_queries(
 /// Raw-byte scanner for OSC cwd reports that vte 0.15 drops (OSC 7 and 9;9).
 /// Carries a partial sequence across reads, capped so a malformed stream can't
 /// grow it unbounded.
+/// Where the ingest splits one chunk so an event is handled with the
+/// mirror parsed EXACTLY up to it: just past each holder verb (a splice
+/// there hands the mirror's content to the preface) and, r2-06, just past
+/// each prompt end (133;B): its handler latches the mirror's cursor column
+/// as the prompt-end column. Without its own boundary the latch read the
+/// cursor at the END of the chunk, so type-ahead echoed in the same read
+/// (or anything else drawn after the prompt) moved the certified prompt
+/// end: a dirty prompt could certify clean at the wrong column. Ascending
+/// (events come in stream order); the chunk's end closes the list.
+fn segment_ends(events: &[super::blocks::BlockEvent], len: usize) -> Vec<usize> {
+    events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.verb,
+                super::blocks::HookVerb::Holder { .. } | super::blocks::HookVerb::PromptEnd
+            )
+        })
+        .map(|e| e.offset_in_chunk.clamp(1, len))
+        .chain(std::iter::once(len))
+        .collect()
+}
+
 struct OscScanner {
     body: Vec<u8>,
     in_osc: bool,
     pending_esc: bool,
+    /// r2-06: inside an OSC, a chunk ended on ESC — the first half of an ST
+    /// (`ESC \`) whose `\` is the next chunk's first byte. cmd's own hook
+    /// prompt ends its OSC 9;9 with ST, and a PTY read can end anywhere: the
+    /// split used to ABORT the sequence, so that prompt's cwd was lost.
+    pending_st: bool,
     /// Which world this session's reported paths live in (P6 §4).
     ns: PathNamespace,
 }
@@ -1411,6 +1515,7 @@ impl OscScanner {
             body: Vec::new(),
             in_osc: false,
             pending_esc: false,
+            pending_st: false,
             ns,
         }
     }
@@ -1453,6 +1558,21 @@ impl OscScanner {
                     }
                 }
                 i += 1;
+            } else if self.pending_st {
+                // The ESC that ended the previous chunk: `\` completes the
+                // ST; anything else aborts the sequence and is looked at
+                // again from ground state (exactly the in-chunk behavior).
+                self.pending_st = false;
+                if b == b'\\' {
+                    self.finish(out);
+                    i += 1;
+                } else {
+                    // Aborted; that ESC may open the next sequence
+                    // (`ESC ]`): ground state sees it as a pending ESC.
+                    self.in_osc = false;
+                    self.body.clear();
+                    self.pending_esc = true;
+                }
             } else {
                 match b {
                     0x07 => {
@@ -1464,10 +1584,17 @@ impl OscScanner {
                         if i + 1 < data.len() && data[i + 1] == b'\\' {
                             self.finish(out);
                             i += 2;
+                        } else if i + 1 == data.len() {
+                            // Split ST: decided by the next chunk.
+                            self.pending_st = true;
+                            i += 1;
                         } else {
+                            // r2-06: aborted, and the ESC is looked at again
+                            // from ground state: an unterminated report
+                            // followed by `ESC ]` no longer swallows the
+                            // next report too.
                             self.in_osc = false;
                             self.body.clear();
-                            i += 1;
                         }
                     }
                     _ => {
@@ -1501,6 +1628,18 @@ impl OscScanner {
 fn parse_osc_cwd(body: &[u8], ns: PathNamespace) -> Option<PathBuf> {
     let s = String::from_utf8_lossy(body);
     if let Some(rest) = s.strip_prefix("9;9;") {
+        // r2-06: ConEmu's documented form QUOTES the path (`9;9;"C:\x"`),
+        // and so do Windows Terminal's own shell-integration snippets and
+        // the prompt themes built on them; WT strips the quotes. Kept, they
+        // made the tracked cwd `"C:\x"`: shown with its quotes, not a
+        // directory (a restore fell back to the launch dir), and in the
+        // POSIX namespace refused outright. The user's prompt renders
+        // AFTER Pulse's own unquoted report, so the quoted one won.
+        let t = rest.trim();
+        let rest = t
+            .strip_prefix('"')
+            .and_then(|r| r.strip_suffix('"'))
+            .unwrap_or(t);
         return match ns {
             PathNamespace::Win => normalize_win_path(rest),
             PathNamespace::Posix => normalize_posix_path(rest),
@@ -1735,7 +1874,7 @@ mod path_tests {
             vec![
                 "-NoExit".to_string(),
                 "-Command".into(),
-                ". 'C:\\tc\\bootstrap\\a.ps1'; Set-Location -LiteralPath 'C:\\Users\\o''brien\\proj'; claude --resume 1234"
+                ". ([ScriptBlock]::Create([IO.File]::ReadAllText('C:\\tc\\bootstrap\\a.ps1'))); Set-Location -LiteralPath 'C:\\Users\\o''brien\\proj'; claude --resume 1234"
                     .into(),
             ]
         );
@@ -1743,8 +1882,73 @@ mod path_tests {
         let args = powershell_restore_command(Some(Path::new("C:\\b.ps1")), None, None);
         assert_eq!(
             args,
-            vec!["-NoExit".to_string(), "-Command".into(), ". 'C:\\b.ps1'".into()]
+            vec![
+                "-NoExit".to_string(),
+                "-Command".into(),
+                ". ([ScriptBlock]::Create([IO.File]::ReadAllText('C:\\b.ps1')))".into()
+            ]
         );
+    }
+
+    /// r2-08 (integrated): a pre-armed close waiting for its 133;A has an
+    /// absolute limit, so output that never goes quiet cannot hold the block
+    /// open (the quiescence timeout alone restarts with every chunk).
+    #[test]
+    fn a_pre_armed_close_has_a_deadline() {
+        let t = std::time::Instant::now();
+        assert!(!super::pre_close_overdue(t, t));
+        assert!(!super::pre_close_overdue(t, t + super::PRE_CLOSE_DEADLINE / 2));
+        assert!(super::pre_close_overdue(t, t + super::PRE_CLOSE_DEADLINE));
+        assert!(!super::pre_close_overdue(t + super::PRE_CLOSE_DEADLINE, t), "a clock step back never fires it");
+    }
+
+    /// r2-08 HIGH (integrated): the hooks load under Windows' DEFAULT
+    /// execution policy. Runs the real `dot_source` statement against a real
+    /// generated bootstrap in a real `powershell.exe -ExecutionPolicy
+    /// Restricted` (a process-scope flag for this one child; no machine or
+    /// user policy is read or changed) and requires the bootstrap's `init`
+    /// and, from the installed prompt, a `pre`. Control: in the same
+    /// Restricted process the old `. '<file>'` form loads nothing — when the
+    /// child really is Restricted (a Group Policy can override the flag; then
+    /// the control is skipped, the main assertion still holds).
+    #[test]
+    fn hooks_load_under_the_restricted_execution_policy() {
+        let dir = std::env::temp_dir().join(format!("pulse-dotsrc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A quote in the path exercises the escaping too.
+        let script = dir.join("o'brien.ps1");
+        std::fs::write(&script, crate::daemon::bootstrap::tests_render_script("0123456789abcdef")).unwrap();
+        let run = |cmd: String| {
+            let out = crate::hidden_command("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Restricted", "-Command"])
+                .arg(cmd)
+                .output()
+                .expect("powershell.exe runs");
+            (
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            )
+        };
+        let probe = "if ((Get-ExecutionPolicy) -eq 'Restricted') { [Console]::Write('<R>') }; ";
+        let (new_out, new_err) = run(format!("{probe}{}; $null = prompt", super::dot_source(&script)));
+        let (old_out, old_err) = run(format!(
+            "{probe}. '{}'; $null = prompt",
+            script.to_string_lossy().replace('\'', "''")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let init = "\x1b]7717;0123456789abcdef;init;";
+        let pre = "\x1b]7717;0123456789abcdef;pre;";
+        assert!(
+            new_out.contains(init) && new_out.contains(pre),
+            "the bootstrap must load and install its prompt: {new_out:?} {new_err:?}"
+        );
+        assert!(!new_err.contains("PSSecurityException"), "{new_err}");
+        if old_out.starts_with("<R>") {
+            assert!(
+                !old_out.contains(init),
+                "control: a Restricted process refuses the file form: {old_out:?} {old_err:?}"
+            );
+        }
     }
 
     /// The drive-root trap, now guarded for BOTH producers (OSC 9;9 and the
@@ -1797,5 +2001,109 @@ mod path_tests {
             Some(Path::new("C:\\"))
         );
         assert_eq!(parse_osc_cwd(b"7;file://host/x", PathNamespace::Posix), None);
+    }
+
+    /// r2-06: ConEmu's documented OSC 9;9 quotes the path, and Windows
+    /// Terminal's shell-integration snippets emit it that way (WT strips the
+    /// quotes): the tracked cwd is the path, never `"C:\x"` with its quotes
+    /// (a non-directory, so a restore fell back to the launch dir), and a
+    /// quoted POSIX path is not refused. Unquoted reports are unchanged.
+    #[test]
+    fn quoted_osc_9_9_paths_lose_their_quotes() {
+        use super::parse_osc_cwd;
+        use crate::state::PathNamespace;
+        assert_eq!(
+            parse_osc_cwd(b"9;9;\"C:\\Users\\alice\\proj\"", PathNamespace::Win).as_deref(),
+            Some(Path::new("C:\\Users\\alice\\proj"))
+        );
+        assert_eq!(
+            parse_osc_cwd(b"9;9;\"C:\\\"", PathNamespace::Win).as_deref(),
+            Some(Path::new("C:\\")),
+            "a quoted drive root keeps its root backslash"
+        );
+        assert_eq!(
+            parse_osc_cwd(b"9;9;\"/home/alice\"", PathNamespace::Posix).as_deref(),
+            Some(Path::new("/home/alice"))
+        );
+        assert_eq!(
+            parse_osc_cwd(b"9;9;C:\\Users\\alice", PathNamespace::Win).as_deref(),
+            Some(Path::new("C:\\Users\\alice"))
+        );
+    }
+
+    /// r2-06: the ingest splits a chunk just past each prompt end (133;B)
+    /// as well as each holder verb, so the prompt-end latch reads the
+    /// cursor AT the prompt end, not after type-ahead echoed in the same
+    /// read. Without either, one segment: the whole chunk.
+    #[test]
+    fn a_chunk_splits_just_past_each_prompt_end() {
+        let mut sc = crate::daemon::blocks::BlockScanner::new();
+        let prompt: &[u8] = b"\x1b]133;A\x07PS C:\\> \x1b]133;B\x07";
+        let chunk = [prompt, b"git status"].concat();
+        let events = sc.feed(&chunk);
+        assert_eq!(super::segment_ends(&events, chunk.len()), vec![prompt.len(), chunk.len()]);
+        let plain: &[u8] = b"just output\r\n";
+        let events = sc.feed(plain);
+        assert_eq!(super::segment_ends(&events, plain.len()), vec![plain.len()]);
+    }
+
+    fn scan(chunks: &[&[u8]], ns: crate::state::PathNamespace) -> Option<std::path::PathBuf> {
+        let out = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let mut sc = super::OscScanner::new(ns);
+        for c in chunks {
+            sc.feed(c, &out);
+        }
+        let got = out.lock().clone();
+        got
+    }
+
+    /// r2-06: an OSC 9;9 ended by ST (`ESC \` — cmd's own hook prompt ends
+    /// it that way) whose ESC is the LAST byte of a PTY read: the `\` opens
+    /// the next read. The split used to abort the sequence, losing that
+    /// prompt's cwd (and the synthetic block's cwd fill with it). Every
+    /// split point of the sequence yields the cwd.
+    #[test]
+    fn an_st_split_across_reads_still_reports_the_cwd() {
+        use crate::state::PathNamespace;
+        let seq: &[u8] = b"x\x1b]9;9;C:\\work\\proj\x1b\\\x1b]7717;tok;pre;7b7d\x1b\\$ ";
+        for cut in 0..=seq.len() {
+            let (a, b) = seq.split_at(cut);
+            assert_eq!(
+                scan(&[a, b], PathNamespace::Win).as_deref(),
+                Some(Path::new("C:\\work\\proj")),
+                "split at byte {cut}"
+            );
+        }
+        // Byte by byte, too.
+        let bytes: Vec<&[u8]> = seq.chunks(1).collect();
+        assert_eq!(scan(&bytes, PathNamespace::Win).as_deref(), Some(Path::new("C:\\work\\proj")));
+        // A split ESC that is NOT an ST still aborts, exactly as within one
+        // read: the aborted body is never reported, and the byte after it is
+        // judged from ground state (a later report still lands).
+        for tail in [&b"x\x07"[..], b"]9;9;C:\\x\x07", b"x\x1b]9;9;C:\\later\x07"] {
+            let whole = [&b"\x1b]9;9;C:\\bad\x1b"[..], tail].concat();
+            assert_eq!(
+                scan(&[b"\x1b]9;9;C:\\bad\x1b", tail], PathNamespace::Win),
+                scan(&[&whole], PathNamespace::Win),
+                "tail {tail:?}"
+            );
+        }
+        assert_eq!(scan(&[b"\x1b]9;9;C:\\bad\x1b", b"x\x07"], PathNamespace::Win), None);
+        // An unterminated report followed by `ESC ]`: the ESC that aborts
+        // it opens the next one (it used to be swallowed with the abort,
+        // losing the next report too), within one read and across two.
+        let back_to_back: &[u8] = b"\x1b]9;9;C:\\bad\x1b]9;9;C:\\good\x07";
+        for cut in 0..=back_to_back.len() {
+            let (a, b) = back_to_back.split_at(cut);
+            assert_eq!(
+                scan(&[a, b], PathNamespace::Win).as_deref(),
+                Some(Path::new("C:\\good")),
+                "back to back, split at byte {cut}"
+            );
+        }
+        assert_eq!(
+            scan(&[b"\x1b]9;9;C:\\bad\x1b", b"x\x1b]9;9;C:\\later\x07"], PathNamespace::Win).as_deref(),
+            Some(Path::new("C:\\later"))
+        );
     }
 }

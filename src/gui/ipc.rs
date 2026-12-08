@@ -54,6 +54,15 @@ pub struct IpcClient {
 /// (CLIENT_QUEUE_DEPTH 1024 × ≤64KiB = 64MB).
 const QUEUE_BYTE_CAP: usize = 64 * 1024 * 1024;
 
+/// r2-06: the longest one `IpcClient::send` may block. Sends run on the UI
+/// thread, and a daemon connection that stops reading (its thread parked
+/// on a PTY whose program stopped reading its input, say, under a big
+/// paste) used to block the WHOLE GUI for ever once the socket buffer
+/// filled. Past this the connection is given up (`connected` false) and
+/// the reconnect path takes over. Generous: a healthy daemon reads
+/// continuously, so only a stuck one ever gets near it.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Bytes one queued frame is accounted as (payload + a fixed overhead so
 /// payload-less frames still count).
 fn frame_cost(msg: &D2C) -> usize {
@@ -272,7 +281,8 @@ fn read_d2c<R: std::io::Read>(r: &mut R, scratch: &mut Vec<u8>) -> anyhow::Resul
 
 /// J14: the running service is of an OLDER protocol generation — what it
 /// sends cannot be read. Not a "not running": never spawn over it, never
-/// loop on decode failures; say so.
+/// loop on decode failures; say so. (r2-06 follow-up: a NEWER generation,
+/// which refuses this window, is said the same way.)
 #[derive(Debug)]
 pub struct ProtoSkew(pub String);
 
@@ -553,6 +563,15 @@ fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Judg
         if conn.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
             anyhow::bail!("daemon.json names protocol {} and port {}, where nothing listens: a stale record", info.proto, info.port);
         }
+        // r2-06 follow-up (integrated at round 2): a NEWER service, alive at
+        // its pid and listening on its port (the stale cases bailed above),
+        // refuses this window's `Hello2` by design and closes. Connecting
+        // anyway reconnected every 2s forever with nothing said; no legacy
+        // probe applies to a layout this build cannot know. Say so.
+        if info.proto > crate::protocol::PROTO {
+            log::warn!("{msg}");
+            return Err(ProtoSkew(msg).into());
+        }
         // R11-E (Astra 13): a listener row does not prove which socket
         // accepted THIS connection (shared bindings, a `::` that may or may
         // not take IPv4, a listener replaced before the probe). The server
@@ -585,8 +604,9 @@ fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Judg
     let sock = socket2::SockRef::from(&stream);
     let _ = sock.set_keepalive(true);
     let _ = sock.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(Duration::from_secs(15)));
-
     let mut writer = stream.try_clone()?;
+    // r2-06: sends are bounded (see SEND_TIMEOUT).
+    writer.set_write_timeout(Some(SEND_TIMEOUT))?;
     // Generation-carrying handshake (proto 12): the daemon needs to know we
     // re-attach ourselves on D2C::Reset so it suppresses its blind-size
     // Replay push in the restore resync (the width-mismatch garble fix). An
@@ -662,6 +682,12 @@ fn try_connect(ctx: egui::Context, info_path: &std::path::Path, judge: &dyn Judg
                     }
                 }
             }));
+            // r2-06: a connection the reader gives up on (the byte cap, a
+            // gone app side) is CLOSED now: `IpcClient.writer` still holds
+            // the socket until the reconnect replaces the client (2s+), and
+            // the daemon kept serializing and queueing frames into it
+            // meanwhile, nobody reading.
+            let _ = read_stream.shutdown(std::net::Shutdown::Both);
             connected_reader.store(false, Ordering::Relaxed);
             ctx.request_repaint();
         })?;
@@ -1477,6 +1503,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// r2-06 follow-up (integrated at round 2): a record of a NEWER service
+    /// whose pid is a live Pulse owning its port is said as such (ProtoSkew)
+    /// — never connected to (it refuses this window's Hello2, and the GUI
+    /// reconnected every 2s forever), never spawned over. A newer record
+    /// whose pid is gone is stale like any other: a service starts.
+    #[test]
+    fn a_newer_service_is_said_not_looped_on() {
+        let (dir, info_path) = older_record_on(None);
+        let mut rec: DaemonInfo = serde_json::from_slice(&std::fs::read(&info_path).unwrap()).unwrap();
+        rec.proto = crate::protocol::PROTO + 1;
+        std::fs::write(&info_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+        let err = connect_or_spawn_with(egui::Context::default(), &info_path, |_| panic!("never spawned over"), &owning(RecordedPid::Pulse))
+            .err()
+            .expect("refused");
+        assert!(err.is::<ProtoSkew>(), "{err}");
+        assert!(err.to_string().contains("newer"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Control: the same newer record behind a dead pid is stale.
+        let (dir, info_path) = older_record_on(None);
+        let mut rec: DaemonInfo = serde_json::from_slice(&std::fs::read(&info_path).unwrap()).unwrap();
+        rec.proto = crate::protocol::PROTO + 1;
+        std::fs::write(&info_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+        let spawned = AtomicUsize::new(0);
+        let mut seen = None;
+        let client = connect_or_spawn_with(egui::Context::default(), &info_path, |_| {
+            spawned.fetch_add(1, Ordering::SeqCst);
+            seen = Some(fake_current_service(info_path.clone(), "new-token"));
+            Ok(())
+        }, &judge_record)
+        .expect("a newer record behind a dead pid is stale");
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        assert_eq!(client.proto, crate::protocol::PROTO);
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// R10-E: "end it" names a pid only when it is proven to be pulse.exe AND
     /// to own the record's listening port; an unreadable answer is said as
     /// such, not as silence.
@@ -1708,5 +1770,98 @@ mod tests {
             RepaintDecision::Defer(_) => {}
             RepaintDecision::Immediate => panic!("36KiB within one window not throttled"),
         }
+    }
+
+    /// r2-06: a fake current-protocol service: it publishes its record,
+    /// accepts ONE connection, reads its Hello2, then hands the socket to
+    /// `then`. Returns the record's path.
+    fn r2_06_service(then: impl FnOnce(TcpStream) + Send + 'static) -> std::path::PathBuf {
+        let dir = k1_dir();
+        let info_path = dir.join("daemon.json");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let info = DaemonInfo {
+            port: l.local_addr().unwrap().port(),
+            token: "tok".into(),
+            pid: std::process::id(),
+            proto: crate::protocol::PROTO,
+        };
+        std::fs::write(&info_path, serde_json::to_vec(&info).unwrap()).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _hello: C2D = crate::protocol::read_frame(&mut s).unwrap();
+            then(s);
+        });
+        info_path
+    }
+
+    /// r2-06: a send to a daemon that stopped reading gives up within
+    /// SEND_TIMEOUT (the connection is declared lost and the reconnect path
+    /// takes over) instead of blocking the UI thread for ever once the
+    /// socket buffers fill.
+    #[test]
+    fn a_send_to_a_daemon_that_stopped_reading_gives_up() {
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<TcpStream>();
+        let info_path = r2_06_service(move |s| {
+            // Never reads again, never closes.
+            let _ = held_tx.send(s);
+        });
+        let client = try_connect(egui::Context::default(), &info_path, &judge_record).expect("connect");
+        let _held = held_rx.recv_timeout(Duration::from_secs(10)).expect("the service has the connection");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let paste = C2D::Input { id: Uuid::new_v4(), bytes: vec![b'x'; 1024 * 1024] };
+            let mut sends = 0;
+            while client.is_connected() && sends < 10_000 {
+                client.send(&paste);
+                sends += 1;
+            }
+            let _ = done_tx.send((client.is_connected(), sends));
+        });
+        let (connected, sends) = done_rx
+            .recv_timeout(SEND_TIMEOUT * 4)
+            .expect("a send into a stalled daemon must not block for ever");
+        assert!(!connected, "the connection is given up ({sends} sends)");
+    }
+
+    /// r2-06: when the reader drops the connection (here: the receive byte
+    /// cap, the app not draining), the socket CLOSES at once: the daemon
+    /// sees its end. The writer half used to keep it open until the client
+    /// was replaced, the daemon queueing frames into it meanwhile.
+    #[test]
+    fn a_connection_the_reader_drops_is_closed() {
+        let (end_tx, end_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let info_path = r2_06_service(move |mut s| {
+            // Floods past QUEUE_BYTE_CAP (the client drains nothing), then
+            // reads until the client's end closes.
+            let mut f = Vec::new();
+            write_frame(&mut f, &D2C::Output { id: Uuid::new_v4(), bytes: vec![b'x'; 1024 * 1024] }).unwrap();
+            let mut sent = 0usize;
+            while sent <= QUEUE_BYTE_CAP + 2 * 1024 * 1024 {
+                if std::io::Write::write_all(&mut s, &f).is_err() {
+                    break;
+                }
+                sent += f.len();
+            }
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut buf = [0u8; 64];
+            let r = match std::io::Read::read(&mut s, &mut buf) {
+                Ok(0) => Ok(()),
+                Ok(n) => Err(format!("{n} unexpected bytes")),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    Err("the client's end is still open".into())
+                }
+                Err(_) => Ok(()), // reset: closed too
+            };
+            let _ = end_tx.send(r);
+        });
+        let client = try_connect(egui::Context::default(), &info_path, &judge_record).expect("connect");
+        let r = end_rx.recv_timeout(Duration::from_secs(60)).expect("the service finished");
+        let t0 = Instant::now();
+        while client.is_connected() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "premise: the reader gave the connection up");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        r.expect("the dropped connection is closed while the client still exists");
+        drop(client);
     }
 }

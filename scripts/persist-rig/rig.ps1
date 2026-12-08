@@ -12,7 +12,8 @@
 # `down` stops that sshd, unregisters the distro and removes WorkDir.
 #
 # Safety: it only ever touches a distro whose name starts with pulse-ci-,
-# pulse-persist- or pulse-r2- (refuses anything else), never another distro.
+# pulse-persist-, pulse-r2- or pulse-probe- (refuses anything else), never
+# another distro.
 # Windows PowerShell 5.1 and pwsh 7 compatible.
 param(
     [Parameter(Mandatory)][ValidateSet('up', 'down')][string]$Action,
@@ -25,8 +26,8 @@ param(
 # Not 'Stop': Windows PowerShell 5.1 turns a native tool's stderr into
 # terminating errors under it. Failures are checked explicitly instead.
 $ErrorActionPreference = 'Continue'
-if ($Name -notmatch '^pulse-(ci|persist|r2)-[a-z0-9-]+$') {
-    throw "refusing: the rig distro name must start with pulse-ci-, pulse-persist- or pulse-r2- (got '$Name')"
+if ($Name -notmatch '^pulse-(ci|persist|r2|probe)-[a-z0-9-]+$') {
+    throw "refusing: the rig distro name must start with pulse-ci-, pulse-persist-, pulse-r2- or pulse-probe- (got '$Name')"
 }
 if (-not $WorkDir) {
     $tmp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }

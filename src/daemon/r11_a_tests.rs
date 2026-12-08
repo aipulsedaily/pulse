@@ -17,15 +17,26 @@ fn worst_spawn() -> bootstrap::HeldSpawn {
 }
 
 /// R11 (A5, Opus B R10-2): the longest promotion leaves a real margin in
-/// each payload line — pinned at ≥ 800 bytes under `NESTED_LINE_MAX`
+/// each payload line — pinned at ≥ 650 bytes under `NESTED_LINE_MAX`
 /// (itself unchanged, well inside Linux's 4095-byte canonical line). R10's
-/// plain rc left 105.
+/// plain rc left 105. History of the pin: 800 until round 2, when two
+/// hook-body additions landed together in the packed bash body — r2-08's
+/// fixes that keep the user's `$?`, aliases, DEBUG trap, extdebug and
+/// exported PROMPT_COMMAND intact (~150 bytes of a line), and r2-04's
+/// read-only `hist` reporter (`HIST_FN`, the composer's remote Up-arrow
+/// history). Lead decision at the round-2 integration: the pin is 650.
+/// Why that is still safe: `NESTED_LINE_MAX` (3800) itself sits ~296 bytes
+/// under the kernel's 4095-byte canonical line, so ≥ 650 here is ≥ 940
+/// bytes of real margin; and the typed-promotion lane that carries this
+/// packed body is off by default. Freeing more (shipping the hook functions
+/// with `declare -f` from the already-hooked shell instead of packed) is a
+/// persistence change, left for its own round.
 #[test]
 fn the_longest_promotion_leaves_line_headroom() {
     let s = bootstrap::typed_promotion_script("feedfacecafebeef", "c0ffee00c0ffee00", &worst_spawn(), &bootstrap::TypedExtras { login_root: true, ..Default::default() });
     let longest = bootstrap::nested_injection_with(&s).payload_lines().iter().map(String::len).max().unwrap();
     assert_eq!(bootstrap::NESTED_LINE_MAX, 3800, "the cap itself is not raised");
-    assert!(longest + 800 <= bootstrap::NESTED_LINE_MAX, "the longest promotion line is {longest} bytes: under 800 to spare");
+    assert!(longest + 650 <= bootstrap::NESTED_LINE_MAX, "the longest promotion line is {longest} bytes: under 650 to spare");
 }
 
 /// R11 (for B1-2, Astra 2): an attach-only promotion can never CREATE a

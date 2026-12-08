@@ -94,7 +94,12 @@ impl TerminalTheme {
                 _ => ansi256(i),
             },
             Color::Named(named) => match named {
-                NamedColor::Foreground | NamedColor::BrightForeground => self.foreground,
+                NamedColor::Foreground => self.foreground,
+                // Bold default-fg text (`bold_variant` promotes Foreground
+                // here) takes the top of the TEXT ramp — it used to fold
+                // back into `foreground`, making that promotion a no-op and
+                // leaving bold prose in man/git/cargo without its pop.
+                NamedColor::BrightForeground => self.bright[7],
                 NamedColor::Background => self.background,
                 NamedColor::Cursor => self.foreground,
                 NamedColor::Black => self.normal[0],
@@ -213,10 +218,40 @@ impl TerminalTheme {
 
 }
 
+/// WCAG 2.x relative luminance of an opaque colour.
+#[cfg(test)]
+pub(crate) fn rel_luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let s = f32::from(v) / 255.0;
+        if s <= 0.040_45 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// WCAG 2.x contrast ratio between two opaque colours (1..=21). The S3
+/// button tokens and the readable text tokens are pinned against it.
+#[cfg(test)]
+pub(crate) fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let (la, lb) = (rel_luminance(a), rel_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alacritty_terminal::vte::ansi::Rgb;
+
+    /// The contrast helper agrees with WCAG's own anchor values.
+    #[test]
+    fn contrast_ratio_matches_wcag_anchors() {
+        let black = c(0, 0, 0);
+        let white = c(255, 255, 255);
+        assert!((contrast_ratio(black, white) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(white, white) - 1.0).abs() < 1e-6);
+        // #767676 on white is the classic 4.54:1 AA boundary grey.
+        let r = contrast_ratio(c(0x76, 0x76, 0x76), white);
+        assert!((r - 4.54).abs() < 0.02, "{r}");
+    }
 
     fn lum(c: Color32) -> f32 {
         0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
@@ -266,6 +301,19 @@ mod tests {
             t.get_color(Color::Indexed(4)),
             "SGR 44 must not paint the vivid fg ACCENT as a cell fill"
         );
+    }
+
+    /// Bold default-fg text is a visible step brighter than plain default
+    /// fg (classic bold-as-bright for the default slot), while plain
+    /// default fg stays exactly the composer lane's TEXT.
+    #[test]
+    fn bold_default_fg_is_brighter() {
+        let t = TerminalTheme::default();
+        let plain = t.get_color(Color::Named(NamedColor::Foreground));
+        let bold = t.get_color(t.bold_variant(Color::Named(NamedColor::Foreground)));
+        assert_eq!(plain, c(0xe7, 0xe9, 0xef), "default fg is the lane's TEXT");
+        assert!(lum(bold) > lum(plain), "bold default fg must pop: {bold:?} vs {plain:?}");
+        assert_eq!(bold, t.get_color(Color::Indexed(15)), "it is the bright-white slot");
     }
 
     /// Apps that pick exact colors get exact colors, in both roles.
