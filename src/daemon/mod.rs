@@ -6337,19 +6337,51 @@ impl Core {
         if (c, r) == spawned {
             return;
         }
-        let unchanged = {
+        let was = {
             use alacritty_terminal::grid::Dimensions;
             let t = term.lock();
-            t.columns() == c as usize && t.screen_lines() == r as usize
+            (t.columns(), t.screen_lines())
         };
-        if !unchanged {
+        if was != (c as usize, r as usize) {
             #[cfg(test)]
             testpoint::hit_for("catch-up-resize", id);
-            let _ = master.resize(portable_pty::PtySize { rows: r, cols: c, pixel_width: 0, pixel_height: 0 });
-            // Conhost-parity grow — see do_resize.
+            // r3-10: the stream records its own geometry change (see
+            // `stamp_geometry`), BEFORE conhost can repaint at the new size.
+            self.stamp_geometry(id, was, (c, r));
+            // Conhost-parity grow, mirror FIRST — see do_resize.
             serialize::resize_conhost(&mut term.lock(), c as usize, r as usize);
+            #[cfg(test)]
+            testpoint::hit_for("pty-resize", id);
+            let _ = master.resize(portable_pty::PtySize { rows: r, cols: c, pixel_width: 0, pixel_height: 0 });
             log::info!("[resize] {id} {c}x{r} (post-spawn catch-up)");
         }
+    }
+
+    /// r3-10, the PTY-resize repaint bug: record a PTY geometry change IN
+    /// THE STREAM — journal + fanout, never the mirror (which `do_resize`
+    /// resizes itself) — as two XTWINOPS window-size reports: the size the
+    /// bytes so far were written at, then the size from here on.
+    ///
+    /// Every journal re-parse (the attach hint mapping that re-mints history
+    /// covers and exit chips, the dead/restore reconstruction, the restore
+    /// preface) follows the stream's own reports (`scratch_segments`) and
+    /// assumed "conhost stamps every resize repaint". It does not: the
+    /// inbox ConPTY repaints after `ResizePseudoConsole` WITHOUT a report
+    /// (sandbox journal, 2026-12-08: a 109x40 and a 205x74 repaint, neither
+    /// stamped). Parsed at the old size, the repaint's `CSI H` + N rows lands
+    /// on the wrong rows — rows duplicate in the reconstruction and every
+    /// block checkpoint drifts past verification, so the next attach (a GUI
+    /// restart, a second window, a restore) came back with NO covers, NO
+    /// exit chips and NO gutter. The daemon is the one party that knows the
+    /// true geometry at every byte, so it writes it down.
+    ///
+    /// Clients parse the reports as no-ops (CSI 8 t is unhandled by the VT
+    /// parser) and count them in their stream position, so block offsets
+    /// stay identical on both sides. Called with the session's `master`
+    /// held and NOTHING else; the journal lock (order 6, after `master`) is
+    /// released again before the caller's blocking ConPTY call.
+    fn stamp_geometry(&self, id: Uuid, was: (usize, usize), to: (u16, u16)) {
+        self.emit_output(id, &serialize::geometry_stamp(was, to));
     }
 
     fn do_resize(&self, id: Uuid, cols: u16, rows: u16) {
@@ -6394,12 +6426,34 @@ impl Core {
             // K13: the NEWEST desired size, read at the per-session
             // boundary — a resize overtaken by a newer one applies that.
             let (cols, rows) = self.size_want.lock().get(&id).copied().unwrap_or((cols, rows));
-            let unchanged = {
+            let was = {
                 use alacritty_terminal::grid::Dimensions;
                 let t = term.lock();
-                t.columns() == cols as usize && t.screen_lines() == rows as usize
+                (t.columns(), t.screen_lines())
             };
-            if !unchanged {
+            if was != (cols as usize, rows as usize) {
+                // r3-10: the stream records its own geometry change BEFORE
+                // the ConPTY call, so conhost's repaint at the new size can
+                // never precede it in the journal (`stamp_geometry`).
+                self.stamp_geometry(id, was, (cols, rows));
+                // Conhost-parity grow (serialize::resize_conhost): a raw
+                // alacritty rows-grow PULLS scrollback rows onto the screen —
+                // conhost never does, and its post-resize repaint then erases
+                // the pulled rows from the mirror screen while they are gone
+                // from mirror history too (content silently destroyed from
+                // every future attach serialization).
+                // r3-10 (Neon 10 #2): the mirror is resized BEFORE the PTY.
+                // Conhost repaints at the new size as soon as
+                // ResizePseudoConsole lands, and the reader thread may ingest
+                // that repaint before this thread gets back here: parsed into
+                // a still-old mirror, a taller repaint's row feeds scrolled
+                // real rows into history (doubles in every later attach). The
+                // term lock is released before the blocking ConPTY call.
+                let t0 = perf_t0.map(|_| Instant::now());
+                serialize::resize_conhost(&mut term.lock(), cols as usize, rows as usize);
+                let mirror_us = t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+                #[cfg(test)]
+                testpoint::hit_for("pty-resize", id);
                 let t0 = perf_t0.map(|_| Instant::now());
                 let _ = master.resize(portable_pty::PtySize {
                     rows,
@@ -6408,20 +6462,11 @@ impl Core {
                     pixel_height: 0,
                 });
                 let pty_us = t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
-                // Conhost-parity grow (serialize::resize_conhost): a raw
-                // alacritty rows-grow PULLS scrollback rows onto the screen —
-                // conhost never does, and its post-resize repaint then erases
-                // the pulled rows from the mirror screen while they are gone
-                // from mirror history too (content silently destroyed from
-                // every future attach serialization).
-                let t0 = perf_t0.map(|_| Instant::now());
-                serialize::resize_conhost(&mut term.lock(), cols as usize, rows as usize);
                 // One line per applied PTY resize so a storm is countable.
-                if let (Some(all), Some(t0)) = (perf_t0, t0) {
+                if let Some(all) = perf_t0 {
                     log::info!(
                         "[resize] {id} {cols}x{rows} save_us={save_us} pty_us={pty_us} \
-                         mirror_us={} total_us={} boot_ms={}",
-                        t0.elapsed().as_micros(),
+                         mirror_us={mirror_us} total_us={} boot_ms={}",
                         all.elapsed().as_micros(),
                         perf::boot_ms()
                     );

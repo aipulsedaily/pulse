@@ -12,7 +12,7 @@
 //! a user's real install (no `TC_DATA_DIR`) can never be staged, whatever its
 //! environment says (`gate`, unit-tested below).
 //!
-//! Spec grammar: `<stage>[,select=<name>][,ppp=<f>][,size=<w>x<h>][,native=<f>][,park=<x>:<y>]`
+//! Spec grammar: `<stage>[,select=<name>][,ppp=<f>][,size=<w>x<h>][,native=<f>][,park=<x>:<y>][,rezoom=<f>[:<f>...]]`
 //! - `select` selects the terminal with that exact name first;
 //! - `ppp` forces egui's pixels-per-point (the rig's `-Scale`: 1.0 is a
 //!   true 100% render, 1.5 is 150%, whatever the monitor's own scale) by
@@ -22,7 +22,11 @@
 //!   the rig reads from the system; a resize of a window parked off every
 //!   monitor never reaches the renderer, so the size must be right at birth);
 //! - `park` opens the window at that outer position (desktop pixels),
-//!   inactive and without a taskbar button, off the user's monitors.
+//!   inactive and without a taskbar button, off the user's monitors;
+//! - `rezoom` re-scales a LIVE, warmed-up window to each listed ppp in turn
+//!   (one step per `REZOOM_HOLD`) before the stage applies: the grid of the
+//!   shown terminal changes under existing output, as on a DPI change or a
+//!   window resize (the PTY-resize repaint is then on screen).
 //!
 //! Staged, the window also counts as focused (`raw_input`): the caret,
 //! the composer's arm and the PTY-resize gate behave as in a focused window
@@ -164,6 +168,7 @@ pub(super) struct Spec {
     pub size: Option<(f32, f32)>,
     pub native: f32,
     pub park: Option<(f32, f32)>,
+    pub rezoom: Vec<f32>,
 }
 
 /// The whole gate: a spec only when BOTH variables are set and non-empty
@@ -186,7 +191,7 @@ pub(super) fn from_env() -> Option<Spec> {
 fn parse(spec: &str) -> Option<Spec> {
     let mut parts = spec.split(',');
     let stage = Stage::parse(parts.next()?.trim())?;
-    let mut out = Spec { stage, select: None, ppp: None, size: None, native: 1.0, park: None };
+    let mut out = Spec { stage, select: None, ppp: None, size: None, native: 1.0, park: None, rezoom: Vec::new() };
     let scale = |v: &str| v.parse::<f32>().ok().filter(|z| (0.5..=4.0).contains(z));
     for p in parts {
         let (k, v) = p.split_once('=')?;
@@ -201,6 +206,11 @@ fn parse(spec: &str) -> Option<Spec> {
                     return None;
                 }
                 out.size = Some((w, h));
+            }
+            "rezoom" => {
+                for z in v.split(':') {
+                    out.rezoom.push(scale(z)?);
+                }
             }
             "park" => {
                 let (x, y) = v.split_once(':')?;
@@ -219,6 +229,9 @@ const SETTLE_FRAMES: u32 = 45;
 const APPLY_DEADLINE: Duration = Duration::from_secs(20);
 /// The longest the selected terminal is waited for (see the warm-up).
 const WARM_MAX: Duration = Duration::from_secs(8);
+/// How long each `rezoom` step is held (the grid commit's 500ms stability
+/// wait, the PTY resize and ConPTY's repaint all land well inside it).
+const REZOOM_HOLD: Duration = Duration::from_millis(2500);
 
 pub(super) struct ShotStage {
     spec: Spec,
@@ -232,6 +245,8 @@ pub(super) struct ShotStage {
     capture: Option<String>,
     t_sel: Option<Instant>,
     warm: bool,
+    /// The last `rezoom` step taken (None = none yet).
+    t_zoom: Option<Instant>,
 }
 
 impl ShotStage {
@@ -247,6 +262,7 @@ impl ShotStage {
             capture: None,
             t_sel: None,
             warm: false,
+            t_zoom: None,
         })
     }
 }
@@ -352,7 +368,68 @@ impl App {
             }
             sh.warm = true;
         }
+        if !sh.spec.rezoom.is_empty() {
+            if sh.t_zoom.is_some_and(|t| t.elapsed() < REZOOM_HOLD) {
+                return;
+            }
+            self.shot_dump("before rezoom step");
+            let ppp = sh.spec.rezoom.remove(0);
+            let native = ctx.native_pixels_per_point().unwrap_or(sh.spec.native);
+            ctx.set_zoom_factor(ppp / native);
+            // The forced-scale gate in `shot_stage_frame` now holds the new
+            // ppp (it skips frames until a scale lands, never fights it).
+            sh.spec.ppp = Some(ppp);
+            sh.t_zoom = Some(Instant::now());
+            sh.t0 = Instant::now();
+            return;
+        }
+        if sh.t_zoom.is_some_and(|t| t.elapsed() < REZOOM_HOLD) {
+            return;
+        }
+        if sh.t_zoom.take().is_some() {
+            self.shot_dump("after the last rezoom step");
+        }
         sh.applied = self.shot_stage_apply(ctx, sh.spec.stage);
+    }
+
+    /// `rezoom` diagnostics: the selected terminal's grid, block anchors,
+    /// covers and composer mode, into the sandbox gui.log.
+    fn shot_dump(&self, tag: &str) {
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::index::{Column, Line};
+        let Some(id) = self.selected else { return };
+        let Some(b) = self.terms.get(&id) else { return };
+        let grid = b.term.grid();
+        let row = |l: i32| -> String {
+            if l < -(grid.history_size() as i32) || l >= grid.screen_lines() as i32 {
+                return "<out of grid>".into();
+            }
+            let r = &grid[Line(l)];
+            (0..grid.columns()).map(|c| r[Column(c)].c).collect::<String>().trim_end().to_string()
+        };
+        let mode = self.composers.get(&id).map(|c| format!("{:?}", c.mode));
+        log::info!(
+            "[shot-dump] {tag}: grid {}x{} hist {} cur {:?} composer {mode:?}",
+            b.size.cols,
+            b.size.rows,
+            grid.history_size(),
+            grid.cursor.point
+        );
+        if let Some(bf) = &b.block_feed {
+            log::info!(
+                "[shot-dump]   feed stale={} prompt_end={:?} anchors={} covers={}",
+                bf.stale,
+                bf.prompt_end,
+                bf.anchors.len(),
+                bf.covers.len()
+            );
+            for a in &bf.anchors {
+                log::info!("[shot-dump]   anchor {} line {} end {:?}: {:?}", a.start_off, a.line, a.end_line, row(a.line));
+            }
+            for c in &bf.covers {
+                log::info!("[shot-dump]   cover line {} col {} cmd {:?}: {:?}", c.line, c.col, c.cmd, row(c.line));
+            }
+        }
     }
 
     /// Apply the stage; false = not possible yet (retried next frame).
@@ -592,6 +669,10 @@ mod tests {
         assert_eq!(s.size, Some((1280.0, 820.0)));
         assert_eq!(s.native, 1.25);
         assert_eq!(s.park, Some((-3000.0, -2000.0)));
+        assert!(s.rezoom.is_empty());
+        let z = parse("rest,rezoom=1.25:1.0").unwrap();
+        assert_eq!(z.rezoom, vec![1.25, 1.0]);
+        assert_eq!(parse("rest,rezoom=9"), None, "an out-of-range step is inert");
         assert_eq!(parse("rest").map(|s| s.native), Some(1.0));
         assert_eq!(parse("confirm-folder").map(|s| s.stage), Some(Stage::ConfirmFolder));
     }

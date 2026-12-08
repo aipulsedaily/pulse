@@ -32,8 +32,24 @@ use super::session::EventProxy;
 /// cursor rows below where conhost has it until the repaint heals it. Column
 /// changes keep full reflow semantics. Mirrors `TermBackend::grow_rows_conhost`
 /// (GUI side) — every Term that shadows a conhost must resize the same way.
+///
+/// r3-10, COLUMN changes (the live resize-repaint bug, sandbox-reproduced):
+/// alacritty reflows around the cursor — its row stays put, so unwrapping
+/// on a widen PULLS history rows onto the screen top and wrapping on a
+/// narrow PUSHES screen rows into history even with blank rows below.
+/// Conhost's buffer is just the viewport: it reflows TOP-anchored (content
+/// from row 0, the cursor wherever its cell lands, blank rows below; only
+/// overflow scrolls) and its repaint rewrites our screen to THAT layout.
+/// Left alone, every row stood off by the wrap delta: a widen lost the
+/// pulled rows under the repaint (`PS …> deploy.ps1` gone from the
+/// scrollback), a narrow doubled rows (in history AND repainted), and every
+/// cover, exit chip, gutter and the prompt end pointed one row off — covers
+/// dropped, the chip sat on the wrong row, the composer fell to manual. So
+/// after a column change the cursor row is aligned to conhost's: rows the
+/// reflow pulled go back to history, rows it pushed come back down.
 pub fn resize_conhost<L: EventListener>(term: &mut Term<L>, cols: usize, rows: usize) {
     let (cols, rows) = (cols.clamp(2, 1000), rows.clamp(2, 1000));
+    let conhost_row = conhost_cursor_row(term, cols, rows);
     if rows > term.screen_lines() {
         // Rows-grow as its own step, then the pull is undone: the pulled
         // count is exactly the cursor's downward displacement.
@@ -49,6 +65,72 @@ pub fn resize_conhost<L: EventListener>(term: &mut Term<L>, cols: usize, rows: u
         }
     }
     term.resize(TermSize::new(cols, rows));
+    if let Some(want) = conhost_row {
+        align_cursor_row(term, want, cols, rows);
+    }
+}
+
+/// r3-10: the row conhost's cursor lands on after reflowing its viewport to
+/// `cols` × `rows` — top-anchored: the screen's content from row 0 (row 0
+/// starts a line whatever wrapped into it: conhost has no history), each
+/// logical line taking ceil(len / cols) rows, the cursor at its cell's new
+/// row; content taller than the viewport keeps the cursor on the bottom
+/// row. Computed on the grid BEFORE the resize. None when the columns do
+/// not change (row-only resizes keep their exact rules above), under the
+/// alternate screen (never reflowed), or for an off-screen cursor.
+fn conhost_cursor_row<L>(term: &Term<L>, cols: usize, rows: usize) -> Option<i32> {
+    let g = term.grid();
+    let old_cols = g.columns();
+    if old_cols == cols || term.mode().contains(TermMode::ALT_SCREEN) {
+        return None;
+    }
+    let cur = g.cursor.point;
+    if cur.line.0 < 0 || cur.line.0 >= g.screen_lines() as i32 {
+        return None;
+    }
+    let wraps = |r: i32| g[Line(r)][Column(old_cols - 1)].flags.contains(Flags::WRAPLINE);
+    let mut before = 0usize; // rows the lines above the cursor's take
+    let mut r = 0i32;
+    loop {
+        let start = r;
+        let mut len = 0usize;
+        while r < cur.line.0 && wraps(r) {
+            len += old_cols;
+            r += 1;
+        }
+        if r == cur.line.0 {
+            // The cursor's own line: its cell offset into the line.
+            let offset = (r - start) as usize * old_cols + cur.column.0.min(old_cols);
+            return Some((before + offset / cols).min(rows - 1) as i32);
+        }
+        len += g[Line(r)].line_length().0;
+        before += len.div_ceil(cols).max(1);
+        r += 1;
+    }
+}
+
+/// r3-10: move the screen so the cursor sits on conhost's row `want`. Rows
+/// above it that the reflow PULLED out of history go back (scroll_up keeps
+/// them in scrollback); rows it PUSHED into history come back down through
+/// a rows-grow pull (alacritty's own history pull) undone by a shrink of the
+/// blank rows below the cursor — only when those rows ARE blank, so no
+/// content is ever cut.
+fn align_cursor_row<L: EventListener>(term: &mut Term<L>, want: i32, cols: usize, rows: usize) {
+    let cur = term.grid().cursor.point.line.0;
+    if cur > want {
+        let d = (cur - want) as usize;
+        let grid = term.grid_mut();
+        grid.scroll_up::<Color>(&(Line(0)..Line(rows as i32)), d);
+        grid.cursor.point.line -= d;
+        grid.saved_cursor.point.line = (grid.saved_cursor.point.line - d).max(Line(0));
+    } else if cur < want {
+        let d = ((want - cur) as usize).min(term.grid().history_size());
+        let blank_below = (rows - d..rows).all(|l| term.grid()[Line(l as i32)].line_length().0 == 0);
+        if d > 0 && blank_below {
+            term.resize(TermSize::new(cols, rows + d));
+            term.resize(TermSize::new(cols, rows));
+        }
+    }
 }
 
 /// Longest run of consecutive blank scrollback lines that survives
@@ -721,6 +803,15 @@ fn max_addressed_row(seg: &[u8]) -> usize {
         }
     }
     max
+}
+
+/// The daemon's own geometry record for a PTY resize (`Core::stamp_geometry`,
+/// r3-10): two XTWINOPS window-size reports, `was` (cols, rows) — the size
+/// every byte before it was written at, so a tail whose FIRST report this is
+/// still parses its head at the right size — then `to` (cols, rows), the
+/// size from here on. `winsz_reports` reads them like conhost's own.
+pub fn geometry_stamp(was: (usize, usize), to: (u16, u16)) -> Vec<u8> {
+    format!("\x1b[8;{};{}t\x1b[8;{};{}t", was.1, was.0, to.1, to.0).into_bytes()
 }
 
 /// Every `ESC[8;<rows>;<cols>t` in `raw`: (byte offset of the ESC, rows,
@@ -1754,6 +1845,53 @@ mod tests {
             1,
             "exactly ONE breathing row between the last output and the prompt: {lines:?}"
         );
+    }
+
+    /// The screen's rows (trimmed) and every history row, oldest first.
+    fn screen_and_history(t: &Term<EventProxy>) -> (Vec<String>, Vec<String>) {
+        let g = t.grid();
+        let row = |l: i32| {
+            (0..g.columns()).map(|c| g[Line(l)][Column(c)].c).collect::<String>().trim_end().to_string()
+        };
+        let hist = (-(g.history_size() as i32)..0).map(row).collect();
+        ((0..g.screen_lines() as i32).map(row).collect(), hist)
+    }
+
+    /// r3-10 (the live resize-repaint bug): a COLUMN change reflows the
+    /// screen TOP-anchored, the way conhost's viewport-only buffer does, so
+    /// the repaint that follows rewrites every row with what is already
+    /// there. Alacritty alone keeps the cursor's row: a widen pulled `h2`
+    /// out of history onto the screen top (where conhost's repaint then
+    /// overwrote it — the row was lost), a narrow pushed the long line's
+    /// head into history with blank rows still below (the repaint then
+    /// doubled it).
+    #[test]
+    fn resize_conhost_reflows_columns_like_conhost() {
+        // Widen with a wrapped line on screen.
+        let mut t = scratch_term(b"h1\r\nh2\r\nh3\r\nAAAAAAAAAAAAAAAAAA\r\nB\r\n$ ", 10, 5);
+        let (screen, hist) = screen_and_history(&t);
+        assert_eq!(screen, ["h3", "AAAAAAAAAA", "AAAAAAAA", "B", "$"], "premise");
+        assert_eq!(hist, ["h1", "h2"], "premise");
+        resize_conhost(&mut t, 20, 5);
+        let (screen, hist) = screen_and_history(&t);
+        assert_eq!(screen, ["h3", "AAAAAAAAAAAAAAAAAA", "B", "$", ""], "widen: top-anchored");
+        assert_eq!(hist, ["h1", "h2"], "widen: nothing pulled out of history");
+        assert_eq!((t.grid().cursor.point.line.0, t.grid().cursor.point.column.0), (3, 2));
+        // Narrow with room below the cursor.
+        let mut t = scratch_term(b"AAAAAAAAAAAAAAAAAA\r\nB\r\n$ ", 20, 5);
+        resize_conhost(&mut t, 10, 5);
+        let (screen, hist) = screen_and_history(&t);
+        assert_eq!(screen, ["AAAAAAAAAA", "AAAAAAAA", "B", "$", ""], "narrow: top-anchored");
+        assert!(hist.is_empty(), "narrow: nothing pushed into history: {hist:?}");
+        assert_eq!(t.grid().cursor.point.line.0, 3);
+        // Narrow on a full screen: conhost scrolls too (cursor on the
+        // bottom row) — the same layout alacritty makes.
+        let mut t = scratch_term(b"x1\r\nx2\r\nAAAAAAAAAAAAAAAAAA\r\nB\r\n$ ", 20, 4);
+        resize_conhost(&mut t, 10, 4);
+        let (screen, hist) = screen_and_history(&t);
+        assert_eq!(screen, ["AAAAAAAAAA", "AAAAAAAA", "B", "$"], "overflow keeps the bottom");
+        assert_eq!(hist, ["x1", "x2"]);
+        assert_eq!(t.grid().cursor.point.line.0, 3);
     }
 
     /// Conhost-parity grow: rows-growth must NOT pull scrollback onto the

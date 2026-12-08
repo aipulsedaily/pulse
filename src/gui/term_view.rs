@@ -262,6 +262,11 @@ struct ViewState {
     /// at grab time (UX MEDIUM-7). Consumes pointer events like toolbar_press
     /// so a thumb drag never starts a selection.
     scrollbar_drag: Option<f32>,
+    /// S5 (hover-only chrome): the display offset the scrollbar last saw,
+    /// and when (egui time) it last changed — a scroll shows the thumb for
+    /// `SCROLLBAR_LINGER` seconds even with the pointer elsewhere.
+    sb_offset: usize,
+    sb_scrolled_at: Option<f64>,
     /// A primary press began inside the jump-to-bottom pill: the release is
     /// the jump click, and selection/mouse-report never see either event
     /// (LOW-10 — the pill used to let the press fall through and clear the
@@ -818,10 +823,7 @@ fn hovered_block_layout(
     let h = TOOLBAR_H;
     let y = toolbar_top(sep_y, grid_rect);
 
-    let exit_label = rec
-        .exit
-        .filter(|e| *e != 0)
-        .map(|e| format!("exit {e}"));
+    let exit_label = rec.exit.filter(|e| *e != 0).map(exit_label);
     let dur = fmt_duration(
         rec.ended_ms
             .unwrap_or(rec.started_ms)
@@ -905,18 +907,42 @@ const CHIP_H: f32 = 15.0;
 /// Gap between the exit chip's right edge and the grid's right edge.
 const CHIP_RIGHT: f32 = 12.0;
 
-/// Exit chip geometry: right-aligned, vertically CENTRED on the failed
-/// block's command row (`row_top` .. `row_top + cell_h`). It used to be
-/// centred on the row's TOP edge — straddling the previous block's last
-/// output row, so "exit 1" read as belonging to the command above it.
-fn exit_chip_rect(grid_rect: Rect, row_top: f32, cell_h: f32, text_w: f32) -> Rect {
+/// Cells of air between a failed command's last glyph and its exit chip.
+const CHIP_GAP_CELLS: f32 = 2.0;
+
+/// Exit chip geometry: vertically CENTRED on the failed block's command row
+/// (`row_top` .. `row_top + cell_h`; centred on the row's TOP edge it
+/// straddled the previous block's last output row, so "exit 1" read as
+/// belonging to the command above it), and placed BESIDE the command —
+/// `CHIP_GAP_CELLS` after `text_end`, the x where the row's text ends. The
+/// chip used to be pinned to the grid's right edge, ~1000px from a short
+/// command on a wide window, so the eye never joined them (r3 judges). A
+/// command that runs too close to the edge for the chip to fit after it
+/// falls back to the right edge (never over the text, never clipped).
+fn exit_chip_rect(
+    grid_rect: Rect,
+    row_top: f32,
+    cell_h: f32,
+    text_w: f32,
+    text_end: f32,
+    cell_w: f32,
+) -> Rect {
     let cy = row_top + cell_h / 2.0;
     let w = text_w + 12.0;
-    let right = grid_rect.max.x - CHIP_RIGHT;
+    let right_most = grid_rect.max.x - CHIP_RIGHT;
+    let beside = text_end.max(grid_rect.min.x) + CHIP_GAP_CELLS * cell_w;
+    let left = if beside + w <= right_most { beside } else { right_most - w };
     Rect::from_min_max(
-        Pos2::new(right - w, cy - CHIP_H / 2.0),
-        Pos2::new(right, cy + CHIP_H / 2.0),
+        Pos2::new(left, cy - CHIP_H / 2.0),
+        Pos2::new(left + w, cy + CHIP_H / 2.0),
     )
+}
+
+/// The exit vocabulary every surface shares (the dashboard card, the
+/// Blocks panel, the history popup): `✕ code`. The main view has the room
+/// for any code, so it never caps a wide one (NTSTATUS, Ctrl+C) to a bare ✕.
+fn exit_label(code: i64) -> String {
+    format!("\u{2715} {code}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1953,6 +1979,15 @@ impl ScrollbarGeom {
 const THUMB_W_REST: f32 = 4.0;
 const THUMB_W_HOT: f32 = 6.0;
 
+/// Seconds the thumb stays visible after a scroll with the pointer away.
+const SCROLLBAR_LINGER: f64 = 1.2;
+
+/// S5: whether the scrollbar thumb shows — the pointer over the terminal,
+/// a live drag, or a scroll within `SCROLLBAR_LINGER`. Never at rest.
+fn scrollbar_shown(over: bool, dragging: bool, since_scroll: f64) -> bool {
+    over || dragging || since_scroll < SCROLLBAR_LINGER
+}
+
 /// The pointer x-lane owned by the scrollbar: the padding lane the thumb
 /// lives in plus a little grid-side slack (a 6px target is too thin to
 /// hit reliably on its own).
@@ -2618,6 +2653,8 @@ fn render(
     // blocks); the per-cell loop above gained zero work; shapes ride the
     // EXISTING vecs. `blocks` is Some only when blocks_active (hookless /
     // alt-screen / stale sessions never reach this).
+    // Failed blocks whose exit chip is due: (anchor line, row top, code).
+    let mut pending_chips: Vec<(i32, f32, i64)> = Vec::new();
     if let Some(bctx) = blocks {
         if let Some(feed) = backend.block_feed.as_ref() {
             let grid = backend.term.grid();
@@ -2699,42 +2736,11 @@ fn render(
                     if chrome.is_some_and(|c| c.start_off == a.start_off) {
                         continue;
                     }
-                    // Exit chip, right-aligned and centred on the command
-                    // row (clear of the scrollbar lane).
-                    let galley = painter.layout_no_wrap(
-                        format!("exit {}", rec.exit.unwrap_or(0)),
-                        FontId::proportional(10.0),
-                        DANGER,
-                    );
-                    let chip = exit_chip_rect(grid_rect, sep_y, cell_h, galley.size().x);
-                    let chip = chip.translate(Vec2::new(
-                        px(chip.min.x) - chip.min.x,
-                        px(chip.min.y) - chip.min.y,
-                    ));
-                    // Whole-chip-or-nothing at BOTH edges: a block whose
-                    // anchor sits on the last visible row would otherwise
-                    // paint a half-cut chip against the view's bottom.
-                    if chip.min.y >= grid_rect.min.y && chip.max.y <= grid_rect.max.y {
-                        // Opaque base under the translucent danger wash: a
-                        // chip over a long command row used to let the
-                        // glyphs beneath show through its label.
-                        chip_shapes.push(Shape::Rect(RectShape::filled(
-                            chip,
-                            CornerRadius::same(4),
-                            global_bg,
-                        )));
-                        chip_shapes.push(Shape::Rect(RectShape::filled(
-                            chip,
-                            CornerRadius::same(4),
-                            CHIP_BG,
-                        )));
-                        let gy = chip.center().y - galley.size().y / 2.0;
-                        chip_shapes.push(Shape::galley(
-                            Pos2::new(chip.min.x + 6.0, gy),
-                            galley,
-                            DANGER,
-                        ));
-                    }
+                    // Exit chip: placed beside the command once the covers
+                    // below have painted (a covered row's text ends where
+                    // its `❯ cwd cmd` galley ends, not where the raw
+                    // `PS …>` row underneath does).
+                    pending_chips.push((a.line, sep_y, rec.exit.unwrap_or(0)));
                 }
             }
         }
@@ -2759,6 +2765,9 @@ fn render(
     // Cover rows painted this frame (line, rect) — the hover-tint and
     // selection/search re-apply passes below need them.
     let mut covered_rows: Vec<(i32, Rect)> = Vec::new();
+    // Where each painted `❯ cwd cmd` history cover's text ends (line, x):
+    // the exit chip sits beside it.
+    let mut cover_text_end: Vec<(i32, f32)> = Vec::new();
     let sel_range = backend
         .term
         .selection
@@ -2878,6 +2887,7 @@ fn render(
                 // covered rows a touch softer than the output around them).
                 let first = cmd.lines().next().unwrap_or("");
                 let g = painter.layout_no_wrap(first.to_owned(), font.clone(), TEXT);
+                cover_text_end.push((c.line, px(x) + g.size().x));
                 painter.galley(
                     Pos2::new(px(x), px(rect.center().y - g.size().y / 2.0)),
                     g,
@@ -2958,7 +2968,44 @@ fn render(
         }
     }
 
-    // Exit chips (signal chrome — must win over covers).
+    // Exit chips (signal chrome — must win over covers), beside their
+    // command: a painted cover's text end, else the raw row's own length.
+    for (line, sep_y, code) in pending_chips {
+        let text_end = cover_text_end
+            .iter()
+            .find(|(l, _)| *l == line)
+            .map(|&(_, x)| x)
+            .unwrap_or_else(|| {
+                let len = backend.term.grid()[GridLine(line)].line_length().0;
+                px(origin.x + cell_w * len as f32)
+            });
+        let galley =
+            painter.layout_no_wrap(exit_label(code), FontId::proportional(11.0), DANGER);
+        let chip = exit_chip_rect(grid_rect, sep_y, cell_h, galley.size().x, text_end, cell_w);
+        let chip = chip.translate(Vec2::new(
+            px(chip.min.x) - chip.min.x,
+            px(chip.min.y) - chip.min.y,
+        ));
+        // Whole-chip-or-nothing at BOTH edges: a block whose anchor sits on
+        // the last visible row would otherwise paint a half-cut chip
+        // against the view's bottom.
+        if chip.min.y >= grid_rect.min.y && chip.max.y <= grid_rect.max.y {
+            // Opaque base under the translucent danger wash: a chip over a
+            // long command row used to let the glyphs beneath show through.
+            chip_shapes.push(Shape::Rect(RectShape::filled(
+                chip,
+                CornerRadius::same(4),
+                global_bg,
+            )));
+            chip_shapes.push(Shape::Rect(RectShape::filled(
+                chip,
+                CornerRadius::same(4),
+                CHIP_BG,
+            )));
+            let gy = chip.center().y - galley.size().y / 2.0;
+            chip_shapes.push(Shape::galley(Pos2::new(chip.min.x + 6.0, gy), galley, DANGER));
+        }
+    }
     painter.extend(chip_shapes.drain(..));
 
     // Floating scrollbar (T9): a thin thumb in the right padding lane. Same
@@ -2967,8 +3014,40 @@ fn render(
     // covers so the thumb is never notched. Width and brightness EASE
     // between rest / near / drag (they used to snap 4px→8px on the first
     // hover pixel) — quiet at rest, clearly grabbable when approached.
+    //
+    // S5, hover-only chrome: the thumb is a control, not a signal, so it is
+    // INVISIBLE at rest. It fades in while the pointer is over the terminal
+    // (grid or its lane), while it is dragged, and for SCROLLBAR_LINGER after
+    // any scroll (a wheel, a jump, output while scrolled back) — the moment
+    // the position it reports means something. It used to sit at alpha 36
+    // permanently, the one piece of chrome on a resting terminal.
+    let now = ctx.input(|i| i.time);
+    if display_offset != vs.sb_offset {
+        vs.sb_offset = display_offset;
+        vs.sb_scrolled_at = Some(now);
+    }
     if let Some(geom) = ScrollbarGeom::compute(backend, grid_rect) {
         let dragging = vs.scrollbar_drag.is_some();
+        let region = Rect::from_min_max(
+            grid_rect.min,
+            Pos2::new(grid_rect.max.x + PAD_R, grid_rect.max.y),
+        );
+        let over = ctx.pointer_latest_pos().is_some_and(|p| {
+            region.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == painter.layer_id())
+        });
+        let since_scroll = vs.sb_scrolled_at.map_or(f64::INFINITY, |t| now - t);
+        let recent = since_scroll < SCROLLBAR_LINGER;
+        if recent && !over && !dragging {
+            // Wake for the fade-out once the linger ends.
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                SCROLLBAR_LINGER - since_scroll,
+            ));
+        }
+        let shown = ctx.animate_bool_with_time(
+            widget_id.with("sb_shown"),
+            scrollbar_shown(over, dragging, since_scroll),
+            HOVER_T,
+        );
         // "Near" IS the press lane (it used to widen 6px before the lane
         // started, so a click on the visibly-widened thumb selected text
         // instead), and only for a pointer on the grid's own layer — not one
@@ -2980,13 +3059,15 @@ fn render(
             });
         let t = ctx.animate_bool_with_time(widget_id.with("sb_near"), near, HOVER_T);
         let w = THUMB_W_REST + (THUMB_W_HOT - THUMB_W_REST) * t;
-        let alpha = if dragging { 84.0 } else { 36.0 + (64.0 - 36.0) * t };
-        let thumb = geom.thumb(grid_rect, display_offset, w);
-        lane_painter.rect_filled(
-            thumb,
-            CornerRadius::same((w / 2.0).round() as u8),
-            Color32::from_white_alpha(alpha as u8),
-        );
+        let alpha = if dragging { 84.0 } else { 36.0 + (64.0 - 36.0) * t } * shown;
+        if alpha >= 1.0 {
+            let thumb = geom.thumb(grid_rect, display_offset, w);
+            lane_painter.rect_filled(
+                thumb,
+                CornerRadius::same((w / 2.0).round() as u8),
+                Color32::from_white_alpha(alpha as u8),
+            );
+        }
     }
 
     // Jump-to-bottom pill (T9 / D33) replaces the old "N lines back" box.
@@ -3320,11 +3401,25 @@ mod tests {
     #[test]
     fn exit_chip_centres_on_command_row() {
         let row_top = 300.0;
-        let chip = exit_chip_rect(grid(), row_top, CELL_H, 30.0);
+        let chip = exit_chip_rect(grid(), row_top, CELL_H, 30.0, 200.0, CELL_W);
         assert_eq!(chip.center().y, row_top + CELL_H / 2.0);
         assert!(chip.min.y >= row_top && chip.max.y <= row_top + CELL_H);
-        assert_eq!(chip.max.x, grid().max.x - CHIP_RIGHT);
         assert_eq!(chip.width(), 42.0);
+    }
+
+    /// r3-10: the chip sits BESIDE its command (two cells after the text),
+    /// not at the grid's right edge ~1000px away; a command running to the
+    /// edge falls back to the right edge, never over the text or clipped.
+    #[test]
+    fn exit_chip_sits_beside_its_command() {
+        let g = grid();
+        let chip = exit_chip_rect(g, 300.0, CELL_H, 30.0, 200.0, CELL_W);
+        assert_eq!(chip.min.x, 200.0 + 2.0 * CELL_W, "two cells after the text");
+        let long = exit_chip_rect(g, 300.0, CELL_H, 30.0, g.max.x - 20.0, CELL_W);
+        assert_eq!(long.max.x, g.max.x - CHIP_RIGHT, "no room: right edge");
+        assert!(long.min.x >= g.min.x);
+        assert_eq!(exit_label(101), "\u{2715} 101", "the dashboard/Blocks vocabulary");
+        assert_eq!(exit_label(-1073741510), "\u{2715} -1073741510");
     }
 
     /// Polish 05: the hover toolbar stays WHOLE inside the view at both
@@ -4096,6 +4191,10 @@ mod tests {
         last_repaint: std::time::Duration,
         /// An open scrollback search.
         search: Option<RegexSearch>,
+        /// Block records (non-empty = blocks active: gutter, exit chips).
+        recs: Vec<BlockRec>,
+        /// Egui time of the next frame (None = egui's own clock).
+        time: Option<f64>,
     }
 
     impl Rig {
@@ -4111,6 +4210,8 @@ mod tests {
                 cover_line: None,
                 last_repaint: std::time::Duration::MAX,
                 search: None,
+                recs: Vec::new(),
+                time: None,
             }
         }
 
@@ -4136,6 +4237,7 @@ mod tests {
                 )),
                 events,
                 modifiers,
+                time: self.time,
                 ..Default::default()
             };
             let font = FontId::monospace(14.0);
@@ -4157,7 +4259,8 @@ mod tests {
                     self.ppp,
                     self.search.as_mut(),
                     None,
-                    None,
+                    (!self.recs.is_empty())
+                        .then(|| BlockViewCtx { recs: &self.recs, can_rerun: false }),
                     self.cover_line,
                     ViewOpts::default(),
                 );
@@ -4682,6 +4785,162 @@ mod tests {
         let mut acc = 0.0;
         let fwd: f32 = (0..4).map(|_| wheel_lines(&mut acc, 5.0, 16.0)).sum();
         assert_eq!(fwd, 1.0);
+    }
+
+    fn failed_rec(start_off: u64, code: i64) -> BlockRec {
+        BlockRec {
+            epoch: 1,
+            n: 1,
+            cmd: ".\\fail.ps1".into(),
+            cwd: None,
+            exit: Some(code),
+            started_ms: 0,
+            ended_ms: Some(1),
+            start_off,
+            end_off: Some(start_off + 10),
+            truncated: false,
+            shell: 0,
+        }
+    }
+
+    /// A short failed command on row 0 of an 80-col grid, its block anchor
+    /// and record (exit 101) — the main view's failure chrome fixture.
+    fn failed_block_backend() -> TermBackend {
+        let mut b = backend_with_lines(10, 0);
+        b.advance(b"PS C:\\> .\\fail.ps1\r\nboom\r\nPS C:\\> ");
+        b.enable_block_scan();
+        b.block_feed.as_mut().unwrap().anchors.push(
+            crate::gui::term_backend::BlockAnchor { start_off: 10, line: 0, end_line: Some(2) },
+        );
+        b
+    }
+
+    /// The painted exit chip's label shape.
+    fn chip_label(shapes: &[Shape]) -> egui::epaint::TextShape {
+        let found = glyphs_of(shapes, "\u{2715} 101");
+        assert_eq!(found.len(), 1, "one `✕ 101` chip");
+        found[0].clone()
+    }
+
+    /// r3-10 (judges: "the exit chip floats ~1000-1100px from its block"):
+    /// the chip is painted two cells after the command's last glyph, in the
+    /// `✕ code` vocabulary of the dashboard and the Blocks panel. It used to
+    /// be pinned to the grid's right edge as "exit 101".
+    #[test]
+    fn exit_chip_paints_beside_the_command() {
+        let mut b = failed_block_backend();
+        let mut rig = Rig::new();
+        rig.recs = vec![failed_rec(10, 101)];
+        let (_, shapes) = rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+        assert!(glyphs_of(&shapes, "exit 101").is_empty(), "the old vocabulary is gone");
+        let label = chip_label(&shapes);
+        // `PS C:\> .\fail.ps1` is 18 cells; the chip starts 2 cells later
+        // and its label 6pt inside it.
+        let want = PAD_L + 20.0 * CELL_W + 6.0;
+        assert!(
+            (label.pos.x - want).abs() <= 1.0,
+            "chip beside the command: label at x={} (want ≈{want})",
+            label.pos.x
+        );
+    }
+
+    /// r3-10: on a COVERED command row the chip follows the painted
+    /// `❯ cwd cmd` text, not the raw `PS …>` row under the cover.
+    #[test]
+    fn exit_chip_follows_a_history_cover() {
+        let mut b = failed_block_backend();
+        b.block_feed.as_mut().unwrap().covers.push(crate::gui::term_backend::PresCover {
+            line: 0,
+            col: 8,
+            cwd: Some("C:\\a-much-longer-working-folder".into()),
+            cmd: Some(".\\fail.ps1".into()),
+            sig: None,
+        });
+        let mut rig = Rig::new();
+        rig.recs = vec![failed_rec(10, 101)];
+        let (_, shapes) = rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+        let label = chip_label(&shapes);
+        let cmd = glyphs_of(&shapes, ".\\fail.ps1");
+        assert_eq!(cmd.len(), 1, "the cover painted its command");
+        let cmd_end = cmd[0].pos.x + cmd[0].galley.size().x;
+        let want = cmd_end + 2.0 * CELL_W + 6.0;
+        assert!(
+            (label.pos.x - want).abs() <= 1.0,
+            "chip after the cover's command: label at x={} (want ≈{want})",
+            label.pos.x
+        );
+    }
+
+    /// The thumb shapes painted in the scrollbar lane (right of the grid).
+    fn thumbs(shapes: &[Shape], b: &TermBackend) -> usize {
+        let grid_right = PAD_L + b.size.cols as f32 * CELL_W;
+        shapes
+            .iter()
+            .filter(|s| match s {
+                Shape::Rect(r) => {
+                    r.rect.min.x >= grid_right - 0.5
+                        && r.fill.r() == r.fill.g()
+                        && r.fill.g() == r.fill.b()
+                        && r.fill.a() > 0
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    /// r3-10, S5 (hover-only chrome): the scrollbar thumb is INVISIBLE on a
+    /// resting terminal (it sat at alpha 36 forever, the one piece of
+    /// chrome on screen), and fades in with the pointer over the terminal.
+    #[test]
+    fn scrollbar_hides_at_rest_and_shows_on_hover() {
+        let mut b = backend_with_lines(10, 200);
+        let mut rig = Rig::new();
+        for i in 0..20 {
+            rig.time = Some(i as f64 * 0.05);
+            let (_, shapes) = rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+            assert_eq!(thumbs(&shapes, &b), 0, "no thumb at rest (frame {i})");
+        }
+        let over = egui::Event::PointerMoved(cell_pos(10, 3));
+        let mut seen = 0;
+        for i in 20..40 {
+            rig.time = Some(i as f64 * 0.05);
+            let (_, shapes) = rig.frame(&mut b, vec![over.clone()], egui::Modifiers::NONE);
+            seen = thumbs(&shapes, &b);
+        }
+        assert_eq!(seen, 1, "the thumb shows with the pointer over the terminal");
+    }
+
+    /// S5: a scroll shows the thumb for a moment with the pointer away, and
+    /// it hides again after the linger.
+    #[test]
+    fn scrollbar_shows_briefly_after_a_scroll() {
+        assert!(!scrollbar_shown(false, false, f64::INFINITY), "rest");
+        assert!(scrollbar_shown(true, false, f64::INFINITY), "hover");
+        assert!(scrollbar_shown(false, true, f64::INFINITY), "drag");
+        assert!(scrollbar_shown(false, false, 0.3), "just scrolled");
+        assert!(!scrollbar_shown(false, false, SCROLLBAR_LINGER + 0.01), "linger over");
+        let mut b = backend_with_lines(10, 200);
+        let mut rig = Rig::new();
+        rig.time = Some(0.0);
+        rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+        let mut out = Vec::new();
+        b.scroll(5, &mut out);
+        let mut shown_at = None;
+        for i in 1..12 {
+            rig.time = Some(i as f64 * 0.05);
+            let (_, shapes) = rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+            if thumbs(&shapes, &b) > 0 {
+                shown_at.get_or_insert(i);
+            }
+        }
+        assert!(shown_at.is_some(), "a scroll reveals the thumb");
+        let mut last = 1;
+        for i in 0..30 {
+            rig.time = Some(0.6 + SCROLLBAR_LINGER + i as f64 * 0.05);
+            let (_, shapes) = rig.frame(&mut b, Vec::new(), egui::Modifiers::NONE);
+            last = thumbs(&shapes, &b);
+        }
+        assert_eq!(last, 0, "hidden again after the linger");
     }
 
     /// BUG (r2-10): the scrollbar's 10pt grid-side slack claimed every
