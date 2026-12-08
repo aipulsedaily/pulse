@@ -3299,9 +3299,13 @@ fn row_needs_you(t: &str) -> bool {
     }
     // r3-04: the slot may be followed by the read's own `: ` / `? `
     // (PowerShell's `Read-Host` appends `: `; `read -p "… [y/N]? "`).
-    let tail = t.trim_end().trim_end_matches([':', '?']).trim_end();
+    // (Neon r3-04 #2: the fullwidth `：`/`？` and a box border too.)
+    let tail = t.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(c, ':' | '?' | '\u{ff1a}' | '\u{ff1f}' | '\u{2502}' | '\u{2503}' | '\u{2551}')
+    });
     t.contains("Do you want")
-        && ["[Y/n]", "[y/N]", "[y/n]", "[Y/N]", "(y/n)", "(Y/n)", "(y/N)"]
+        && ["[Y/n]", "[y/N]", "[y/n]", "[Y/N]", "(y/n)", "(Y/n)", "(y/N)", "(Y/N)"]
             .iter()
             .any(|s| tail.ends_with(s))
 }
@@ -3665,6 +3669,8 @@ mod tests {
             "Do you want to deploy release 2.14.0 to prod-bot-1? [y/N]:",
             "Do you want to deploy release 2.14.0 to prod-bot-1? [y/N]: ",
             "Do you want to continue [Y/n]? ",
+            "Do you want to overwrite it? (Y/N) ",
+            "Do you want to continue? [Y/n]\u{ff1a}",
         ] {
             assert!(row_needs_you(yes), "{yes}");
         }
@@ -3675,6 +3681,7 @@ mod tests {
             "\u{25cf} Bash(systemctl restart bot)",
             "1. Yes",
             "Do you want [y/N] support? It ships in 2.0.",
+            "Do you want to deploy release 2.14.0 to prod-bot-1? [y/N]: y",
         ] {
             assert!(!row_needs_you(no), "{no}");
         }

@@ -268,12 +268,173 @@ impl App {
     /// "the link to Pulse's background service is down"), with its body, so
     /// this branch builds alone. INTEGRATION: replace the call sites with
     /// `self.disconnected()` and delete this.
-    fn s1_link_down(&self) -> bool {
+    pub(super) fn s1_link_down(&self) -> bool {
         let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
         let first_pending = self.ipc.is_none()
             && self.connecting.is_some()
             && self.last_daemon_pid.is_none()
             && !self.first_connect_done;
         !connected && !first_pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::prompt_detect::classify_row;
+    use std::time::Duration;
+
+    fn rec(exit: Option<i64>, closed: bool) -> BlockRec {
+        BlockRec {
+            epoch: 1,
+            n: 0,
+            cmd: "./deploy.sh".into(),
+            cwd: None,
+            exit,
+            started_ms: 0,
+            ended_ms: closed.then_some(1),
+            start_off: 0,
+            end_off: closed.then_some(1),
+            truncated: false,
+            shell: 0,
+        }
+    }
+
+    /// One colour per state, and the signals never share a colour with the
+    /// quiet states (the round-2 titlebar painted "running" in SUCCESS
+    /// green beside a grey idle row).
+    #[test]
+    fn one_colour_and_one_word_per_state() {
+        use TermState::*;
+        let all = [Running, NeedsYou, Failed, Idle, Asleep, Exited, Disconnected];
+        let words: std::collections::HashSet<_> = all.iter().map(|s| s.word()).collect();
+        assert_eq!(words.len(), all.len(), "one word each");
+        assert_eq!(NeedsYou.colour(), super::super::ATTENTION);
+        assert_eq!(Failed.colour(), super::super::DANGER);
+        assert_eq!(Running.colour(), super::super::ACCENT);
+        for quiet in [Idle, Asleep, Exited, Disconnected] {
+            for loud in [Running, NeedsYou, Failed] {
+                assert_ne!(quiet.colour(), loud.colour(), "{quiet:?} vs {loud:?}");
+            }
+        }
+        assert!(
+            all.iter().all(|s| s.colour() != super::super::SUCCESS),
+            "no green state dot"
+        );
+    }
+
+    /// Precedence: Asleep > Disconnected > Exited > NeedsYou > Running >
+    /// Failed > Idle.
+    #[test]
+    fn state_precedence() {
+        use Activity as A;
+        use TermState as S;
+        assert_eq!(state_from(A::Asleep, true, true), S::Asleep);
+        assert_eq!(state_from(A::NeedsYou, true, false), S::Disconnected);
+        assert_eq!(state_from(A::Dead, true, false), S::Disconnected);
+        assert_eq!(state_from(A::Dead, false, true), S::Exited);
+        assert_eq!(state_from(A::NeedsYou, false, true), S::NeedsYou);
+        assert_eq!(state_from(A::Working, false, true), S::Running);
+        assert_eq!(state_from(A::Idle, false, true), S::Failed);
+        assert_eq!(state_from(A::Idle, false, false), S::Idle);
+    }
+
+    /// Failed = the newest command closed non-zero; a Ctrl+C is the user's
+    /// own act, and a running newest command is not a failure.
+    #[test]
+    fn failed_is_the_newest_closed_non_zero_non_interrupt() {
+        assert!(last_command_failed(&[rec(Some(101), true)]));
+        assert!(last_command_failed(&[rec(Some(-1), true)]));
+        assert!(!last_command_failed(&[rec(Some(0), true)]));
+        assert!(!last_command_failed(&[rec(None, true)]), "unknown exit");
+        assert!(!last_command_failed(&[rec(Some(1), false)]), "still running");
+        assert!(!last_command_failed(&[rec(Some(130), true)]), "bash Ctrl+C");
+        assert!(
+            !last_command_failed(&[rec(Some(-1_073_741_510), true)]),
+            "Windows Ctrl+C"
+        );
+        assert!(!last_command_failed(&[rec(Some(3_221_225_786), true)]), "unsigned");
+        assert!(
+            !last_command_failed(&[rec(Some(2), true), rec(Some(0), true)]),
+            "the NEXT command's success clears it"
+        );
+        assert!(!last_command_failed(&[]));
+    }
+
+    fn busy() -> AskGate {
+        AskGate {
+            live: true,
+            busy: true,
+            ..Default::default()
+        }
+    }
+
+    /// The attention gates over the composer's own classifier.
+    #[test]
+    fn ask_gates() {
+        let now = Instant::now();
+        let quiet = Some(now - Duration::from_secs(5));
+        let yn = classify_row("Continue? [y/N]", 0);
+        let read_host =
+            classify_row("Do you want to deploy release 2.14.0 to prod-bot-1? [y/N]:", 0);
+        let pw = classify_row("[sudo] password for alice:", 0);
+        let host = classify_row(
+            "Are you sure you want to continue connecting (yes/no/[fingerprint])?",
+            0,
+        );
+        let any = classify_row("Press any key to continue . . .", 0);
+        let free = classify_row("What is the project name?", 0);
+        for p in [yn, read_host, pw, host, any, free] {
+            assert!(p.is_some(), "premise: classified");
+        }
+        let yields = |c, g, last| matches!(ask_verdict(c, g, last, now), Verdict::Yield(_));
+        // A running command: every classified question.
+        for p in [yn, read_host, pw, host, any, free] {
+            assert!(yields(p, busy(), quiet), "{p:?}");
+        }
+        // Inside an agent CLI: the unmistakable shapes only.
+        let cli = AskGate { cli: true, ..busy() };
+        assert!(yields(yn, cli, quiet) && yields(pw, cli, quiet));
+        assert!(!yields(free, cli, quiet), "an agent's prose is not a question");
+        // Pre-shell (ssh auth, unhooked): unmistakable only.
+        let pre = AskGate {
+            live: true,
+            pre_shell: true,
+            ..Default::default()
+        };
+        assert!(yields(pw, pre, quiet) && yields(host, pre, quiet) && yields(read_host, pre, quiet));
+        assert!(!yields(free, pre, quiet));
+        // An idle hooked shell at its prompt: never.
+        let idle = AskGate {
+            live: true,
+            ..Default::default()
+        };
+        for p in [yn, pw, host, any, free] {
+            assert!(!yields(p, idle, quiet), "{p:?}");
+        }
+        // Dead, alt-screen, a self-reporting agent: never.
+        assert!(!yields(yn, AskGate { live: false, ..busy() }, quiet));
+        assert!(!yields(yn, AskGate { alt: true, ..busy() }, quiet));
+        assert!(!yields(yn, AskGate { agent_reports: true, ..busy() }, quiet));
+        // The quiet window: still streaming → Pending at the prompt's own
+        // quiet; nothing live since attach counts as quiet.
+        let streaming = Some(now);
+        assert!(matches!(ask_verdict(free, busy(), streaming, now), Verdict::Pending(_)));
+        assert!(matches!(ask_verdict(yn, busy(), streaming, now), Verdict::Pending(_)));
+        assert!(yields(pw, busy(), streaming), "a secret yields at once");
+        assert!(yields(free, busy(), None));
+        assert!(matches!(ask_verdict(None, busy(), quiet, now), Verdict::None));
+    }
+
+    /// The gate from the hook counters: busy = the latest hook event was an
+    /// exec (or an open record), pre-shell = no hook event yet.
+    #[test]
+    fn gate_from_counters() {
+        let g = |c, open| AskGate::from_counters(true, false, c, open, false, false);
+        assert!(g(HookCounters::exec_last(1, 1), false).busy);
+        assert!(!g(HookCounters::prompt_last(2, 1), false).busy);
+        assert!(g(HookCounters::prompt_last(2, 0), true).busy, "cmd.exe: the open record");
+        assert!(g(HookCounters::default(), false).pre_shell);
+        assert!(!g(HookCounters::prompt_last(1, 0), false).pre_shell);
     }
 }

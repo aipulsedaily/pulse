@@ -360,7 +360,11 @@ pub(crate) fn classify(p: &CursorProbe) -> Option<Prompt> {
     if let Some(found) = classify_row(&p.text, p.gap) {
         return Some(found);
     }
-    p.menu_hint.then(|| Prompt::new(PromptKind::Menu, true))
+    // r3-04 (Neon #12): a menu's hint left within reach of the shell prompt
+    // that came back after it (`gh auth login` exited inside an unhooked
+    // `sudo su`) is not a menu on the prompt.
+    (p.menu_hint && !looks_like_shell_prompt(&p.text, p.gap))
+        .then(|| Prompt::new(PromptKind::Menu, true))
 }
 
 /// Normalize a row's tail: fullwidth `：`/`？` to ASCII, and a box-drawing
@@ -852,7 +856,9 @@ fn letter_word_choice(t: &str) -> Option<Prompt> {
     let has = |c: char| run.contains(&c);
     Some(Prompt {
         yes: has('y') || has('Y'),
-        no: has('n'),
+        // r3-04 (Neon #13): certbot's `(Y)es/(N)o:` capitalises both; the
+        // lowercase-only test dropped the No answer and made Yes primary.
+        no: has('n') || has('N'),
         ..Prompt::new(PromptKind::Confirm, true)
     })
 }
@@ -1349,5 +1355,32 @@ mod tests {
             r"Enter passphrase for C:\Users\alice/.ssh/id_ed25519:"
         ));
         assert!(is_secret("Enter password (user:root):"));
+    }
+
+    /// r3-04 (Neon #13): `(Y)es/(N)o:` offers both answers, neither pushed.
+    #[test]
+    fn capital_letter_word_menus_offer_no() {
+        let p = classify_row("(Y)es/(N)o: ", 1).expect("a confirm");
+        assert!(p.yes && p.no, "{p:?}");
+        let labels: Vec<_> = quick_answers(&p).iter().map(|a| (a.label, a.primary)).collect();
+        assert_eq!(labels, vec![("Yes", false), ("No", false)]);
+    }
+
+    /// r3-04 (Neon #12): a menu hint still on screen above the shell prompt
+    /// that came back after the menu is not a menu.
+    #[test]
+    fn a_stale_menu_hint_over_a_shell_prompt_is_no_menu() {
+        let probe = |text: &str| CursorProbe {
+            text: text.into(),
+            gap: 1,
+            menu_hint: true,
+        };
+        assert_eq!(classify(&probe("root@vps-trader:/root/bot#")), None);
+        assert_eq!(classify(&probe("PS C:\\Users\\alice>")), None);
+        assert_eq!(
+            classify(&probe("    Blue")).map(|p| p.kind),
+            Some(PromptKind::Menu),
+            "a live menu still classifies"
+        );
     }
 }
