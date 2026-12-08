@@ -6927,7 +6927,16 @@ impl App {
                     // r3-04 (S1): the sidebar's state, the sidebar's dot —
                     // never a green "running" beside a grey idle row.
                     let (r, dot_resp) = lui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    dot_resp.on_hover_text(self.state_words(id));
+                    // final-c: a tab whose program the restart stopped
+                    // says so (until its next command), not just "Idle".
+                    let words = match self.stopped_by_restart(id) {
+                        Some(name) if !matches!(
+                            self.term_state_of(id),
+                            attention::TermState::Running | attention::TermState::NeedsYou
+                        ) => format!("Stopped by restart: {name}"),
+                        _ => self.state_words(id),
+                    };
+                    dot_resp.on_hover_text(words);
                     attention::paint_state_dot(
                         lui.painter(),
                         r.center(),
