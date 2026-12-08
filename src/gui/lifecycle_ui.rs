@@ -127,27 +127,8 @@ enum CardMark {
 /// and it gains what they lacked — a faded hover, a pressed state, and the
 /// pointing-hand cursor everywhere (the uninstall card's Close had none).
 pub(super) fn compact_primary(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), semibold(12.0), ON_ACCENT);
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(galley.size().x + 24.0, 26.0), Sense::click());
-    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
-    let fill = if resp.is_pointer_button_down_on() {
-        ACCENT_PRESSED
-    } else {
-        lerp_col(ACCENT, ACCENT_HOVER, t)
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
-    ui.painter().galley(
-        Pos2::new(
-            rect.center().x - galley.size().x / 2.0,
-            rect.center().y - galley.size().y / 2.0,
-        ),
-        galley,
-        ON_ACCENT,
-    );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    // r3-08: the S3 Compact Primary (one button token app-wide).
+    btn(ui, BtnKind::Primary, BtnSize::Compact, label)
 }
 
 /// Shared card chrome: background, mark, title/sub, drag-to-move, ✕.
@@ -554,78 +535,64 @@ impl App {
             ctx.animate_bool_with_time(fade_id, false, 0.0);
             return;
         }
-        // polish-10: Esc belongs to a modal or the settings page while one
-        // is up, not to the card beneath it.
-        if self.modal.is_none()
-            && self.settings.is_none()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.welcome_card = false;
+        // r3-08: a modal or the settings page owns the screen (and Esc)
+        // while it is up: the card waits for it instead of stacking a
+        // second scrim under it.
+        if self.modal.is_some() || self.settings.is_some() {
             return;
         }
-        // polish-10: centered over the terminal area, not the whole window
-        // (it straddled the sidebar seam), and it fades in.
-        let content = self.central_rect.unwrap_or_else(|| ctx.content_rect());
+        // r3-08: a real modal — the one scrim every blocking overlay uses
+        // (it floated over full-brightness output with the composer caret
+        // blinking under it), on the one centring axis (the content pane).
+        // Esc and a click outside still dismiss it (`should_close`).
         let alpha = ctx.animate_bool_with_time(fade_id, true, 0.12);
         const W: f32 = 400.0;
-        // polish-10: centered by pivot on its REAL size (the old fixed
-        // 150px height guess put it off-center whenever the copy wrapped
-        // differently), still a little above the middle.
         let mut dismiss = false;
-        let area = egui::Area::new(egui::Id::new("welcome-card"))
-            .order(egui::Order::Foreground)
-            .pivot(Align2::CENTER_CENTER)
-            .fixed_pos(content.center() - Vec2::new(0.0, 40.0));
-        let aresp = area.show(ctx, |ui| {
+        let frame = egui::Frame::new()
+            .fill(SURFACE)
+            .corner_radius(CornerRadius::same(12))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 8],
+                blur: 32,
+                spread: 0,
+                color: Color32::from_black_alpha((160.0 * alpha) as u8),
+            })
+            .inner_margin(Margin::same(18));
+        let modal = modals::overlay_modal(ctx, egui::Id::new("welcome-card"), self.central_rect, W, alpha);
+        let mresp = modal.frame(frame).show(ctx, |ui| {
             ui.multiply_opacity(alpha);
-            egui::Frame::new()
-                .fill(SURFACE)
-                .corner_radius(CornerRadius::same(12))
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 8],
-                    blur: 32,
-                    spread: 0,
-                    color: Color32::from_black_alpha(160),
-                })
-                .inner_margin(Margin::same(18))
-                .show(ui, |ui| {
-                    ui.set_width(W - 36.0);
-                    ui.horizontal(|ui| {
-                        let (mrect, _) =
-                            ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                        draw_mark(ui.painter(), mrect.center(), 30.0);
-                        ui.add_space(6.0);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("Welcome to Pulse")
-                                    .font(semibold(14.0))
-                                    .color(TEXT),
-                            );
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(
-                                    "Installed and ready. Terminals you create here persist \u{2014} close everything, come back anytime.",
-                                )
-                                .size(12.0)
-                                .color(TEXT_MUTED),
-                            );
-                        });
-                    });
-                    ui.add_space(12.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if compact_primary(ui, "Get started").clicked() {
-                            dismiss = true;
-                        }
-                    });
+            ui.set_width(W - 36.0);
+            ui.horizontal(|ui| {
+                let (mrect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                draw_mark(ui.painter(), mrect.center(), 30.0);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Welcome to Pulse").font(semibold(14.0)).color(TEXT));
+                    ui.add_space(2.0);
+                    // Body copy reads at TEXT_SECONDARY, like every dialog's
+                    // (it was TEXT_MUTED, under 3.5:1 on the card).
+                    ui.label(
+                        RichText::new(
+                            "Installed and ready. Terminals you create here persist \u{2014} close everything, come back anytime.",
+                        )
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                    );
                 });
+            });
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if btn(ui, BtnKind::Primary, BtnSize::Regular, "Get started").clicked() {
+                    dismiss = true;
+                }
+            });
         });
-        let painted = aresp.response.rect;
-        let pressed_outside = ctx.input(|i| {
-            i.pointer.any_pressed()
-                && i.pointer.interact_pos().is_some_and(|p| !painted.contains(p))
-        });
-        if dismiss || pressed_outside {
+        if alpha < 1.0 {
+            ctx.request_repaint();
+        }
+        if dismiss || mresp.should_close() {
             self.welcome_card = false;
+            self.refocus_composer();
         }
     }
 }

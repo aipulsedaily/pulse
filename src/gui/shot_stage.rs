@@ -451,7 +451,7 @@ impl App {
                     action: None,
                 });
                 self.toasts.push(toast::Toast {
-                    kind: toast::ToastKind::Info,
+                    kind: toast::ToastKind::Success,
                     title: "Uploaded 3 files to build-box".into(),
                     detail: Vec::new(),
                     ttl: None,

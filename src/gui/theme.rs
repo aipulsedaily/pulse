@@ -218,10 +218,40 @@ impl TerminalTheme {
 
 }
 
+/// WCAG 2.x relative luminance of an opaque colour.
+#[cfg(test)]
+pub(crate) fn rel_luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let s = f32::from(v) / 255.0;
+        if s <= 0.040_45 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// WCAG 2.x contrast ratio between two opaque colours (1..=21). The S3
+/// button tokens and the readable text tokens are pinned against it.
+#[cfg(test)]
+pub(crate) fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let (la, lb) = (rel_luminance(a), rel_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alacritty_terminal::vte::ansi::Rgb;
+
+    /// The contrast helper agrees with WCAG's own anchor values.
+    #[test]
+    fn contrast_ratio_matches_wcag_anchors() {
+        let black = c(0, 0, 0);
+        let white = c(255, 255, 255);
+        assert!((contrast_ratio(black, white) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(white, white) - 1.0).abs() < 1e-6);
+        // #767676 on white is the classic 4.54:1 AA boundary grey.
+        let r = contrast_ratio(c(0x76, 0x76, 0x76), white);
+        assert!((r - 4.54).abs() < 0.02, "{r}");
+    }
 
     fn lum(c: Color32) -> f32 {
         0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32

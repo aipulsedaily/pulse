@@ -281,7 +281,12 @@ const NAME_CWD_GAP: f32 = 8.0;
 // Text (D7) — never pure white.
 const TEXT: Color32 = Color32::from_rgb(0xE7, 0xE9, 0xEF);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA9, 0xAF, 0xC0);
-const TEXT_MUTED: Color32 = Color32::from_rgb(0x6B, 0x71, 0x85);
+/// Readable secondary copy (helper text, meta, placeholders): WCAG AA
+/// 4.5:1 on BG, SURFACE, SURFACE_2 and the SURFACE_3 dialog card (r3-08;
+/// the old #6B7185 sat at 3.1:1 on the card — pinned by
+/// `icons::tests::text_tokens_meet_wcag_aa`). TEXT_FAINT is for decoration
+/// and disabled glyphs only, never for words someone must read.
+const TEXT_MUTED: Color32 = Color32::from_rgb(0x8A, 0x8F, 0xA2);
 const TEXT_FAINT: Color32 = Color32::from_rgb(0x4A, 0x4F, 0x60);
 
 // Accent (D8)
@@ -3057,7 +3062,7 @@ impl App {
         } else {
             ctx.copy_text(text);
             self.toasts.push(toast::Toast {
-                kind: toast::ToastKind::Info,
+                kind: toast::ToastKind::Success,
                 title: "Uploaded \u{2014} terminal closed".into(),
                 detail: vec!["remote paths copied to clipboard".into()],
                 ttl: Some(Duration::from_secs(5)),
@@ -7165,6 +7170,11 @@ impl App {
             ctx.request_repaint();
         }
 
+        // r3-08: the light palette scrim over the content pane (paint only —
+        // the palette is non-blocking, so nothing under it loses input): the
+        // full-brightness output behind its edges stops fighting it.
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, Id::new("launcher-scrim")))
+            .rect_filled(central, CornerRadius::ZERO, light_scrim(t));
         let mut st = self.launcher.take().expect("checked open");
         let keys_enabled = self.modal.is_none();
         let out = {
