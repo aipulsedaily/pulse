@@ -741,11 +741,12 @@ impl App {
                 None
             }
         };
-        let view_opts = term_view::ViewOpts {
+        let mut view_opts = term_view::ViewOpts {
             copy_on_select: self.prefs.copy_on_select,
             paste_warn: self.prefs.paste_warn,
             drop_label,
             asleep: asleep_wash(presented_now),
+            lift: 0.0,
         };
         // Card split (P3 §7): hooked terminals draw the grid above a 36px
         // composer strip; hookless terminals keep today's single call
@@ -861,6 +862,12 @@ impl App {
                     can_rerun,
                 })
             });
+            // final-a: under the composer's grown editor the newest output
+            // rides up instead of being covered (only while it is Compose on
+            // a shown strip — the editor exists nowhere else).
+            if strip_on && !strip_collapsed && comp_active {
+                view_opts.lift = self.composers.get(&id).map_or(0.0, |c| c.grid_lift);
+            }
             if let Some(backend) = self.terms.get_mut(&id) {
                 let (resp, out) = if strip_on {
                     let mut child = ui.new_child(

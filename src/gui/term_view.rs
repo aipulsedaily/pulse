@@ -388,6 +388,10 @@ pub struct ViewOpts {
     /// Sleeping transient) — paint the subtle whole-grid dim wash over the
     /// frozen frame. See `asleep_wash` (central.rs) for the gate.
     pub asleep: bool,
+    /// final-a: the composer's upward editor has grown over the grid's last
+    /// rows: the content rides up by this many px so the newest output stays
+    /// above the editor instead of under it. Display only (no PTY change).
+    pub lift: f32,
 }
 
 /// The asleep wash's strength: subtle by directive — the frozen frame stays
@@ -427,7 +431,7 @@ pub fn show(
     // terminal scrolling. Any easing here detaches the prompt row (and the
     // composer cover riding it) from the grid for the ease duration — the
     // user-confirmed "falling motion is slow" / "upward flicker" bugs.
-    let raw_shift = content_y_offset(backend, grid_rect.height(), cover_line);
+    let raw_shift = content_y_offset(backend, grid_rect.height(), cover_line) - opts.lift.max(0.0);
     // The shift changed this frame: the cursor must SNAP to its
     // content-relative row this frame too (its own 0.07s lerp would lag the
     // instant content move and strand it in the void, R2).
@@ -4209,6 +4213,8 @@ mod tests {
         recs: Vec<BlockRec>,
         /// Egui time of the next frame (None = egui's own clock).
         time: Option<f64>,
+        /// final-a: the composer's upward-editor lift.
+        lift: f32,
     }
 
     impl Rig {
@@ -4226,6 +4232,7 @@ mod tests {
                 search: None,
                 recs: Vec::new(),
                 time: None,
+                lift: 0.0,
             }
         }
 
@@ -4276,7 +4283,10 @@ mod tests {
                     (!self.recs.is_empty())
                         .then(|| BlockViewCtx { recs: &self.recs, can_rerun: false }),
                     self.cover_line,
-                    ViewOpts::default(),
+                    ViewOpts {
+                        lift: self.lift,
+                        ..ViewOpts::default()
+                    },
                 );
                 out = Some(o);
             });
@@ -4287,6 +4297,31 @@ mod tests {
             let shapes = full.shapes.into_iter().map(|c| c.shape).collect();
             (out.expect("show ran"), shapes)
         }
+    }
+
+    /// final-a: the composer's grown editor lifts the content: every row
+    /// (the newest output included) moves up by exactly the lift, so the
+    /// output the editor would have covered stays in sight above it.
+    #[test]
+    fn the_editor_lift_moves_the_newest_output_up_by_exactly_the_lift() {
+        let mut b = TermBackend::new(GridSize {
+            cols: 20,
+            rows: 6,
+            cell_width: CELL_W,
+            cell_height: CELL_H,
+        });
+        b.advance(b"A\r\nB\r\nC\r\nD\r\nE\r\nZ");
+        let mut rig = Rig::new();
+        let at = |rig: &mut Rig, b: &mut TermBackend| {
+            let shapes = rig.frame(b, Vec::new(), egui::Modifiers::NONE).1;
+            glyphs_of(&shapes, "Z").first().map(|t| t.pos.y)
+        };
+        let y0 = at(&mut rig, &mut b).expect("Z painted");
+        rig.lift = 2.0 * CELL_H;
+        let y1 = at(&mut rig, &mut b).expect("Z still painted, above the editor");
+        assert_eq!(y0 - y1, 2.0 * CELL_H, "up by the lift, no more, no less");
+        rig.lift = 0.0;
+        assert_eq!(at(&mut rig, &mut b), Some(y0), "back down when the editor shrinks");
     }
 
     fn paint_frame(b: &mut TermBackend, focused: bool, ppp: f32) -> Vec<Shape> {

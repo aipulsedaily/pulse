@@ -570,3 +570,138 @@ fn a_focus_request_takes_effect_in_the_same_frame() {
     });
     assert!(same_frame, "the grid owns the keys on the yield frame itself");
 }
+
+// ── final-a: a cold-attached running command (after an update / restart) ──
+
+/// The attach replay of a bot that was already running when the GUI came
+/// up: its log in the grid (replayed, so no live hook edge), its block open.
+fn cold_attached(log: &[u8], cmd: &str) -> (TermBackend, ComposerState, Vec<BlockRec>) {
+    let mut b = TermBackend::new(GridSize {
+        cols: 60,
+        rows: 8,
+        cell_width: 8.0,
+        cell_height: 16.0,
+    });
+    b.set_stream_pos(0);
+    b.enable_block_scan();
+    b.advance(log);
+    (b, ComposerState::default(), vec![open(cmd)])
+}
+
+/// THE update/restart hazard: the bot's tab came back Raw(Busy), so typing
+/// `ls⏎` went into the bot's stdin and root's bash ran it when the bot
+/// exited. With nothing on screen reading the keyboard, the tab gets the
+/// busy editor instead: the keys queue for the next prompt, none reach the
+/// PTY, and the editor takes focus (so the grid cursor goes hollow).
+#[test]
+fn a_cold_attached_bot_gets_the_busy_editor_not_its_stdin() {
+    let (b, mut st, recs) = cold_attached(
+        b"[12:00:01] filled 0.5 BTC\r\n[12:00:02] waiting for signal\r\n",
+        "python3 bot.py",
+    );
+    let t = Instant::now();
+    st.tick(&b, &recs, true, true, false, t);
+    assert_eq!(st.mode, ComposerMode::Compose, "busy editor, not Raw(Busy)");
+    assert!(st.want_focus, "the editor takes the keyboard");
+    st.draft = "ls".into();
+    st.queue_draft_at(t);
+    st.tick(&b, &recs, true, true, false, t + Duration::from_secs(2));
+    assert_eq!(st.mode, ComposerMode::Compose, "it holds (no demotion, no yield)");
+    assert_eq!(sent(&mut st), "", "nothing reached the bot");
+    assert_eq!(st.queued_lines(), vec![(0, "ls")], "queued for the next prompt");
+    // A reconnect (`D2C::Reset`) is a cold attach again.
+    st.toggle_keyboard_owner();
+    st.on_reset();
+    st.tick(&b, &recs, true, true, false, t + Duration::from_secs(3));
+    assert_eq!(st.mode, ComposerMode::Compose, "the reset's attach is cold too");
+}
+
+/// With evidence of a reader (a question at the cursor) the keys stay the
+/// program's, as for a busy click. And once a program has had the keyboard
+/// (the yield), the editor does not take it back when the question goes.
+#[test]
+fn a_cold_attached_question_keeps_the_keys_and_never_flaps() {
+    let (mut b, mut st, recs) = cold_attached(b"deploying\r\nContinue? [y/N] ", "./deploy.sh");
+    let t = Instant::now() + SHAPE_QUIET;
+    st.tick(&b, &recs, true, true, false, t);
+    assert_eq!(st.mode, ComposerMode::Raw(RawReason::Busy), "the question owns the keys");
+    // Not a question: promoted, then a question appears live and yields.
+    let (mut b2, mut st2, recs2) = cold_attached(b"working\r\n", "./deploy.sh");
+    st2.tick(&b2, &recs2, true, true, false, Instant::now());
+    assert_eq!(st2.mode, ComposerMode::Compose);
+    let at = out(&mut st2, &mut b2, b"Continue? [y/N] ");
+    st2.tick(&b2, &recs2, true, true, false, at + SHAPE_QUIET + Duration::from_millis(50));
+    assert_eq!(st2.mode, ComposerMode::Raw(RawReason::Busy), "the question yields");
+    let at = out(&mut st2, &mut b2, b"y\r\nshipping\r\n");
+    st2.tick(&b2, &recs2, true, true, false, at + Duration::from_secs(1));
+    assert_eq!(st2.mode, ComposerMode::Raw(RawReason::Busy), "no flap back to the editor");
+    // The user typing to the program directly is a choice, too.
+    let at = out(&mut st, &mut b, b"y\r\nshipping\r\n");
+    st.on_raw_input(at);
+    st.tick(&b, &recs, true, true, false, at + Duration::from_secs(1));
+    assert_eq!(st.mode, ComposerMode::Raw(RawReason::Busy), "raw typing keeps it raw");
+}
+
+// ── final-a: type-ahead behind a credential opener that never asked ──────
+
+/// `sudo su⏎hunter2⏎` where sudo does NOT ask (cached credentials,
+/// NOPASSWD): root's prompt comes back and the pump used to run `hunter2`
+/// as a root command (into root's history, Pulse's blocks, the remote
+/// hist). It folds into the draft, masked, and never runs on its own.
+#[test]
+fn a_password_typed_ahead_when_sudo_does_not_ask_never_runs() {
+    let (mut b, mut st) = armed();
+    let (recs, t1) = busy(&mut st, &mut b, "sudo su");
+    let typed = t1 + Duration::from_millis(200);
+    st.draft = "hunter2".into();
+    assert!(st.mask_draft(typed), "typed in the credential window: painted masked");
+    st.queue_draft_at(typed);
+    let (i, _) = st.queued_lines()[0];
+    assert!(st.queued_suspect(&st.pending[i]), "its queue row paints masked");
+    // Root's prompt, no password asked.
+    let back = t1 + Duration::from_millis(600);
+    let mut d = b"\r\n".to_vec();
+    d.extend(hook("pre", r#"{"e":0,"n":2,"d":"/root"}"#));
+    d.extend_from_slice(b"root@box:~# \x1b]133;B\x07");
+    b.advance_live(&d);
+    st.on_stream_events(b.hook_counters(), back);
+    st.tick(&b, &recs, true, true, false, back);
+    let row = b.cursor_line();
+    assert!(st.pump_pending(&b, Some(row), Some("/root"), back).is_none(), "never run");
+    assert!(st.take_submit_cmd().is_none());
+    assert_eq!(sent(&mut st), "");
+    assert_eq!(st.draft, "hunter2", "folded into the draft, not lost");
+    assert!(st.pending.is_empty());
+    assert!(st.mask_draft(back + SECRET_TYPEAHEAD * 2), "still masked after the window");
+    // Emptied, it is an ordinary draft again.
+    st.draft.clear();
+    st.tick(&b, &recs, true, true, false, back + SECRET_TYPEAHEAD * 2);
+    assert!(!st.mask_draft(back + SECRET_TYPEAHEAD * 2));
+}
+
+/// An ordinary command's queue still pumps (the rule is the opener's).
+#[test]
+fn only_credential_openers_hold_their_type_ahead() {
+    assert!(credential_opener("sudo su"));
+    assert!(credential_opener("FOO=1 sudo -i"));
+    assert!(credential_opener("/usr/bin/ssh prod-bot-1"));
+    assert!(credential_opener("su -"));
+    assert!(credential_opener("docker login ghcr.io"));
+    assert!(credential_opener("mysql -u root -p"));
+    assert!(credential_opener("passwd"));
+    assert!(!credential_opener("cargo build"));
+    assert!(!credential_opener("docker ps"));
+    assert!(!credential_opener("mysql -u root"));
+    assert!(!credential_opener("sudoku"));
+    let (mut b, mut st) = armed();
+    let (recs, t1) = busy(&mut st, &mut b, "cargo build");
+    st.draft = "cargo test".into();
+    st.queue_draft_at(t1 + Duration::from_millis(200));
+    assert!(!st.queued_suspect(&st.pending[0]));
+    assert!(!st.mask_draft(t1));
+    let back = t1 + Duration::from_millis(600);
+    prompt_returns(&mut st, &mut b, back);
+    st.tick(&b, &recs, true, true, false, back);
+    let row = b.cursor_line();
+    assert!(st.pump_pending(&b, Some(row), Some("~"), back).is_some(), "it runs, as before");
+}
