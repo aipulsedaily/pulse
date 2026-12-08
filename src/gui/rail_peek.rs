@@ -323,38 +323,58 @@ pub(super) fn visible_rect(rail: Rect, width_t: f32) -> Rect {
     Rect::from_min_max(rail.min, Pos2::new(rail.max.x + grow, rail.max.y))
 }
 
-/// Depth cue at the flyout's right edge: a gradient quad strip, black at
-/// `SHADE_ALPHA` on the edge, ~35% of that at `SHADE_MID`, gone at
-/// `SHADE_W`. It reads as a surface casting onto the terminal (the text
-/// dims INTO the edge instead of being sliced off mid-glyph) — a tonal
-/// falloff, never a line, and no blur pass: 6 vertices, 4 triangles.
-const SHADE_W: f32 = 22.0;
-const SHADE_MID: f32 = 7.0;
-const SHADE_ALPHA: f32 = 120.0;
+/// Depth cue at the flyout's right edge, in two gradient strips (a tonal
+/// falloff, never a line, and no blur pass):
+///
+/// 1. a FADE of the terminal into its own background — the glyphs the
+///    flyout cuts through dissolve toward the edge instead of being sliced
+///    off mid-glyph ("rver git --version" read as a rendering bug);
+/// 2. a soft black SHADOW cast by the raised sheet over that.
+///
+/// Each is `(offset from the edge, opacity)` stops; `edge_occlusion` pins
+/// how much of a glyph survives next to the edge.
+const FADE_STOPS: [(f32, f32); 3] = [(0.0, 0.92), (10.0, 0.55), (26.0, 0.0)];
+const SHADOW_STOPS: [(f32, f32); 3] = [(0.0, 0.45), (8.0, 0.16), (30.0, 0.0)];
 
-fn edge_shade(painter: &egui::Painter, vis: Rect, strength: f32) {
-    let a0 = (SHADE_ALPHA * strength) as u8;
-    let a1 = (SHADE_ALPHA * 0.35 * strength) as u8;
-    if a0 == 0 {
-        return;
-    }
-    let (x0, y0, y1) = (vis.max.x, vis.min.y, vis.max.y);
+fn strip(painter: &egui::Painter, x0: f32, y0: f32, y1: f32, rgb: Color32, stops: &[(f32, f32)], k: f32) {
     let mut mesh = egui::Mesh::default();
-    let cols = [
-        Color32::from_black_alpha(a0),
-        Color32::from_black_alpha(a1),
-        Color32::TRANSPARENT,
-    ];
-    for (x, c) in [x0, x0 + SHADE_MID, x0 + SHADE_W].into_iter().zip(cols) {
-        mesh.colored_vertex(Pos2::new(x, y0), c);
-        mesh.colored_vertex(Pos2::new(x, y1), c);
+    for &(dx, a) in stops {
+        let c = Color32::from_rgb(rgb.r(), rgb.g(), rgb.b()).gamma_multiply(a * k);
+        mesh.colored_vertex(Pos2::new(x0 + dx, y0), c);
+        mesh.colored_vertex(Pos2::new(x0 + dx, y1), c);
     }
-    for k in 0..2u32 {
-        let i = 2 * k;
+    for q in 0..(stops.len() as u32 - 1) {
+        let i = 2 * q;
         mesh.add_triangle(i, i + 1, i + 2);
         mesh.add_triangle(i + 1, i + 3, i + 2);
     }
     painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Opacity of a stop list at `dx` past the edge (linear between stops).
+fn stop_alpha(stops: &[(f32, f32)], dx: f32) -> f32 {
+    stops
+        .windows(2)
+        .find(|w| dx >= w[0].0 && dx <= w[1].0)
+        .map_or(0.0, |w| {
+            let t = (dx - w[0].0) / (w[1].0 - w[0].0);
+            w[0].1 + (w[1].1 - w[0].1) * t
+        })
+}
+
+/// How much of a terminal glyph's contrast survives `dx` points right of
+/// the open flyout's edge (1 = untouched): both layers, composited.
+fn edge_occlusion(dx: f32) -> f32 {
+    (1.0 - stop_alpha(&FADE_STOPS, dx)) * (1.0 - stop_alpha(&SHADOW_STOPS, dx))
+}
+
+fn edge_shade(painter: &egui::Painter, vis: Rect, strength: f32) {
+    if strength <= 0.0 {
+        return;
+    }
+    let (x0, y0, y1) = (vis.max.x, vis.min.y, vis.max.y);
+    strip(painter, x0, y0, y1, super::TERM_BG, &FADE_STOPS, strength);
+    strip(painter, x0, y0, y1, Color32::BLACK, &SHADOW_STOPS, strength);
 }
 
 /// Paint the flyout over the terminal and run `add_contents` inside it.
@@ -445,6 +465,26 @@ mod tests {
             now += FRAME;
         }
         last
+    }
+
+    /// The judges' "rver git --version": the glyphs right of the open
+    /// flyout's edge read as sliced, not covered. Next to the edge a glyph
+    /// keeps at most a quarter of its contrast (it dissolves into the edge),
+    /// the falloff is monotonic (no band, no line), and it is gone within
+    /// ~30pt so the terminal beyond is untouched.
+    #[test]
+    fn the_terminal_dissolves_into_the_flyout_edge() {
+        for dx in [0.0, 1.0, 3.0, 5.0] {
+            assert!(edge_occlusion(dx) <= 0.25, "{dx}pt: {} of the glyph survives", edge_occlusion(dx));
+        }
+        let mut prev = 0.0;
+        for i in 0..=64 {
+            let o = edge_occlusion(i as f32 * 0.5);
+            assert!(o + 1e-6 >= prev, "falloff not monotonic at {}", i as f32 * 0.5);
+            prev = o;
+        }
+        assert_eq!(edge_occlusion(30.0), 1.0);
+        assert_eq!(edge_occlusion(80.0), 1.0);
     }
 
     #[test]

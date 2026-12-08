@@ -339,6 +339,13 @@ pub(crate) fn verdict(p: &CursorProbe, last_output: Option<Instant>, now: Instan
     let Some(prompt) = classify(p) else {
         return Verdict::None;
     };
+    verdict_for(prompt, last_output, now)
+}
+
+/// r3-04 (S1): the quiet rule alone, for a prompt classified earlier (the
+/// attention model caches the classification per consumed byte and applies
+/// the clock every frame).
+pub(crate) fn verdict_for(prompt: Prompt, last_output: Option<Instant>, now: Instant) -> Verdict {
     match last_output {
         Some(t) if now < t + prompt.quiet() => Verdict::Pending(t + prompt.quiet()),
         _ => Verdict::Yield(prompt),
