@@ -3271,7 +3271,9 @@ fn row_needs_you(t: &str) -> bool {
     if menu_cursor_on_option(t) {
         return true;
     }
-    let tail = t.trim_end();
+    // r3-04: the slot may be followed by the read's own `: ` / `? `
+    // (PowerShell's `Read-Host` appends `: `; `read -p "… [y/N]? "`).
+    let tail = t.trim_end().trim_end_matches([':', '?']).trim_end();
     t.contains("Do you want")
         && ["[Y/n]", "[y/N]", "[y/n]", "[Y/N]", "(y/n)", "(Y/n)", "(y/N)"]
             .iter()
@@ -3632,6 +3634,10 @@ mod tests {
             "Do you want to continue? [Y/n]",
             "Would you like to run the following command?",
             "Allow execution of: 'systemctl'?",
+            // r3-04: the round-2 regression — `Read-Host` appends `: `.
+            "Do you want to deploy release 2.14.0 to prod-bot-1? [y/N]:",
+            "Do you want to deploy release 2.14.0 to prod-bot-1? [y/N]: ",
+            "Do you want to continue [Y/n]? ",
         ] {
             assert!(row_needs_you(yes), "{yes}");
         }
@@ -3641,6 +3647,7 @@ mod tests {
             "\u{276f} cargo build",
             "\u{25cf} Bash(systemctl restart bot)",
             "1. Yes",
+            "Do you want [y/N] support? It ships in 2.0.",
         ] {
             assert!(!row_needs_you(no), "{no}");
         }

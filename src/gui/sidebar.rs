@@ -536,29 +536,9 @@ impl App {
             }
             let dot_c = rect.center();
             let act = self.activity_from_meta(t);
-            match act {
-                Activity::Working => {
-                    let pulse = 0.75 + 0.25 * (time as f32 * std::f32::consts::TAU).sin();
-                    painter.circle_filled(dot_c, 7.0, ACCENT.gamma_multiply(0.20 * pulse));
-                    painter.circle_filled(dot_c, 4.5, ACCENT.gamma_multiply(pulse));
-                }
-                Activity::Idle => {
-                    painter.circle_filled(dot_c, 4.5, TEXT_MUTED);
-                }
-                Activity::NeedsYou => {
-                    painter.circle_filled(dot_c, 7.0, ATTENTION.gamma_multiply(0.22));
-                    painter.circle_filled(dot_c, 4.5, ATTENTION);
-                }
-                Activity::Asleep => {
-                    // Rail rows: moon over the row's current fill (S14).
-                    let row_bg =
-                        composite_over(composite_over(BG_SIDEBAR_LIFT, hover_fill), sel_fill);
-                    draw_moon(painter, dot_c, 5.0, TEXT_MUTED, row_bg);
-                }
-                Activity::Dead => {
-                    painter.circle_stroke(dot_c, 4.0, Stroke::new(1.5, TEXT_MUTED));
-                }
-            }
+            // r3-04 (S1): the one dot painter (moon over the row's fill).
+            let row_bg = composite_over(composite_over(BG_SIDEBAR_LIFT, hover_fill), sel_fill);
+            attention::paint_state_dot(painter, dot_c, 4.5, self.term_state(t), row_bg, time);
             // Unread tick, top-right of the dot cell — amber beside an
             // amber NeedsYou dot (the burst pill's rule), never indigo.
             if self.unread.contains(&id) && !selected {
@@ -1135,11 +1115,7 @@ impl App {
                 .interact_pointer_pos()
                 .map(|p| p - rect.min)
                 .unwrap_or(Vec2::new(20.0, 14.0));
-            let dot = match act {
-                Activity::Working => ACCENT,
-                Activity::NeedsYou => ATTENTION,
-                Activity::Idle | Activity::Asleep | Activity::Dead => TEXT_MUTED,
-            };
+            let dot = self.term_state(t).colour();
             self.drag = Some(DragState {
                 payload: DragPayload::Term { id: t.id, from: t.folder },
                 name: t.name.clone(),
@@ -1225,30 +1201,11 @@ impl App {
         // amber, Asleep is the crescent moon (SLEEP S14 — painter-drawn, its
         // bite filled with THIS row's current computed fill so it stays a
         // crescent under hover/selection), Dead is a hollow ring.
+        // r3-04 (S1): the one state and the one dot painter. The moon's
+        // bite takes the same two layers the row painted, in the same order.
         let dot_c = Pos2::new(x0 + 4.0, line1_y);
-        match act {
-            Activity::Working => {
-                let pulse = 0.75 + 0.25 * (time as f32 * std::f32::consts::TAU).sin();
-                painter.circle_filled(dot_c, 6.0, ACCENT.gamma_multiply(0.20 * pulse));
-                painter.circle_filled(dot_c, 4.0, ACCENT.gamma_multiply(pulse));
-            }
-            Activity::Idle => {
-                painter.circle_filled(dot_c, 4.0, TEXT_MUTED);
-            }
-            Activity::NeedsYou => {
-                painter.circle_filled(dot_c, 6.0, ATTENTION.gamma_multiply(0.22));
-                painter.circle_filled(dot_c, 4.0, ATTENTION);
-            }
-            Activity::Asleep => {
-                // The same two layers the row painted, in the same order.
-                let row_bg =
-                    composite_over(composite_over(BG_SIDEBAR_LIFT, hover_fill), sel_fill);
-                draw_moon(&painter, dot_c, 4.5, TEXT_MUTED, row_bg);
-            }
-            Activity::Dead => {
-                painter.circle_stroke(dot_c, 3.5, Stroke::new(1.5, TEXT_MUTED));
-            }
-        }
+        let row_bg = composite_over(composite_over(BG_SIDEBAR_LIFT, hover_fill), sel_fill);
+        attention::paint_state_dot(&painter, dot_c, 4.0, self.term_state(t), row_bg, time);
 
         let presented = presented_status(t.status, t.asleep);
         let asleep_row = matches!(

@@ -1,0 +1,279 @@
+//! r3-04 (spec S1): the ONE attention and state model every surface reads.
+//!
+//! The sidebar row, the rail, the dashboard card and the titlebar each used
+//! to paint their own dot from their own facts: the titlebar painted a green
+//! SUCCESS dot for any running terminal while the sidebar beside it said
+//! idle, and nothing anywhere knew that a program was asking a question
+//! unless the question happened to match the agents' phrase table. Now:
+//!
+//! - [`TermState`] is the per-terminal state, one colour and one word each;
+//! - [`App::term_state`] / [`App::term_state_of`] derive it (the only
+//!   derivation);
+//! - [`paint_state_dot`] is the only dot painter;
+//! - [`ask_verdict`] decides whether a running program is ASKING, from the
+//!   same `prompt_detect` classifier the composer's yield and question lane
+//!   use, so the lane ("deploy is asking") and the amber can never disagree.
+//!   `update_activity` runs it for EVERY terminal, shown or not.
+
+use std::time::Instant;
+
+use egui::{Color32, Pos2, Stroke};
+use uuid::Uuid;
+
+use super::prompt_detect::{self, Prompt, PromptKind, Verdict};
+use super::term_backend::HookCounters;
+use super::{Activity, App, BlockRec, TerminalMeta};
+
+/// The per-terminal state, in one vocabulary (S1). Precedence when several
+/// hold: Asleep > Disconnected > Exited > NeedsYou > Running > Failed > Idle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TermState {
+    /// Output in the last moment, or an agent mid-turn: pulsing accent.
+    Running,
+    /// A program is asking (prompt detector), a bell rang, or a CLI turn
+    /// finished; latched until viewed: amber with a halo.
+    NeedsYou,
+    /// The newest command exited non-zero (not a user interrupt) and the
+    /// terminal is quiet at its prompt: red, until the next command starts.
+    Failed,
+    /// Running and quiet.
+    Idle,
+    /// Shelved by the user: the moon.
+    Asleep,
+    /// The process ended: a hollow ring.
+    Exited,
+    /// No live link: an ssh session reconnecting, or Pulse's background
+    /// service unreachable (every terminal then): a faint dotted ring.
+    Disconnected,
+}
+
+impl TermState {
+    /// The state's one colour, on every surface.
+    pub(crate) fn colour(self) -> Color32 {
+        match self {
+            TermState::Running => super::ACCENT,
+            TermState::NeedsYou => super::ATTENTION,
+            TermState::Failed => super::DANGER,
+            TermState::Idle | TermState::Asleep | TermState::Exited => super::TEXT_MUTED,
+            TermState::Disconnected => super::TEXT_FAINT,
+        }
+    }
+
+    /// The state's one word (sidebar second line, tooltips, a11y).
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            TermState::Running => "running",
+            TermState::NeedsYou => "waiting",
+            TermState::Failed => "failed",
+            TermState::Idle => "idle",
+            TermState::Asleep => "asleep",
+            TermState::Exited => "exited",
+            TermState::Disconnected => "disconnected",
+        }
+    }
+
+}
+
+/// The pure state rule: the activity derivation plus the two facts it does
+/// not know (the link, the last command's outcome).
+pub(super) fn state_from(act: Activity, disconnected: bool, failed: bool) -> TermState {
+    match act {
+        Activity::Asleep => TermState::Asleep,
+        _ if disconnected => TermState::Disconnected,
+        Activity::Dead => TermState::Exited,
+        Activity::NeedsYou => TermState::NeedsYou,
+        Activity::Working => TermState::Running,
+        Activity::Idle if failed => TermState::Failed,
+        Activity::Idle => TermState::Idle,
+    }
+}
+
+/// A user interrupt is not a failure: bash's 128+SIGINT, and Windows'
+/// STATUS_CONTROL_C_EXIT (0xC000013A) as signed and unsigned.
+fn interrupted(code: i64) -> bool {
+    matches!(code, 130 | -1_073_741_510 | 3_221_225_786)
+}
+
+/// Did the newest command fail? Closed, non-zero, not an interrupt. An open
+/// newest record (a command running now) is never a failure.
+pub(super) fn last_command_failed(recs: &[BlockRec]) -> bool {
+    recs.last().is_some_and(|r| {
+        r.end_off.is_some() && r.exit.is_some_and(|e| e != 0 && !interrupted(e))
+    })
+}
+
+/// One dot painter for every surface. `r` is the core radius (4.0 for the
+/// sidebar row, dashboard card and titlebar, 4.5 for the rail); `bg` is the
+/// opaque fill under the dot (the moon's bite); `time` is `ui.input(|i|
+/// i.time)` for the Running pulse.
+pub(crate) fn paint_state_dot(
+    p: &egui::Painter,
+    c: Pos2,
+    r: f32,
+    s: TermState,
+    bg: Color32,
+    time: f64,
+) {
+    let col = s.colour();
+    match s {
+        TermState::Running => {
+            let pulse = 0.75 + 0.25 * (time as f32 * std::f32::consts::TAU).sin();
+            p.circle_filled(c, r * 1.5, col.gamma_multiply(0.20 * pulse));
+            p.circle_filled(c, r, col.gamma_multiply(pulse));
+        }
+        TermState::NeedsYou => {
+            p.circle_filled(c, r * 1.5, col.gamma_multiply(0.22));
+            p.circle_filled(c, r, col);
+        }
+        TermState::Failed | TermState::Idle => {
+            p.circle_filled(c, r, col);
+        }
+        TermState::Asleep => super::draw_moon(p, c, r * 1.125, col, bg),
+        TermState::Exited => {
+            p.circle_stroke(c, r * 0.875, Stroke::new(1.5, col));
+        }
+        TermState::Disconnected => {
+            // Eight beads on the ring: "no link", distinct from the solid
+            // Exited ring at a glance and at rail size.
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                let at = c + egui::Vec2::new(a.cos(), a.sin()) * (r * 0.875);
+                p.circle_filled(at, 0.9, col);
+            }
+        }
+    }
+}
+
+/// What `ask_verdict` needs to know about the terminal, beyond the grid.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AskGate {
+    /// The process is live and not asleep.
+    pub live: bool,
+    /// A full-screen app owns the screen (its cursor is anywhere).
+    pub alt: bool,
+    /// A command is running: the latest hook event was an exec, or an open
+    /// record (cmd.exe has no exec hook).
+    pub busy: bool,
+    /// No hook event yet this lifetime (ssh auth, an unhooked shell).
+    pub pre_shell: bool,
+    /// An agent CLI owns the terminal (its own prose is not a question).
+    pub cli: bool,
+    /// The agent reports its own status (OSC 7501): its report decides.
+    pub agent_reports: bool,
+}
+
+impl AskGate {
+    pub(super) fn from_counters(
+        live: bool,
+        alt: bool,
+        c: HookCounters,
+        open_rec: bool,
+        cli: bool,
+        agent_reports: bool,
+    ) -> Self {
+        AskGate {
+            live,
+            alt,
+            busy: c.exec_ord > c.pre_ord || open_rec,
+            pre_shell: c.pre_seen == 0 && c.exec_seen == 0,
+            cli,
+            agent_reports,
+        }
+    }
+}
+
+/// S1: is a program in this terminal ASKING the user right now? The cursor
+/// classification (`prompt_detect::classify`, cached per consumed byte by the
+/// caller) under the attention gates, then the prompt's own quiet window,
+/// exactly like the composer's yield:
+///
+/// - a running command (`busy`): every classified question; inside an agent
+///   CLI only the unmistakable shapes (its prose is not a free-text question);
+/// - before the first hook (`pre_shell`: ssh's password and host key, an
+///   unhooked shell): only the unmistakable shapes, so a bare shell prompt
+///   can never read as a question;
+/// - an idle hooked shell at its prompt, a full-screen app, a dead or asleep
+///   terminal, and an agent that reports its own status: never.
+pub(super) fn ask_verdict(
+    class: Option<Prompt>,
+    gate: AskGate,
+    last_output: Option<Instant>,
+    now: Instant,
+) -> Verdict {
+    let Some(p) = class else { return Verdict::None };
+    if !gate.live || gate.alt || gate.agent_reports {
+        return Verdict::None;
+    }
+    let unmistakable = p.immediate || p.kind == PromptKind::Secret;
+    let allowed = if gate.busy {
+        unmistakable || !gate.cli
+    } else {
+        gate.pre_shell && unmistakable
+    };
+    if !allowed {
+        return Verdict::None;
+    }
+    prompt_detect::verdict_for(p, last_output, now)
+}
+
+impl App {
+    /// S1: this terminal's state (meta in hand: the hot sidebar/dashboard
+    /// path).
+    pub(crate) fn term_state(&self, t: &TerminalMeta) -> TermState {
+        let act = self.activity_from_meta(t);
+        let failed = self
+            .blocks
+            .get(&t.id)
+            .is_some_and(|b| last_command_failed(&b.recs));
+        state_from(act, t.reconnecting || self.s1_link_down(), failed)
+    }
+
+    /// S1: this terminal's state by id. A terminal the state no longer
+    /// lists reads Exited.
+    pub(crate) fn term_state_of(&self, id: Uuid) -> TermState {
+        match self.state.terminal(id) {
+            Some(t) => self.term_state(t),
+            None => state_from(self.activity_of(id), self.s1_link_down(), false),
+        }
+    }
+
+    /// S1: the question a running program in this terminal is asking now
+    /// (the verdict the attention latch read this frame), shown or not.
+    /// Independent of the amber's ack: viewing acknowledges the amber, but
+    /// the question stays on screen until it is answered.
+    pub(crate) fn asking(&self, id: Uuid) -> Option<Prompt> {
+        self.activity.get(&id).and_then(|s| s.asking)
+    }
+
+    /// S1: the state in words, for a dot's tooltip: what is being asked
+    /// (the composer lane's own sentence, naming the asking program) or the
+    /// state's word.
+    pub(crate) fn state_words(&self, id: Uuid) -> String {
+        if let Some(p) = self.asking(id) {
+            let who = self
+                .blocks
+                .get(&id)
+                .and_then(|b| b.recs.iter().rev().find(|r| r.end_off.is_none()))
+                .and_then(|r| prompt_detect::asker(&r.cmd));
+            return prompt_detect::lane_label(&p, who.as_deref());
+        }
+        let w = self.term_state_of(id).word();
+        let mut cs = w.chars();
+        cs.next()
+            .map(|c| c.to_ascii_uppercase().to_string() + cs.as_str())
+            .unwrap_or_default()
+    }
+
+    /// Stand-in for section 09's `App::disconnected()` (the one truth for
+    /// "the link to Pulse's background service is down"), with its body, so
+    /// this branch builds alone. INTEGRATION: replace the call sites with
+    /// `self.disconnected()` and delete this.
+    fn s1_link_down(&self) -> bool {
+        let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
+        let first_pending = self.ipc.is_none()
+            && self.connecting.is_some()
+            && self.last_daemon_pid.is_none()
+            && !self.first_connect_done;
+        !connected && !first_pending
+    }
+}

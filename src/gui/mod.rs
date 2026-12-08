@@ -174,6 +174,8 @@ pub(crate) fn undelivered_toast(n: u64, name: &str, reason: &str) -> toast::Toas
 // Zero-behavior splits of this file (round-3 cleanup): same `gui` scope,
 // `pub(super)` items, glob-reimported below so sibling modules and tests keep
 // their `super::` paths.
+/// r3-04 (S1): the one attention and state model every surface reads.
+pub(crate) mod attention;
 mod central;
 mod consent;
 mod icons;
@@ -947,6 +949,13 @@ struct ActivityState {
     agent_seen_at_pre: Option<u64>,
     /// That verdict for the current frame (read by `activity_for`).
     agent_seen: bool,
+    /// r3-04 (S1): the cursor's `prompt_detect` classification, rescanned
+    /// with `prompt_sig` (on consumed bytes only); the gates and the quiet
+    /// clock are applied every pass (`attention::ask_verdict`).
+    ask_class: Option<prompt_detect::Prompt>,
+    /// r3-04 (S1): this pass's verdict — a running program is asking this
+    /// (read by `App::asking`; feeds the NeedsYou latch).
+    asking: Option<prompt_detect::Prompt>,
 }
 
 impl ActivityState {
@@ -973,6 +982,8 @@ impl ActivityState {
             screen_working: false,
             agent_seen_at_pre: None,
             agent_seen: false,
+            ask_class: None,
+            asking: None,
         }
     }
 }
@@ -4288,6 +4299,7 @@ impl App {
                 // Bug A: wake requires a deliberate user act, so a woken
                 // session behaves like a fresh one — may alert once.
                 st.armed = true;
+                st.asking = None;
                 let _ = std::mem::take(&mut backend.bell);
                 self.unread.remove(&id);
                 self.attention_flashed.remove(&id);
@@ -4315,6 +4327,9 @@ impl App {
                 // hooks never reached cannot be attributed any other way.
                 st.screen_working = (attributed || t.nested_chain.is_some())
                     && backend.screen_shows_agent_working();
+                // r3-04 (S1): what the cursor row asks, if anything (the
+                // composer's own classifier — one definition of a question).
+                st.ask_class = prompt_detect::classify(&prompt_detect::probe(backend));
             }
             // r2-03 wiring: an agent SEEN working keeps this terminal a CLI
             // session until a hooked shell prompt returns (pre count moves).
@@ -4333,7 +4348,34 @@ impl App {
             // all three sources are gated on `st.armed` so an acked terminal
             // stays quiet until the user sends input (`rearm_attention`).
             let viewing = selected == Some(id) && focused;
-            let sig = st.prompt_sig;
+            // r3-04 (S1): a running program ASKING (prompt_detect's verdict
+            // under the attention gates, `attention::ask_verdict`) latches
+            // NeedsYou exactly like the agents' prompt signature — for every
+            // terminal, shown or not. Before, only the signature table did,
+            // so `Read-Host '…[y/N]'` (its `: ` tail), sudo's password,
+            // ssh's host key and `read -p` never lit amber anywhere while
+            // the composer's lane said "deploy is asking".
+            let gate = attention::AskGate::from_counters(
+                t.status != TermStatus::Dead,
+                backend.mode().contains(TermMode::ALT_SCREEN),
+                backend.hook_counters(),
+                self.blocks
+                    .get(&id)
+                    .is_some_and(|b| b.recs.iter().any(|r| r.end_off.is_none())),
+                is_cli,
+                st.agent_live,
+            );
+            let now = Instant::now();
+            st.asking = match attention::ask_verdict(st.ask_class, gate, backend.last_output_at(), now) {
+                prompt_detect::Verdict::Yield(p) => Some(p),
+                prompt_detect::Verdict::Pending(at) => {
+                    // An idle app makes no frames: wake for the verdict.
+                    ctx.request_repaint_after(at.saturating_duration_since(now));
+                    None
+                }
+                prompt_detect::Verdict::None => None,
+            };
+            let sig = st.prompt_sig || st.asking.is_some();
             let quiet = st.last_output.elapsed();
             // r2-03 wiring: a reporting agent's done/blocked arrive as `sig`
             // (looks_like_prompt); the output-quiet guess is only the
@@ -6352,7 +6394,7 @@ impl App {
                 // stays RAIL_W.
                 let sidebar_w = sidebar::sidebar_panel_width(ctx, self.prefs.sidebar_collapsed);
                 let name_x = (rect.min.x + sidebar_w + 12.0).max(lui.min_rect().max.x + 8.0);
-                if let Some((id, status, asleep, cwd, name)) = &term_meta {
+                if let Some((id, _, _, cwd, name)) = &term_meta {
                     let id = *id;
                     let nr = Rect::from_min_max(
                         Pos2::new(name_x, rect.min.y),
@@ -6370,21 +6412,18 @@ impl App {
                     lui.set_clip_rect(nr.intersect(lui.clip_rect()));
                     // Activity dot (the old header's status dot); asleep
                     // presents the moon (SLEEP S14 — bar surface bite).
-                    let bar_presented = presented_status(*status, *asleep);
-                    let (r, _) = lui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    match bar_presented {
-                        PresentedStatus::Running => {
-                            lui.painter()
-                                .circle_filled(r.center(), 6.0, SUCCESS.gamma_multiply(0.22));
-                            lui.painter().circle_filled(r.center(), 4.0, SUCCESS);
-                        }
-                        PresentedStatus::Asleep | PresentedStatus::Sleeping => {
-                            draw_moon(lui.painter(), r.center(), 4.5, TEXT_MUTED, SURFACE);
-                        }
-                        PresentedStatus::Dead => {
-                            lui.painter().circle_filled(r.center(), 4.0, TEXT_MUTED);
-                        }
-                    }
+                    // r3-04 (S1): the sidebar's state, the sidebar's dot —
+                    // never a green "running" beside a grey idle row.
+                    let (r, dot_resp) = lui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    dot_resp.on_hover_text(self.state_words(id));
+                    attention::paint_state_dot(
+                        lui.painter(),
+                        r.center(),
+                        4.0,
+                        self.term_state_of(id),
+                        SURFACE,
+                        ctx.input(|i| i.time),
+                    );
                     lui.add_space(2.0);
 
                     // Name + cwd under a pixel budget that preserves the drag
