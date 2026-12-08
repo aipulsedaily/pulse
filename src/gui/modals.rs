@@ -20,10 +20,77 @@ const FOOTER_GAP: f32 = 20.0;
 const BODY_SIZE: f32 = 13.0;
 const BODY_LINE_H: f32 = 19.0;
 
+// ─────────────── overlay tokens: one scrim, one centring axis ───────────────
+
+/// The scrim behind every BLOCKING overlay — the dialogs, Settings and the
+/// first-run welcome card (r3-08: three judges found Settings and Welcome
+/// floating over full-brightness terminal output; the dialogs' egui-default
+/// 39% dim barely read on the near-black terminal). ~55% black.
+pub(super) const MODAL_SCRIM_ALPHA: u8 = 140;
+/// The lighter scrim for NON-blocking palettes (the launcher): it quiets
+/// the output behind without reading as a modal. ~28% black.
+pub(super) const LIGHT_SCRIM_ALPHA: u8 = 72;
+
+/// The modal scrim at fade amount `t` (0..1).
+pub(super) fn modal_scrim(t: f32) -> Color32 {
+    Color32::from_black_alpha((f32::from(MODAL_SCRIM_ALPHA) * t.clamp(0.0, 1.0)).round() as u8)
+}
+
+/// The light (palette) scrim at fade amount `t` (0..1).
+pub(super) fn light_scrim(t: f32) -> Color32 {
+    Color32::from_black_alpha((f32::from(LIGHT_SCRIM_ALPHA) * t.clamp(0.0, 1.0)).round() as u8)
+}
+
+/// Least gap between an overlay card and the window edge.
+const OVERLAY_EDGE: f32 = 16.0;
+
+/// THE centring axis for every overlay card (r3-08): the middle of the
+/// content pane — the same axis the launcher, the banners and the welcome
+/// card use — so a dialog no longer straddles the sidebar seam ~110px left
+/// of everything else. A card too big to sit there whole slides back
+/// toward the window centre until it fits (never off-screen, never over
+/// the window edge); one wider than the window centres on the window.
+pub(super) fn overlay_center(window: Rect, pane: Option<Rect>, card: Vec2) -> Pos2 {
+    let want = pane.filter(|p| p.is_positive()).unwrap_or(window).center();
+    let axis = |want: f32, lo: f32, hi: f32, size: f32| {
+        let (min_c, max_c) = (lo + OVERLAY_EDGE + size / 2.0, hi - OVERLAY_EDGE - size / 2.0);
+        if min_c > max_c {
+            (lo + hi) / 2.0
+        } else {
+            want.clamp(min_c, max_c)
+        }
+    };
+    Pos2::new(
+        axis(want.x, window.min.x, window.max.x, card.x),
+        axis(want.y, window.min.y, window.max.y, card.y),
+    )
+}
+
+/// An egui Modal on the one centring axis with the one scrim. `width` is
+/// the card's outer width; its height is last frame's (a card's height
+/// settles in a frame; the first frame centres on the pane as if flat).
+pub(super) fn overlay_modal(ctx: &egui::Context, id: Id, pane: Option<Rect>, width: f32, t: f32) -> egui::Modal {
+    let window = ctx.content_rect();
+    let h = ctx.memory(|m| m.area_rect(id)).map_or(0.0, |r| r.height());
+    // A card whose height changes (a list landing, copy re-wrapping) is
+    // centred on the stale height this frame: ask for the next one, which
+    // centres it on the real size (no idle repaint once it settles).
+    let seen = ctx.data(|d| d.get_temp::<f32>(id.with("tc-overlay-h")));
+    if seen != Some(h) {
+        ctx.data_mut(|d| d.insert_temp(id.with("tc-overlay-h"), h));
+        ctx.request_repaint();
+    }
+    let c = overlay_center(window, pane, Vec2::new(width, h));
+    egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, c - window.center()))
+        .backdrop_color(modal_scrim(t))
+}
+
 /// Centered dialog with dimmed, input-blocking backdrop. Esc or a click
 /// outside closes it (via `should_close`).
 fn show_dialog<R>(
     ctx: &egui::Context,
+    pane: Option<Rect>,
     title: &str,
     width: f32,
     content: impl FnOnce(&mut egui::Ui) -> R,
@@ -48,8 +115,8 @@ fn show_dialog<R>(
         - 48.0
         - f32::from(DIALOG_MARGIN.left + DIALOG_MARGIN.right);
     let width = width.min(room.max(260.0));
-    egui::Modal::new(egui::Id::new("tc-dialog"))
-        .backdrop_color(Color32::from_black_alpha((100.0 * t) as u8))
+    let outer_w = width + f32::from(DIALOG_MARGIN.left + DIALOG_MARGIN.right);
+    overlay_modal(ctx, Id::new("tc-dialog"), pane, outer_w, t)
         .frame(frame)
         .show(ctx, |ui| {
             ui.multiply_opacity(t);
@@ -58,6 +125,30 @@ fn show_dialog<R>(
             ui.add_space(10.0);
             content(ui)
         })
+}
+
+/// The laid-out width of one line of `text`.
+fn text_w(ui: &egui::Ui, text: &str, font: &FontId) -> f32 {
+    ui.painter().layout_no_wrap(text.to_string(), font.clone(), TEXT).size().x
+}
+
+/// `text` middle-ellipsized (the app's name convention) to the longest form
+/// that fits `max_w` — by measured width, not a fixed character count.
+fn fit_middle(ui: &egui::Ui, text: &str, font: &FontId, max_w: f32) -> String {
+    fit_middle_by(text, max_w, |s| text_w(ui, s, font))
+}
+
+/// `fit_middle` over any width measure (pure, so it is testable).
+fn fit_middle_by(text: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
+    if width(text) <= max_w {
+        return text.to_string();
+    }
+    let n = text.chars().count();
+    (2..n)
+        .rev()
+        .map(|k| middle_ellipsize(text, k))
+        .find(|s| width(s) <= max_w)
+        .unwrap_or_else(|| middle_ellipsize(text, 2))
 }
 
 /// A dialog's body paragraph (one look for every dialog).
@@ -145,17 +236,31 @@ fn dialog_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Gap between the caret's rest position and a dialog field's placeholder.
+const HINT_GAP: f32 = 4.0;
+
 /// Styled single-line dialog input (D29). Returns whether Enter submitted
 /// it: the field's own Enter (egui's singleline `lost_focus` + Enter
 /// idiom), not an Enter pressed anywhere while the dialog is up.
 fn dialog_input(ui: &mut egui::Ui, text: &mut String, hint: &str) -> bool {
     let resp = ui.add(
         egui::TextEdit::singleline(text)
-            .hint_text(hint)
             .desired_width(f32::INFINITY)
             .font(FontId::proportional(13.0))
             .margin(Margin::symmetric(10, 8)),
     );
+    // The placeholder, painted a hair right of the caret: egui's hint_text
+    // starts AT the caret, so the 2px beam sat on its first stem
+    // ("|Folder name").
+    if text.is_empty() {
+        ui.painter().with_clip_rect(resp.rect).text(
+            Pos2::new(resp.rect.min.x + 10.0 + HINT_GAP, resp.rect.center().y),
+            Align2::LEFT_CENTER,
+            hint,
+            FontId::proportional(13.0),
+            TEXT_MUTED,
+        );
+    }
     let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     // The dialog's one field owns the keyboard (re-requesting focus the
     // field already has is a no-op, so an IME composition is untouched).
@@ -238,6 +343,24 @@ pub(super) enum Modal {
 /// The session list's content width: rows are exactly this wide (never
 /// the available width — that would grow the auto-sized dialog).
 const SESSIONS_W: f32 = 460.0;
+/// One session row's height, and how many rows the list shows at most.
+const SESSION_ROW_H: f32 = 32.0;
+const SESSIONS_MAX_ROWS: usize = 8;
+/// The sleep-folder well: its row pitch's text height, and rows shown.
+const SLEEP_ROW_H: f32 = 19.0;
+const SLEEP_MAX_ROWS: usize = 10;
+
+/// A list view's height that shows exactly `rows` whole rows of height
+/// `row_h` laid at `pitch` (S4: never a sliced last row).
+fn whole_rows_h(rows: usize, row_h: f32, pitch: f32) -> f32 {
+    rows.saturating_sub(1) as f32 * pitch + row_h
+}
+
+/// The sessions dialog's repaint cadence: the spinner's ~30fps while the
+/// host is being asked, nothing once it answered.
+fn sessions_repaint(answered: bool) -> Option<std::time::Duration> {
+    (!answered).then_some(std::time::Duration::from_millis(33))
+}
 
 /// "3h" / "12m" / "40s" — how long ago a session's last client left.
 fn ago(s: u64) -> String {
@@ -265,6 +388,8 @@ impl App {
             return;
         };
         let mut keep = true;
+        // r3-08: every dialog centres on the content pane (one axis).
+        let pane = self.central_rect;
         let mut actions: Vec<C2D> = Vec::new();
 
         match &mut modal {
@@ -272,10 +397,14 @@ impl App {
                 let tab = *id;
                 let title = if host.is_empty() { "Sessions on this host".to_string() } else { format!("Sessions on {}", middle_ellipsize(host, 40)) };
                 let mut select: Option<Uuid> = None;
-                // The list arrives later and changes the dialog's size: keep it
-                // laid out (and centred) on its real size.
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                let mr = show_dialog(ctx, &title, SESSIONS_W, |ui| {
+                // While the host is asked, the spinner turns at the toast
+                // cadence (~30fps; at 10Hz it stepped visibly) and the list,
+                // when it lands, re-centres the dialog on its real size. Once
+                // answered, nothing here animates: no idle 10Hz repaint.
+                if let Some(d) = sessions_repaint(list.is_some()) {
+                    ctx.request_repaint_after(d);
+                }
+                let mr = show_dialog(ctx,pane, &title, SESSIONS_W, |ui| {
                     match list.as_ref() {
                         None => {
                             // Busy reads as busy: the toast spinner beside
@@ -295,7 +424,11 @@ impl App {
                             // Rows are SESSIONS_W, or the dialog's width when a
                             // narrow window clamped it.
                             let row_w = SESSIONS_W.min(ui.available_width());
-                            egui::ScrollArea::vertical().max_height(320.0).max_width(row_w).auto_shrink([true, true]).show(ui, |ui| {
+                            // S4: the view holds whole rows (320px cut the
+                            // 9th row in half), and an overflowing edge fades.
+                            let pitch = SESSION_ROW_H + ui.spacing().item_spacing.y;
+                            let view_h = whole_rows_h(SESSIONS_MAX_ROWS, SESSION_ROW_H, pitch);
+                            let out = egui::ScrollArea::vertical().max_height(view_h).max_width(row_w).auto_shrink([true, true]).show(ui, |ui| {
                                 for s in v {
                                     // One quiet line per session, the full width
                                     // of the dialog: who it belongs to, its
@@ -313,7 +446,7 @@ impl App {
                                         (false, None) => "detached".to_string(),
                                     };
                                     let busy = if s.idle_prompt { "at a prompt" } else { "running something" };
-                                    let (row, _) = ui.allocate_exact_size(egui::vec2(row_w, 32.0), egui::Sense::hover());
+                                    let (row, _) = ui.allocate_exact_size(egui::vec2(row_w, SESSION_ROW_H), egui::Sense::hover());
                                     let hovered = ui.rect_contains_pointer(row);
                                     // R15-E: the confirmation is of THIS row: its
                                     // session AND the instance it showed.
@@ -341,8 +474,16 @@ impl App {
                                         let act_rect = egui::Rect::from_min_max(egui::pos2(row.max.x - actions_w, row.min.y), egui::pos2(row.max.x - 2.0, row.max.y));
                                         let mut actions_ui = ui.new_child(egui::UiBuilder::new().max_rect(act_rect).layout(Layout::right_to_left(Align::Center)));
                                         let end_label = if sure { "End it" } else { "End" };
-                                        let end_col = if sure { DANGER_HOVER } else { TEXT_MUTED };
-                                        if ghost_button_auto(&mut actions_ui, end_label, end_col).clicked() {
+                                        let end_col = if sure { DANGER } else { TEXT_MUTED };
+                                        // One width for both labels: arming
+                                        // never shoves Open/Attach sideways
+                                        // under the pointer between clicks.
+                                        let spec = BtnSpec { tone: end_col, ..BtnSpec::new(BtnKind::Secondary, BtnSize::Regular) };
+                                        let w = btn_size(&actions_ui, BtnKind::Secondary, BtnSize::Regular, "End it").x;
+                                        let (er, eresp) = actions_ui.allocate_exact_size(Vec2::new(w, BtnSize::Regular.height()), Sense::click());
+                                        paint_btn(&actions_ui, er, &eresp, spec, end_label);
+                                        let eresp = eresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if eresp.clicked() {
                                             if sure {
                                                 actions.push(remote_end_for(tab, s));
                                                 *confirm_end = None;
@@ -364,6 +505,8 @@ impl App {
                                     }
                                 }
                             });
+                            let (above, below) = scroll_overflow(out.state.offset.y, out.inner_rect.height(), out.content_size.y);
+                            paint_scroll_fades_on(ui, "tc-sessions-fade", out.inner_rect, SURFACE_3, above, below);
                         }
                     }
                     if !incomplete.is_empty() {
@@ -395,7 +538,7 @@ impl App {
                 }
             }
             Modal::NewFolder(name) => {
-                let mr = show_dialog(ctx, "New folder", 440.0, |ui| {
+                let mr = show_dialog(ctx,pane, "New folder", 440.0, |ui| {
                     let enter = dialog_input(ui, name, "Folder name");
                     let valid = !name.trim().is_empty();
                     dialog_footer(ui, |ui| {
@@ -424,7 +567,7 @@ impl App {
                     keep = false;
                     break 'arm;
                 };
-                let mr = show_dialog(ctx, "Delete terminal", 440.0, |ui| {
+                let mr = show_dialog(ctx,pane, "Delete terminal", 440.0, |ui| {
                     dialog_body(
                         ui,
                         format!(
@@ -474,17 +617,18 @@ impl App {
                     Some(SleepEvidence::OutputFlowing) => "Output is still flowing.".to_string(),
                     None => String::new(),
                 };
-                let mr = show_dialog(ctx, "Sleep terminal", 460.0, |ui| {
+                let mr = show_dialog(ctx,pane, "Sleep terminal", 460.0, |ui| {
                     let body = if evidence.is_empty() {
                         format!(
-                            "Sleep \u{201C}{name}\u{201D}? Its processes are killed to free memory; \
-                             scrollback, blocks and resume identity are kept, and Wake restores it."
+                            "Sleep \u{201C}{name}\u{201D}? Its processes stop to free memory; \
+                             its scrollback, blocks and Claude conversations are kept, and Wake \
+                             brings it back."
                         )
                     } else {
                         format!(
-                            "{evidence} Sleeping kills the process tree mid-command — the journal \
-                             keeps what has streamed (a Claude mid-response resumes from its last \
-                             saved message), and Wake restores \u{201C}{name}\u{201D}."
+                            "{evidence} Sleeping stops it mid-command \u{2014} the output so far is \
+                             kept (a Claude mid-response resumes from its last saved message), \
+                             and Wake brings \u{201C}{name}\u{201D} back."
                         )
                     };
                     dialog_body(ui, body);
@@ -543,13 +687,13 @@ impl App {
                     })
                     .collect();
                 let n = members.len();
-                let mr = show_dialog(ctx, "Sleep folder", 480.0, |ui| {
+                let mr = show_dialog(ctx,pane, "Sleep folder", 480.0, |ui| {
                     dialog_body(
                         ui,
                         format!(
-                            "Sleep every running terminal in \u{201C}{fname}\u{201D}? Processes are \
-                             killed to free memory; scrollback, blocks and resume identity are \
-                             kept, and Wake all restores them."
+                            "Sleep every running terminal in \u{201C}{fname}\u{201D}? Their processes \
+                             stop to free memory; scrollback, blocks and Claude conversations are \
+                             kept, and Wake all brings them back."
                         ),
                     );
                     ui.add_space(12.0);
@@ -564,26 +708,55 @@ impl App {
                         // scrolls inside it instead of growing the dialog
                         // past the window.
                         dialog_well(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .max_height(220.0)
+                            // S4: whole rows only (10 at most), and a soft
+                            // edge over the well when more hide below.
+                            let pitch = SLEEP_ROW_H + ui.spacing().item_spacing.y;
+                            let out = egui::ScrollArea::vertical()
+                                .max_height(whole_rows_h(SLEEP_MAX_ROWS, SLEEP_ROW_H, pitch))
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
+                                    // Two columns: names, then what each is
+                                    // doing on one shared left edge. A name is
+                                    // shortened only when it truly overflows
+                                    // its column (it was cut at 28 chars with
+                                    // 200px free beside it).
+                                    let name_font = FontId::proportional(13.0);
+                                    let avail = ui.available_width();
+                                    // The column is as wide as the widest name
+                                    // that HAS something beside it (max half
+                                    // the well); a row with nothing beside it
+                                    // gives its name the whole well.
+                                    let name_col = members
+                                        .iter()
+                                        .filter(|(_, d, _)| d.is_some())
+                                        .map(|(n, _, _)| text_w(ui, n, &name_font))
+                                        .fold(0.0f32, f32::max)
+                                        .min(avail * 0.5);
                                     for (name, doing, busy) in &members {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(middle_ellipsize(name, 28))
-                                                    .size(13.0)
-                                                    .color(TEXT),
-                                            );
+                                        let name_col = if doing.is_some() { name_col } else { avail };
+                                        let row = Vec2::new(avail, SLEEP_ROW_H);
+                                        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+                                            ui.set_height(SLEEP_ROW_H);
+                                            let shown = fit_middle(ui, name, &name_font, name_col);
+                                            let (r, resp) = ui.allocate_exact_size(Vec2::new(name_col, SLEEP_ROW_H), Sense::hover());
+                                            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, &shown, name_font.clone(), TEXT);
+                                            if shown != *name {
+                                                resp.on_hover_text(name.as_str());
+                                            }
                                             if let Some(d) = doing {
+                                                ui.add_space(10.0);
                                                 // What it is doing takes the
                                                 // rest of the row, elided at
-                                                // its end (no overflow).
+                                                // its end. A running command
+                                                // is not an error: secondary
+                                                // mono, never DANGER red (red
+                                                // is failure in this app);
+                                                // a mere title is muted.
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new(d)
                                                             .font(FontId::monospace(12.0))
-                                                            .color(if *busy { DANGER } else { TEXT_MUTED }),
+                                                            .color(if *busy { TEXT_SECONDARY } else { TEXT_MUTED }),
                                                     )
                                                     .truncate(),
                                                 );
@@ -591,6 +764,9 @@ impl App {
                                         });
                                     }
                                 });
+                            let (above, below) = scroll_overflow(out.state.offset.y, out.inner_rect.height(), out.content_size.y);
+                            let well = ui.visuals().extreme_bg_color;
+                            paint_scroll_fades_on(ui, "tc-sleep-fade", out.inner_rect, well, above, below);
                         });
                     }
                     dialog_footer(ui, |ui| {
@@ -627,7 +803,7 @@ impl App {
                     keep = false; // gone meanwhile: nothing to confirm
                     break 'arm;
                 };
-                let mr = show_dialog(ctx, "Delete folder", 440.0, |ui| {
+                let mr = show_dialog(ctx,pane, "Delete folder", 440.0, |ui| {
                     dialog_body(
                         ui,
                         format!(
@@ -662,7 +838,7 @@ impl App {
                 // over-counted 2-3x).
                 let chars = text.chars().count();
                 let mut confirm = false;
-                let mr = show_dialog(ctx, "Paste into terminal", 460.0, |ui| {
+                let mr = show_dialog(ctx,pane, "Paste into terminal", 460.0, |ui| {
                     dialog_body(
                         ui,
                         if n > 1 {
@@ -751,7 +927,7 @@ impl App {
                             .collect();
                         let n = names.len();
                         let mut go = false;
-                        let mr = show_dialog(ctx, &format!("Upload to {}?", middle_ellipsize(&host, 40)), 460.0, |ui| {
+                        let mr = show_dialog(ctx,pane, &format!("Upload to {}?", middle_ellipsize(&host, 40)), 460.0, |ui| {
                             let body = if n == 1 {
                                 format!(
                                     "This will copy \u{201C}{}\u{201D} to {host} over SFTP, \
@@ -836,6 +1012,7 @@ impl App {
                         let mut verdict: Option<bool> = None;
                         let mr = show_dialog(
                             ctx,
+                            pane,
                             &format!("Add Claude Code session tracker to {}?", middle_ellipsize(&host, 32)),
                             460.0,
                             |ui| {
@@ -937,7 +1114,7 @@ impl App {
                             ),
                         };
                         let mut verdict: Option<bool> = None;
-                        let mr = show_dialog(ctx, &title, 460.0, |ui| {
+                        let mr = show_dialog(ctx,pane, &title, 460.0, |ui| {
                             dialog_body(
                                 ui,
                                 format!(
@@ -1073,6 +1250,149 @@ mod tests {
         let mut rect = Rect::NOTHING;
         let _ = ctx.run_ui(raw, |ui| rect = dialog_checkbox(ui, checked, "Don't warn again").rect);
         rect
+    }
+
+    const WIN: Rect = Rect { min: Pos2 { x: 0.0, y: 0.0 }, max: Pos2 { x: 1440.0, y: 900.0 } };
+    /// The round-2 layout: a 240px sidebar, a 36px titlebar.
+    const PANE: Rect = Rect { min: Pos2 { x: 240.0, y: 36.0 }, max: Pos2 { x: 1440.0, y: 900.0 } };
+
+    /// One centring axis: a card that fits sits on the content pane's
+    /// centre (where the launcher, banners and welcome card sit) — not the
+    /// window's, ~120px left of it.
+    #[test]
+    fn overlays_centre_on_the_content_pane() {
+        let c = overlay_center(WIN, Some(PANE), Vec2::new(484.0, 200.0));
+        assert_eq!(c, PANE.center());
+        assert_ne!(c.x, WIN.center().x);
+        // No pane known yet (first frame): the window centre.
+        assert_eq!(overlay_center(WIN, None, Vec2::new(484.0, 200.0)), WIN.center());
+    }
+
+    /// A card that can't sit whole on the pane's centre slides toward the
+    /// window centre just enough to keep OVERLAY_EDGE clear of the window
+    /// edge; one wider than the window centres on it.
+    #[test]
+    fn overlay_centre_never_pushes_a_card_off_screen() {
+        // A narrow window: 900 wide, sidebar 240 → pane centre 570.
+        let win = Rect::from_min_max(Pos2::ZERO, Pos2::new(900.0, 700.0));
+        let pane = Rect::from_min_max(Pos2::new(240.0, 36.0), Pos2::new(900.0, 700.0));
+        let card = Vec2::new(572.0, 600.0);
+        let c = overlay_center(win, Some(pane), card);
+        assert!(c.x + card.x / 2.0 <= win.max.x - OVERLAY_EDGE + 0.01, "{c:?}");
+        assert!(c.x > win.center().x, "still leans toward the pane");
+        assert!(c.y - card.y / 2.0 >= win.min.y + OVERLAY_EDGE - 0.01, "{c:?}");
+        let huge = overlay_center(win, Some(pane), Vec2::new(2000.0, 2000.0));
+        assert_eq!(huge, win.center());
+    }
+
+    /// Run `frames` frames of a dialog through `overlay_modal`; returns the
+    /// card rect and every shape of the last frame.
+    fn modal_frames(pane: Option<Rect>, frames: usize) -> (Rect, Vec<egui::epaint::ClippedShape>) {
+        let ctx = egui::Context::default();
+        let mut card = Rect::NOTHING;
+        let mut shapes = Vec::new();
+        for i in 0..frames {
+            // Wall time advances (egui fades a new Area in over its
+            // animation time; the settled frame is the one to judge).
+            let raw = egui::RawInput { screen_rect: Some(WIN), time: Some(i as f64 * 0.25), ..Default::default() };
+            let out = ctx.run_ui(raw, |ui| {
+                let r = overlay_modal(ui.ctx(), Id::new("t-modal"), pane, 400.0, 1.0)
+                    .frame(egui::Frame::new().fill(SURFACE_3))
+                    .show(ui.ctx(), |ui| {
+                        ui.set_width(400.0);
+                        ui.set_height(160.0);
+                    });
+                card = r.response.rect;
+            });
+            shapes = out.shapes;
+        }
+        (card, shapes)
+    }
+
+    /// Every blocking overlay dims the window with THE modal scrim (~55%):
+    /// a full-window fill in exactly that colour is painted.
+    #[test]
+    fn modal_overlays_paint_the_one_scrim() {
+        let (_, shapes) = modal_frames(Some(PANE), 6);
+        let scrim = shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.rect == WIN && r.fill == modal_scrim(1.0),
+            _ => false,
+        });
+        let rects: Vec<String> = shapes.iter().filter_map(|s| match &s.shape { egui::Shape::Rect(r) => Some(format!("{:?} {:?}", r.rect, r.fill)), _ => None }).collect();
+        assert!(scrim, "no full-window scrim of the modal token: {rects:?}");
+        const { assert!(MODAL_SCRIM_ALPHA >= 128, "a scrim that reads on a near-black terminal") };
+        const { assert!(LIGHT_SCRIM_ALPHA < MODAL_SCRIM_ALPHA) };
+        assert_eq!(modal_scrim(0.0).a(), 0, "fades in from nothing");
+    }
+
+    /// The dialog card lands on the content pane's centre (both axes)
+    /// once its height has settled.
+    #[test]
+    fn modal_card_lands_on_the_pane_centre() {
+        let (card, _) = modal_frames(Some(PANE), 3);
+        let d = card.center() - PANE.center();
+        assert!(d.x.abs() < 1.0 && d.y.abs() < 1.0, "card {card:?} vs pane centre {:?}", PANE.center());
+    }
+
+    /// S4: the dialog lists show whole rows (the sessions list's 320px cut
+    /// its 9th 36px-pitch row in half).
+    #[test]
+    fn dialog_lists_show_whole_rows() {
+        let pitch = SESSION_ROW_H + 4.0;
+        let h = whole_rows_h(SESSIONS_MAX_ROWS, SESSION_ROW_H, pitch);
+        assert_eq!(h, 8.0 * SESSION_ROW_H + 7.0 * 4.0);
+        let rows_seen = (h + 4.0) / pitch;
+        assert_eq!(rows_seen.fract(), 0.0, "{rows_seen} rows");
+        assert_eq!(whole_rows_h(1, 19.0, 22.0), 19.0);
+    }
+
+    /// The sessions dialog animates only while it waits for the host.
+    #[test]
+    fn sessions_dialog_stops_repainting_once_answered() {
+        assert!(sessions_repaint(false).is_some_and(|d| d.as_millis() <= 40));
+        assert_eq!(sessions_repaint(true), None);
+    }
+
+    /// The field's placeholder sits clear of the caret's rest x, and only
+    /// while the field is empty.
+    #[test]
+    fn dialog_placeholder_clears_the_caret() {
+        let ctx = egui::Context::default();
+        let run = |text: &mut String| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                ..Default::default()
+            };
+            let mut field = Rect::NOTHING;
+            let out = ctx.run_ui(raw, |ui| {
+                dialog_input(ui, text, "Folder name");
+                field = ui.min_rect();
+            });
+            let hint = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Folder name" => Some(t.pos.x),
+                _ => None,
+            });
+            (field, hint)
+        };
+        let (field, hint) = run(&mut String::new());
+        let x = hint.expect("placeholder painted while empty");
+        assert!(x >= field.min.x + 10.0 + HINT_GAP - 0.5, "hint at {x}, field {field:?}");
+        assert_eq!(run(&mut "Work".to_string()).1, None, "no placeholder over typed text");
+    }
+
+    /// Names shorten by measured width, only when they overflow — and to
+    /// the longest middle-ellipsized form that fits.
+    #[test]
+    fn fit_middle_shortens_only_on_overflow() {
+        let w = |s: &str| s.chars().count() as f32 * 7.0;
+        let name = "prod-bot-2-eu-west-with-a-long-name";
+        // 35 chars * 7 = 245px: fits a 300px column whole (it used to be
+        // cut at 28 chars no matter the room).
+        assert_eq!(fit_middle_by(name, 300.0, w), name);
+        let short = fit_middle_by(name, 140.0, w);
+        assert!(w(&short) <= 140.0 && short.contains('\u{2026}'), "{short}");
+        assert_eq!(short.chars().count(), 20, "the longest form that fits");
+        assert!(short.starts_with("prod-bot") && short.ends_with("name"));
     }
 
     /// The dialog field takes the keyboard on its own, and its Enter submits

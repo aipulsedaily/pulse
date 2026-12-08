@@ -16,15 +16,9 @@ use egui::{
     Align2, Color32, CornerRadius, Id, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2,
 };
 
-// Local copies of the app tokens (the term_view precedent — theme consts are
-// module-private in mod.rs).
-const SURFACE: Color32 = Color32::from_rgb(0x14, 0x17, 0x1F);
-const SURFACE_3: Color32 = Color32::from_rgb(0x22, 0x26, 0x34);
-const TEXT: Color32 = Color32::from_rgb(0xE7, 0xE9, 0xEF);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA9, 0xAF, 0xC0);
-const TEXT_MUTED: Color32 = Color32::from_rgb(0x6B, 0x71, 0x85);
-const ACCENT: Color32 = Color32::from_rgb(0x7C, 0x83, 0xFF);
-const DANGER: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x6C);
+// The app tokens themselves (a child module sees mod.rs's private consts):
+// the local copies this file kept had already drifted once a token moved.
+use super::{ACCENT, DANGER, SUCCESS, SURFACE, SURFACE_3, TEXT, TEXT_MUTED, TEXT_SECONDARY};
 
 /// At most this many toasts are visible (non-fading); pushing past the cap
 /// evicts the oldest non-Progress toast first (§5.1) — a Progress toast is a
@@ -35,7 +29,14 @@ const WIDTH: f32 = 340.0;
 /// 30-folder drop refusal no longer grows a toast taller than the window).
 const MAX_DETAIL: usize = 6;
 const GAP: f32 = 8.0;
+/// Inset from the anchor's bottom edge (the composer strip's top).
 const MARGIN: f32 = 12.0;
+/// Inset from the anchor's right edge: clear of the terminal's scrollbar
+/// pointer lane (`term_view::PAD_R` + its 10px grid-side slack) with 6px to
+/// spare — the stack used to sit ON the scrollbar thumb.
+const MARGIN_R: f32 = super::term_view::PAD_R + SCROLL_SLACK + 6.0;
+/// `term_view::in_scrollbar_lane`'s grid-side slack.
+const SCROLL_SLACK: f32 = 10.0;
 const FADE: f32 = 0.12;
 /// Stack reflow: when a toast arrives or leaves, the others glide to their
 /// new slots over this long instead of jumping a whole toast height.
@@ -53,6 +54,18 @@ pub enum ToastKind {
     Progress,
     Error,
     Info,
+    /// A finished action that worked (green dot): the app's "ok" colour,
+    /// never the ACCENT that means working/neutral.
+    Success,
+}
+
+/// The leading dot colour of a non-Progress toast.
+fn dot_color(kind: ToastKind) -> Color32 {
+    match kind {
+        ToastKind::Error => DANGER,
+        ToastKind::Success => SUCCESS,
+        ToastKind::Info | ToastKind::Progress => ACCENT,
+    }
 }
 
 /// Returned from `show()`; the consumer dispatches (§5.1). One variant
@@ -201,11 +214,11 @@ impl Toasts {
         let hovered_last = self.hovered.take();
         let _ = self.tick(dt, hovered_last);
 
-        let width = WIDTH.min(anchor.width() - 2.0 * MARGIN);
+        let width = WIDTH.min(anchor.width() - MARGIN - MARGIN_R);
         if width < 120.0 {
             return None;
         }
-        let right = anchor.max.x - MARGIN;
+        let right = anchor.max.x - MARGIN_R;
         let mut bottom = anchor.max.y - MARGIN;
         let mut action = None;
         let mut gone: Vec<ToastId> = Vec::new();
@@ -239,6 +252,7 @@ impl Toasts {
             let detail = it.t.detail.clone();
             let closing = it.closing;
             let has_action = it.t.action.is_some();
+            let sticky = it.t.ttl.is_none();
             it.fresh = false;
             let aresp = egui::Area::new(Id::new(("toast", it.id)))
                 .order(egui::Order::Foreground)
@@ -270,11 +284,8 @@ impl Toasts {
                                         let t = ui.input(|i| i.time);
                                         spinner(p, c, 5.0, t, ACCENT);
                                     }
-                                    ToastKind::Error => {
-                                        p.circle_filled(c, 3.0, DANGER);
-                                    }
-                                    ToastKind::Info => {
-                                        p.circle_filled(c, 3.0, ACCENT);
+                                    k => {
+                                        p.circle_filled(c, 3.0, dot_color(k));
                                     }
                                 }
                                 ui.vertical(|ui| {
@@ -338,11 +349,12 @@ impl Toasts {
                         // Ghost ✕, hover-revealed at the one hover rate:
                         // dismiss (Error/Info) or the Progress action
                         // (cancel, said in its tooltip).
-                        let shown = ui.ctx().animate_bool_with_time(
+                        let hover = ui.ctx().animate_bool_with_time(
                             Id::new(("toast-x-fade", tid)),
                             hovered_now,
                             FADE,
                         );
+                        let shown = close_glyph_alpha(sticky, hover);
                         if shown > 0.0 {
                             let p = ui.painter();
                             if x.hovered() {
@@ -361,7 +373,7 @@ impl Toasts {
                         };
                         x_clicked = x.clicked();
                         body_clicked = body.clicked();
-                        if kind == ToastKind::Info && has_action && body.hovered() {
+                        if matches!(kind, ToastKind::Info | ToastKind::Success) && has_action && body.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                     }
@@ -377,7 +389,7 @@ impl Toasts {
                     (ToastKind::Progress, Some(a)) => action = Some(a),
                     _ => it.closing = true,
                 }
-            } else if body_clicked && it.t.kind == ToastKind::Info {
+            } else if body_clicked && matches!(it.t.kind, ToastKind::Info | ToastKind::Success) {
                 if let Some(a) = it.t.action {
                     action = Some(a);
                     it.closing = true;
@@ -417,6 +429,14 @@ impl Toasts {
         }
         action
     }
+}
+
+/// The ✕'s strength at card-hover amount `hover`. A timed toast keeps it
+/// hover-only (S5: it leaves on its own); a STICKY one (no ttl — a live
+/// upload's cancel, a failure that waits for you) shows it quietly at rest:
+/// its only way out must not hide.
+fn close_glyph_alpha(sticky: bool, hover: f32) -> f32 {
+    if sticky { hover.max(0.45) } else { hover }
 }
 
 /// The detail lines a toast shows and how many fold into "+N more": all of
@@ -602,6 +622,39 @@ mod tests {
         }
         assert_eq!(got, Some(ToastAction::CancelUpload(7)));
         assert!(!ts.items[0].closing, "cancel is the consumer's call, not a dismiss");
+    }
+
+    /// The stack keeps clear of the terminal's scrollbar lane (it sat ON
+    /// the thumb, at the anchor's edge minus 12px).
+    #[test]
+    fn stack_clears_the_scrollbar_lane() {
+        let ctx = egui::Context::default();
+        let mut ts = Toasts::default();
+        let id = ts.push(toast(ToastKind::Info, Some(Duration::from_secs(60))));
+        for _ in 0..3 {
+            frame(&ctx, &mut ts, None, false);
+        }
+        let r = ctx.memory(|m| m.area_rect(Id::new(("toast", id)))).expect("toast laid out");
+        let lane = 800.0 - super::super::term_view::PAD_R;
+        assert!(r.max.x <= lane - SCROLL_SLACK - 6.0 + 0.5, "toast right edge {} vs scrollbar lane {lane}", r.max.x);
+    }
+
+    /// A sticky toast's ✕ is visible at rest; a timed toast's only on hover.
+    #[test]
+    fn sticky_toast_close_shows_at_rest() {
+        assert!(close_glyph_alpha(true, 0.0) > 0.3);
+        assert_eq!(close_glyph_alpha(false, 0.0), 0.0);
+        assert_eq!(close_glyph_alpha(true, 1.0), 1.0);
+    }
+
+    /// A finished action that worked is green, not the working/neutral
+    /// ACCENT (the "Uploaded" toast showed a purple dot).
+    #[test]
+    fn success_is_green() {
+        assert_eq!(dot_color(ToastKind::Success), SUCCESS);
+        assert_eq!(dot_color(ToastKind::Error), DANGER);
+        assert_eq!(dot_color(ToastKind::Info), ACCENT);
+        assert_ne!(dot_color(ToastKind::Success), dot_color(ToastKind::Info));
     }
 
     /// Error/Info ✕ dismisses (fades out); the stack drops it once faded.

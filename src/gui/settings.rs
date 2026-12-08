@@ -61,6 +61,28 @@ impl SettingsState {
     }
 }
 
+/// The settings card's content width.
+const SETTINGS_W: f32 = 560.0;
+/// What the card spends outside its scroll view (title row, margins).
+const SETTINGS_CHROME_H: f32 = 56.0;
+
+/// The settings scroll view's height: ~78% of the content pane, never
+/// taller than the window leaves room for (card chrome + edge gaps), never
+/// a sliver.
+pub(super) fn settings_scroll_h(window_h: f32, pane_h: f32) -> f32 {
+    let fit = window_h - SETTINGS_CHROME_H - 32.0;
+    (pane_h * 0.78 - SETTINGS_CHROME_H).min(fit).clamp(160.0_f32.min(fit.max(80.0)), 640.0)
+}
+
+/// The settings scroll view: EXACTLY `h` tall once the content overflows.
+/// `max_height` alone is only a cap — inside a centre-anchored egui Modal
+/// the view collapsed to ~350px on a 900px window (neon-08 #1), so the page
+/// read as a sparse 4-control card ("Settings is too thin", three judges)
+/// with 20+ controls hidden under a fade.
+pub(super) fn settings_scroll(h: f32) -> egui::ScrollArea {
+    egui::ScrollArea::vertical().min_scrolled_height(h).max_height(h)
+}
+
 /// How long a two-click confirm stays armed before quietly disarming.
 const ARM_WINDOW: Duration = Duration::from_secs(3);
 
@@ -218,6 +240,11 @@ pub(super) const SCROLLBACK_PRESETS: [(usize, &str); 6] = [
     (50_000, "50k"),
     (100_000, "100k"),
 ];
+
+/// The Scrollback row's one help paragraph (was two lines split by a gap,
+/// which read as two items).
+const SCROLLBACK_HELP: &str = "About 0.4 MB per 1,000 lines per busy terminal. Applies as \
+     terminals reconnect or restore \u{2014} open ones keep their depth.";
 
 /// Index of `lines` among the presets, or None (⇒ render a literal 7th chip
 /// for the hand-edited value — never silently re-mapped).
@@ -386,6 +413,32 @@ pub(super) fn forget_verdict(
     done.remove(lane_key);
 }
 
+/// A global ssh-host tracker policy (`claude_hook_all` / `codex_hook_all`)
+/// just changed to `new`. A move away from "Never" must re-open the hosts
+/// the OLD "Never" silenced this run — the scan dismissed them at runtime
+/// (`dismissed`), so without this flipping Never → Ask/Always did nothing
+/// until a restart. Hosts with their OWN recorded "never" stay silenced
+/// (per-host verdicts outrank the global answer). A dismissed-set key is
+/// `key_prefix` + host (claude: "" — its keys are hosts; codex: "ssh:");
+/// any other key (codex's local lanes) is kept. Returns whether anything
+/// re-opened.
+pub(super) fn reopen_after_policy_change(
+    new: Option<bool>,
+    per_host: &std::collections::BTreeMap<String, bool>,
+    dismissed: &mut HashSet<String>,
+    key_prefix: &str,
+) -> bool {
+    if new == Some(false) {
+        return false;
+    }
+    let before = dismissed.len();
+    dismissed.retain(|k| match k.strip_prefix(key_prefix) {
+        Some(h) => per_host.get(h) == Some(&false),
+        None => true,
+    });
+    dismissed.len() != before
+}
+
 /// G8: restore every consent-class pref to its default and clear all four
 /// runtime dismissed/done sets, so every question asks again — this run.
 /// Unrelated prefs (font, density, scrollback, spawn history, update
@@ -416,15 +469,37 @@ pub(super) fn reset_all_consents(
 // Doctrine-derived: zero widget strokes; hover is a fill shift; every action
 // is a visible clickable control.
 
-/// Section header: sentence case, 12px semibold TEXT_SECONDARY, spacing as
-/// structure (18 above, 6 below) — never a rule.
-fn section_header(ui: &mut egui::Ui, label: &str) {
-    ui.add_space(18.0);
-    ui.horizontal(|ui| {
-        ui.add_space(10.0);
-        ui.label(RichText::new(label).font(semibold(12.0)).color(TEXT_SECONDARY));
-    });
-    ui.add_space(6.0);
+/// Space above every section header but the first.
+const SECTION_GAP: f32 = 20.0;
+/// Space above the first section header (it follows the title row: the
+/// full gap there left a ~50px dead band under "Settings").
+const FIRST_SECTION_GAP: f32 = 6.0;
+
+/// Section header: the app's micro-label (the launcher's SHELLS, the
+/// sidebar's UNGROUPED) — UPPERCASE 11px TEXT_MUTED, lightly tracked, on
+/// the page's 10px text column; spacing as structure, never a rule. It was
+/// sentence-case 12px, indistinguishable from the row labels under it.
+fn section_header(ui: &mut egui::Ui, label: &str, gap_above: f32) {
+    ui.add_space(gap_above);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &label.to_uppercase(),
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(11.0),
+            color: TEXT_MUTED,
+            extra_letter_spacing: 0.6,
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    ui.painter().galley(
+        Pos2::new(rect.min.x + 10.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        TEXT_MUTED,
+    );
+    ui.add_space(2.0);
 }
 
 /// Full-width setting row: label (13px TEXT) + optional wrapped sub-copy
@@ -528,13 +603,22 @@ fn setting_row_impl(
     (changed, row_clicked)
 }
 
-/// 34×18 toggle pill (§5.2): track lerps SURFACE_2 → ACCENT, 14px thumb
+/// The OFF toggle track: 3:1 against the SURFACE_3 card (WCAG 1.4.11 —
+/// the old SURFACE_2 track sat at ~1.2:1, so an off toggle read as a lone
+/// dot), and still clear of the hovered row's SURFACE_4 fill.
+pub(super) const TOGGLE_OFF: Color32 = Color32::from_rgb(0x6B, 0x71, 0x85);
+/// The off track under the pointer: one step lighter.
+const TOGGLE_OFF_HOVER: Color32 = Color32::from_rgb(0x7A, 0x80, 0x94);
+/// The OFF knob: TEXT, 3:1+ on the off track.
+pub(super) const TOGGLE_OFF_KNOB: Color32 = TEXT;
+
+/// The selected segment of a segmented control: an ACCENT-tinted pill
+/// (SURFACE_2 → ACCENT at ~32%). It was SURFACE_4 on SURFACE_2 — a grey
+/// step judges could barely tell from the unselected segments.
+pub(super) const SEG_SELECTED: Color32 = Color32::from_rgb(0x3A, 0x3F, 0x6E);
+
+/// 34×18 toggle pill (§5.2): track lerps TOGGLE_OFF → ACCENT, 14px thumb
 /// slides, no strokes. Click toggles; the response reports `changed()`.
-///
-/// The off track rests on SURFACE_2 — the same inset tone as the segmented
-/// control's container. It used to rest on SURFACE_4, which is exactly the
-/// hovered row's fill: hovering a row with an OFF toggle (anywhere but the
-/// pill itself) erased the track, leaving a bare thumb floating.
 pub(super) fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), Sense::click());
     if resp.clicked() {
@@ -545,7 +629,7 @@ pub(super) fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response 
     let hov = ui
         .ctx()
         .animate_bool_with_time(resp.id.with("hov"), resp.hovered(), HOVER_T);
-    let off_track = lerp_col(SURFACE_2, CONTROL_HOVER, hov);
+    let off_track = lerp_col(TOGGLE_OFF, TOGGLE_OFF_HOVER, hov);
     let on_track = lerp_col(ACCENT, ACCENT_HOVER, hov);
     let track = lerp_col(off_track, on_track, t);
     let painter = ui.painter();
@@ -554,7 +638,7 @@ pub(super) fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response 
     painter.circle_filled(
         Pos2::new(x, rect.center().y),
         7.0,
-        lerp_col(TEXT_SECONDARY, ON_ACCENT, t),
+        lerp_col(TOGGLE_OFF_KNOB, ON_ACCENT, t),
     );
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -588,7 +672,7 @@ fn toggle_row_result(
 }
 
 /// Segmented control (§5.3): container pill SURFACE_2, selected segment
-/// SURFACE_4 + TEXT, unselected TEXT_MUTED (hover TEXT_SECONDARY over a
+/// SEG_SELECTED (accent tint) + TEXT, unselected TEXT_MUTED (hover TEXT_SECONDARY over a
 /// faint OV_HOVER fill). Also serves the scrollback chips. Returns
 /// Some(new index) on click.
 pub(super) fn segmented(
@@ -615,7 +699,7 @@ pub(super) fn segmented(
         let x = ctx.animate_value_with_time(id.with("x"), sel.min.x - rect.min.x, HOVER_T);
         let w = ctx.animate_value_with_time(id.with("w"), sel.width(), HOVER_T);
         let pill = Rect::from_min_size(Pos2::new(rect.min.x + x, sel.min.y), Vec2::new(w, sel.height()));
-        painter.rect_filled(pill, CornerRadius::same(4), SURFACE_4);
+        painter.rect_filled(pill, CornerRadius::same(4), SEG_SELECTED);
     }
     let mut picked = None;
     for (i, (opt, seg)) in options.iter().zip(&segs).enumerate() {
@@ -772,7 +856,7 @@ fn danger_ghost_button(ui: &mut egui::Ui, label: &str, rest_label: &str, armed: 
     // page's 10px text column (it sat 6px right of every row label above),
     // and the hover wash spans like a row's hover fill does.
     let w = label_w(label).max(label_w(rest_label)) + 20.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, BtnSize::Compact.height()), Sense::click());
     let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
     let painter = ui.painter();
     let wash = armed_wash(armed, t);
@@ -814,72 +898,45 @@ fn armed_wash(armed: bool, hover_t: f32) -> f32 {
 /// the pointer on it), DANGER_HOVER text on hover — instead of washing out
 /// toward TEXT like a neutral row button.
 pub(super) fn row_ghost_button(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(12.0), color);
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(galley.size().x + 18.0, 24.0), Sense::click());
-    let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
-    let painter = ui.painter();
-    let danger = color == DANGER;
-    if danger {
-        painter.rect_filled(rect, CornerRadius::same(6), danger_wash(armed_wash(true, t)));
-    } else if t > 0.0 {
-        // CONTROL_HOVER, not SURFACE_4: these buttons sit inside rows whose
-        // own hover fill IS SURFACE_4 — a SURFACE_4 hover vanished into it.
-        painter.rect_filled(rect, CornerRadius::same(6), CONTROL_HOVER.gamma_multiply(t));
-    }
-    let text_col = if danger {
-        lerp_col(DANGER, DANGER_HOVER, t)
-    } else {
-        lerp_col(color, TEXT, t * 0.6)
-    };
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(12.0),
-        text_col,
-    );
-    resp.on_hover_cursor(CursorIcon::PointingHand)
+    // S3: the Compact Secondary with a toned label (a DANGER tone is the
+    // armed two-click form: a red wash even at rest).
+    btn_tone(ui, BtnSize::Compact, label, color)
 }
 
-/// `row_ghost_button`'s disabled twin: same footprint, TEXT_FAINT, no hover
-/// fill, no click — a visible control whose verb can't run right now (never
-/// a live-looking button that does nothing).
+/// `row_ghost_button`'s disabled twin: same footprint, no hover fill, no
+/// click — a visible control whose verb can't run right now (never a
+/// live-looking button that does nothing).
 fn row_ghost_button_disabled(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(12.0), TEXT_FAINT);
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(galley.size().x + 18.0, 24.0), Sense::hover());
-    ui.painter().galley(
-        rect.center() - galley.size() / 2.0,
-        galley,
-        TEXT_FAINT,
-    );
-    resp
+    btn_enabled(ui, BtnKind::Secondary, BtnSize::Compact, label, false)
 }
 
-/// 22px row-scale stepper button (font size ±): a SURFACE_4 → CONTROL_HOVER
-/// fill on hover (it sits inside a hovered SURFACE_4 row, so the step must
-/// clear it). Disabled: TEXT_FAINT glyph, no fill, no click.
+/// Size of a stepper's ± buttons, inside its SURFACE_2 container pill.
+const STEP_BTN: f32 = 20.0;
+/// The font-size stepper's value slot (fixed: "9px" → "10px" must not shift
+/// the minus button under the pointer mid-click-run).
+const STEP_VALUE_W: f32 = 40.0;
+/// The whole stepper: two buttons + value, inset like the segmented control.
+const STEPPER_W: f32 = 2.0 * STEP_BTN + STEP_VALUE_W + 2.0 * SEG_INSET;
+
+/// Row-scale stepper button (font size ±): a CONTROL_HOVER fill on hover
+/// (it sits in a SURFACE_2 pill inside a hovered SURFACE_4 row, so the step
+/// must clear both). Disabled: TEXT_FAINT glyph, no fill, no click.
 fn stepper_button(ui: &mut egui::Ui, icon: Icon, enabled: bool) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(STEP_BTN), sense);
     let t = ui
         .ctx()
         .animate_bool_with_time(resp.id, enabled && resp.hovered(), HOVER_T);
     let painter = ui.painter();
     if t > 0.0 {
-        painter.rect_filled(rect, CornerRadius::same(6), CONTROL_HOVER.gamma_multiply(t));
+        painter.rect_filled(rect, CornerRadius::same(4), CONTROL_HOVER.gamma_multiply(t));
     }
     let col = if enabled {
         lerp_col(TEXT_SECONDARY, TEXT, t)
     } else {
         TEXT_FAINT
     };
-    draw_icon(painter, rect.shrink(5.5), icon, col);
+    draw_icon(painter, rect.shrink(5.0), icon, col);
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -903,8 +960,15 @@ const SCROLL_FADE_H: f32 = 18.0;
 /// with nothing below it read as the end of the page. Fades with HOVER_T as
 /// an edge starts or stops hiding content.
 fn paint_scroll_fades(ui: &egui::Ui, view: Rect, above: bool, below: bool) {
+    paint_scroll_fades_on(ui, "tc-set-scroll-fade", view, SURFACE_3, above, below);
+}
+
+/// `paint_scroll_fades` over any background (`bg`: the surface the list
+/// sits on — a dialog well, a card): S4, a scroll list never ends on a
+/// half-cut row without a soft edge.
+pub(super) fn paint_scroll_fades_on(ui: &egui::Ui, salt: &str, view: Rect, bg: Color32, above: bool, below: bool) {
     let ctx = ui.ctx();
-    let id = ui.id().with("tc-set-scroll-fade");
+    let id = ui.id().with(salt);
     let ta = ctx.animate_bool_with_time(id.with("above"), above, HOVER_T);
     let tb = ctx.animate_bool_with_time(id.with("below"), below, HOVER_T);
     let painter = ui.painter();
@@ -913,7 +977,7 @@ fn paint_scroll_fades(ui: &egui::Ui, view: Rect, above: bool, below: bool) {
             return;
         }
         let r = Rect::from_min_size(Pos2::new(view.min.x, top), Vec2::new(view.width(), SCROLL_FADE_H));
-        let solid = SURFACE_3.gamma_multiply(t);
+        let solid = bg.gamma_multiply(t);
         let (ct, cb) = if opaque_top {
             (solid, Color32::TRANSPARENT)
         } else {
@@ -988,26 +1052,29 @@ impl App {
             st.restore_armed = None;
         }
         let mut keep = true;
-        let max_h = self
+        let pane_h = self
             .central_rect
             .map(|r| r.height())
-            .unwrap_or_else(|| ctx.content_rect().height())
-            * 0.72;
+            .unwrap_or_else(|| ctx.content_rect().height());
+        let scroll_h = settings_scroll_h(ctx.content_rect().height(), pane_h);
         // The dialogs' card radius (window_corner_radius, 12): egui's
         // default Modal frame is Frame::popup's 6, so Settings was the one
         // squarer card. The 6px margin stays — the rows carry their own
         // 10px text inset.
         let style = ctx.global_style();
         let frame = egui::Frame::popup(&style).corner_radius(style.visuals.window_corner_radius);
-        let mr = egui::Modal::new(Id::new("tc-settings")).frame(frame).show(ctx, |ui| {
-            let t = ui
-                .ctx()
-                .animate_bool_with_time(Id::new("tc-settings-fade"), true, 0.12);
+        // The one modal scrim, fading with the card; the one centring axis
+        // (the content pane, like every overlay — it centred on the window,
+        // ~110px off the launcher/welcome axis).
+        let t = ctx.animate_bool_with_time(Id::new("tc-settings-fade"), true, 0.12);
+        let outer_w = SETTINGS_W + frame.inner_margin.sum().x;
+        let modal = overlay_modal(ctx, Id::new("tc-settings"), self.central_rect, outer_w, t);
+        let mr = modal.frame(frame).show(ctx, |ui| {
             ui.multiply_opacity(t);
             if t < 1.0 {
                 ui.ctx().request_repaint();
             }
-            ui.set_width(560.0);
+            ui.set_width(SETTINGS_W);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add_space(10.0);
@@ -1015,6 +1082,9 @@ impl App {
                 // Mouse-first: a visible close control (Esc/click-outside
                 // also close).
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // The ✕ glyph (8px inside its 28px target) lands on the
+                    // rows' 10px right edge, not 8px.
+                    ui.add_space(2.0);
                     if icon_button(ui, Icon::Close, false)
                         .on_hover_text("Close")
                         .clicked()
@@ -1024,16 +1094,14 @@ impl App {
                 });
             });
             ui.add_space(2.0);
-            let out = egui::ScrollArea::vertical()
-                .max_height(max_h)
-                .show(ui, |ui| {
-                    self.settings_appearance(ui);
-                    self.settings_terminal(ui);
-                    self.settings_consent(ui, &mut st);
-                    self.settings_updates(ui, &mut st);
-                    self.settings_about(ui, &mut st);
-                    ui.add_space(10.0);
-                });
+            let out = settings_scroll(scroll_h).show(ui, |ui| {
+                self.settings_appearance(ui);
+                self.settings_terminal(ui);
+                self.settings_consent(ui, &mut st);
+                self.settings_updates(ui, &mut st);
+                self.settings_about(ui, &mut st);
+                ui.add_space(12.0);
+            });
             let (above, below) =
                 scroll_overflow(out.state.offset.y, out.inner_rect.height(), out.content_size.y);
             paint_scroll_fades(ui, out.inner_rect, above, below);
@@ -1055,7 +1123,7 @@ impl App {
     }
 
     fn settings_appearance(&mut self, ui: &mut egui::Ui) {
-        section_header(ui, "Appearance");
+        section_header(ui, "Appearance", FIRST_SECTION_GAP);
 
         // Font size: the footer stepper's twin — same single entry point
         // (App::font_step: clamp 8–28, debounced save, perf tracking).
@@ -1065,30 +1133,38 @@ impl App {
             ui,
             "Font size",
             Some("Ctrl + scroll wheel zooms too."),
-            96.0,
+            STEPPER_W,
             |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if stepper_button(ui, Icon::Plus, size < FONT_MAX)
-                    .on_hover_text("Larger")
-                    .clicked()
-                {
-                    delta = 1.0;
-                }
-                // Fixed-width value slot: "9px" → "10px" must not shift the
-                // minus button under the pointer mid-click-run.
-                let (vr, _) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::hover());
-                ui.painter().text(
-                    vr.center(),
-                    Align2::CENTER_CENTER,
-                    format!("{}px", size as i32),
-                    FontId::proportional(12.0),
-                    TEXT_SECONDARY,
+                // One SURFACE_2 container pill, like the segmented
+                // controls: every row's control now ends on ONE right
+                // edge (bare ± glyphs left this row's edge ~6px ragged).
+                let (pill, _) = ui.allocate_exact_size(Vec2::new(STEPPER_W, 24.0), Sense::hover());
+                ui.painter().rect_filled(pill, CornerRadius::same(6), SURFACE_2);
+                let mut pui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(pill.shrink(SEG_INSET))
+                        .layout(Layout::left_to_right(Align::Center)),
                 );
-                if stepper_button(ui, Icon::Minus, size > FONT_MIN)
+                pui.spacing_mut().item_spacing.x = 0.0;
+                if stepper_button(&mut pui, Icon::Minus, size > FONT_MIN)
                     .on_hover_text("Smaller")
                     .clicked()
                 {
                     delta = -1.0;
+                }
+                let (vr, _) = pui.allocate_exact_size(Vec2::new(STEP_VALUE_W, STEP_BTN), Sense::hover());
+                pui.painter().text(
+                    vr.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{}px", size as i32),
+                    FontId::proportional(12.0),
+                    TEXT,
+                );
+                if stepper_button(&mut pui, Icon::Plus, size < FONT_MAX)
+                    .on_hover_text("Larger")
+                    .clicked()
+                {
+                    delta = 1.0;
                 }
                 delta != 0.0
             },
@@ -1113,15 +1189,13 @@ impl App {
     }
 
     fn settings_terminal(&mut self, ui: &mut egui::Ui) {
-        section_header(ui, "Terminal");
+        section_header(ui, "Terminal", SECTION_GAP);
 
         // Scrollback: preset chips (G6). A hand-edited non-preset value
-        // renders as its own selected chip — the UI never lies.
-        ui.horizontal(|ui| {
-            ui.add_space(10.0);
-            ui.label(RichText::new("Scrollback").size(13.0).color(TEXT));
-        });
-        ui.add_space(6.0);
+        // renders as its own selected chip — the UI never lies. It rides
+        // the one row template now (control on the row's right edge, ONE
+        // help paragraph under the label) — it was the one row whose
+        // control sat left under its label, with two split help lines.
         let current = self.prefs.scrollback_lines;
         let mut labels: Vec<String> = SCROLLBACK_PRESETS
             .iter()
@@ -1136,39 +1210,24 @@ impl App {
         };
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         let mut pick = None;
-        ui.horizontal(|ui| {
-            ui.add_space(10.0);
-            pick = segmented(ui, "tc-set-scrollback", &refs, sel);
-        });
+        // Honesty (inv. 4): scrollback applies at backend construction only —
+        // never reconstruct live terminals from here.
+        setting_row(
+            ui,
+            "Scrollback",
+            Some(SCROLLBACK_HELP),
+            segmented_width(ui, &refs),
+            |ui| {
+                pick = segmented(ui, "tc-set-scrollback", &refs, sel);
+                pick.is_some()
+            },
+        );
         if let Some(i) = pick {
             if let Some((lines, _)) = SCROLLBACK_PRESETS.get(i) {
                 self.prefs.scrollback_lines = *lines;
                 self.save_prefs();
             }
         }
-        ui.add_space(5.0);
-        // Honesty (inv. 4): scrollback applies at backend construction only —
-        // never reconstruct live terminals from here.
-        ui.horizontal(|ui| {
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(
-                    "Applies to terminals as they reconnect or restore \u{2014} open \
-                     terminals keep their current depth.",
-                )
-                .size(11.0)
-                .color(TEXT_MUTED),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("\u{2248} 0.4 MB per 1,000 lines per busy terminal.")
-                    .size(11.0)
-                    .color(TEXT_MUTED),
-            );
-        });
-        ui.add_space(6.0);
 
         // Copy on select (canonical entry; the grid context-menu row stays).
         if let Some(v) = toggle_row(
@@ -1207,7 +1266,7 @@ impl App {
     }
 
     fn settings_consent(&mut self, ui: &mut egui::Ui, st: &mut SettingsState) {
-        section_header(ui, "Permissions & consent");
+        section_header(ui, "Permissions & consent", SECTION_GAP);
 
         // Inverted row (states the protective behavior): the way back from
         // the ssh-drop dialog's "Never show this again".
@@ -1235,7 +1294,11 @@ impl App {
             },
         );
         if let Some(i) = pick {
-            self.prefs.claude_hook_all = tri_value(i);
+            let v = tri_value(i);
+            self.prefs.claude_hook_all = v;
+            // Claude's dismissed keys ARE hosts.
+            reopen_after_policy_change(v, &self.prefs.claude_hook_hosts, &mut self.claude_hook_dismissed, "");
+            self.claude_consent_settled.clear();
             self.save_prefs();
         }
         // Per-host verdicts (kept visible under any segment: recorded
@@ -1324,7 +1387,11 @@ impl App {
             },
         );
         if let Some(i) = pick {
-            self.prefs.codex_hook_all = tri_value(i);
+            let v = tri_value(i);
+            self.prefs.codex_hook_all = v;
+            // Codex keys its ssh lanes "ssh:<host>"; local lanes are kept.
+            reopen_after_policy_change(v, &self.prefs.codex_hook_hosts, &mut self.codex_hook_dismissed, "ssh:");
+            self.codex_consent_settled.clear();
             self.save_prefs();
         }
         let mut forget: Option<String> = None;
@@ -1374,7 +1441,7 @@ impl App {
     }
 
     fn settings_updates(&mut self, ui: &mut egui::Ui, st: &mut SettingsState) {
-        section_header(ui, "Updates");
+        section_header(ui, "Updates", SECTION_GAP);
 
         // Version + status + Check now. The stub provider reports
         // Unsupported — the status line says so quietly, never an error.
@@ -1574,7 +1641,7 @@ impl App {
                 // the reconnect loop.
                 self.prefs = load_prefs(&prefs_path());
                 toast::Toast {
-                    kind: toast::ToastKind::Info,
+                    kind: toast::ToastKind::Success,
                     title: "Layout restored".into(),
                     detail: vec!["terminals reload from the backup".into()],
                     ttl: Some(Duration::from_secs(6)),
@@ -1582,7 +1649,7 @@ impl App {
                 }
             }
             Err(e) => toast::Toast {
-                kind: toast::ToastKind::Info,
+                kind: toast::ToastKind::Error,
                 title: "Couldn't restore this backup".into(),
                 detail: vec![e],
                 ttl: Some(Duration::from_secs(6)),
@@ -1593,7 +1660,7 @@ impl App {
     }
 
     fn settings_about(&mut self, ui: &mut egui::Ui, st: &mut SettingsState) {
-        section_header(ui, "About");
+        section_header(ui, "About", SECTION_GAP);
 
         about_row(ui, "Version", |ui| {
             ui.label(
@@ -1605,7 +1672,7 @@ impl App {
 
         // Daemon status — read per frame (flips live across a restart).
         let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
-        about_row(ui, "Daemon", |ui| {
+        about_row(ui, "Background service", |ui| {
             ui.label(
                 RichText::new(if connected { "Connected" } else { "Unreachable" })
                     .size(12.0)
@@ -1656,7 +1723,7 @@ impl App {
         let mut open_gui_log = false;
         let mut open_daemon_log = false;
         about_row(ui, "Logs", |ui| {
-            open_daemon_log = row_ghost_button(ui, "Daemon log", TEXT_SECONDARY).clicked();
+            open_daemon_log = row_ghost_button(ui, "Service log", TEXT_SECONDARY).clicked();
             ui.add_space(2.0);
             open_gui_log = row_ghost_button(ui, "GUI log", TEXT_SECONDARY).clicked();
         });
@@ -1695,6 +1762,105 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::theme::contrast_ratio;
+
+    /// An OFF toggle reads as a control (WCAG 1.4.11, 3:1 for component
+    /// boundaries) on the dialog card, its knob reads on its track, and the
+    /// hovered row's SURFACE_4 never swallows the track. The old SURFACE_2
+    /// track was ~1.2:1 — an off toggle read as a lone dot.
+    #[test]
+    fn off_toggle_reads_on_the_card() {
+        let r = contrast_ratio(TOGGLE_OFF, SURFACE_3);
+        assert!(r >= 3.0, "off track on the card: {r:.2}:1");
+        let r = contrast_ratio(TOGGLE_OFF_KNOB, TOGGLE_OFF);
+        assert!(r >= 3.0, "off knob on its track: {r:.2}:1");
+        let r = contrast_ratio(TOGGLE_OFF, SURFACE_4);
+        assert!(r >= 2.0, "off track on a hovered row: {r:.2}:1");
+    }
+
+    /// The selected segment stands apart: an accent-tinted pill (not the
+    /// grey SURFACE_4 step judges could barely see) with an AA label, while
+    /// the unselected labels still read AA on the container.
+    #[test]
+    fn selected_segment_is_distinct_and_legible() {
+        assert_ne!(SEG_SELECTED, SURFACE_4);
+        assert!(SEG_SELECTED.b() > SEG_SELECTED.r() + 30, "accent-tinted, not grey");
+        assert!(contrast_ratio(SEG_SELECTED, SURFACE_2) >= 1.5, "pill vs container");
+        assert!(contrast_ratio(TEXT, SEG_SELECTED) >= 4.5, "selected label");
+        assert!(contrast_ratio(TEXT_MUTED, SURFACE_2) >= 4.5, "unselected label");
+    }
+
+    /// Settings opens to its real height inside the centred modal: on a
+    /// 1440x900 window the scroll view is the full budget (~620px), not the
+    /// ~350px the modal's anchor squeezed it to — the page read as four
+    /// controls with everything else hidden.
+    #[test]
+    fn settings_scroll_view_fills_its_budget() {
+        let win = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let pane = Rect::from_min_max(Pos2::new(240.0, 36.0), Pos2::new(1440.0, 900.0));
+        let h = settings_scroll_h(win.height(), pane.height());
+        assert!(h > 560.0 && h + SETTINGS_CHROME_H < pane.height(), "{h}");
+        let ctx = egui::Context::default();
+        let mut view = Rect::NOTHING;
+        for i in 0..4 {
+            let raw = egui::RawInput { screen_rect: Some(win), time: Some(f64::from(i) * 0.25), ..Default::default() };
+            let _ = ctx.run_ui(raw, |ui| {
+                overlay_modal(ui.ctx(), Id::new("t-settings"), Some(pane), SETTINGS_W, 1.0).show(ui.ctx(), |ui| {
+                    ui.set_width(SETTINGS_W);
+                    ui.add_space(40.0); // the title row
+                    let out = settings_scroll(h).show(ui, |ui| {
+                        ui.allocate_space(Vec2::new(SETTINGS_W, 2000.0)); // 20+ rows
+                    });
+                    view = out.inner_rect;
+                });
+            });
+        }
+        assert!((view.height() - h).abs() < 1.0, "scroll view {} vs budget {h}", view.height());
+        // A short window still fits the card whole.
+        let small = settings_scroll_h(500.0, 464.0);
+        assert!(small + SETTINGS_CHROME_H + 32.0 <= 500.0 && small >= 160.0, "{small}");
+    }
+
+    /// Flipping a global tracker policy away from Never re-opens the hosts
+    /// that old Never silenced this run — but never a host with its own
+    /// recorded "never", nor codex's local lanes; flipping TO Never
+    /// re-opens nothing.
+    #[test]
+    fn policy_flip_reopens_only_inherited_dismissals() {
+        let mut per_host = std::collections::BTreeMap::new();
+        per_host.insert("vault".to_string(), false);
+        let fresh = || -> HashSet<String> { ["devbox".into(), "vault".into()].into() };
+        for new in [None, Some(true)] {
+            let mut d = fresh();
+            assert!(reopen_after_policy_change(new, &per_host, &mut d, ""));
+            assert_eq!(d, ["vault".to_string()].into(), "{new:?}");
+        }
+        let mut d = fresh();
+        assert!(!reopen_after_policy_change(Some(false), &per_host, &mut d, ""));
+        assert_eq!(d, fresh());
+        // Codex: "ssh:" keys are hosts, local lanes untouched.
+        let mut d: HashSet<String> =
+            ["ssh:devbox".into(), "ssh:vault".into(), "local:windows".into()].into();
+        reopen_after_policy_change(None, &per_host, &mut d, "ssh:");
+        assert_eq!(d, ["ssh:vault".to_string(), "local:windows".to_string()].into());
+    }
+
+    /// Section headers are the app's micro-label: uppercased, never the
+    /// sentence-case 12px label that read like one more setting.
+    #[test]
+    fn section_header_is_an_uppercase_micro_label() {
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| section_header(ui, "Appearance", SECTION_GAP));
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["APPEARANCE".to_string()]);
+    }
 
     /// §8.1: tri-state mapping round-trips over all three states.
     #[test]
