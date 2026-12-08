@@ -1415,8 +1415,9 @@ impl App {
                         now_ms,
                         quiet_secs,
                         title: title.as_deref(),
-                        // INTEGRATOR(stopped_by_restart): self.stopped_by_restart(t.id)
-                        stopped: None,
+                        // final-c's restart casualty flag: the row names
+                        // the program the restart stopped while idle.
+                        stopped: self.stopped_by_restart(t.id),
                     })
                 }
             };

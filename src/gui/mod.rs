@@ -5930,10 +5930,10 @@ impl App {
                             // before the right side. Rows without an anchor
                             // dim (the honest degraded mode).
                             let cmd_col = if anchor_line.is_some() { TEXT } else { TEXT_MUTED };
-                            // INTEGRATOR(display_cmd): mask with
-                            // display::display_cmd before display.
+                            // Secrets never reach permanent chrome
+                            // (final-b): the masked line is what shows.
                             let galley = p.layout_no_wrap(
-                                r.cmd.replace(['\r', '\n'], " "),
+                                display::display_cmd(&r.cmd).replace(['\r', '\n'], " "),
                                 FontId::monospace(12.0),
                                 cmd_col,
                             );
@@ -6317,10 +6317,10 @@ impl App {
                                 // matched characters in the accent, clipped
                                 // before the right side (indices stay true;
                                 // an ellipsis would shift the highlight).
-                                // INTEGRATOR(display_cmd): mask with
-                                // display::display_cmd before display (and
-                                // compute the match spans on the masked text).
-                                let cmd_one = e.cmd.replace(['\r', '\n'], " ");
+                                // Secrets masked (final-b); the match spans
+                                // are computed on the masked text, so a
+                                // highlight never lands on a hidden value.
+                                let cmd_one = display::display_cmd(&e.cmd).replace(['\r', '\n'], " ");
                                 let spans = launcher::match_spans(&cmd_one, query);
                                 let g = p.layout_job(launcher::highlight_job(
                                     &cmd_one, &spans, &font, base, ACCENT,

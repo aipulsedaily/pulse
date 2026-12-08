@@ -1408,7 +1408,7 @@ pub struct ComposerState {
     /// permanent editor stands down and the keyboard belongs to the CLI.
     cli_session: bool,
     /// This terminal's shell family is Ssh (v0.1.1 pre-shell state): gates
-    /// the raw-conversation strip labels ("ssh is asking…", the password
+    /// the raw-conversation strip labels ("ssh is waiting…", the password
     /// lock line) — the pre-shell ARM VETO applies to every family, but the
     /// conversational labels only make sense where a real auth phase exists.
     /// Stamped with `is_cmd` at composer creation (static per terminal).
@@ -7281,7 +7281,9 @@ pub fn show(
             // the draft's line lives on the strip row (r3-03: a draft that
             // grew upward carries the prefix on ITS first row instead).
             let x = if searching {
-                lane_x + 2.0 * cell_w
+                // final-c: the same query column as the History popup — the
+                // first grid column whose caret clears the magnifier.
+                super::hist_query_x(lane_x, cell_w)
             } else {
                 lane_x + prefix_width(&painter, pcwd, &font, sigil)
             };
@@ -7804,7 +7806,7 @@ pub fn show(
                             Some(r) => format!(
                                 "{} \u{2014} Enter sends to the program",
                                 super::middle_ellipsize(
-                                    &r.cmd.replace(['\r', '\n'], " "),
+                                    &super::display::display_cmd(&r.cmd).replace(['\r', '\n'], " "),
                                     24
                                 ),
                             ),
@@ -7818,7 +7820,10 @@ pub fn show(
                     match recs.iter().rev().find(|r| r.end_off.is_none()) {
                         Some(r) => format!(
                             "{} \u{b7} {}{contract}",
-                            super::middle_ellipsize(&r.cmd.replace(['\r', '\n'], " "), 24),
+                            super::middle_ellipsize(
+                                &super::display::display_cmd(&r.cmd).replace(['\r', '\n'], " "),
+                                24,
+                            ),
                             fmt_elapsed(
                                 now_ms().saturating_sub(r.started_ms)
                             ),
@@ -8515,7 +8520,7 @@ pub fn show(
                         NestedShellLine::Generic => {
                             draw_keyboard(&lp, icon_c, super::TEXT_FAINT);
                             let cmd = super::middle_ellipsize(
-                                &rec.cmd.replace(['\r', '\n'], " "),
+                                &super::display::display_cmd(&rec.cmd).replace(['\r', '\n'], " "),
                                 24,
                             );
                             let g = lp.layout_no_wrap(
@@ -8574,8 +8579,10 @@ pub fn show(
                         );
                         let dur_w = dg.size().x;
                         let fit = ((lane_right - label_x - char_w - dur_w) / char_w).floor();
+                        // final-b: the busy lane is permanent chrome, so
+                        // a secret in the command line shows masked.
                         let cmd = super::middle_ellipsize(
-                            &rec.cmd.replace(['\r', '\n'], " "),
+                            &super::display::display_cmd(&rec.cmd).replace(['\r', '\n'], " "),
                             (fit.max(8.0) as usize).min(48),
                         );
                         let g = lp.layout_no_wrap(cmd, mono, super::TEXT_SECONDARY);
@@ -8616,7 +8623,7 @@ pub fn show(
                 // and a miss degrades to the generic line (render-only, no
                 // wrong-cover class risk). ssh-family only: a WSL pre-shell
                 // lasts sub-second and a degraded hookless remote shell
-                // should not claim "ssh is asking" forever… it still does
+                // should not claim "ssh is waiting" forever… it still does
                 // in the hooks-never-arrived case, which is the honest
                 // reading (the terminal IS raw passthrough there).
                 LaneContent::Label if pre_shell_now && state.is_ssh => {
@@ -8669,7 +8676,7 @@ pub fn show(
                             )
                         }
                         AuthPrompt::None => (
-                            "ssh is asking \u{2014} type your answer in the terminal",
+                            "ssh is waiting \u{2014} type your answer in the terminal",
                             super::TEXT_FAINT,
                         ),
                     };
