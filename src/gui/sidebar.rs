@@ -2,6 +2,7 @@
 //! split from gui/mod.rs.
 
 use super::*;
+use super::attention::{paint_state_dot, TermState};
 
 /// Pinned collapse/expand duration. Eased (cubic-out — most of the travel up
 /// front, a soft landing) rather than the old 150ms linear crawl.
@@ -57,6 +58,22 @@ const SCROLL_GUTTER: f32 = (TREE_MARGIN.left - TREE_MARGIN.right) as f32;
 /// carry of it into the pinned panel when the user pins from the flyout.
 const PEEK_SCROLL_Y: &str = "sidebar-peek-scroll-y";
 const SCROLL_CARRY: &str = "sidebar-scroll-carry";
+
+/// The footer row's height (both footers): the daemon dot is centred in it.
+const FOOTER_ROW_H: f32 = 24.0;
+/// The rail footer's bottom inset, chosen so its daemon dot sits on the
+/// expanded footer's line: rail margin 4 + 6 + 24/2 = 8 + 2 + 24/2 = 22pt
+/// above the window's bottom edge (`rail_footer_dot_shares_the_footer_line`).
+const RAIL_FOOTER_BOTTOM: i8 = 6;
+/// The rail's body margin (`Margin::same(4)` on the railed panel frame).
+const RAIL_MARGIN: i8 = 4;
+/// Rail monogram tile: a faint lift of the row's fill (a surface, not a line).
+const MONO_TILE: Color32 = Color32::from_rgba_premultiplied(12, 12, 15, 12);
+/// The selected row's accent bar clears the fill's 6px corners by this much
+/// top and bottom (the rail's proportion).
+const SEL_BAR_INSET: f32 = 6.0;
+/// Rail status badge core radius.
+const RAIL_BADGE_R: f32 = 3.0;
 
 /// Fixed slot for the footer's "13px" label: holds the widest value
 /// ("28px" at 11px) so the stepper never reflows as the number changes.
@@ -120,6 +137,15 @@ impl App {
         let avail = root.available_rect_before_wrap();
         let rail_rect = Rect::from_min_size(avail.min, Vec2::new(width, avail.height()));
         let peek = self.rail_peek_step(root.ctx(), railed, rail_rect);
+        // S5: the footer's controls (font size, density, settings, version,
+        // a healthy daemon dot) are chrome — invisible at rest, faded in
+        // while the pointer is on the sidebar (or rail). Signals (an update,
+        // an unreachable daemon) show regardless.
+        let chrome_t = {
+            let ctx = root.ctx();
+            let hot = ctx.pointer_hover_pos().is_some_and(|p| rail_rect.contains(p));
+            ctx.animate_bool_with_time(Id::new("sidebar-footer-chrome"), hot, HOVER_T)
+        };
 
         egui::Panel::left("sidebar")
             .resizable(false)
@@ -129,7 +155,7 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(fill)
-                    .inner_margin(if railed { Margin::same(4) } else { TREE_MARGIN })
+                    .inner_margin(if railed { Margin::same(RAIL_MARGIN) } else { TREE_MARGIN })
                     .stroke(Stroke::NONE),
             )
             .show(root, |ui| {
@@ -172,38 +198,54 @@ impl App {
                     }
                     let ui = &mut rail_ui;
                     // Rail footer: settings over the daemon dot, centered.
-                    egui::Panel::bottom("sidebar-footer")
-                        .frame(egui::Frame::new().fill(fill).inner_margin(Margin::same(2)))
+                    // Its OWN panel id: it shared "sidebar-footer" with the
+                    // expanded footer (a one-row strip half its height), so
+                    // every collapse laid it out for a frame at the other
+                    // footer's remembered size. The bottom inset puts the
+                    // dot on the SAME line as the expanded footer's dot
+                    // (22pt above the window's bottom edge) instead of 6pt
+                    // lower, crowding the edge.
+                    egui::Panel::bottom("sidebar-rail-footer")
+                        .frame(egui::Frame::new().fill(fill).inner_margin(Margin {
+                            left: 2,
+                            right: 2,
+                            top: 2,
+                            bottom: RAIL_FOOTER_BOTTOM,
+                        }))
                         .show(ui, |ui| {
-                            // Settings glyph stacked above the dot (task #33
-                            // §2.2 — the rail's whisper-quiet entry point);
-                            // the #34 update glyph (accent ↑, absent while
-                            // idle) stacks above that.
+                            // S5: settings is chrome (shown while the
+                            // pointer is on the rail); the #34 update glyph
+                            // (accent ↑, absent while idle) is a signal and
+                            // always shows.
                             ui.with_layout(
                                 Layout::top_down(Align::Center),
                                 |ui| {
                                     self.rail_update_glyph(ui);
-                                    if footer_glyph(ui, Icon::Sliders)
-                                        .on_hover_text("Settings (Ctrl+,)")
-                                        .clicked()
-                                    {
-                                        self.open_settings();
-                                    }
+                                    ui.scope(|ui| {
+                                        ui.multiply_opacity(chrome_t);
+                                        if footer_glyph(ui, Icon::Sliders)
+                                            .on_hover_text("Settings (Ctrl+,)")
+                                            .clicked()
+                                        {
+                                            self.open_settings();
+                                        }
+                                    });
                                 },
                             );
                             let (dr, dresp) = ui
-                                .allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
-                            self.daemon_dot(ui, dr.center(), dresp);
+                                .allocate_exact_size(Vec2::new(ui.available_width(), FOOTER_ROW_H), Sense::hover());
+                            self.daemon_dot(ui, dr.center(), dresp, chrome_t);
                         });
-                    // The header (pin, +) stays put above the scrolling dots:
+                    // The header (+) stays put above the scrolling rows:
                     // with many terminals, scrolling the rail must not carry
-                    // the only way back to the full sidebar out of view.
+                    // new-terminal out of view. (The pin lives in the
+                    // titlebar's fixed toggle slot in every state — r3-09.)
                     ui.add_space(4.0);
                     self.sidebar_rail_header(ui);
                     // No scrollbar: a 36px column has no room for one beside
                     // its dots (it covered the unread ticks). The wheel still
                     // scrolls, and hovering opens the flyout, which has one.
-                    egui::ScrollArea::vertical()
+                    let out = egui::ScrollArea::vertical()
                         .id_salt("sidebar-rail-scroll")
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .auto_shrink([false, false])
@@ -211,6 +253,7 @@ impl App {
                             ui.add_space(6.0);
                             self.sidebar_rail(ui, peek.visible());
                         });
+                    paint_scroll_fades(ui.painter(), &out, fill);
                     return;
                 }
 
@@ -248,7 +291,7 @@ impl App {
                         // #34 Axis 5: the quiet update row directly above the
                         // footer cluster — absent entirely while idle.
                         self.sidebar_update_row(ui);
-                        self.sidebar_footer(ui, false);
+                        self.sidebar_footer(ui, chrome_t);
                     });
 
                 // Pinned from a scrolled flyout: start where the flyout was,
@@ -262,7 +305,7 @@ impl App {
                 if let Some(y) = carry {
                     tree_scroll = tree_scroll.vertical_scroll_offset(y);
                 }
-                tree_scroll.show(&mut body, |ui| {
+                let out = tree_scroll.show(&mut body, |ui| {
                     // Rows stop short of the scroll gutter, so the floating
                     // scrollbar never lands on a row's ✕, count, or pill.
                     ui.set_max_width(ui.available_width() - SCROLL_GUTTER);
@@ -272,6 +315,7 @@ impl App {
                     // targets reachable while a drag is armed.
                     self.drag_autoscroll(ui);
                 });
+                paint_scroll_fades(body.painter(), &out, fill);
             });
 
         // The flyout: the pinned sidebar itself (same tree, rows, actions,
@@ -280,6 +324,7 @@ impl App {
         // clicked this frame hands over to the real panel instead.
         if self.prefs.sidebar_collapsed && peek.visible() {
             let ctx = root.ctx().clone();
+            let mut pin = false;
             rail_peek::show_flyout(&ctx, rail_rect, &peek, fill, |ui| {
                 let m = ui.max_rect();
                 let inner = Rect::from_min_max(
@@ -297,7 +342,9 @@ impl App {
                     .frame(egui::Frame::new().inner_margin(FOOTER_MARGIN))
                     .show(&mut body, |ui| {
                         self.sidebar_update_row(ui);
-                        self.sidebar_footer(ui, true);
+                        // The flyout is up only while the pointer is on it
+                        // (or something holds it): its footer is hovered.
+                        self.sidebar_footer(ui, 1.0);
                     });
                 let out = egui::ScrollArea::vertical()
                     .id_salt("sidebar-peek-scroll")
@@ -307,9 +354,26 @@ impl App {
                         ui.add_space(4.0);
                         self.sidebar_tree(ui);
                         self.drag_autoscroll(ui);
+                        // The flyout's blank tail: a double-click there keeps
+                        // the sidebar open (the titlebar toggle's slot is the
+                        // primary way; this is the mouse already here).
+                        let h = ui.available_height();
+                        if h > 8.0 && self.drag.is_none() {
+                            let (_, tail) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), h),
+                                Sense::click(),
+                            );
+                            if tail.double_clicked() {
+                                pin = true;
+                            }
+                        }
                     });
+                paint_scroll_fades(body.painter(), &out, fill);
                 ctx.data_mut(|d| d.insert_temp(Id::new(PEEK_SCROLL_Y), out.state.offset.y));
             });
+            if pin {
+                self.pin_sidebar_from_peek(&ctx);
+            }
         }
     }
 
@@ -341,15 +405,27 @@ impl App {
     /// (doctrine 3): a soft green that brightens under the pointer, instead
     /// of the brightest, most saturated pixel in the sidebar. Unreachable
     /// is a failure and stays full DANGER.
-    fn daemon_dot(&self, ui: &egui::Ui, c: Pos2, resp: egui::Response) {
+    /// S5: healthy is chrome, so it shows only with the rest of the footer
+    /// (`chrome_t`); unreachable is a signal and always shows.
+    fn daemon_dot(&self, ui: &egui::Ui, c: Pos2, resp: egui::Response, chrome_t: f32) {
+        // INTEGRATION (r3-09 653b929): `let connected = !self.disconnected();`
+        // (the one link-down truth; it also keeps the dot quiet during the
+        // very first connect).
         let connected = self.ipc.as_ref().is_some_and(|c| c.is_connected());
         let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), HOVER_T);
-        let col = if connected { SUCCESS.gamma_multiply(0.45 + 0.55 * t) } else { DANGER };
-        ui.painter().circle_filled(c, 4.0, col);
-        resp.on_hover_text(if connected {
-            "Daemon connected"
+        let col = if connected {
+            SUCCESS.gamma_multiply((0.45 + 0.55 * t) * chrome_t)
         } else {
-            "Daemon unreachable"
+            DANGER
+        };
+        if col.a() > 0 {
+            ui.painter().circle_filled(c, 4.0, col);
+        }
+        resp.on_hover_text(if connected {
+            "Connected to the Pulse service"
+        } else {
+            // r3-09's banner wording (`DOWN_LINE`): no "daemon".
+            "Lost connection to the Pulse service \u{2014} reconnecting\u{2026}"
         });
     }
 
@@ -460,23 +536,10 @@ impl App {
     /// terminal gets a slim accent bar on the rail edge.
     pub(super) fn sidebar_rail_header(&mut self, ui: &mut egui::Ui) {
         // Rail header, one-column doctrine: everything centers on the same
-        // vertical axis as the dot rows. The expanded titlebar cluster keeps
-        // its toggle at x=36 — past a 44px rail's useful span — so while
-        // railed the toggle stacks HERE, centered under the titlebar's app
-        // mark, and returns to the titlebar on expand (same flag flips both,
-        // so no frame draws two toggles mid-animation).
-        // Hovering the rail already PEEKS the sidebar (rail_peek), so this
-        // glyph's job is to keep it open — pinned, the real panel. Pinned
-        // from an open flyout, the panel snaps straight to full width (the
-        // flyout was already covering that span) instead of re-growing.
+        // vertical axis as the rail rows. The sidebar toggle is NOT here: it
+        // keeps one fixed titlebar slot in every state (expanded, rail,
+        // peek — r3-09), calling `pin_sidebar_from_peek` while railed.
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
-            if footer_glyph(ui, Icon::Sidebar)
-                .on_hover_text("Keep sidebar open")
-                .clicked()
-            {
-                self.pin_sidebar_from_peek(ui.ctx());
-            }
-            ui.add_space(6.0);
             // Rail + (§5.6): instant create pinned at the rail's top, above
             // the first dot. The launcher needs width, so the rail's + never
             // opens it — the tooltip carries the sticky-spawn preview
@@ -506,8 +569,9 @@ impl App {
         // dangling-folder rule — without the per-frame folder clone-sort,
         // O(N²) meta finds, and per-row TerminalMeta deep clones.
         let rows = self.sidebar_rows_current();
+        let monograms = assign_monograms(rows.iter().map(|t| t.name.as_str()));
         let mut prev_folder: Option<Option<Uuid>> = None;
-        for t in rows.iter() {
+        for (t, mono) in rows.iter().zip(monograms) {
             let id = t.id;
             // Gap between folder groups.
             if prev_folder.is_some() && prev_folder != Some(t.folder) {
@@ -538,16 +602,38 @@ impl App {
                 );
                 painter.rect_filled(bar, CornerRadius::same(1), ACCENT.gamma_multiply(sel_t));
             }
-            let dot_c = rect.center();
-            let act = self.activity_from_meta(t);
-            // r3-04 (S1): the one dot painter (moon over the row's fill).
+            // Monogram + status badge: seven identical dots told nothing
+            // apart without hovering. Each row now names itself (two
+            // letters, distinct across the rail) and wears its S1 state as a
+            // corner badge; idle — the normal state — wears none.
+            let state = self.term_state(t);
             let row_bg = composite_over(composite_over(BG_SIDEBAR_LIFT, hover_fill), sel_fill);
-            attention::paint_state_dot(painter, dot_c, 4.5, self.term_state(t), row_bg, time);
-            // Unread tick, top-right of the dot cell — amber beside an
-            // amber NeedsYou dot (the burst pill's rule), never indigo.
+            let dormant = matches!(state, TermState::Asleep | TermState::Exited | TermState::Disconnected);
+            let tile = Rect::from_center_size(rect.center(), Vec2::new(26.0, 22.0));
+            let tile_fill = composite_over(row_bg, MONO_TILE);
+            painter.rect_filled(tile, CornerRadius::same(6), tile_fill);
+            let mono_col = if selected {
+                TEXT
+            } else if dormant {
+                TEXT_MUTED
+            } else {
+                lerp_col(TEXT_SECONDARY, TEXT, hover_t)
+            };
+            painter.text(tile.center(), Align2::CENTER_CENTER, &mono, semibold(11.0), mono_col);
+            if state != TermState::Idle {
+                // The badge sits on the tile's corner, cut out of it by a
+                // ring of the row's own fill so it reads as a badge.
+                let bc = Pos2::new(tile.max.x - 1.0, tile.max.y - 1.0);
+                painter.circle_filled(bc, RAIL_BADGE_R + 2.0, row_bg);
+                paint_state_dot(painter, bc, RAIL_BADGE_R, state, row_bg, time);
+            }
+            // Unread tick, the tile's top-right corner — amber beside an
+            // amber NeedsYou badge (the burst pill's rule), never indigo.
             if self.unread.contains(&id) && !selected {
-                let tick = if act == Activity::NeedsYou { ATTENTION } else { ACCENT };
-                painter.circle_filled(Pos2::new(rect.max.x - 8.0, rect.min.y + 8.0), 2.5, tick);
+                let tick = if state == TermState::NeedsYou { ATTENTION } else { ACCENT };
+                let tc = Pos2::new(tile.max.x - 1.0, tile.min.y + 1.0);
+                painter.circle_filled(tc, 4.0, row_bg);
+                painter.circle_filled(tc, 2.5, tick);
             }
 
             // The name tooltip yields to the flyout, which names every row
@@ -560,18 +646,19 @@ impl App {
     }
 
     /// Bottom-of-sidebar status cluster (V-B): daemon dot, font steppers,
-    /// density toggle, version. 24px tall, muted 11px, no borders. `peek`:
-    /// drawn inside the hover flyout, which covers the rail's own pin glyph,
-    /// so the flyout carries it here (left of settings) instead — inside the
-    /// flyout, fading with it, never shifting the titlebar.
-    pub(super) fn sidebar_footer(&mut self, ui: &mut egui::Ui, peek: bool) {
+    /// density toggle, settings, version. 24px tall, muted 11px, no borders.
+    /// `chrome_t` (S5): the controls' opacity — 0 at rest, 1 while the
+    /// pointer is on the sidebar. They stay where they are (and clickable),
+    /// so reaching for one never reflows the row under the pointer.
+    pub(super) fn sidebar_footer(&mut self, ui: &mut egui::Ui, chrome_t: f32) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.set_height(24.0);
+            ui.set_height(FOOTER_ROW_H);
 
-            // Daemon status dot.
+            // Daemon status dot (a signal when unreachable: full opacity).
             let (r, dot_resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-            self.daemon_dot(ui, r.center(), dot_resp);
+            self.daemon_dot(ui, r.center(), dot_resp, chrome_t);
+            ui.multiply_opacity(chrome_t);
 
             // Font size stepper: ONE tight group (− 13px +), set apart from
             // the density toggle so the toggle no longer reads as a fourth
@@ -634,13 +721,6 @@ impl App {
                 {
                     self.open_settings();
                 }
-                if peek
-                    && footer_glyph(ui, Icon::Sidebar)
-                        .on_hover_text("Keep sidebar open")
-                        .clicked()
-                {
-                    self.pin_sidebar_from_peek(ui.ctx());
-                }
             });
         });
     }
@@ -676,7 +756,7 @@ impl App {
             let signal = if folder.collapsed {
                 folder_signal(
                     true,
-                    terms.iter().any(|t| self.activity_from_meta(t) == Activity::NeedsYou),
+                    terms.iter().any(|t| self.term_state(t) == TermState::NeedsYou),
                     terms.iter().any(|t| self.unread.contains(&t.id)),
                 )
             } else {
@@ -764,7 +844,7 @@ impl App {
                     self.terminal_row(ui, t, Some(folder.id), i, terms.len());
                 }
             }
-            ui.add_space(2.0);
+            ui.add_space(6.0);
         }
 
         // Bug B: while a TERMINAL drag is armed the UNGROUPED section is
@@ -939,17 +1019,19 @@ impl App {
             Stroke::new(1.5, lerp_col(TEXT_MUTED, TEXT, chev_hot)),
         ));
         // Rest-state right cluster, measured up front so the name knows
-        // where to stop: [unread dot] [☾ n | count].
+        // where to stop: [unread dot] [☾ asleep] [total]. The total is
+        // always the right-most figure, so every folder's count means the
+        // same thing in the same place.
         let count_col = if signal == FolderSignal::NeedsYou { ATTENTION } else { TEXT_MUTED };
-        let ng = painter.layout_no_wrap(
-            if asleep_n > 0 { asleep_n } else { count }.to_string(),
-            FontId::proportional(11.0),
-            count_col,
-        );
+        let (total, moon_n) = folder_badge(count, asleep_n);
+        let ng = painter.layout_no_wrap(total, FontId::proportional(11.0), count_col);
         let num_left = rect.max.x - 8.0 - ng.size().x;
-        // 7px left of the digits: the moon's bite (r·0.55 right, r·0.85
-        // wide) then clears them by a pixel instead of shaving their edge.
-        let moon_c = Pos2::new(num_left - 7.0, rect.center().y);
+        let mg = moon_n.map(|n| painter.layout_no_wrap(n, FontId::proportional(11.0), TEXT_MUTED));
+        // The asleep figure 8px left of the total; its moon 7px left of
+        // that (the bite, r·0.55 right and r·0.85 wide, then clears the
+        // digits by a pixel instead of shaving their edge).
+        let moon_num_left = mg.as_ref().map_or(num_left, |g| num_left - 8.0 - g.size().x);
+        let moon_c = Pos2::new(moon_num_left - 7.0, rect.center().y);
         let mut rest_left = if asleep_n > 0 { moon_c.x - 4.0 } else { num_left };
         let unread_c = Pos2::new(rest_left - 8.0, rect.center().y);
         if signal == FolderSignal::Unread {
@@ -970,13 +1052,14 @@ impl App {
         } else {
             // +24: the same x as an ungrouped terminal's name (row x0 8 +
             // dot lane 16) — top-level names share one left edge. A long
-            // name is middle-ellipsized (as the titlebar does) short of
+            // name is END-ellipsized (folder names are prose: "Production
+            // servers and…", not "Production ser…e staging fleet") short of
             // whatever sits on its right (the count at rest, the ✏/✕ cluster
             // on hover) instead of running under it and off the edge.
             let font = semibold(13.0);
             let x = rect.min.x + 24.0;
             let right = if cluster_up { pencil_rect.min.x } else { rest_left } - NAME_GAP;
-            let name = ellipsize_to_px(&painter, &folder.name, &font, right - x);
+            let name = fit_px(&painter, &folder.name, &font, right - x, end_cut);
             name_cut = name != folder.name;
             painter.text(Pos2::new(x, rect.center().y), Align2::LEFT_CENTER, name, font, TEXT);
         }
@@ -1022,14 +1105,17 @@ impl App {
                 rest.circle_filled(unread_c, 3.0, ACCENT);
             }
             if asleep_n > 0 {
-                // SLEEP §7.1: the count slot becomes a `☾ n` badge while any
-                // member sleeps (n = asleep members; full-sleep shows the
-                // member count). Painter moon — never a font glyph (S14).
+                // SLEEP §7.1: a `☾ n` badge (n = asleep members) beside the
+                // total while any member sleeps. Painter moon — never a font
+                // glyph (S14).
                 // Painted before the digits so its bite can never cover them.
                 let row_bg = composite_over(composite_over(BG_SIDEBAR_LIFT, hover_fill), sel_fill);
                 draw_moon(&rest, moon_c, 4.0, TEXT_MUTED, row_bg);
             }
             let ny = rect.center().y - ng.size().y / 2.0;
+            if let Some(g) = mg {
+                rest.galley(Pos2::new(moon_num_left, ny), g, TEXT_MUTED);
+            }
             rest.galley(Pos2::new(num_left, ny), ng, count_col);
         }
         // Mouse-first: the glyphs say what they do, the chevron which way
@@ -1092,16 +1178,17 @@ impl App {
         let selected = self.shows_terminal(t.id);
         let unread = self.unread.contains(&t.id);
 
-        let act = self.activity_from_meta(t);
+        let state = self.term_state(t);
         let bursts = self.activity.get(&t.id).map(|s| s.bursts).unwrap_or(0);
         // LOW-7: one clone of the OSC title (it was cloned here and cloned
-        // AGAIN at the sub-line below). An empty title is normalized to None
-        // up front so the display arm neither re-filters nor re-clones.
+        // AGAIN at the sub-line below). An uninformative title (empty, or the
+        // default program path conhost sets: `C:\WINDOWS\…\powershell.exe`)
+        // is normalized to None up front so the second line never shows it.
         let title: Option<String> = self
             .terms
             .get(&t.id)
             .and_then(|b| b.title.clone())
-            .filter(|s| !s.is_empty());
+            .filter(|s| central::informative_title(s));
         let compact = self.prefs.compact;
         let row_h = if compact { 30.0 } else { 46.0 };
         let time = ui.input(|i| i.time);
@@ -1119,7 +1206,7 @@ impl App {
                 .interact_pointer_pos()
                 .map(|p| p - rect.min)
                 .unwrap_or(Vec2::new(20.0, 14.0));
-            let dot = self.term_state(t).colour();
+            let dot = state.colour();
             self.drag = Some(DragState {
                 payload: DragPayload::Term { id: t.id, from: t.folder },
                 name: t.name.clone(),
@@ -1161,34 +1248,38 @@ impl App {
         if hover_t > 0.0 {
             painter.rect_filled(rect, CornerRadius::same(6), hover_fill);
         }
-        let tag = if act == Activity::NeedsYou { None } else { tag_color(t.color_tag) };
+        let needs_you = state == TermState::NeedsYou;
+        let tag = if needs_you { None } else { tag_color(t.color_tag) };
         if sel_t > 0.0 {
             painter.rect_filled(rect, CornerRadius::same(6), sel_fill);
             // 2px accent vertical bar at the left, inset 3px, rounded
             // (D19/D38) — one more pixel in beside a 3px color tag, so the
             // two bars read as two marks instead of welding into one
             // two-tone stripe (the 2px NeedsYou bar already clears it).
+            // Inset 6px top and bottom: well clear of the fill's 6px
+            // corners (at 4px its ends met the curve and read as square
+            // ticks), the rail's own proportion.
             let bx = rect.min.x + if tag.is_some() { 4.0 } else { 3.0 };
             let bar = Rect::from_min_max(
-                Pos2::new(bx, rect.min.y + 4.0),
-                Pos2::new(bx + 2.0, rect.max.y - 4.0),
+                Pos2::new(bx, rect.min.y + SEL_BAR_INSET),
+                Pos2::new(bx + 2.0, rect.max.y - SEL_BAR_INSET),
             );
             painter.rect_filled(bar, CornerRadius::same(1), ACCENT.gamma_multiply(sel_t));
         }
         // NeedsYou: a faint amber indicator bar hugging the very left edge
         // (V-A) — the signal wins the edge over a color tag while latched.
-        if act == Activity::NeedsYou {
+        if needs_you {
             let bar = Rect::from_min_max(
-                Pos2::new(rect.min.x, rect.min.y + 4.0),
-                Pos2::new(rect.min.x + 2.0, rect.max.y - 4.0),
+                Pos2::new(rect.min.x, rect.min.y + SEL_BAR_INSET),
+                Pos2::new(rect.min.x + 2.0, rect.max.y - SEL_BAR_INSET),
             );
             painter.rect_filled(bar, CornerRadius::same(1), ATTENTION.gamma_multiply(0.55));
         } else if let Some(col) = tag {
             // Color tag (task #22): 3px identity bar, selection-bar grammar.
             // Untagged rows are pixel-identical to before the feature.
             let bar = Rect::from_min_max(
-                Pos2::new(rect.min.x, rect.min.y + 4.0),
-                Pos2::new(rect.min.x + 3.0, rect.max.y - 4.0),
+                Pos2::new(rect.min.x, rect.min.y + SEL_BAR_INSET),
+                Pos2::new(rect.min.x + 3.0, rect.max.y - SEL_BAR_INSET),
             );
             painter.rect_filled(bar, CornerRadius::same(1), col);
         }
@@ -1209,7 +1300,7 @@ impl App {
         // bite takes the same two layers the row painted, in the same order.
         let dot_c = Pos2::new(x0 + 4.0, line1_y);
         let row_bg = composite_over(composite_over(BG_SIDEBAR_LIFT, hover_fill), sel_fill);
-        attention::paint_state_dot(&painter, dot_c, 4.0, self.term_state(t), row_bg, time);
+        paint_state_dot(&painter, dot_c, 4.0, state, row_bg, time);
 
         let presented = presented_status(t.status, t.asleep);
         let asleep_row = matches!(
@@ -1269,7 +1360,7 @@ impl App {
             };
             let font = FontId::proportional(13.0);
             let col = lerp_col(name_col, hover_col, hover_t);
-            let name = ellipsize_to_px(&painter, &t.name, &font, name_right - (x0 + 16.0));
+            let name = fit_px(&painter, &t.name, &font, name_right - (x0 + 16.0), middle_cut);
             name_cut = name != t.name;
             painter.text(Pos2::new(x0 + 16.0, line1_y), Align2::LEFT_CENTER, name, font, col);
         }
@@ -1289,36 +1380,62 @@ impl App {
         // E1: Retry here (another device holds the session, or its end
         // could not be confirmed) — a hover-revealed word on the second
         // line, right after the state it answers.
-        let retry_here = dead && !t.reconnecting && persist.is_some_and(|p| p.retry) && self.persist_supported();
+        let retry_here = presented == PresentedStatus::Dead && !t.reconnecting && persist.is_some_and(|p| p.retry) && self.persist_supported();
         let orphans = persist.map_or(0, |p| p.orphans);
         let mut retry_rect: Option<Rect> = None;
         if !compact {
-            let base = match presented {
-                PresentedStatus::Asleep => "asleep".to_string(),
-                PresentedStatus::Sleeping => "sleeping\u{2026}".to_string(),
-                PresentedStatus::Dead if retry_here && !elsewhere => "end not confirmed".to_string(),
-                PresentedStatus::Dead if elsewhere && !t.reconnecting => "attached elsewhere".to_string(),
+            let fixed = |w: String| SubLine { lead: None, body: w, tail: None };
+            let line = match presented {
+                PresentedStatus::Asleep => fixed("asleep".into()),
+                PresentedStatus::Sleeping => fixed("sleeping\u{2026}".into()),
+                PresentedStatus::Dead if retry_here && !elsewhere => fixed("end not confirmed".into()),
+                PresentedStatus::Dead if elsewhere && !t.reconnecting => fixed("attached elsewhere".into()),
                 // SSH auto-reconnect supervision in progress: the row says
                 // so through the between-attempt Dead transients AND the
                 // in-flight attempt (status flaps; the flag doesn't).
-                PresentedStatus::Dead if t.reconnecting => "reconnecting\u{2026}".to_string(),
-                PresentedStatus::Dead => "exited".to_string(),
-                PresentedStatus::Running if t.reconnecting => "reconnecting\u{2026}".to_string(),
+                PresentedStatus::Dead if t.reconnecting => fixed("reconnecting\u{2026}".into()),
+                PresentedStatus::Dead => fixed("exited".into()),
+                PresentedStatus::Running if t.reconnecting => fixed("reconnecting\u{2026}".into()),
                 // E3: the one-time surface of an orphan this PC left on
                 // the host (until the user opens the session list).
-                PresentedStatus::Running if orphans > 0 => format!(
+                PresentedStatus::Running if orphans > 0 => fixed(format!(
                     "{orphans} earlier session{} still running",
                     if orphans == 1 { "" } else { "s" }
-                ),
+                )),
+                // A live terminal: ONE vocabulary (`sub_line`) - waiting,
+                // exit N, the running command and how long, idle and for
+                // how long. Never a bare "11s".
                 PresentedStatus::Running => {
-                    title.unwrap_or_else(|| self.idle_label(t.id))
+                    let blocks = self.row_blocks(t.id);
+                    let quiet_secs = self
+                        .activity
+                        .get(&t.id)
+                        .map_or(0, |s| s.last_output.elapsed().as_secs());
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as u64);
+                    // The line ticks on its own clock (a quiet row gets no
+                    // other frames): repaint when its words next change.
+                    let tick = match &blocks.open {
+                        Some((_, started)) => span_next_tick(now_ms.saturating_sub(*started) / 1000),
+                        None if quiet_secs < 60 => 60 - quiet_secs,
+                        None => span_next_tick(quiet_secs),
+                    };
+                    ui.ctx().request_repaint_after(Duration::from_secs(tick.max(1)));
+                    sub_line(&SubFacts {
+                        state,
+                        blocks: &blocks,
+                        now_ms,
+                        quiet_secs,
+                        title: title.as_deref(),
+                    })
                 }
             };
             // Hover-revealed words that follow the state on this line:
-            // "Retry here" (an action) or "· persistent" (a held session).
+            // "Retry here" (an action) or "\u{b7} persistent" (a held session).
             // They used to be spliced INTO the text (re-eliding it mid-
             // hover) or gated on line 1's cluster edge, which no real row
-            // ever cleared — so Retry here never showed. Now they get their
+            // ever cleared - so Retry here never showed. Now they get their
             // own reserved room on hover and fade in with it.
             let sub_font = FontId::proportional(11.0);
             let persist_word = matches!(presented, PresentedStatus::Running)
@@ -1332,26 +1449,31 @@ impl App {
             } else {
                 None
             };
-            let extra_w = extra.map_or(0.0, |(w, _)| {
-                painter.layout_no_wrap(w.to_string(), sub_font.clone(), TEXT).size().x + 8.0
-            });
-            // Fit by measured width, not a fixed 34 chars: a narrow-glyph
-            // title kept its full text yet a wide one (or the indented
-            // folder row) ran into the row's right edge. Middle elision
-            // keeps the informative tail of a path or title.
-            let sub = ellipsize_to_px(
-                &painter,
-                &base,
-                &sub_font,
-                rect.max.x - 8.0 - (x0 + 16.0) - extra_w,
-            );
-            let sub_rect = painter.text(
-                Pos2::new(x0 + 16.0, line2_y),
-                Align2::LEFT_CENTER,
-                sub,
-                sub_font.clone(),
-                TEXT_MUTED,
-            );
+            let measure = |w: &str| painter.layout_no_wrap(w.to_string(), sub_font.clone(), TEXT).size().x;
+            let extra_w = extra.map_or(0.0, |(w, _)| measure(w) + 8.0);
+            // Lead (the state word, in its S1 colour) and tail (how long)
+            // are never elided; the body (a command, a title) is END-elided
+            // into what is left - a command's start says what it is.
+            let sep = " \u{b7} ";
+            let x = x0 + 16.0;
+            let right = rect.max.x - 8.0 - extra_w;
+            let tail = line.tail.as_ref().map(|t| format!("{sep}{t}"));
+            let tail_w = tail.as_deref().map_or(0.0, measure);
+            let mut sub_rect = Rect::from_min_size(Pos2::new(x, line2_y), Vec2::ZERO);
+            let mut at = x;
+            if let Some((word, st)) = &line.lead {
+                let lead = if line.body.is_empty() { word.clone() } else { format!("{word}{sep}") };
+                sub_rect = painter.text(Pos2::new(at, line2_y), Align2::LEFT_CENTER, lead, sub_font.clone(), st.colour());
+                at = sub_rect.max.x;
+            }
+            if !line.body.is_empty() {
+                let body = fit_px(&painter, &line.body, &sub_font, (right - at - tail_w).max(0.0), end_cut);
+                sub_rect = painter.text(Pos2::new(at, line2_y), Align2::LEFT_CENTER, body, sub_font.clone(), TEXT_MUTED);
+                at = sub_rect.max.x;
+            }
+            if let Some(tail) = tail {
+                sub_rect = painter.text(Pos2::new(at, line2_y), Align2::LEFT_CENTER, tail, sub_font.clone(), TEXT_MUTED);
+            }
             if let Some((word, is_action)) = extra {
                 let at = Pos2::new(sub_rect.max.x + if is_action { 8.0 } else { 4.0 }, line2_y);
                 let a = hover_t.min(1.0);
@@ -1440,11 +1562,11 @@ impl App {
             }
             if let Some(label) = &badge_label {
                 // Burst-count pill (V-B): count of unread output bursts, capped 9+.
-                let is_amber = act == Activity::NeedsYou;
+                let is_amber = needs_you;
                 burst_badge(&rest, Pos2::new(rect.max.x - 10.0, line1_y), label, is_amber);
             } else if compact && unread {
                 // Amber beside an amber NeedsYou dot (the pill's rule).
-                let c = if act == Activity::NeedsYou { ATTENTION } else { ACCENT };
+                let c = if needs_you { ATTENTION } else { ACCENT };
                 rest.circle_filled(Pos2::new(rect.max.x - 10.0, line1_y), 3.0, c);
             }
         }
@@ -1463,7 +1585,7 @@ impl App {
             Some("Rename".into())
         } else if over_restore {
             let retry = persist.is_some_and(|p| p.retry);
-            Some(dead_restart_label(t.status, retry, self.persist_supported()).into())
+            Some(row_revive_label(presented, retry, self.persist_supported()).into())
         } else {
             match persist {
                 Some(p) if !p.ask_host.is_empty() => Some(format!(
@@ -1567,7 +1689,7 @@ impl App {
                 // the list reads as "here, or one of these", and the
                 // no-op destination can't be picked.
                 if ui
-                    .add_enabled(t.folder.is_some(), egui::Button::new("(no folder)"))
+                    .add_enabled(t.folder.is_some(), egui::Button::new("Ungrouped"))
                     .clicked()
                 {
                     self.send(C2D::MoveTerminal { id: t.id, folder: None });
@@ -1730,6 +1852,303 @@ impl App {
     }
 }
 
+
+/// What a row's block mirror says: the command running now (and since when,
+/// unix ms), or — none running — the newest command's failure.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RowBlocks {
+    pub open: Option<(String, u64)>,
+    pub last_failed: Option<(i64, String)>,
+}
+
+/// Pure: read the newest block. A running command must belong to the
+/// CURRENT spawn (an older epoch's open record is a session that died
+/// mid-command, not one running now); a failure is S1's own rule
+/// (`attention::last_command_failed`), so the red dot and the `exit N` on
+/// the second line can never disagree.
+pub(super) fn row_blocks_of(recs: &[crate::state::BlockRec], epoch: u32) -> RowBlocks {
+    let Some(last) = recs.last() else { return RowBlocks::default() };
+    if last.end_off.is_none() {
+        let open = (last.epoch == epoch).then(|| (last.cmd.clone(), last.started_ms));
+        return RowBlocks { open, last_failed: None };
+    }
+    let last_failed = attention::last_command_failed(recs)
+        .then(|| (last.exit.unwrap_or(1), last.cmd.clone()));
+    RowBlocks { open: None, last_failed }
+}
+
+impl App {
+    fn row_blocks(&self, id: Uuid) -> RowBlocks {
+        self.blocks
+            .get(&id)
+            .map(|b| row_blocks_of(&b.recs, b.epoch))
+            .unwrap_or_default()
+    }
+}
+
+/// The part of a command line a 180px row can say: the first line, the
+/// program's own name instead of its path (`.\scripts\deploy.ps1` →
+/// `deploy.ps1`), runs of whitespace collapsed.
+pub(super) fn short_cmd(cmd: &str) -> String {
+    let line = cmd.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    // The program token: a quoted path may hold spaces.
+    let (first, rest) = match line.chars().next() {
+        Some(q @ ('"' | '\'')) => match line[1..].find(q) {
+            Some(end) => (&line[1..1 + end], &line[2 + end..]),
+            None => (&line[1..], ""),
+        },
+        Some(_) => line.split_once(char::is_whitespace).unwrap_or((line, "")),
+        None => return String::new(),
+    };
+    let prog = first.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()).unwrap_or(first);
+    let mut out = prog.to_string();
+    for w in rest.split_whitespace() {
+        out.push(' ');
+        out.push_str(w);
+    }
+    out
+}
+
+/// Compact duration: `42s`, `12m`, `2h 5m`, `3d`.
+pub(super) fn span_label(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86_399 => {
+            let m = (secs % 3600) / 60;
+            if m == 0 {
+                format!("{}h", secs / 3600)
+            } else {
+                format!("{}h {m}m", secs / 3600)
+            }
+        }
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+/// Seconds until `span_label(secs)` next changes (repaint scheduling).
+pub(super) fn span_next_tick(secs: u64) -> u64 {
+    match secs {
+        0..=59 => 1,
+        60..=86_399 => 60 - secs % 60,
+        _ => 86_400 - secs % 86_400,
+    }
+}
+
+/// A row's second line, in ONE vocabulary: `lead` is the state word (in its
+/// S1 colour, never elided), `body` what the terminal is doing (end-elided),
+/// `tail` how long (muted, never elided).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SubLine {
+    pub lead: Option<(String, TermState)>,
+    pub body: String,
+    pub tail: Option<String>,
+}
+
+/// Inputs for `sub_line` (all already read off the app).
+pub(super) struct SubFacts<'a> {
+    pub state: TermState,
+    pub blocks: &'a RowBlocks,
+    pub now_ms: u64,
+    pub quiet_secs: u64,
+    pub title: Option<&'a str>,
+}
+
+/// Pure: the live-terminal second line. (Asleep/exited/remote-persistence
+/// rows keep their own fixed words; see `terminal_row`.)
+///
+/// - waiting  → `waiting` (amber) · the command that asks
+/// - failed   → `exit 101` (red) · the command that failed
+/// - a command running (busy or quiet) → the command · elapsed
+/// - running, no hooks → the program's title, else `running`
+/// - idle     → `idle` (under a minute), `idle 4m` — or the title, `idle 4m`
+/// - disconnected → `disconnected`
+pub(super) fn sub_line(f: &SubFacts) -> SubLine {
+    let open = f.blocks.open.as_ref();
+    let elapsed = |started: u64| span_label(f.now_ms.saturating_sub(started) / 1000);
+    let title = f.title.filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string());
+    let line = |lead: Option<(String, TermState)>, body: String, tail: Option<String>| SubLine { lead, body, tail };
+    match f.state {
+        TermState::Disconnected => line(None, "disconnected".into(), None),
+        TermState::NeedsYou => line(
+            Some(("waiting".into(), TermState::NeedsYou)),
+            open.map(|(c, _)| short_cmd(c)).or(title).unwrap_or_default(),
+            None,
+        ),
+        TermState::Failed => {
+            let (code, cmd) = f.blocks.last_failed.clone().unwrap_or((1, String::new()));
+            line(Some((format!("exit {code}"), TermState::Failed)), short_cmd(&cmd), None)
+        }
+        _ if open.is_some() => {
+            let (cmd, started) = open.expect("checked");
+            line(None, short_cmd(cmd), Some(elapsed(*started)))
+        }
+        TermState::Running => line(None, title.unwrap_or_else(|| "running".into()), None),
+        _ => {
+            let idle = if f.quiet_secs < 60 {
+                "idle".to_string()
+            } else {
+                format!("idle {}", span_label(f.quiet_secs))
+            };
+            match title {
+                Some(t) => line(None, t, (f.quiet_secs >= 60).then_some(idle)),
+                None => line(None, idle, None),
+            }
+        }
+    }
+}
+
+fn is_name_sep(c: char) -> bool {
+    matches!(c, '-' | '_' | ' ' | '.' | '/' | '\\' | ':' | '@')
+}
+
+/// Pure middle cut to `keep` chars (… included), weighted to the head, with
+/// the tail kept to at least 8 chars where it can be, and both cuts snapped
+/// to a word boundary within 3 chars so no one-letter shard (`e…h`) is left
+/// on either side of the ellipsis.
+pub(super) fn middle_cut(s: &str, keep: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    if n <= keep || keep < 3 {
+        return s.to_string();
+    }
+    let room = keep - 1;
+    let mut tail = (room * 2 / 5).max(8.min(room / 2));
+    let mut head = room - tail;
+    // Head: end just before a separator a few chars back ("prod-bot-2-eu").
+    if let Some(k) = (head.saturating_sub(3)..head).rev().find(|&k| k > 0 && is_name_sep(chars[k])) {
+        head = k;
+    }
+    // Tail: start just after a separator a few chars in ("long-name").
+    let t0 = n - tail;
+    if let Some(k) = (t0..(t0 + 3).min(n - 1)).find(|&k| is_name_sep(chars[k])) {
+        tail = n - (k + 1);
+    }
+    let shard = |w: &str| w.chars().count() == 1 && !w.chars().all(|c| c.is_ascii_digit());
+    // Head: never end on a separator or on a one-letter word fragment.
+    let mut h: String = chars[..head].iter().collect();
+    loop {
+        while h.ends_with(is_name_sep) {
+            h.pop();
+        }
+        match h.rfind(is_name_sep) {
+            Some(i) if shard(&h[i + 1..]) => h.truncate(i),
+            _ => break,
+        }
+    }
+    // Tail: the same rule at its start (`…a-long-name` → `…long-name`).
+    let mut t: &str = &s[s.char_indices().nth(n - tail).map_or(s.len(), |(i, _)| i)..];
+    loop {
+        t = t.trim_start_matches(is_name_sep);
+        match t.find(is_name_sep) {
+            Some(i) if shard(&t[..i]) => t = &t[i..],
+            _ => break,
+        }
+    }
+    format!("{h}\u{2026}{t}")
+}
+
+/// Pure end cut to `keep` chars (… included): at a word boundary when one
+/// is within 6 chars back (`Production servers…`, not `…servers an…`),
+/// never leaving a dangling separator.
+pub(super) fn end_cut(s: &str, keep: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= keep || keep < 2 {
+        return s.to_string();
+    }
+    let mut cut = keep - 1;
+    if !is_name_sep(chars[cut]) {
+        if let Some(k) = (cut.saturating_sub(6)..cut).rev().find(|&k| k > 0 && is_name_sep(chars[k])) {
+            cut = k;
+        }
+    }
+    let mut out: String = chars[..cut].iter().collect();
+    while out.ends_with(|c: char| c.is_whitespace() || is_name_sep(c)) {
+        out.pop();
+    }
+    out.push('\u{2026}');
+    out
+}
+
+/// Fit `s` within `budget` px with `cut` (middle for terminal names, end for
+/// folder names, commands and titles). Unchanged when it already fits.
+pub(super) fn fit_px(
+    painter: &egui::Painter,
+    s: &str,
+    font: &FontId,
+    budget: f32,
+    cut: fn(&str, usize) -> String,
+) -> String {
+    let w = |t: &str| painter.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
+    let full = w(s);
+    if full <= budget {
+        return s.to_string();
+    }
+    let total = s.chars().count();
+    let mut keep = (((budget / full.max(1.0)) * total as f32).floor() as usize + 1).min(total);
+    loop {
+        let cand = cut(s, keep.max(3));
+        if keep <= 3 || w(&cand) <= budget {
+            return cand;
+        }
+        keep -= 1;
+    }
+}
+
+/// A name's monogram candidates, best first: the first word's initial with
+/// the first number in the name (`prod-bot-2-eu-…` → P2), then with the last
+/// word's initial (`build-box` → BB), then the first word's
+/// initial with each other word's, then with each later letter of the first
+/// word (`deploy` → De, Dp, …).
+fn monogram_candidates(name: &str) -> Vec<String> {
+    let words: Vec<Vec<char>> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.chars().collect())
+        .collect();
+    let Some(first) = words.first() else { return vec!["\u{b7}".into()] };
+    let up = |c: char| c.to_uppercase().collect::<String>();
+    let a = up(first[0]);
+    let mut out = Vec::new();
+    if words.len() >= 2 {
+        // A number names the instance (`prod-bot-2-eu-…` → P2): it wins
+        // over the last word.
+        if let Some(d) = words[1..].iter().find(|w| w[0].is_ascii_digit()) {
+            out.push(format!("{a}{}", d[0]));
+        }
+        out.push(format!("{a}{}", up(words[words.len() - 1][0])));
+        for w in &words[1..words.len() - 1] {
+            out.push(format!("{a}{}", up(w[0])));
+        }
+    }
+    for &c in &first[1..] {
+        out.push(format!("{a}{}", c.to_lowercase()));
+    }
+    if out.is_empty() {
+        out.push(a);
+    }
+    out
+}
+
+/// Pure: one monogram per name, in rail order, each the best candidate no
+/// earlier row took (a collision falls back to the first candidate).
+pub(super) fn assign_monograms<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    names
+        .into_iter()
+        .map(|n| {
+            let cands = monogram_candidates(n);
+            let pick = cands
+                .iter()
+                .find(|c| !used.contains(c.as_str()))
+                .unwrap_or(&cands[0])
+                .clone();
+            used.insert(pick.clone());
+            pick
+        })
+        .collect()
+}
+
 // Rail geometry pins (collapsed-rail layout fix). egui lays the rail out at
 // runtime, so these pin the arithmetic the layout relies on: every centered
 // element must fit the 44px column, and header glyphs must share the dot
@@ -1740,6 +2159,17 @@ impl App {
 /// L: the dead row's one restart entry in the context menu — "Retry here"
 /// where a held session offers a retry (E1), "Restore" otherwise. Both send
 /// the same `RestartTerminal`: one entry, never both.
+/// The row's ↻ glyph tooltip: an asleep row WAKES (the same
+/// `RestartTerminal`, the context menu's "Wake"); a dead one restores (or
+/// retries here, see `dead_restart_label`). It said "Restore" on asleep rows.
+pub(crate) fn row_revive_label(presented: PresentedStatus, retry: bool, persist_supported: bool) -> &'static str {
+    if presented == PresentedStatus::Asleep {
+        "Wake"
+    } else {
+        dead_restart_label(TermStatus::Dead, retry, persist_supported)
+    }
+}
+
 pub(crate) fn dead_restart_label(status: TermStatus, retry: bool, persist_supported: bool) -> &'static str {
     if status == TermStatus::Dead && persist_supported && retry {
         "Retry here"
@@ -1747,6 +2177,249 @@ pub(crate) fn dead_restart_label(status: TermStatus, retry: bool, persist_suppor
         "Restore"
     }
 }
+/// S4 (no half-cut rows): a scrolled list's rows fade into the surface at
+/// the edge they are cut by, instead of being sliced mid-glyph against the
+/// titlebar or the footer. Pure strengths (0..1) for the top and bottom
+/// fades: each ramps in over its first `SCROLL_FADE_H` of hidden content,
+/// so an unscrollable list (or one at its end) gets none on that side.
+pub(super) fn scroll_fade_strengths(offset_y: f32, content_h: f32, viewport_h: f32) -> (f32, f32) {
+    let below = content_h - offset_y - viewport_h;
+    (
+        (offset_y / SCROLL_FADE_H).clamp(0.0, 1.0),
+        (below / SCROLL_FADE_H).clamp(0.0, 1.0),
+    )
+}
+
+const SCROLL_FADE_H: f32 = 18.0;
+
+fn paint_scroll_fades<R>(painter: &egui::Painter, out: &egui::scroll_area::ScrollAreaOutput<R>, bg: Color32) {
+    let vp = out.inner_rect;
+    let (top, bottom) = scroll_fade_strengths(out.state.offset.y, out.content_size.y, vp.height());
+    let band = |y0: f32, y1: f32, a0: f32, a1: f32| {
+        let mut mesh = egui::Mesh::default();
+        for (y, a) in [(y0, a0), (y1, a1)] {
+            mesh.colored_vertex(Pos2::new(vp.min.x, y), bg.gamma_multiply(a));
+            mesh.colored_vertex(Pos2::new(vp.max.x, y), bg.gamma_multiply(a));
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 3, 2);
+        painter.add(egui::Shape::mesh(mesh));
+    };
+    if top > 0.0 {
+        band(vp.min.y, vp.min.y + SCROLL_FADE_H, top, 0.0);
+    }
+    if bottom > 0.0 {
+        band(vp.max.y - SCROLL_FADE_H, vp.max.y, 0.0, bottom);
+    }
+}
+
+/// Pure: a folder row's right slot — ALWAYS the member total, with the
+/// asleep count (moon) beside it only when some member sleeps. (It used to
+/// swap the total for the asleep count, so `Build ☾ 1` read as one terminal.)
+pub(super) fn folder_badge(count: usize, asleep_n: usize) -> (String, Option<String>) {
+    (count.to_string(), (asleep_n > 0).then(|| asleep_n.to_string()))
+}
+
+#[cfg(test)]
+mod row_vocabulary {
+    use super::*;
+    use crate::state::BlockRec;
+
+    fn rec(epoch: u32, cmd: &str, end: Option<u64>, exit: Option<i64>) -> BlockRec {
+        BlockRec {
+            epoch,
+            n: 0,
+            cmd: cmd.into(),
+            cwd: None,
+            exit,
+            started_ms: 1_000_000,
+            ended_ms: end,
+            start_off: 0,
+            end_off: end,
+            truncated: false,
+            shell: 0,
+        }
+    }
+
+    fn facts<'a>(state: TermState, blocks: &'a RowBlocks, quiet: u64, title: Option<&'a str>) -> SubFacts<'a> {
+        SubFacts { state, blocks, now_ms: 1_042_000, quiet_secs: quiet, title }
+    }
+
+    fn text(l: &SubLine) -> String {
+        let mut s = l.lead.as_ref().map(|(w, _)| format!("{w} \u{b7} ")).unwrap_or_default();
+        s.push_str(&l.body);
+        if let Some(t) = &l.tail {
+            s.push_str(&format!(" \u{b7} {t}"));
+        }
+        s
+    }
+
+    /// The judges' "11s": an idle row must say it is idle, never a bare
+    /// duration that reads like a running timer.
+    #[test]
+    fn an_idle_row_says_idle_never_a_bare_duration() {
+        let none = RowBlocks::default();
+        assert_eq!(text(&sub_line(&facts(TermState::Idle, &none, 11, None))), "idle");
+        assert_eq!(text(&sub_line(&facts(TermState::Idle, &none, 125, None))), "idle 2m");
+        for q in [0, 9, 10, 11, 59, 60, 3600, 90_000] {
+            let l = sub_line(&facts(TermState::Idle, &none, q, None));
+            let bare = l.body.chars().next().is_some_and(|c| c.is_ascii_digit());
+            assert!(!bare, "bare duration {:?} at {q}s", l.body);
+        }
+        // A titled idle program keeps its title; the age says "idle".
+        let l = sub_line(&facts(TermState::Idle, &none, 300, Some("vim notes.md")));
+        assert_eq!(text(&l), "vim notes.md \u{b7} idle 5m");
+    }
+
+    #[test]
+    fn a_running_command_names_itself_and_its_elapsed_time() {
+        let b = RowBlocks { open: Some((r".\scripts\watch-health.ps1 -Interval 1".into(), 1_000_000)), last_failed: None };
+        // Busy or momentarily quiet, it is the same running command.
+        for st in [TermState::Running, TermState::Idle] {
+            assert_eq!(text(&sub_line(&facts(st, &b, 0, None))), "watch-health.ps1 -Interval 1 \u{b7} 42s");
+        }
+        // No hooks (ssh, a TUI): the title, else the plain word.
+        let none = RowBlocks::default();
+        assert_eq!(text(&sub_line(&facts(TermState::Running, &none, 0, None))), "running");
+        assert_eq!(text(&sub_line(&facts(TermState::Running, &none, 0, Some("htop")))), "htop");
+    }
+
+    #[test]
+    fn waiting_and_failed_lead_with_their_state_word_in_its_colour() {
+        let b = RowBlocks { open: Some((r".\scripts\deploy.ps1".into(), 1_000_000)), last_failed: None };
+        let l = sub_line(&facts(TermState::NeedsYou, &b, 30, None));
+        assert_eq!(l.lead, Some(("waiting".into(), TermState::NeedsYou)));
+        assert_eq!(l.body, "deploy.ps1");
+        let f = RowBlocks { open: None, last_failed: Some((101, r".\scripts\test.ps1".into())) };
+        let l = sub_line(&facts(TermState::Failed, &f, 30, None));
+        assert_eq!(l.lead, Some(("exit 101".into(), TermState::Failed)));
+        assert_eq!(l.body, "test.ps1");
+        assert_eq!(TermState::Failed.colour(), DANGER);
+        assert_eq!(TermState::NeedsYou.colour(), ATTENTION);
+        assert_eq!(text(&sub_line(&facts(TermState::Disconnected, &b, 30, None))), "disconnected");
+    }
+
+    #[test]
+    fn the_block_mirror_reads_the_current_spawn_only() {
+        let open = [rec(2, "ok", Some(5), Some(0)), rec(2, "cargo build", None, None)];
+        assert_eq!(row_blocks_of(&open, 2).open, Some(("cargo build".into(), 1_000_000)));
+        // A previous spawn's never-closed command is not running now.
+        assert_eq!(row_blocks_of(&open, 3), RowBlocks::default());
+        let failed = [rec(2, "test", Some(9), Some(101))];
+        assert_eq!(row_blocks_of(&failed, 2).last_failed, Some((101, "test".into())));
+        // Success, Ctrl+C (both platforms) and an unknown exit are not failures.
+        for e in [Some(0), Some(130), Some(0xC000_013A), Some(-1_073_741_510), None] {
+            assert_eq!(row_blocks_of(&[rec(2, "x", Some(9), e)], 2).last_failed, None, "{e:?}");
+        }
+        // Only the NEWEST command counts: a later success clears the red.
+        let fixed = [rec(2, "test", Some(9), Some(1)), rec(2, "test", Some(12), Some(0))];
+        assert_eq!(row_blocks_of(&fixed, 2), RowBlocks::default());
+    }
+
+    #[test]
+    fn short_cmd_keeps_the_program_name_not_its_path() {
+        assert_eq!(short_cmd(r".\scripts\deploy.ps1"), "deploy.ps1");
+        assert_eq!(short_cmd("./run.sh  --fast\n second line"), "run.sh --fast");
+        assert_eq!(short_cmd(r#""C:\Program Files\Git\bin\git.exe" status"#), "git.exe status");
+        assert_eq!(short_cmd("IS_SANDBOX=1 claude"), "IS_SANDBOX=1 claude");
+        assert_eq!(short_cmd("   "), "");
+    }
+
+    #[test]
+    fn spans_are_compact_and_tick_on_their_boundary() {
+        assert_eq!(span_label(42), "42s");
+        assert_eq!(span_label(125), "2m");
+        assert_eq!(span_label(3600), "1h");
+        assert_eq!(span_label(3600 + 5 * 60 + 9), "1h 5m");
+        assert_eq!(span_label(3 * 86_400 + 7), "3d");
+        assert_eq!(span_next_tick(42), 1);
+        assert_eq!(span_next_tick(125), 55);
+    }
+
+    /// No one-letter shard either side of the ellipsis (`prod-bot-2-e…h-a-
+    /// long-name`), at least 8 trailing chars kept, and never over budget.
+    #[test]
+    fn middle_cut_snaps_to_word_boundaries() {
+        let s = "prod-bot-2-eu-west-staging-replica-with-a-long-name";
+        for keep in 12..s.len() {
+            let c = middle_cut(s, keep);
+            assert!(c.chars().count() <= keep, "{c} over {keep}");
+            let (h, t) = c.split_once('\u{2026}').expect("cut");
+            let h_last = h.rsplit(is_name_sep).next().unwrap();
+            let t_first = t.split(is_name_sep).next().unwrap();
+            // A lone digit is a whole word (`prod-bot-2`), not a shard.
+            let whole = |w: &str| w.chars().count() >= 2 || w.chars().all(|c| c.is_ascii_digit());
+            assert!(whole(h_last), "head shard in {c}");
+            assert!(whole(t_first), "tail shard in {c}");
+            assert!(!h.ends_with(is_name_sep) && !t.starts_with(is_name_sep), "{c}");
+            if keep >= 20 {
+                assert!(t.chars().count() >= 8, "tail too short in {c}");
+            }
+        }
+        assert_eq!(middle_cut("short", 10), "short");
+    }
+
+    /// Folder names are prose: cut at the end, never in the middle.
+    #[test]
+    fn end_cut_keeps_the_start_of_prose() {
+        let s = "Production servers and the staging fleet";
+        // 22 chars would end "…servers an": the cut steps back to the word.
+        assert_eq!(end_cut(s, 22), "Production servers\u{2026}");
+        assert_eq!(end_cut(s, 23), "Production servers and\u{2026}");
+        for keep in 4..s.len() {
+            let c = end_cut(s, keep);
+            assert!(c.chars().count() <= keep && c.ends_with('\u{2026}'), "{c}");
+        }
+        assert_eq!(end_cut("Build", 20), "Build");
+    }
+
+    #[test]
+    fn rail_monograms_are_readable_and_distinct() {
+        let names = [
+            "build-box",
+            "build-box-nightly",
+            "prod-bot-1",
+            "prod-bot-2-eu-west-staging-replica-with-a-long-name",
+            "deploy",
+            "dev",
+            "scratch",
+        ];
+        let m = assign_monograms(names);
+        assert_eq!(m, ["BB", "BN", "P1", "P2", "De", "Dv", "Sc"]);
+        let set: std::collections::HashSet<_> = m.iter().collect();
+        assert_eq!(set.len(), m.len(), "every rail item tells itself apart");
+        assert_eq!(assign_monograms(["", "\u{2014}"]), ["\u{b7}", "\u{b7}"]);
+        assert_eq!(assign_monograms(["root@db1"]), ["RD"]);
+    }
+
+    /// The rail footer's daemon dot sits on the expanded footer's line
+    /// (it was 6pt lower, crowding the window's bottom edge), and the two
+    /// footers no longer share one egui panel id (`sidebar-rail-footer`).
+    #[test]
+    fn rail_footer_dot_shares_the_footer_line() {
+        let expanded = TREE_MARGIN.bottom as f32 + FOOTER_MARGIN.bottom as f32 + FOOTER_ROW_H / 2.0;
+        let rail = RAIL_MARGIN as f32 + RAIL_FOOTER_BOTTOM as f32 + FOOTER_ROW_H / 2.0;
+        assert_eq!(expanded, rail);
+    }
+
+    /// S4: the fades appear only where rows are really cut off.
+    #[test]
+    fn scroll_fades_only_where_rows_are_hidden() {
+        assert_eq!(scroll_fade_strengths(0.0, 300.0, 500.0), (0.0, 0.0), "fits: no fade");
+        assert_eq!(scroll_fade_strengths(0.0, 900.0, 500.0), (0.0, 1.0), "top of a long list");
+        assert_eq!(scroll_fade_strengths(200.0, 900.0, 500.0), (1.0, 1.0), "mid-scroll");
+        assert_eq!(scroll_fade_strengths(400.0, 900.0, 500.0), (1.0, 0.0), "at the end");
+        let (t, b) = scroll_fade_strengths(4.0, 900.0, 500.0);
+        assert!(t > 0.0 && t < 1.0 && b == 1.0, "ramps in, no pop");
+    }
+
+    #[test]
+    fn a_folder_always_shows_its_total() {
+        assert_eq!(folder_badge(2, 1), ("2".into(), Some("1".into())));
+        assert_eq!(folder_badge(3, 0), ("3".into(), None));
+    }
+}
+
 #[cfg(test)]
 mod rail_layout_pins {
     /// L: a dead held row whose session offers a retry shows ONE restart
@@ -1757,6 +2430,16 @@ mod rail_layout_pins {
         assert_eq!(dead_restart_label(TermStatus::Dead, false, true), "Restore");
         assert_eq!(dead_restart_label(TermStatus::Dead, true, true), "Retry here");
         assert_eq!(dead_restart_label(TermStatus::Dead, true, false), "Restore", "an older service: the plain entry");
+    }
+
+    /// An asleep row's ↻ wakes it, and says so.
+    #[test]
+    fn an_asleep_row_offers_wake_not_restore() {
+        use super::{row_revive_label, PresentedStatus};
+        assert_eq!(row_revive_label(PresentedStatus::Asleep, false, true), "Wake");
+        assert_eq!(row_revive_label(PresentedStatus::Asleep, true, true), "Wake");
+        assert_eq!(row_revive_label(PresentedStatus::Dead, false, true), "Restore");
+        assert_eq!(row_revive_label(PresentedStatus::Dead, true, true), "Retry here");
     }
 
     /// A folded folder carries its hidden members' signals (NeedsYou over

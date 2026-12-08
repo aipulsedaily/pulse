@@ -4610,21 +4610,6 @@ impl App {
         }
     }
 
-    /// Relative idle time for a terminal's second sidebar line, e.g. "2m".
-    fn idle_label(&self, id: Uuid) -> String {
-        let secs = self
-            .activity
-            .get(&id)
-            .map(|s| s.last_output.elapsed().as_secs())
-            .unwrap_or(0);
-        match secs {
-            0..=9 => "active".into(),
-            10..=59 => format!("{secs}s"),
-            60..=3599 => format!("{}m", secs / 60),
-            3600..=86399 => format!("{}h", secs / 3600),
-            _ => format!("{}d", secs / 86400),
-        }
-    }
 
     /// The selected terminal while its grid is on screen (the Terminal
     /// view), else None — the dashboard shows it only as one card among the
