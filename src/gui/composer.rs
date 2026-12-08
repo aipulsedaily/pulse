@@ -1429,7 +1429,7 @@ pub struct ComposerState {
     /// strip), never the unlimited reconnect ladder. Stamped per Snapshot.
     pub held_retry: Option<HeldRetry>,
     /// What a Restore re-runs, humanized (dead-relaunch fix a): program and
-    /// destination for a program terminal — `ssh 192.168.50.239` — or None
+    /// destination for a program terminal — `ssh 192.0.2.39` — or None
     /// for a plain shell. Feeds `relaunch_label`'s SessionEnded lane text
     /// (`Press Enter to relaunch — ssh <host>`). Stamped with `is_ssh` at
     /// composer creation (static per terminal: derives from program+args).
@@ -5275,7 +5275,7 @@ pub(crate) fn dead_enter_restores(
 
 /// Dead-relaunch fix a — the SessionEnded lane text: name the gesture AND
 /// what it re-runs. Program terminals get the command (`Press Enter to
-/// relaunch — ssh 192.168.50.239`); plain shells the bare gesture.
+/// relaunch — ssh 192.0.2.39`); plain shells the bare gesture.
 /// E1: why a held tab's dead lane offers a single restart instead of the
 /// reconnect ladder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10455,12 +10455,12 @@ mod tests {
         let ssh = relaunch_desc(
             &TermKind::Shell,
             "ssh.exe",
-            &["192.168.50.239".to_string()],
+            &["192.0.2.39".to_string()],
         );
-        assert_eq!(ssh.as_deref(), Some("ssh 192.168.50.239"));
+        assert_eq!(ssh.as_deref(), Some("ssh 192.0.2.39"));
         assert_eq!(
             relaunch_label(ssh.as_deref()),
-            "Press Enter to relaunch \u{2014} ssh 192.168.50.239"
+            "Press Enter to relaunch \u{2014} ssh 192.0.2.39"
         );
         // Plain shell: the bare gesture.
         let sh = relaunch_desc(&TermKind::Shell, "powershell.exe", &["-NoLogo".into()]);

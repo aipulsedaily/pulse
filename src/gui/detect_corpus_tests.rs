@@ -1762,7 +1762,7 @@ fn corpus_cli_attribution() {
         ("ssh ubuntu@203.0.113.10", true, None),
         ("ssh -p 2222 -i ~/.ssh/k.pem ubuntu@vps-trader", true, None),
         (
-            "ssh -i \"C:\\Users\\alice\\.ssh\\hosting.pem\" ubuntu@52.201.138.138",
+            "ssh -i \"C:\\Users\\alice\\.ssh\\hosting.pem\" ubuntu@203.0.113.10",
             true,
             None,
         ),

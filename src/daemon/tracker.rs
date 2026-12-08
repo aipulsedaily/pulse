@@ -736,7 +736,7 @@ pub fn nested_shell_cmd(cmd: &str) -> bool {
 /// quote characters themselves are dropped.
 ///
 /// Field bug (second user): his opener is
-/// `ssh -i "C:\…\hosting.pem" ubuntu@52.201.138.138`. Tokenised with
+/// `ssh -i "C:\…\hosting.pem" ubuntu@203.0.113.10`. Tokenised with
 /// `split_whitespace` — which both classifiers used — the quoted key path
 /// shatters into three words, so `ssh_interactive_login` consumed `"C:\tc`
 /// as `-i`'s value, read `probe` as the destination, saw tokens after it,
@@ -3224,7 +3224,7 @@ mod tests {
     }
 
     /// FIELD BUG (second user): his opener is
-    /// `ssh -i "C:\…\hosting.pem" ubuntu@52.201.138.138`. Tokenised with
+    /// `ssh -i "C:\…\hosting.pem" ubuntu@203.0.113.10`. Tokenised with
     /// `split_whitespace` the quoted key path shattered, `-i` ate `"C:\…`,
     /// the next word read as the destination, and the whole opener failed to
     /// classify — so no breadcrumb, no hook injection, no recovery, for an
@@ -3233,8 +3233,8 @@ mod tests {
     #[test]
     fn quoted_flag_values_do_not_break_nested_classification() {
         for opener in [
-            r#"ssh -i "C:\Users\dad\keys\hosting.pem" ubuntu@52.201.138.138"#,
-            r#"ssh -i "C:\my keys\hosting.pem" ubuntu@52.201.138.138"#,
+            r#"ssh -i "C:\Users\dad\keys\hosting.pem" ubuntu@203.0.113.10"#,
+            r#"ssh -i "C:\my keys\hosting.pem" ubuntu@203.0.113.10"#,
             r#"ssh -F "C:\ssh config\config" -p 8022 root@192.168.1.110"#,
             r#"ssh -o "ProxyCommand=connect -H h:1 %h %p" user@host"#,
         ] {
@@ -3248,7 +3248,7 @@ mod tests {
             );
         }
         // The unquoted forms keep working exactly as before.
-        assert!(nested_shell_cmd("ssh ubuntu@52.201.138.138"));
+        assert!(nested_shell_cmd("ssh ubuntu@203.0.113.10"));
         assert!(nested_shell_cmd("ssh -p 8022 root@192.168.1.110"));
         assert!(nested_shell_cmd(r"ssh -i C:\keys\k.pem user@host"));
     }
@@ -3320,7 +3320,7 @@ mod tests {
         // The field opener with a quoted key path containing spaces.
         assert_eq!(
             nested_end_verdict(
-                Some(r#"ssh -i "C:\keys\my host\hosting.pem" ubuntu@52.201.138.138"#),
+                Some(r#"ssh -i "C:\keys\my host\hosting.pem" ubuntu@203.0.113.10"#),
                 Some(255),
                 false
             ),
