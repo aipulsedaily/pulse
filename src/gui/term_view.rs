@@ -750,6 +750,46 @@ fn failure_end_bound(end_line: Option<i32>, next: Option<i32>) -> Option<i32> {
     end_line.or(next)
 }
 
+/// final-c (pure): pull a failed block's stripe end (exclusive) up over the
+/// rows below its output that are not output — blank rows, and a stale
+/// bare prompt (a row that is a prompt-shaped prefix of the block's own
+/// command row: `PS C:\x>` under `PS C:\x> .\test.ps1`). Bounded: a long
+/// run of genuinely blank output keeps the rest of its stripe.
+fn clamp_failure_end(line: i32, end: i32, cmd_row: &str, row: impl Fn(i32) -> String) -> i32 {
+    let mut e = end;
+    for _ in 0..8 {
+        if e <= line + 1 {
+            break;
+        }
+        let t = row(e - 1);
+        let t = t.trim_end();
+        let stale_prompt = t.ends_with(['>', '$', '#', '%']) && cmd_row.starts_with(t);
+        if !(t.is_empty() || stale_prompt) {
+            break;
+        }
+        e -= 1;
+    }
+    e
+}
+
+/// A grid row's text (NULs as spaces, wide spacers skipped), empty for a
+/// row outside the grid.
+fn grid_row_text(grid: &alacritty_terminal::Grid<alacritty_terminal::term::cell::Cell>, line: i32, history_top: i32) -> String {
+    if line < history_top || line >= grid.screen_lines() as i32 {
+        return String::new();
+    }
+    let row = &grid[GridLine(line)];
+    let mut s = String::new();
+    for c in 0..grid.columns() {
+        let cell = &row[GridColumn(c)];
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        s.push(if cell.c == '\0' { ' ' } else { cell.c });
+    }
+    s
+}
+
 /// Pure layout for the hover toolbar: pointer row (via `selection_point` —
 /// the SAME mapping drag-select uses, including negative-y history rows) →
 /// binary search for the block whose [line, end_bound) contains it → pill
@@ -2716,6 +2756,12 @@ fn render(
                         a.end_line,
                         feed.anchors.get(i + 1).map(|n| n.line),
                     ) {
+                        // final-c: the stripe ends at the block's last
+                        // output row, never over trailing blanks or a stale
+                        // bare prompt (the banner-back bleed).
+                        let row_text = |l: i32| grid_row_text(grid, l, history_top);
+                        let cmd_row = row_text(a.line);
+                        let end_bound = clamp_failure_end(a.line, end_bound, &cmd_row, row_text);
                         // 1px in at each end so back-to-back failures read
                         // as separate segments instead of one fused bar.
                         let y_end = px(origin.y + cell_h * (end_bound + off) as f32) - 1.0;
@@ -3404,6 +3450,28 @@ mod tests {
         assert_eq!(failure_end_bound(None, Some(9)), Some(9), "successor anchor");
         assert_eq!(failure_end_bound(None, None), None, "unresolved ⇒ no bound");
         assert_eq!(failure_end_bound(Some(3), None), Some(3), "own end, no successor");
+    }
+
+    /// final-c: the failure stripe stops at the block's last output row —
+    /// not over trailing blanks, nor over a stale bare prompt left above the
+    /// live one (banner-back) — and always keeps the command row.
+    #[test]
+    fn failure_stripe_clamps_to_the_output() {
+        let rows = [
+            r"PS C:\api> .\scripts\test.ps1", // 10: the block's command row
+            "running 4 tests",                 // 11
+            "error: test failed",              // 12
+            "",                                // 13
+            r"PS C:\api>",                     // 14: the stale dead prompt
+        ];
+        let row = |l: i32| rows.get((l - 10) as usize).map_or(String::new(), |s| s.to_string());
+        assert_eq!(clamp_failure_end(10, 15, rows[0], row), 13, "ends after `error:`");
+        // Output that merely ends in '>' and is not the prompt stays.
+        let rows2 = [r"PS C:\api> make", "<html>"];
+        let row2 = |l: i32| rows2.get((l - 10) as usize).map_or(String::new(), |s| s.to_string());
+        assert_eq!(clamp_failure_end(10, 12, rows2[0], row2), 12);
+        // Nothing but blanks below: the command row keeps its stripe.
+        assert_eq!(clamp_failure_end(10, 14, rows[0], |l| if l == 10 { rows[0].into() } else { String::new() }), 11);
     }
 
     fn grid() -> Rect {

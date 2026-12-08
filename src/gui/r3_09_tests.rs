@@ -39,17 +39,16 @@ fn banners_use_no_jargon() {
 #[test]
 fn the_titlebar_cwd_ellipsizes_before_it_hides() {
     // 900px window: span ~330 from the name to the right cluster.
-    let (name, cwd) = bar_text_budget(900.0, 330.0, 30.0, 170.0);
+    let (name, cwd) = bar_text_budget(330.0, 30.0, 170.0);
     assert!(name == 30.0 && cwd == 170.0, "({name}, {cwd})");
     // A long cwd in the same span ellipsizes instead of hiding.
-    let (_, cwd) = bar_text_budget(900.0, 330.0, 30.0, 400.0);
+    let (_, cwd) = bar_text_budget(330.0, 30.0, 400.0);
     assert!((MIN_CWD_PX..400.0).contains(&cwd), "{cwd}");
-    // Search open (bar width 0): only the drag floor is reserved, so the
-    // cwd stays whole where the 40% goal would have squeezed it.
-    let (name, cwd) = bar_text_budget(0.0, 700.0, 70.0, 170.0);
-    assert!(name == 70.0 && cwd == 170.0, "search open keeps the cwd: ({name}, {cwd})");
-    let (_, squeezed) = bar_text_budget(1280.0, 700.0, 70.0, 170.0);
-    assert!(squeezed < 170.0, "premise: the 40% goal squeezes it ({squeezed})");
+    // final-c: only the drag floor is ever reserved (search open or not),
+    // so a 1280px window keeps the cwd whole where the old 40% goal
+    // squeezed it.
+    let (name, cwd) = bar_text_budget(700.0, 70.0, 170.0);
+    assert!(name == 70.0 && cwd == 170.0, "the cwd stays whole: ({name}, {cwd})");
 }
 
 /// S5: a titlebar tool is invisible at rest, revealed by the bar's hover,
