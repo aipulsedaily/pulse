@@ -2463,7 +2463,8 @@ mod tests {
         };
         let rows = build_sidebar_rows(&state, 1);
         let g = dashboard_groups(&rows, None);
-        let shape: Vec<(Option<(Option<Uuid>, String)>, Vec<Uuid>)> = g
+        type Head = Option<(Option<Uuid>, String)>;
+        let shape: Vec<(Head, Vec<Uuid>)> = g
             .into_iter()
             .map(|(h, m)| (h.map(|h| (h.id, h.name)), m))
             .collect();
