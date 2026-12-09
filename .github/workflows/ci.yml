@@ -556,9 +556,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ./scripts/persist-rig/rig.ps1 -Action up -Name pulse-ci-wsl1 -Port 2313 -Version 1 -WorkDir "$env:RUNNER_TEMP\persist-rig"
-          ./scripts/ci/fetch-probe-exe.ps1 -Prefix "probe-exe-$env:GITHUB_RUN_ATTEMPT-" -Dest target\debug
+          ./scripts/ci/fetch-probe-exe.ps1 -Prefix "probe-exe-" -Dest target\debug
           if ('${{ matrix.shard }}' -eq 'update') {
-            ./scripts/ci/fetch-probe-exe.ps1 -Prefix "probe-next-$env:GITHUB_RUN_ATTEMPT-" -Dest target\next-exe
+            ./scripts/ci/fetch-probe-exe.ps1 -Prefix "probe-next-" -Dest target\next-exe
             # A Pulse update never ends a remote session (not in cases.txt:
             # it installs a NEXT pulse.exe embedding a different holder build
             # and runs the real update path against a held session).
