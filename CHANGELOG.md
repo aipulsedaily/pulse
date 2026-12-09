@@ -3,6 +3,12 @@
 All notable changes to Pulse are listed here, newest first. Versions follow the
 tags on GitHub; each release is built and published by GitHub Actions from its tag.
 
+## [0.1.26] — 2026-12-09
+
+### Fixed
+- The composer no longer flickers over a claude session after Pulse reattaches to it: claude's input box (`❯` under a horizontal rule) is never mistaken for a shell prompt.
+- The sidebar's red "failed" dot no longer sticks to a terminal because of a command from before Pulse or the PC restarted, or a program Windows ended at shutdown.
+
 ## [0.1.25] — 2026-12-09
 
 ### Fixed
