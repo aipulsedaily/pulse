@@ -5,40 +5,42 @@
 # balanced on the per-case times the probe prints. A tag CI's matrix does not
 # run fails the job (run-probes.ps1 -ShardCount), so no case can be dropped.
 held_ssh
-typed_held_ssh @1
+typed_held_ssh @5
 nested_death_reinstate @2
 # Review round 2 — the invariants, end to end.
-held_restart @3
-typed_restart @4
-held_no_checkpoint @5
-typed_holder_replaced @6
-held_kill_restart
-typed_aba @1
-typed_tui_detached_exit @2
+held_restart @7
+typed_restart @6
+held_no_checkpoint @4
+typed_holder_replaced @5
+held_kill_restart @4
+typed_aba @7
+typed_tui_detached_exit @6
 typed_inband_kill @3
-persist_trust_hostile @4
-inband_restart_isolated @5
-typed_consent_binding @6
+persist_trust_hostile
+inband_restart_isolated @7
+typed_consent_binding @3
 # Review round 3.
-held_cut_before_checkpoint
+held_cut_before_checkpoint @5
 typed_nockpt_history @1
-held_unconfirmed_retry @2
-held_elsewhere_retry @3
+held_unconfirmed_retry @6
+held_elsewhere_retry @6
 lockorder_soak @4
 inband_ssh_death @5
 # Review round 9/10: every generated script, executed (bash, zsh, sh; and typed at interactive bash/zsh prompts through a pty).
-generated_scripts @6
+# (`generated_scripts`, run as its two halves on two rigs: `_run` the side lane and the reader run as a script, `_pty` every leg typed at an interactive shell. Together they are every check of `generated_scripts`.)
+generated_scripts_run @2
+generated_scripts_pty @1
 # Review round 13: the typed-ssh lane is off by default (PULSE_TYPED_LANE unset: v0.1.22's plain ssh), and the nested reader's "no hooks here" note releases held input at once (dash after sudo su).
-typed_lane_off
-nohook_after_sudo_su @1
+typed_lane_off @7
+nohook_after_sudo_su @2
 # Review round 14: the nested reader in fish (its polyglot head): held input released by fish's own "no hooks here" (fish after sudo su).
 nohook_fish @2
 # Review round 15: plain `sudo su` into root's own busybox ash (Alpine) — the reader line fits its line editor (R14's wedged it).
-nohook_ash @3
+nohook_ash @4
 # Review round 16: the Pulse lane's attach-only command for a known session id, against the REAL holder (attaches; absent → its distinct exit, no shell).
-held_attach_only @4
+held_attach_only
 # Round 2 (r2-08): the bash and zsh hook bodies inside real users' rc shapes (themes, aliases, traps, extdebug, exported PROMPT_COMMAND, bind -x).
-hook_semantics @5
+hook_semantics
 # Round 2 (r2-04): the composer's Up arrow in a remote shell — each shell's own history (read-only, nothing typed), scoped to the shell in front, kept across a held reattach.
-remote_history @6
+remote_history @7
 # (update_keeps_sessions — a Pulse update never ends a remote session — needs a NEXT build: run it through update-probe.ps1, which builds one.)
