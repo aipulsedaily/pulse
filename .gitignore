@@ -31,3 +31,7 @@ build.log
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Python bytecode (the holder harness)
+__pycache__/
+*.pyc

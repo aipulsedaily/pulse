@@ -14757,11 +14757,14 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         // R13 (A5): the typed-ssh lane is experimental and OFF unless the
         // daemon runs with `PULSE_TYPED_LANE=1`: its cases run against a
         // daemon started with it, `typed_lane_off` against one without.
+        let started = std::time::Instant::now();
         let result = prepare_typed_lane(name).and_then(|()| f());
         // Cleanup runs regardless of pass/fail so nothing leaks into the sidebar.
         sweep_probes();
+        // Each case's wall time (CI balances its probe shards on these).
+        let secs = started.elapsed().as_secs_f64();
         match result {
-            Ok(()) => println!("PASS"),
+            Ok(()) => println!("PASS ({secs:.1}s)"),
             Err(e) => {
                 // Environment-gated cases (P6 §12 discipline): a skip is
                 // printed with its reason and counted separately — it never
@@ -14773,7 +14776,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
                         skipped.push(name.to_string());
                     }
                     None => {
-                        println!("FAIL: {msg}");
+                        println!("FAIL ({secs:.1}s): {msg}");
                         failures += 1;
                     }
                 }
