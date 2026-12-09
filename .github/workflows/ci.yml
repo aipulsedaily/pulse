@@ -58,23 +58,12 @@ env:
 
 jobs:
   # Repo-hygiene meta-lint (privacy tripwires, encoding, old-brand, release
-  # placeholders, large/generated files). Mirrors the .githooks pre-commit
-  # hook so a locally bypassed hook (--no-verify) still fails the PR gate.
-  # Pure greps/file checks - finishes in seconds, no toolchain needed.
-  meta-lint:
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-
-      - name: Meta-lint (full tree)
-        shell: pwsh
-        run: ./scripts/meta-lint.ps1 --all
-
-  # clippy, deny warnings. --workspace: the remote holder's portable library
-  # (engine, wire, verbs, the shared serializer) builds and is linted on
-  # Windows too.
+  # placeholders, large/generated files; mirrors the .githooks pre-commit
+  # hook so a locally bypassed hook (--no-verify) still fails the PR gate),
+  # then clippy, deny warnings. --workspace: the remote holder's portable
+  # library (engine, wire, verbs, the shared serializer) builds and is
+  # linted on Windows too. (One job: the meta-lint is seconds of greps, and
+  # the account runs at most 20 jobs at once.)
   clippy:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -84,6 +73,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Meta-lint (full tree)
+        run: ./scripts/meta-lint.ps1 --all
 
       - name: Rust toolchain (stable + clippy)
         id: toolchain
@@ -305,7 +297,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1]
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0

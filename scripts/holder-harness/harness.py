@@ -1911,10 +1911,8 @@ SCEN = {"h0": h0_harness_self, "s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_b
 # CI runs the scenarios in shards, each on its own runner against its own
 # sshd container (`harness.py --shard k/n`). A scenario named here runs in
 # that shard; every other one (any scenario added later included) runs in
-# shard 0. Balanced on the CI wall times (s34 alone is ~80s).
-SHARD_OF = {"s34": 1,
-            "s36": 2, "s2": 2, "s1": 2, "s5": 2, "s10": 2,
-            "s7": 3, "s8": 3, "s17": 3, "s32": 3, "s14": 3}
+# shard 0. Balanced on the CI wall times (s34 alone is ~80s; ~330s in all).
+SHARD_OF = {"s34": 1, "s36": 1, "s2": 1, "s1": 1, "s14": 1}
 
 
 def shard_names(spec):
