@@ -4667,10 +4667,12 @@ impl App {
             // r3-04 (Neon #20): plus the stream's own witness (an exec hook
             // that launched an agent CLI) — central's `cli_session` reads it
             // too, and the daemon's `inner_cli` lags it by a round-trip.
+            // The same evidence central's gate reads (`agent_cli_evident`:
+            // after a restart, the open record or the agent's input box).
             let attributed = matches!(t.kind, crate::state::TermKind::Claude { .. })
                 || t.inner_cli.is_some()
                 || st.agent_live
-                || backend.cli_live();
+                || backend.agent_cli_evident(self.blocks.get(&id).map_or(&[][..], |bl| &bl.recs));
             // Prompt-signature scan only when the backend consumed bytes
             // since the last scan (UX HIGH-3); the cached verdict keeps the
             // exact per-frame latch semantics of the unconditional scan.

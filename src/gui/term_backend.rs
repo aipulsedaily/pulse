@@ -635,7 +635,13 @@ pub struct TermBackend {
     /// r2-03: the latest exec hook on this stream launched an agent CLI
     /// (`tracker::names_agent_cli`) and no prompt has come back since.
     exec_cli: bool,
+    /// `screen_shows_agent_input`'s verdict for one grid state.
+    agent_input_seen: std::cell::Cell<Option<(GridKey, bool)>>,
 }
+
+/// One grid state: (`feed_gen`, cols, rows) — a resize reflows the grid
+/// without consuming a byte.
+type GridKey = (u64, u16, u16);
 
 /// r2-07: the prompt end a tail was recorded against, and the decoration
 /// cells (column, char) right of it (see `BlockFeed::prompt_tail`).
@@ -796,6 +802,7 @@ impl TermBackend {
             status_scan: program_status::Scanner::new(),
             prompt_hook_at: None,
             exec_cli: false,
+            agent_input_seen: std::cell::Cell::new(None),
         }
     }
 
@@ -2566,6 +2573,80 @@ impl TermBackend {
         self.exec_cli || self.agent_status().is_some()
     }
 
+    /// Is an agent CLI evidently what the OPEN command is running? `cli_live`,
+    /// or two signals that survive a Pulse restart (an update relaunches the
+    /// GUI: the exec hook that set `exec_cli` is not in the reattached image,
+    /// and a claude started before OSC 7501 existed never reports): the open
+    /// record's own command line names an agent CLI (Pulse's resume shape
+    /// `cd '<dir>' && IS_SANDBOX=1 claude --resume …` included), or the
+    /// screen shows an agent's input box. Those two count only while a
+    /// command is open: a box left on screen after the agent exited, above a
+    /// prompt that came back, is no evidence of anything.
+    pub fn agent_cli_evident(&self, recs: &[crate::state::BlockRec]) -> bool {
+        if self.cli_live() {
+            return true;
+        }
+        let mut open = recs.iter().rev().filter(|r| r.end_off.is_none()).peekable();
+        if open.peek().is_none() {
+            return false;
+        }
+        open.any(|r| crate::daemon::tracker::names_agent_cli(&r.cmd).is_some())
+            || self.screen_shows_agent_input()
+    }
+
+    /// Does the bottom of the screen show an agent CLI's input box? Claude's
+    /// `❯` row between two horizontal rules, or a `│ > …` row inside a rounded
+    /// box (gemini, claude's older box). An agent waiting for the user, or
+    /// working with its spinner and timer repainting, is never quiet long
+    /// enough for the composer's hidden-cursor rule; its box is on screen the
+    /// whole time. Cached per grid generation and size: the callers ask every
+    /// frame.
+    pub fn screen_shows_agent_input(&self) -> bool {
+        let key = (self.feed_gen, self.size.cols, self.size.rows);
+        if let Some((k, v)) = self.agent_input_seen.get() {
+            if k == key {
+                return v;
+            }
+        }
+        let v = self.scan_agent_input();
+        self.agent_input_seen.set(Some((key, v)));
+        v
+    }
+
+    fn scan_agent_input(&self) -> bool {
+        let grid = self.term.grid();
+        let cols = self.size.cols as usize;
+        // The bottom of the OUTPUT, not of the grid: an agent started on a
+        // fresh screen draws its box near the top, blank rows below it.
+        let rows: Vec<String> = (0..self.size.rows as i32)
+            .rev()
+            .map(|line| {
+                let row = &grid[Line(line)];
+                let mut text = String::with_capacity(cols);
+                for c in 0..cols {
+                    let cell = &row[Column(c)];
+                    if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        text.push(cell.c);
+                    }
+                }
+                text.trim_end_matches(|ch: char| ch == '\0' || ch.is_whitespace())
+                    .to_string()
+            })
+            .skip_while(|t| t.is_empty())
+            .take(AGENT_INPUT_SCAN_ROWS)
+            .collect();
+        // `rows` runs bottom-up: rows[i + 1] is the row ABOVE rows[i]. The
+        // closing rule sits right under the input row, or under the lines
+        // of a multi-line draft.
+        (1..rows.len().saturating_sub(1)).any(|i| {
+            agent_input_row(&rows[i])
+                && rule_row(&rows[i + 1], cols)
+                && rows[i.saturating_sub(AGENT_DRAFT_ROWS)..i]
+                    .iter()
+                    .any(|r| rule_row(r, cols))
+        })
+    }
+
     /// Conservative, high-precision check for an interactive prompt that is
     /// waiting on the user (V-A NeedsYou). The signature table is deliberately
     /// tiny — a false positive ("needs you" when it doesn't) is worse than a
@@ -3514,6 +3595,30 @@ fn row_agent_working(t: &str) -> bool {
         && vc.all(|c| c.is_alphabetic() || c == '\'' || c == '-')
 }
 
+/// How far up from the last non-blank row `screen_shows_agent_input` looks
+/// for the box.
+const AGENT_INPUT_SCAN_ROWS: usize = 24;
+/// How many rows below the input row the closing rule may sit (a draft
+/// wrapped or typed over several lines pushes it down).
+const AGENT_DRAFT_ROWS: usize = 8;
+
+/// A horizontal rule an agent TUI draws around its input: a run of `─` at
+/// least half the width (optionally inside `╭…╮` / `╰…╯` corners).
+fn rule_row(t: &str, cols: usize) -> bool {
+    let s = t.trim();
+    let s = s.trim_start_matches(['\u{256d}', '\u{2570}']).trim_end_matches(['\u{256e}', '\u{256f}']);
+    let n = s.chars().count();
+    n >= 20 && n * 2 >= cols && s.chars().all(|c| c == '\u{2500}')
+}
+
+/// An agent's input row: `❯ …` (claude), or `> …` / `❯ …` inside a box
+/// border (`│ > Type your message │`, claude's older box).
+fn agent_input_row(t: &str) -> bool {
+    let s = t.trim_start();
+    let s = s.strip_prefix('\u{2502}').map_or(s, str::trim_start);
+    s.starts_with('\u{276f}') || (s.starts_with('>') && t.trim_start().starts_with('\u{2502}'))
+}
+
 /// `❯` / `›` / `●`, optional spaces, digits, `. ` — a TUI menu cursor on a
 /// numbered option.
 fn menu_cursor_on_option(t: &str) -> bool {
@@ -3894,6 +3999,147 @@ mod tests {
         b.advance("\r\n\u{273b} Worked for 2s\r\n".as_bytes());
         b.advance(b"\x1b[2J\x1b[H> \r\n");
         assert!(!b.screen_shows_agent_working());
+    }
+
+    /// The agent input box's row shapes: a rule is a run of `─` at least half
+    /// the width (corners allowed), an input row is claude's `❯ …` or a `>`
+    /// inside a box border.
+    #[test]
+    fn agent_input_box_row_shapes() {
+        let full = "\u{2500}".repeat(80);
+        assert!(rule_row(&full, 80));
+        assert!(rule_row(&format!("\u{256d}{}\u{256e}", "\u{2500}".repeat(78)), 80));
+        assert!(rule_row(&format!("\u{2570}{}\u{256f}", "\u{2500}".repeat(78)), 80));
+        assert!(rule_row(&"\u{2500}".repeat(40), 80), "half the width");
+        assert!(!rule_row(&"\u{2500}".repeat(39), 80), "under half the width");
+        assert!(!rule_row(&"\u{2500}".repeat(12), 20), "a short rule, whatever the width");
+        assert!(!rule_row(&"-".repeat(80), 80), "markdown `---`");
+        assert!(!rule_row(&"=".repeat(80), 80));
+        assert!(!rule_row(&format!("{} title {}", "\u{2500}".repeat(30), "\u{2500}".repeat(30)), 80));
+        assert!(!rule_row("", 80));
+        for yes in [
+            "\u{276f} ",
+            "\u{276f} fix the config loader",
+            "  \u{276f} ",
+            "\u{2502} > Type your message or @path/to/file",
+            "\u{2502} >",
+        ] {
+            assert!(agent_input_row(yes), "{yes}");
+        }
+        for no in [
+            "> buy the dip",
+            ">>> ",
+            "> ",
+            "root@vps-trader:/root/bot# ",
+            "\u{2502} build ok",
+            "",
+        ] {
+            assert!(!agent_input_row(no), "{no}");
+        }
+    }
+
+    /// claude's current input box (`❯` between two full-width rules, its
+    /// mode line and agents panel below), gemini's rounded box and a
+    /// multi-line draft are agent input on screen; prose, quotes and a
+    /// markdown note between rules are not.
+    #[test]
+    fn screen_shows_agent_input_shapes() {
+        let screen = |bytes: &str| {
+            let mut b = TermBackend::new(GridSize {
+                cols: 80,
+                rows: 24,
+                ..GridSize::default()
+            });
+            b.advance(bytes.as_bytes());
+            b.screen_shows_agent_input()
+        };
+        let rule = "\u{2500}".repeat(80);
+        let claude = format!(
+            "\u{25cf} Done.\r\n\r\n{rule}\r\n\u{276f} \r\n{rule}\r\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\r\n  \u{25cf} main\r\n  \u{25cb} general-purpose  Checking \u{2026}  5m 13s"
+        );
+        assert!(screen(&format!("\x1b[?25l{claude}")), "claude's box");
+        let draft = format!("{rule}\r\n\u{276f} first line\r\n  second line\r\n  third line\r\n{rule}\r\n");
+        assert!(screen(&draft), "a multi-line draft");
+        let inner = "\u{2500}".repeat(78);
+        let gemini = format!(
+            "\u{256d}{inner}\u{256e}\r\n\u{2502} > Type your message or @path/to/file{}\u{2502}\r\n\u{2570}{inner}\u{256f}\r\n",
+            " ".repeat(40)
+        );
+        assert!(screen(&gemini), "gemini's box");
+        // Negatives.
+        assert!(!screen("> quoted line\r\n> another\r\n$ "), "plain `> ` output");
+        assert!(
+            !screen(&format!("{}\r\n> note\r\n{}\r\n", "-".repeat(80), "-".repeat(80))),
+            "markdown `---` rules"
+        );
+        let short = "\u{2500}".repeat(12);
+        assert!(!screen(&format!("{short}\r\n\u{276f} \r\n{short}\r\n")), "short rules");
+        assert!(!screen(&format!("{rule}\r\n\u{276f} \r\n")), "no closing rule");
+        assert!(!screen(&format!("\u{276f} \r\n{rule}\r\n")), "no opening rule");
+        assert!(
+            !screen(&format!("{rule}\r\n\u{276f} \r\n{}{rule}\r\n", "x\r\n".repeat(9))),
+            "the closing rule too far below"
+        );
+        // A fresh screen: the box near the top, blank rows below it.
+        let mut fresh = TermBackend::new(GridSize {
+            cols: 80,
+            rows: 60,
+            ..GridSize::default()
+        });
+        fresh.advance(format!("{rule}\r\n\u{276f} \r\n{rule}\r\n  \u{23f5}\u{23f5} auto mode on").as_bytes());
+        assert!(fresh.screen_shows_agent_input(), "a box above 50 blank rows");
+        // Scrolled more than 24 output rows up a taller screen: not current.
+        let mut tall = TermBackend::new(GridSize {
+            cols: 80,
+            rows: 40,
+            ..GridSize::default()
+        });
+        tall.advance(format!("{rule}\r\n\u{276f} \r\n{rule}\r\n{}", "log\r\n".repeat(30)).as_bytes());
+        assert!(!tall.screen_shows_agent_input());
+    }
+
+    /// The verdict the composer gate and the attention pass read: an open
+    /// record naming an agent CLI, or the box on screen, while a command is
+    /// open; neither with nothing open; `cli_live` regardless. The cached
+    /// screen verdict follows the grid.
+    #[test]
+    fn agent_cli_evident_needs_an_open_record() {
+        let rec = |cmd: &str, open: bool| crate::state::BlockRec {
+            epoch: 1,
+            n: 0,
+            cmd: cmd.into(),
+            cwd: None,
+            exit: None,
+            started_ms: 0,
+            ended_ms: None,
+            start_off: 0,
+            end_off: (!open).then_some(1),
+            truncated: false,
+            shell: 1,
+        };
+        let resume = "cd '/root/trading bot' && IS_SANDBOX=1 claude --dangerously-skip-permissions --resume 1d2c3b4a-0000-4000-8000-00000000c0de";
+        let mut b = TermBackend::new(GridSize {
+            cols: 80,
+            rows: 24,
+            ..GridSize::default()
+        });
+        b.advance(b"[12:00] working\r\n");
+        assert!(!b.cli_live(), "premise: no exec hook, no OSC 7501");
+        assert!(b.agent_cli_evident(&[rec(resume, true)]), "Pulse's resume shape names claude");
+        assert!(!b.agent_cli_evident(&[rec(resume, false)]), "closed: no longer running");
+        assert!(!b.agent_cli_evident(&[rec("python3 bot.py", true)]));
+        assert!(!b.agent_cli_evident(&[]));
+        let rule = "\u{2500}".repeat(80);
+        b.advance(format!("{rule}\r\n\u{276f} \r\n{rule}\r\n").as_bytes());
+        assert!(b.agent_cli_evident(&[rec("ai --resume x", true)]), "the box, under an alias");
+        assert!(
+            !b.agent_cli_evident(&[rec("ai --resume x", false)]),
+            "the box with nothing open (left behind above a prompt)"
+        );
+        b.advance(b"\x1b[2J\x1b[H");
+        assert!(!b.agent_cli_evident(&[rec("ai --resume x", true)]), "the grid changed");
+        b.advance_live(b"\x1b]7501;state=working:app=claude-code\x07");
+        assert!(b.agent_cli_evident(&[]), "cli_live counts with nothing open");
     }
 
     fn status(body: &str) -> Vec<u8> {
