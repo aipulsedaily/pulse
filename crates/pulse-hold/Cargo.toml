@@ -1,6 +1,6 @@
 [package]
 name = "pulse-hold"
-version = "0.1.23"
+version = "0.1.24"
 edition = "2021"
 description = "Pulse remote session holder: keeps a remote shell (and whatever runs in it) alive while the Pulse PC is off, and rebuilds the exact screen on reattach"
 license = "MIT OR Apache-2.0"

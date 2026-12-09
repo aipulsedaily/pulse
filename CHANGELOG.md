@@ -3,6 +3,25 @@
 All notable changes to Pulse are listed here, newest first. Versions follow the
 tags on GitHub; each release is built and published by GitHub Actions from its tag.
 
+## [0.1.24] — 2026-12-09
+
+### Added
+- **Up-arrow history inside ssh.** In an ssh tab (also after `sudo su` or a nested shell), the composer's Up arrow now walks that remote shell's own history. Nothing is typed into the shell and no file on the server is changed. Lines that look like passwords, tokens or keys are never stored or offered.
+- **Answer y/N questions with buttons.** When a program asks a `[y/N]` question, the composer shows Yes and No. The sidebar, dashboard and title bar show the terminal as waiting.
+
+### Changed
+- **The composer knows when to step aside.** Full-screen programs, REPLs (python, node, mysql…) and agent CLIs such as claude get your keys directly. Detection of shell prompts, REPLs and claude is more reliable, and is now checked against a corpus of recorded terminal output.
+- **While a command runs** the composer shows what is running and for how long; what you type is queued for after it, visibly, and Ctrl+C stops the command.
+- **Multi-line commands** grow the editor upward and lift the output above it, so nothing is hidden.
+- **Passwords stay private.** Text typed after `sudo`, `ssh`, `su` and similar commands, before they ask, is not run as a command. Secrets in commands are masked in the sidebar, Blocks panel, History and the running-command line.
+- **UI polish across the app:** one consistent set of status dots and words (running, waiting, failed, asleep, exited), consistent buttons, Ctrl-R and History share one look, no half-cut rows, hover-only controls, paths that fit the title bar.
+- Terminals stopped by a Pulse restart say so, and exited terminals stay exited.
+
+### Fixed
+- Resizing the window while output streams no longer garbles rows or moves the prompt.
+- zsh on a server whose name ends in a digit (`web01`) was never recognised as a shell, so Pulse features did not work there.
+- Keys typed while reconnecting to an already-busy terminal no longer go to the running program.
+
 ## [0.1.23] — 2026-12-02
 
 ### Added
