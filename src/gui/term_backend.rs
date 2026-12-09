@@ -2455,6 +2455,22 @@ impl TermBackend {
         (!runs.is_empty()).then_some(runs)
     }
 
+    /// Is the cursor row an agent CLI's INPUT row — claude's `❯ ` directly
+    /// under a horizontal rule (gemini's `│ > …` under its `╭──╮`)? Never a
+    /// shell prompt: `❯` is also pure/starship's prompt glyph, so the
+    /// prompt-shape guess alone reads claude's empty input row as a shell
+    /// waiting for a command — the composer then armed over claude and
+    /// flickered off again at every keystroke and repaint.
+    pub fn cursor_in_agent_input(&self) -> bool {
+        let line = self.cursor_line();
+        if line < 1 || line >= self.size.rows as i32 {
+            return false;
+        }
+        let cols = self.size.cols as usize;
+        agent_input_row(&self.row_text_from(line, 0))
+            && rule_row(&self.row_text_from(line - 1, 0), cols)
+    }
+
     /// The row's text from `col` to its end, NULs as spaces, wide-char
     /// spacers skipped, trimmed (r3-06: what was typed at the live prompt).
     fn row_text_from(&self, line: i32, col: usize) -> String {

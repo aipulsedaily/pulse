@@ -927,6 +927,37 @@ fn a_question_ending_in_a_sigil_never_mints_the_heuristic_latch() {
     assert!(st.heur_cover_row.is_none(), "nor covered as one");
 }
 
+/// Claude's empty input row (`❯ ` between two full-width rules) is not a
+/// nested shell's prompt, though `❯` alone is pure/starship's prompt glyph.
+/// In a reattached root shell (no open record of the current spawn) the D2
+/// latch used to mint over it: "Type a command…" armed over claude, then
+/// disarmed at the first typed key, flickering at every repaint.
+#[test]
+fn claudes_input_row_never_mints_the_heuristic_latch() {
+    let (mut b, mut st) = armed();
+    let t = run(&mut st, &mut b, "sudo su");
+    let recs = [open("sudo su")];
+    assert!(looks_like_shell_prompt("\u{276f}", 1), "premise: the shape alone passes");
+    let rule = "\u{2500}".repeat(60);
+    let screen = format!(
+        "\u{25cf} Done.\r\n{rule}\r\n\u{276f} \r\n{rule}\r\n  auto mode on\x1b[2A\r\x1b[2C"
+    );
+    let t2 = out(&mut st, &mut b, screen.as_bytes());
+    assert!(b.cursor_in_agent_input(), "premise: the cursor sits in claude's input row");
+    st.tick(&b, &recs, true, true, false, t);
+    st.tick(&b, &recs, true, true, false, settled(t2));
+    assert!(st.heur.is_none(), "claude's input box is not a nested prompt");
+    assert!(st.heur_cover_row.is_none(), "nor covered as one");
+    // The same row WITHOUT the rule above is a real `❯` shell prompt.
+    let (mut b, mut st) = armed();
+    let t = run(&mut st, &mut b, "sudo su");
+    let t2 = out(&mut st, &mut b, "\u{276f} ".as_bytes());
+    assert!(!b.cursor_in_agent_input());
+    st.tick(&b, &recs, true, true, false, t);
+    st.tick(&b, &recs, true, true, false, settled(t2));
+    assert!(st.heur.is_some(), "a bare `❯` prompt still mints");
+}
+
 /// r2-02 (integrated at round 2): the manual `❯ Compose` offer stands down
 /// over a question at the cursor. Without a live latch any question vetoes;
 /// under one only a secret does (a stale latch must never put a password in

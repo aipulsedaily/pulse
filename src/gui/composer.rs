@@ -1819,7 +1819,10 @@ impl ComposerState {
     /// cursor row reads as a nested-shell prompt right now").
     fn cursor_row_is_prompt(&self, backend: &TermBackend) -> Option<i32> {
         let (prefix, gap) = backend.cursor_prefix_gap();
-        if !looks_like_shell_prompt(&prefix, gap) || cursor_row_asks(backend) {
+        if !looks_like_shell_prompt(&prefix, gap)
+            || cursor_row_asks(backend)
+            || backend.cursor_in_agent_input()
+        {
             return None;
         }
         let line = backend.cursor_line();
@@ -1959,7 +1962,10 @@ impl ComposerState {
             return Some(deadline);
         }
         let (prefix, gap) = backend.cursor_prefix_gap();
-        if !looks_like_shell_prompt(&prefix, gap) || cursor_row_asks(backend) {
+        if !looks_like_shell_prompt(&prefix, gap)
+            || cursor_row_asks(backend)
+            || backend.cursor_in_agent_input()
+        {
             return None;
         }
         let line = backend.cursor_line();
@@ -2080,7 +2086,7 @@ impl ComposerState {
                 wake = Some(wake.map_or(hidden_at, |w: Instant| w.min(hidden_at)));
                 None
             }
-        } else if !nested && looks_like_shell_prompt(&prefix, gap) {
+        } else if !nested && looks_like_shell_prompt(&prefix, gap) && !backend.cursor_in_agent_input() {
             Some(ProgramReads::ShellPrompt)
         } else if nested && !prefix.is_empty() && gap <= 1 {
             // Inside nested-shell scope D2 mints on a classifiable prompt at
