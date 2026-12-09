@@ -14720,6 +14720,7 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("persist_trust_hostile", case_persist_trust_hostile),
         ("generated_scripts", case_generated_scripts),
         ("generated_scripts_reader", case_generated_scripts_reader),
+        ("generated_scripts_fish_ash", case_generated_scripts_fish_ash),
         ("generated_scripts_stray", case_generated_scripts_stray),
         ("generated_scripts_secret", case_generated_scripts_secret),
         ("inband_restart_isolated", case_inband_restart_isolated),
@@ -15635,7 +15636,7 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     generated_scripts(GsPart::All)
 }
 
-// CI runs `generated_scripts` as three parts, each on its own rig (its
+// CI runs `generated_scripts` as four parts, each on its own rig (its
 // interactive legs are most of its time); together they are every check of
 // `generated_scripts`, which still runs them all in one go.
 
@@ -15646,13 +15647,18 @@ fn case_generated_scripts_reader() -> anyhow::Result<()> {
 }
 
 /// `generated_scripts`, part 2: the reader typed at interactive fish and
-/// busybox ash, a desync's stray payload lines at an interactive prompt, and
-/// the promotion typed into an interactive bash.
+/// busybox ash.
+fn case_generated_scripts_fish_ash() -> anyhow::Result<()> {
+    generated_scripts(GsPart::FishAsh)
+}
+
+/// `generated_scripts`, part 3: a desync's stray payload lines at an
+/// interactive prompt, and the promotion typed into an interactive bash.
 fn case_generated_scripts_stray() -> anyhow::Result<()> {
     generated_scripts(GsPart::Stray)
 }
 
-/// `generated_scripts`, part 3: the inert secret line at an interactive
+/// `generated_scripts`, part 4: the inert secret line at an interactive
 /// prompt, and a real holder that refuses.
 fn case_generated_scripts_secret() -> anyhow::Result<()> {
     generated_scripts(GsPart::Secret)
@@ -15664,6 +15670,7 @@ fn case_generated_scripts_secret() -> anyhow::Result<()> {
 enum GsPart {
     All,
     Reader,
+    FishAsh,
     Stray,
     Secret,
 }
@@ -15676,7 +15683,8 @@ impl GsPart {
         match self {
             GsPart::All => true,
             GsPart::Reader => n == 1 || n == 2,
-            GsPart::Stray => n == 3 || n == 4,
+            GsPart::FishAsh => n == 3,
+            GsPart::Stray => n == 4,
             GsPart::Secret => n == 5,
         }
     }
