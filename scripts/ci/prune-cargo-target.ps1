@@ -29,7 +29,8 @@ if (-not (Test-Path $Target)) { "no $Target - nothing to prune"; return }
 
 $since = $null
 if ($Marker -and (Test-Path $Marker)) {
-    $since = (Get-Item $Marker).LastWriteTimeUtc
+    # -Force: a dot-file is hidden on Linux.
+    $since = (Get-Item -Force $Marker).LastWriteTimeUtc
     Remove-Item -Force $Marker
 }
 

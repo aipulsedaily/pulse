@@ -14719,8 +14719,9 @@ pub fn run(case: Option<&str>) -> anyhow::Result<()> {
         ("typed_inband_kill", case_typed_inband_kill),
         ("persist_trust_hostile", case_persist_trust_hostile),
         ("generated_scripts", case_generated_scripts),
-        ("generated_scripts_run", case_generated_scripts_run),
-        ("generated_scripts_pty", case_generated_scripts_pty),
+        ("generated_scripts_reader", case_generated_scripts_reader),
+        ("generated_scripts_stray", case_generated_scripts_stray),
+        ("generated_scripts_secret", case_generated_scripts_secret),
         ("inband_restart_isolated", case_inband_restart_isolated),
         ("typed_consent_binding", case_typed_consent_binding),
         ("wsl_inband_upload", case_wsl_inband_upload),
@@ -15634,26 +15635,49 @@ fn case_generated_scripts() -> anyhow::Result<()> {
     generated_scripts(GsPart::All)
 }
 
-/// `generated_scripts`, its scripted half: the side lane and the reader
-/// run as a script (everything up to the interactive legs). CI runs the
-/// two halves on separate rigs; together they are `generated_scripts`.
-fn case_generated_scripts_run() -> anyhow::Result<()> {
-    generated_scripts(GsPart::Run)
+// CI runs `generated_scripts` as three parts, each on its own rig (its
+// interactive legs are most of its time); together they are every check of
+// `generated_scripts`, which still runs them all in one go.
+
+/// `generated_scripts`, part 1: the side lane and the reader run as a
+/// script, then the reader typed at interactive bash/zsh, fish and ash.
+fn case_generated_scripts_reader() -> anyhow::Result<()> {
+    generated_scripts(GsPart::Reader)
 }
 
-/// `generated_scripts`, its interactive half: every leg typed at a real
-/// interactive shell on a pty, and the real refusing holder.
-fn case_generated_scripts_pty() -> anyhow::Result<()> {
-    generated_scripts(GsPart::Pty)
+/// `generated_scripts`, part 2: a desync's stray payload lines at an
+/// interactive prompt, and the promotion typed into an interactive bash.
+fn case_generated_scripts_stray() -> anyhow::Result<()> {
+    generated_scripts(GsPart::Stray)
 }
 
-/// Which checks of `generated_scripts` run. Both halves run the shared
+/// `generated_scripts`, part 3: the inert secret line at an interactive
+/// prompt, and a real holder that refuses.
+fn case_generated_scripts_secret() -> anyhow::Result<()> {
+    generated_scripts(GsPart::Secret)
+}
+
+/// Which checks of `generated_scripts` run. Every part runs the shared
 /// set-up and premises; `All` runs every check once, in the original order.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GsPart {
     All,
-    Run,
-    Pty,
+    Reader,
+    Stray,
+    Secret,
+}
+
+impl GsPart {
+    /// Section `n` of `generated_scripts` (1 scripted, 2 interactive reader,
+    /// 3 stray lines + typed promotion, 4 secret line + refusing holder).
+    fn has(self, n: u8) -> bool {
+        match self {
+            GsPart::All => true,
+            GsPart::Reader => n == 1 || n == 2,
+            GsPart::Stray => n == 3,
+            GsPart::Secret => n == 4,
+        }
+    }
 }
 
 fn generated_scripts(part: GsPart) -> anyhow::Result<()> {
@@ -15739,7 +15763,7 @@ fn generated_scripts(part: GsPart) -> anyhow::Result<()> {
     // login shell's (N7).
     let created_init = "7717;5555666677778888;init;";
 
-    if part != GsPart::Pty {
+    if part.has(1) {
         // ── the side lane ──
         let (rc, out, err) = side(&ps::ls_body(&hashes).expect("body"), b"")?;
         let lines = ps::ls_lines(&out);
@@ -15990,7 +16014,7 @@ fn generated_scripts(part: GsPart) -> anyhow::Result<()> {
         check(out.contains(&format!("7717;{utok};hnote;")), "arch step reports".into());
     }
 
-    if part != GsPart::Run {
+    if part.has(2) {
         // ── in-band, TYPED AT AN INTERACTIVE PROMPT (R10, Opus B R9-1) ──
         // Everything above runs the reader as a script: no line editor, no
         // history expansion — which is how an interactive zsh rejecting the
@@ -16044,6 +16068,9 @@ fn generated_scripts(part: GsPart) -> anyhow::Result<()> {
                 format!("busybox ash (interactive): the reader line is accepted whole, its reads take the lines unseen, no hooks here once, and the shell runs on (reader ran {}, {})", r.reader_ran, r.tail()),
             );
         }
+    }
+
+    if part.has(3) {
         // A desync's stray payload lines at an interactive prompt — R11 (A2,
         // Astra 10): each is the `:` no-op with one quoted argument. Typed at
         // interactive bash, zsh (no interactive comments) and zsh with
@@ -16106,6 +16133,9 @@ fn generated_scripts(part: GsPart) -> anyhow::Result<()> {
             r.reader_ran && r.out.contains("ATTACHED-OK") && r.out.contains(created_init) && r.out.contains("TOK=425555666677778888") && r.out.contains("RC2GONE"),
             format!("bash (interactive): the promotion execs the holder, whose shell is hooked with the created token ({})", r.tail()),
         );
+    }
+
+    if part.has(4) {
         // R10 (R-A1, for Section B): the INERT auth line — the secret, then
         // `^U`, no CR — landing at an interactive prompt (the holder's read
         // ended, or the link died) runs nothing and records nothing, in bash
