@@ -15640,13 +15640,14 @@ fn case_generated_scripts() -> anyhow::Result<()> {
 // `generated_scripts`, which still runs them all in one go.
 
 /// `generated_scripts`, part 1: the side lane and the reader run as a
-/// script, then the reader typed at interactive bash/zsh, fish and ash.
+/// script, then the reader typed at interactive bash and zsh.
 fn case_generated_scripts_reader() -> anyhow::Result<()> {
     generated_scripts(GsPart::Reader)
 }
 
-/// `generated_scripts`, part 2: a desync's stray payload lines at an
-/// interactive prompt, and the promotion typed into an interactive bash.
+/// `generated_scripts`, part 2: the reader typed at interactive fish and
+/// busybox ash, a desync's stray payload lines at an interactive prompt, and
+/// the promotion typed into an interactive bash.
 fn case_generated_scripts_stray() -> anyhow::Result<()> {
     generated_scripts(GsPart::Stray)
 }
@@ -15668,14 +15669,15 @@ enum GsPart {
 }
 
 impl GsPart {
-    /// Section `n` of `generated_scripts` (1 scripted, 2 interactive reader,
-    /// 3 stray lines + typed promotion, 4 secret line + refusing holder).
+    /// Section `n` of `generated_scripts` (1 scripted, 2 the interactive
+    /// reader in bash/zsh, 3 in fish/ash, 4 stray lines + typed promotion,
+    /// 5 secret line + refusing holder).
     fn has(self, n: u8) -> bool {
         match self {
             GsPart::All => true,
             GsPart::Reader => n == 1 || n == 2,
-            GsPart::Stray => n == 3,
-            GsPart::Secret => n == 4,
+            GsPart::Stray => n == 3 || n == 4,
+            GsPart::Secret => n == 5,
         }
     }
 }
@@ -15764,6 +15766,7 @@ fn generated_scripts(part: GsPart) -> anyhow::Result<()> {
     let created_init = "7717;5555666677778888;init;";
 
     if part.has(1) {
+        let t = std::time::Instant::now();
         // ── the side lane ──
         let (rc, out, err) = side(&ps::ls_body(&hashes).expect("body"), b"")?;
         let lines = ps::ls_lines(&out);
@@ -16012,9 +16015,11 @@ fn generated_scripts(part: GsPart) -> anyhow::Result<()> {
         let ainj = bs::nested_payload_for("1111222233334444", &bs::inband_arch_script(utok)).expect("payload");
         let (_, out, _) = reader_run("bash", "__TC_TOK=1111222233334444", &ainj, "")?;
         check(out.contains(&format!("7717;{utok};hnote;")), "arch step reports".into());
+        println!("[probe]   (generated_scripts section 1: {:.1}s)", t.elapsed().as_secs_f64());
     }
 
     if part.has(2) {
+        let t = std::time::Instant::now();
         // ── in-band, TYPED AT AN INTERACTIVE PROMPT (R10, Opus B R9-1) ──
         // Everything above runs the reader as a script: no line editor, no
         // history expansion — which is how an interactive zsh rejecting the
@@ -16036,6 +16041,11 @@ fn generated_scripts(part: GsPart) -> anyhow::Result<()> {
                 format!("{label} (interactive, set -u): the hooks install and every later command runs clean ({})", r.tail()),
             );
         }
+        println!("[probe]   (generated_scripts section 2: {:.1}s)", t.elapsed().as_secs_f64());
+    }
+
+    if part.has(3) {
+        let t = std::time::Instant::now();
         // R14 (A4, Astra 15): an interactive FISH accepts the typed reader line
         // (its line editor), takes the four lines in its reads, says "no hooks
         // here" once, and reads commands again; with a token it says nothing.
@@ -16068,9 +16078,11 @@ fn generated_scripts(part: GsPart) -> anyhow::Result<()> {
                 format!("busybox ash (interactive): the reader line is accepted whole, its reads take the lines unseen, no hooks here once, and the shell runs on (reader ran {}, {})", r.reader_ran, r.tail()),
             );
         }
+        println!("[probe]   (generated_scripts section 3: {:.1}s)", t.elapsed().as_secs_f64());
     }
 
-    if part.has(3) {
+    if part.has(4) {
+        let t = std::time::Instant::now();
         // A desync's stray payload lines at an interactive prompt — R11 (A2,
         // Astra 10): each is the `:` no-op with one quoted argument. Typed at
         // interactive bash, zsh (no interactive comments) and zsh with
@@ -16133,9 +16145,11 @@ fn generated_scripts(part: GsPart) -> anyhow::Result<()> {
             r.reader_ran && r.out.contains("ATTACHED-OK") && r.out.contains(created_init) && r.out.contains("TOK=425555666677778888") && r.out.contains("RC2GONE"),
             format!("bash (interactive): the promotion execs the holder, whose shell is hooked with the created token ({})", r.tail()),
         );
+        println!("[probe]   (generated_scripts section 4: {:.1}s)", t.elapsed().as_secs_f64());
     }
 
-    if part.has(4) {
+    if part.has(5) {
+        let t = std::time::Instant::now();
         // R10 (R-A1, for Section B): the INERT auth line — the secret, then
         // `^U`, no CR — landing at an interactive prompt (the holder's read
         // ended, or the link died) runs nothing and records nothing, in bash
@@ -16196,6 +16210,7 @@ fn generated_scripts(part: GsPart) -> anyhow::Result<()> {
                 );
             }
         }
+        println!("[probe]   (generated_scripts section 5: {:.1}s)", t.elapsed().as_secs_f64());
     }
     rig_script(&rig, &format!("rm -rf {TH}/.pulse /tmp/gs-*"), true)?;
     if bad.is_empty() {

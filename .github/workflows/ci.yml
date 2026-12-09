@@ -382,13 +382,18 @@ jobs:
   # while WSL1 is set up and the rig comes up. It is the debug build the
   # probes always used (debug assertions on), with line tables only for
   # debug info and the toolchain's rust-lld as the linker: both only make
-  # the compile and link faster.
+  # the compile and link faster. It is INCREMENTAL, its rustc incremental
+  # state cached from the latest run (the pulse crate is one large crate:
+  # most of a PR's build is reused from the previous commit's).
+  #
+  # The `update` shard (the shortest) saves the caches.
   persist-probes:
     runs-on: windows-latest
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+      CARGO_INCREMENTAL: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -427,6 +432,16 @@ jobs:
 
       - name: Cargo cache (mark the restore)
         run: New-Item -ItemType File -Force target/.cache-restored | Out-Null
+
+      - name: Incremental cache (restore)
+        # The latest saved state (this PR's previous run, or main's).
+        id: incr-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/incremental
+          key: incr-v1-${{ github.job }}-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-${{ github.sha }}
+          restore-keys: |
+            incr-v1-${{ github.job }}-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
 
       - name: Holder cache
         id: holders
@@ -497,15 +512,23 @@ jobs:
         if: always()
         run: ./scripts/persist-rig/rig.ps1 -Action down -Name pulse-ci-wsl1 -WorkDir "$env:RUNNER_TEMP\persist-rig"
 
-      # One writer for the shards' shared cache (shard 0, after its build).
+      # One writer for the shards' shared caches: the update shard (the
+      # shortest; its LAST build is the packaged one every shard builds).
+      - name: Incremental cache (save)
+        if: ${{ !cancelled() && matrix.shard == 'update' && steps.probes.outcome == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/incremental
+          key: ${{ steps.incr-cache.outputs.cache-primary-key }}
+
       - name: Cargo cache (prune for the save)
-        if: ${{ !cancelled() && matrix.shard == '0' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && matrix.shard == 'update' && steps.cargo-cache.outputs.cache-hit != 'true' }}
         run: |
           ./scripts/ci/probe-build.ps1 -Wait | Select-Object -Last 3
           ./scripts/ci/prune-cargo-target.ps1 -Marker target/.cache-restored
 
       - name: Cargo cache (save)
-        if: ${{ !cancelled() && matrix.shard == '0' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && matrix.shard == 'update' && steps.cargo-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
