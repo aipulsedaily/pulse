@@ -251,7 +251,15 @@ impl App {
         let act = self.activity_from_meta(t);
         let b = self.blocks.get(&t.id);
         let failed = b.is_some_and(|b| last_command_failed(&b.recs, b.epoch));
-        let open = b.is_some_and(|b| command_open(&b.recs, b.epoch));
+        // An agent CLI (claude, codex, …) sitting at its own input box is a
+        // running process but not busy: its "running" is a turn in progress
+        // (Activity::Working → Running), its "needs you" the latch. Idle at
+        // its prompt it reads Idle grey like a shell — a sidebar of resting
+        // claude sessions all steady-blue read as "everything is busy".
+        let agent = matches!(t.kind, crate::state::TermKind::Claude { .. })
+            || t.inner_cli.is_some()
+            || self.activity.get(&t.id).is_some_and(|s| s.cli_now || s.agent_live || s.agent_seen);
+        let open = !agent && b.is_some_and(|b| command_open(&b.recs, b.epoch));
         with_open_command(state_from(act, t.reconnecting || self.disconnected(), failed), open)
     }
 
