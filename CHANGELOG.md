@@ -3,6 +3,12 @@
 All notable changes to Pulse are listed here, newest first. Versions follow the
 tags on GitHub; each release is built and published by GitHub Actions from its tag.
 
+## [0.1.25] — 2026-12-09
+
+### Fixed
+- A claude session that was already running when Pulse restarted or updated (over ssh, after `sudo su`, in nested shells) now gets your keystrokes again. The composer no longer queued them as the next shell command.
+- After a restart or update, idle terminals no longer pulse blue in the sidebar: restored screens and resize redraws are not counted as activity or as unread output, and a claude timer ticking at its input box shows a steady dot instead of a pulse.
+
 ## [0.1.24] — 2026-12-09
 
 ### Added
