@@ -118,6 +118,24 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
+# The PR gate's test build (.github/workflows/ci.yml): the release
+# profile's semantics (no debug assertions, no overflow checks, the GUI
+# subsystem — `cfg(debug_assertions)` decides it in main.rs) without its
+# fat LTO / single codegen unit, which cost ~9 minutes per CI run. The
+# shipped profile itself is tested by release.yml before every release.
+[profile.ci]
+inherits = "release"
+opt-level = 0
+lto = false
+codegen-units = 256
+incremental = false
+debug = false
+strip = false
+
+# Dependencies optimized (cached by CI; built once per dependency change).
+[profile.ci.package."*"]
+opt-level = 2
+
 # The remote holder: size-optimized (it is uploaded over ssh). Deliberately
 # NOT panic=abort — a panic in one attach-serving path must not take the
 # user's remote shell down with it (the daemon's fault-isolation rule).

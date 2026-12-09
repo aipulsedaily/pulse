@@ -31,3 +31,14 @@ retries = 1
 # Fail the whole run only after every test has been attempted, so one failure
 # doesn't mask others in the same CI run.
 fail-fast = false
+
+# The PR gate's slowest tests start FIRST (nextest test priorities): the
+# 60 s one alone used to start ~40 s into the run and set its end. Order
+# only; every test still runs, with the same timeouts and retries.
+[[profile.ci.overrides]]
+filter = 'test(/::unc_probe_runs_off_the_paint_thread$/)'
+priority = 100
+
+[[profile.ci.overrides]]
+filter = 'test(/::(an_update_quiesce_waits_for_a_start_under_way_to_ready_or_exit|pwsh_hooks_run_in_a_real_powershell|a_failed_quiesce_replaces_nothing|a_slow_healthy_self_started_service_is_never_ended|nowin_reaps_a_child_it_could_not_resume|an_unknown_pid_stays_unknown_and_an_unanswered_port_is_stale)$/)'
+priority = 90

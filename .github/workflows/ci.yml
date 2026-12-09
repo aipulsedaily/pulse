@@ -1,6 +1,33 @@
-# PR / main gate for Pulse: clippy (deny warnings) + the full test suite,
-# on windows-latest because this is a Windows-native app (ConPTY, Win32,
-# Direct2D) - it does not compile elsewhere.
+# PR / main gate for Pulse: meta-lint, clippy (deny warnings), the full test
+# suite, the remote holder's lint/tests/harness, and the remote-persistence
+# probes. Windows-native app (ConPTY, Win32, Direct2D): its jobs run on
+# windows-latest; the holder (a static musl Linux binary) on Linux.
+#
+# Wall clock: the work is split into independent jobs that run at once, and
+# the two long end-to-end suites are SHARDED, each shard on its own runner
+# with its own disposable sshd target (the probes: cases.txt `@k` tags; the
+# harness: harness.py SHARD_OF). Every shard list is complete by
+# construction (an untagged case / unlisted scenario runs in shard 0, and a
+# tag outside the matrix fails the run). No job `needs:` another except
+# holder-arm64; the probe shards take the pulse.exe that probe-build uploads
+# (polling for it while their rigs come up).
+#
+# The test job builds the `ci` cargo profile (Cargo.toml): release semantics
+# (no debug assertions, GUI subsystem) without fat LTO / one codegen unit.
+# The SHIPPED profile (`--release`, fat LTO) is tested in full by
+# release.yml before anything is published.
+#
+# Cargo cache: actions/cache restore/save of the registry and target\, with
+# the workspace's own units and final artifacts pruned before the save
+# (scripts/ci/prune-cargo-target.ps1). NOT Swatinem/rust-cache: under cargo
+# 1.100's build-dir layout (<profile>/build/<package>/<hash>/) its cleanup
+# deletes every hyphenated crate, so each "warm" run rebuilt ~170 crates.
+# The cache is saved only when its key missed (a lockfile/toolchain change):
+# a PR restores main's cache and saves nothing.
+#
+# The holders (pulse-hold for x86_64/aarch64, and the NEXT-protocol build the
+# harness and the update probe need) are cached keyed on everything that
+# goes into them; a PR that does not touch the holder skips building them.
 #
 # `cargo fmt --check` is deliberately absent: the repo has no rustfmt config
 # and the tree is not rustfmt-clean, so the gate would force an unrelated
@@ -25,25 +52,21 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   # Repo-hygiene meta-lint (privacy tripwires, encoding, old-brand, release
-  # placeholders, large/generated files). Mirrors the .githooks pre-commit
-  # hook so a locally bypassed hook (--no-verify) still fails the PR gate.
-  # Pure greps/file checks - finishes in seconds, no toolchain needed.
-  meta-lint:
+  # placeholders, large/generated files; mirrors the .githooks pre-commit
+  # hook so a locally bypassed hook (--no-verify) still fails the PR gate),
+  # then clippy, deny warnings. --workspace: the remote holder's portable
+  # library (engine, wire, verbs, the shared serializer) builds and is
+  # linted on Windows too. (One job: the meta-lint is seconds of greps, and
+  # the account runs at most 20 jobs at once.)
+  clippy:
     runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-
-      - name: Meta-lint (full tree)
-        shell: pwsh
-        run: ./scripts/meta-lint.ps1 --all
-
-  test:
-    runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
@@ -51,68 +74,181 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - name: Rust toolchain (stable + clippy + the holder targets)
+      - name: Meta-lint (full tree)
+        run: ./scripts/meta-lint.ps1 --all
+
+      - name: Rust toolchain (stable + clippy)
+        id: toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
           components: clippy
-          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
-      - name: Cargo cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - name: Cargo cache (restore)
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            !target/pulse-hold
+            !target/pulse-hold-next
+            !target/next-exe
+          key: cargo-v2-${{ github.job }}-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            cargo-v2-${{ github.job }}-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
+
+      - name: Cargo cache (mark the restore)
+        run: New-Item -ItemType File -Force target/.cache-restored | Out-Null
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cargo cache (prune for the save)
+        if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        run: ./scripts/ci/prune-cargo-target.ps1 -Marker target/.cache-restored
+
+      - name: Cargo cache (save)
+        if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            !target/pulse-hold
+            !target/pulse-hold-next
+            !target/next-exe
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Rust toolchain (stable)
+        # The musl targets are added only when the holders must be built.
+        id: toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+
+      - name: Cargo cache (restore)
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            !target/pulse-hold
+            !target/pulse-hold-next
+            !target/next-exe
+          key: cargo-v2-${{ github.job }}-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            cargo-v2-${{ github.job }}-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
+
+      - name: Cargo cache (mark the restore)
+        run: New-Item -ItemType File -Force target/.cache-restored | Out-Null
+
+      - name: Holder cache
+        id: holders
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/pulse-hold
+            target/pulse-hold-next
+          key: pulse-hold-win-v1-${{ hashFiles('crates/pulse-hold/**', 'Cargo.lock', 'Cargo.toml', '.cargo/config.toml', 'scripts/build-holder.ps1') }}
 
       - name: Build the holders (embedded; required below)
         # The test build embeds both holders like a release: the tests that
         # check the embedded builds and the bundled-holder paths run for real.
-        run: ./scripts/build-holder.ps1
+        if: steps.holders.outputs.cache-hit != 'true'
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          ./scripts/build-holder.ps1 -WithNext
 
       - name: Install cargo-nextest
         # Prebuilt binary (no compile). nextest runs each test in its own
         # process with a per-test wall-clock timeout (.config/nextest.toml), so
         # a wedged ConPTY/daemon test is force-killed in seconds instead of
-        # riding this job's 60-minute cap.
+        # riding this job's cap.
         uses: taiki-e/install-action@2ca9b94c269419b7b0c711c09d0b21c4e1d51145 # v2.83.1
         with:
           tool: nextest
 
-      - name: Clippy (deny warnings)
-        # --workspace: the remote holder's portable library (engine, wire,
-        # verbs, the shared serializer) builds and is linted on Windows too.
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Test (release, nextest ci profile)
-        # --release matches the local house rule (and the release workflow),
-        # so CI green means the shipped profile is green. The `ci` nextest
+      - name: Test (cargo profile ci, nextest profile ci)
+        # The `ci` cargo profile: release semantics without fat LTO (the
+        # shipped profile is tested by release.yml). The `ci` nextest
         # profile adds one retry for runner-timing flakiness and the per-test
         # hang guard. The crate has no doc tests, so no `--doc` step is needed.
         env:
           PULSE_REQUIRE_HOLDERS: "1"
-        run: cargo nextest run --release --profile ci --workspace
+        run: cargo nextest run --cargo-profile ci --profile ci --workspace
+
+      - name: Cargo cache (prune for the save)
+        if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        run: ./scripts/ci/prune-cargo-target.ps1 -Marker target/.cache-restored
+
+      - name: Cargo cache (save)
+        if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            !target/pulse-hold
+            !target/pulse-hold-next
+            !target/next-exe
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   # The remote session holder (pulse-hold): a static musl Linux binary that
   # pulse.exe embeds. Lint + unit tests on Linux (the serializer's own suite
-  # included), both release builds checked static, then the end-to-end
-  # harness against a disposable sshd container (seam, power-loss TUI,
-  # byte-exactness, detached DSR, security, ink renderer, flood, version
-  # skew, exit/kill).
+  # included), both release builds checked static.
   holder-linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: Rust toolchain (stable + clippy + musl targets)
+        id: toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
           components: clippy
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
-      - name: Cargo cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - name: Cargo cache (restore)
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: holder
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            !target/pulse-hold
+            !target/pulse-hold-next
+            !target/next-exe
+          key: cargo-v2-${{ github.job }}-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            cargo-v2-${{ github.job }}-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
+
+      - name: Cargo cache (mark the restore)
+        run: mkdir -p target && touch target/.cache-restored
 
       - name: Clippy (holder, Linux targets, deny warnings)
         run: |
@@ -123,36 +259,8 @@ jobs:
       - name: Test (holder library + shared serializer, Linux)
         run: cargo test -p pulse-hold
 
-      - name: Build static holders (x86_64 + aarch64)
-        run: |
-          for pair in x86_64:x86_64-unknown-linux-musl aarch64:aarch64-unknown-linux-musl; do
-            arch=${pair%%:*}; triple=${pair#*:}
-            cargo build -p pulse-hold --profile hold --target "$triple"
-            mkdir -p "target/pulse-hold/$arch"
-            cp "target/$triple/hold/pulse-hold" "target/pulse-hold/$arch/pulse-hold"
-            if readelf -l "target/pulse-hold/$arch/pulse-hold" | grep -q INTERP; then
-              echo "::error::pulse-hold $arch is dynamically linked (PT_INTERP present)"; exit 1
-            fi
-            sha256sum "target/pulse-hold/$arch/pulse-hold"
-          done
-          target/pulse-hold/x86_64/pulse-hold version
-
-      - name: Holder harness (sshd container)
-        run: |
-          # S9 needs a genuinely incompatible build (the next protocol).
-          cargo build -p pulse-hold --profile hold --target x86_64-unknown-linux-musl --features test-proto-next,test-faults
-          cp target/x86_64-unknown-linux-musl/hold/pulse-hold "$RUNNER_TEMP/pulse-hold-next"
-          ssh-keygen -q -t ed25519 -N "" -f "$RUNNER_TEMP/rigkey"
-          bash scripts/holder-harness/rig.sh up "$RUNNER_TEMP/rigkey.pub"
-          export HOLD_BIN="$PWD/target/pulse-hold/x86_64/pulse-hold"
-          export HOLD_BIN_NEXT="$RUNNER_TEMP/pulse-hold-next"
-          export SSH_ARGS="-i $RUNNER_TEMP/rigkey -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 2222 tester@127.0.0.1"
-          export AS_USER="docker exec -u {user} pulse-hold-rig sh -c"
-          python3 scripts/holder-harness/harness.py
-
-      - name: Holder harness teardown
-        if: always()
-        run: bash scripts/holder-harness/rig.sh down || true
+      - name: Build static holders (x86_64 + aarch64, checked static; + the next-protocol build)
+        run: bash scripts/holder-harness/build-holders.sh
 
       - name: Upload holders
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -160,6 +268,74 @@ jobs:
           name: pulse-hold
           path: target/pulse-hold/
           if-no-files-found: error
+
+      - name: Cargo cache (prune for the save)
+        if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        shell: pwsh
+        run: ./scripts/ci/prune-cargo-target.ps1 -Marker target/.cache-restored
+
+      - name: Cargo cache (save)
+        if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            !target/pulse-hold
+            !target/pulse-hold-next
+            !target/next-exe
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # The end-to-end holder harness against a disposable sshd container (seam,
+  # power-loss TUI, byte-exactness, detached DSR, security, ink renderer,
+  # flood, version skew, exit/kill, ...), sharded: harness.py SHARD_OF.
+  holder-harness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Holder cache
+        id: holders
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/pulse-hold
+            target/pulse-hold-next
+          key: pulse-hold-linux-v1-${{ hashFiles('crates/pulse-hold/**', 'Cargo.lock', 'Cargo.toml', '.cargo/config.toml', 'scripts/holder-harness/build-holders.sh') }}
+
+      - name: Rust toolchain (holder cache miss only)
+        if: steps.holders.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - name: Build the holders (holder cache miss only)
+        if: steps.holders.outputs.cache-hit != 'true'
+        run: bash scripts/holder-harness/build-holders.sh
+
+      - name: Holder harness, shard ${{ matrix.shard }} (sshd container)
+        run: |
+          ssh-keygen -q -t ed25519 -N "" -f "$RUNNER_TEMP/rigkey"
+          bash scripts/holder-harness/rig.sh up "$RUNNER_TEMP/rigkey.pub"
+          export HOLD_BIN="$PWD/target/pulse-hold/x86_64/pulse-hold"
+          # S9 needs a genuinely incompatible build (the next protocol).
+          export HOLD_BIN_NEXT="$PWD/target/pulse-hold-next/x86_64/pulse-hold"
+          export SSH_ARGS="-i $RUNNER_TEMP/rigkey -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 2222 tester@127.0.0.1"
+          export AS_USER="docker exec -u {user} pulse-hold-rig sh -c"
+          python3 scripts/holder-harness/harness.py --shard "${{ matrix.shard }}/${{ strategy.job-total }}"
+
+      - name: Holder harness teardown
+        if: always()
+        run: bash scripts/holder-harness/rig.sh down || true
 
   # The aarch64 build actually RUNS on aarch64: version + self-check of the
   # exact bytes the x86_64 runner cross-built.
@@ -181,21 +357,33 @@ jobs:
           "$b" version
           "$b" self-check "$(sha256sum "$b" | cut -c1-64)"
 
-  # The DAEMON-side remote-persistence invariants (reattach types nothing,
-  # tokens/completion survive, holder-gone fallback, deliberate exit, typed
-  # splice, ...) end to end: pulse.exe + an isolated daemon + the real ssh.exe
-  # against a REAL sshd running the real holder. The daemon and the probes are
-  # Windows-native (ConPTY), so this cannot be a Linux job; the sshd target is
-  # a disposable Alpine under WSL1 (no virtual machine to boot, and it shares
-  # the runner's loopback), so the target is 127.0.0.1:2313. The case list is
-  # scripts/persist-rig/cases.txt: every listed case must PASS - a FAIL or a
-  # SKIP fails the job. The build embeds both holders or fails
+
+  # The pulse.exe the persist-probes shards run: the debug build the probes
+  # always used (debug assertions and overflow checks on, a console
+  # program), with line tables only for debug info and the toolchain's
+  # rust-lld as the linker (both only make the compile and link faster).
+  # INCREMENTAL, its rustc incremental state cached from the latest run (the
+  # pulse crate is one large crate: most of a PR's build is reused from the
+  # previous commit's). It embeds both holders or fails
   # (PULSE_REQUIRE_HOLDERS=1): a pulse.exe without them would skip nothing
-  # visibly but test nothing real.
-  persist-probes:
+  # visibly but test nothing real. Then the NEXT pulse.exe (embedding the
+  # next-protocol holder) for update_keeps_sessions.
+  #
+  # Two identical builders race (matrix a/b); the shards take whichever
+  # artifact lands first, so one slow runner does not hold every shard up.
+  # Builder a writes the caches.
+  probe-build:
     runs-on: windows-latest
-    # (90: the update probe builds a second pulse.exe and holder.)
-    timeout-minutes: 90
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+      CARGO_INCREMENTAL: "1"
+      PULSE_REQUIRE_HOLDERS: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        builder: [a, b]
     defaults:
       run:
         shell: pwsh
@@ -203,16 +391,153 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - name: Rust toolchain (stable + musl targets)
+      - name: Rust toolchain (stable)
+        # The musl targets are added only when the holders must be built.
+        id: toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
-          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
-      - name: Cargo cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - name: Cargo cache (restore)
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: persist-probes
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            !target/pulse-hold
+            !target/pulse-hold-next
+            !target/next-exe
+          key: cargo-v2-persist-probes-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            cargo-v2-persist-probes-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
+
+      - name: Cargo cache (mark the restore)
+        run: New-Item -ItemType File -Force target/.cache-restored | Out-Null
+
+      - name: Incremental cache (restore)
+        # The latest saved state (this PR's previous run, or main's).
+        id: incr-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/incremental
+          key: incr-v2-persist-probes-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-${{ github.sha }}
+          restore-keys: |
+            incr-v2-persist-probes-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
+
+      - name: Holder cache
+        id: holders
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/pulse-hold
+            target/pulse-hold-next
+          key: pulse-hold-win-v1-${{ hashFiles('crates/pulse-hold/**', 'Cargo.lock', 'Cargo.toml', '.cargo/config.toml', 'scripts/build-holder.ps1') }}
+
+      - name: Build the holders (holder cache miss only)
+        if: steps.holders.outputs.cache-hit != 'true'
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          ./scripts/build-holder.ps1 -WithNext
+
+      - name: Build pulse
+        run: |
+          cargo build --bin pulse
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\probe-exe" | Out-Null
+          Copy-Item target\debug\pulse.exe "$env:RUNNER_TEMP\probe-exe\" -Force
+
+      - name: Upload pulse
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-exe-${{ github.run_attempt }}-${{ matrix.builder }}
+          path: ${{ runner.temp }}/probe-exe/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+
+      # The incremental state of THIS build (the one every shard runs),
+      # before the next build below changes it.
+      - name: Incremental cache (save)
+        if: ${{ matrix.builder == 'a' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/incremental
+          key: ${{ steps.incr-cache.outputs.cache-primary-key }}
+
+      - name: Build the NEXT pulse (embedding the next-protocol holder)
+        # In this target dir (only the pulse crate recompiles); pulse-ctl.exe
+        # goes beside it (the update installs both).
+        run: |
+          $env:PULSE_HOLD_DIR = "$PWD\target\pulse-hold-next"
+          cargo build
+          if ($LASTEXITCODE -ne 0) { throw "cargo build (next) failed ($LASTEXITCODE)" }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\probe-next" | Out-Null
+          Copy-Item target\debug\pulse.exe, target\debug\pulse-ctl.exe "$env:RUNNER_TEMP\probe-next\" -Force
+
+      - name: Upload the NEXT pulse
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-next-${{ github.run_attempt }}-${{ matrix.builder }}
+          path: ${{ runner.temp }}/probe-next/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+
+      - name: Cargo cache (prune for the save)
+        if: ${{ !cancelled() && matrix.builder == 'a' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        run: ./scripts/ci/prune-cargo-target.ps1 -Marker target/.cache-restored
+
+      - name: Cargo cache (save)
+        if: ${{ !cancelled() && matrix.builder == 'a' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            !target/pulse-hold
+            !target/pulse-hold-next
+            !target/next-exe
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # The DAEMON-side remote-persistence invariants (reattach types nothing,
+  # tokens/completion survive, holder-gone fallback, deliberate exit, typed
+  # splice, ...) end to end: pulse.exe + an isolated daemon + the real ssh.exe
+  # against a REAL sshd running the real holder. The daemon and the probes are
+  # Windows-native (ConPTY), so this cannot be a Linux job; the sshd target is
+  # a disposable Alpine under WSL1 (no virtual machine to boot, and it shares
+  # the runner's loopback), so the target is 127.0.0.1:2313. The case list is
+  # scripts/persist-rig/cases.txt, sharded by its `@k` tags (shards 0..N-1,
+  # each on its own runner and rig; the `update` shard runs the USER
+  # REQUIREMENT's end-to-end pin, update_keeps_sessions). Every listed case
+  # must PASS - a FAIL or a SKIP fails the job.
+  #
+  # The shards do not `needs:` probe-build: each sets up WSL1 and its rig
+  # while pulse.exe builds, then takes the first builder's artifact
+  # (scripts/ci/fetch-probe-exe.ps1; it fails at once if every builder
+  # finished without one).
+  persist-probes:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read  # the run's artifact list (fetch-probe-exe.ps1)
+    strategy:
+      fail-fast: false
+      matrix:
+        # Numeric shards first and contiguous: the probe shard count is
+        # strategy.job-total - 1 (the `update` shard is the extra one).
+        shard: ['0', '1', '2', '3', '4', '5', '6', '7', 'update']
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: WSL1
         # Only to enable WSL on the runner; the rig imports its own pinned,
@@ -222,28 +547,27 @@ jobs:
           distribution: Alpine-3.24
           wsl-version: 1
 
-      - name: Build the holders and pulse
-        env:
-          PULSE_REQUIRE_HOLDERS: "1"
-        run: |
-          ./scripts/build-holder.ps1
-          cargo build --bin pulse
-          if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
-
-      - name: Persistence probes (disposable WSL1 Alpine sshd)
+      - name: Persistence probes, shard ${{ matrix.shard }} (disposable WSL1 Alpine sshd)
         # One step: the rig's sshd launcher must stay alive for the probes.
-        # Then the USER REQUIREMENT's end-to-end pin: a Pulse update never
-        # ends a remote session (`update_keeps_sessions`, not in cases.txt:
-        # it builds a NEXT pulse.exe embedding a different holder build and
-        # runs the real update path against a held session on the rig).
         # Each script's exit code is checked here (pwsh fails a step on its
         # LAST command's code only).
+        id: probes
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           ./scripts/persist-rig/rig.ps1 -Action up -Name pulse-ci-wsl1 -Port 2313 -Version 1 -WorkDir "$env:RUNNER_TEMP\persist-rig"
-          ./scripts/persist-rig/run-probes.ps1 -Exe target/debug/pulse.exe -RigEnv "$env:RUNNER_TEMP\persist-rig\rig.env" -DataDir "$env:RUNNER_TEMP\tc-persist-probe"
-          if ($LASTEXITCODE -ne 0) { throw "persistence probes failed ($LASTEXITCODE)" }
-          ./scripts/persist-rig/update-probe.ps1 -Exe target/debug/pulse.exe -RigEnv "$env:RUNNER_TEMP\persist-rig\rig.env" -DataDir "$env:RUNNER_TEMP\tc-update-probe"
-          if ($LASTEXITCODE -ne 0) { throw "update_keeps_sessions failed ($LASTEXITCODE)" }
+          ./scripts/ci/fetch-probe-exe.ps1 -Prefix "probe-exe-$env:GITHUB_RUN_ATTEMPT-" -Dest target\debug
+          if ('${{ matrix.shard }}' -eq 'update') {
+            ./scripts/ci/fetch-probe-exe.ps1 -Prefix "probe-next-$env:GITHUB_RUN_ATTEMPT-" -Dest target\next-exe
+            # A Pulse update never ends a remote session (not in cases.txt:
+            # it installs a NEXT pulse.exe embedding a different holder build
+            # and runs the real update path against a held session).
+            ./scripts/persist-rig/update-probe.ps1 -Exe target/debug/pulse.exe -NextExe target/next-exe/pulse.exe -RigEnv "$env:RUNNER_TEMP\persist-rig\rig.env" -DataDir "$env:RUNNER_TEMP\tc-persist-probe"
+            if ($LASTEXITCODE -ne 0) { throw "update_keeps_sessions failed ($LASTEXITCODE)" }
+          } else {
+            ./scripts/persist-rig/run-probes.ps1 -Exe target/debug/pulse.exe -Shard ${{ matrix.shard }} -ShardCount (${{ strategy.job-total }} - 1) -RigEnv "$env:RUNNER_TEMP\persist-rig\rig.env" -DataDir "$env:RUNNER_TEMP\tc-persist-probe"
+            if ($LASTEXITCODE -ne 0) { throw "persistence probes failed ($LASTEXITCODE)" }
+          }
 
       - name: Collect the rig's sshd log
         if: failure()
@@ -255,15 +579,12 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: persist-probe-logs
+          name: persist-probe-logs-${{ matrix.shard }}
           path: |
             ${{ runner.temp }}/tc-persist-probe/daemon.log*
             ${{ runner.temp }}/tc-persist-probe/probe.out
             ${{ runner.temp }}/tc-persist-probe/probe.err
             ${{ runner.temp }}/tc-persist-probe/sshd_rig.log
-            ${{ runner.temp }}/tc-update-probe/daemon.log*
-            ${{ runner.temp }}/tc-update-probe/probe.out
-            ${{ runner.temp }}/tc-update-probe/probe.err
           if-no-files-found: warn
 
       - name: Rig teardown

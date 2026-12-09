@@ -17,7 +17,8 @@ Environment:
              without it), e.g. "docker exec -u {user} rig sh -c"
   HOLD_BIN_NEXT  a build with the NEXT wire protocol (cargo feature
              test-proto-next) for S9; required for S9
-Scenarios: python3 harness.py [s1 s2 s3 s5 s5b s10 s11 s6 s7 s8 s9 s12 s13 s14 exit]
+Scenarios: python3 harness.py [s1 s2 ...]   (no names: every scenario in SCEN)
+           python3 harness.py --shard k/n  (CI: shard k of n, see SHARD_OF)
 """
 import hashlib, json, os, re, secrets, shlex, socket, subprocess, sys, threading, time
 
@@ -1907,9 +1908,31 @@ SCEN = {"h0": h0_harness_self, "s1": s1_seam, "s2": s2_tui_powerloss, "s3": s3_b
         "s36": s36_reattach_mid_flood,
         "exit": exit_kill}
 
+# CI runs the scenarios in shards, each on its own runner against its own
+# sshd container (`harness.py --shard k/n`). A scenario named here runs in
+# that shard; every other one (any scenario added later included) runs in
+# shard 0. Balanced on the CI wall times (s34 alone is ~80s; ~330s in all).
+SHARD_OF = {"s34": 1, "s36": 1, "s2": 1, "s1": 1, "s14": 1}
+
+
+def shard_names(spec):
+    k, n = (int(x) for x in spec.split("/"))
+    bad = [f"{s}->{i}" for s, i in SHARD_OF.items() if s not in SCEN or not 0 <= i < n]
+    if not 0 <= k < n or bad:
+        sys.exit(f"--shard {spec}: out of range, or SHARD_OF names an unknown scenario or a shard outside 0..{n - 1}: {bad}")
+    return [s for s in SCEN if SHARD_OF.get(s, 0) == k]
+
+
 if __name__ == "__main__":
+    # `harness.py` runs every scenario in order; `harness.py s1 s2 ...` those;
+    # `harness.py --shard k/n` the scenarios of shard k (SHARD_OF).
+    args = sys.argv[1:]
+    names = shard_names(args[1]) if args[:1] == ["--shard"] and len(args) == 2 else (args or list(SCEN))
+    unknown = [n for n in names if n not in SCEN]
+    if unknown:
+        sys.exit(f"unknown scenario(s): {' '.join(unknown)}")
+    log("scenarios: " + " ".join(names))
     upload()
-    names = sys.argv[1:] or list(SCEN)
     for n in names:
         log(f"===== {n} =====")
         try:

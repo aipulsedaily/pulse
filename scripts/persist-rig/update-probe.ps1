@@ -7,6 +7,10 @@
 # named in TC_PROBE_NEXT_EXE.
 #
 #   update-probe.ps1 -Exe target\debug\pulse.exe [-RigEnv <WorkDir>\rig.env] [-DataDir <dir>] [-NextDir <dir>]
+#   update-probe.ps1 -Exe target\debug\pulse.exe -NextExe <next pulse.exe> ...
+#
+# -NextExe: a NEXT build made beforehand (CI builds it in the job's own
+# target dir, PULSE_HOLD_DIR naming the next holders): steps 1-2 are skipped.
 #
 # Every process it starts is a console tool run inline (no window of its
 # own) or started by run-probes.ps1 through nowin.ps1. The update deploys
@@ -17,6 +21,7 @@ param(
     [string]$RigEnv = '',
     [string]$DataDir = '',
     [string]$NextDir = '',
+    [string]$NextExe = '',
     [int]$TimeoutMin = 30
 )
 $ErrorActionPreference = 'Continue'
@@ -26,6 +31,11 @@ if (-not $DataDir) { $DataDir = Join-Path $tmp 'tc-update-probe' }
 if (-not $NextDir) { $NextDir = Join-Path $root 'target\next' }
 $Exe = (Resolve-Path $Exe).Path
 
+if ($NextExe) {
+    $next = (Resolve-Path $NextExe).Path
+    if ($next -eq $Exe) { throw '-NextExe must be a different build from -Exe' }
+    "next build (prebuilt): $next"
+} else {
 # 1. The next holder: x86_64 with the test-only "next version" features; the
 # aarch64 holder as packaged (the rig is x86_64).
 $holders = Join-Path $NextDir 'holders'
@@ -46,6 +56,7 @@ $env:PULSE_HOLD_DIR = $saved
 if ($built -ne 0) { throw 'the next pulse.exe did not build' }
 $next = Join-Path $NextDir 'build\debug\pulse.exe'
 "next build: $next (holder $((Get-FileHash (Join-Path $holders 'x86_64\pulse-hold') -Algorithm SHA256).Hash.ToLower().Substring(0, 12)))"
+}
 
 # 3. The case, against an isolated daemon.
 $env:TC_PROBE_NEXT_EXE = $next

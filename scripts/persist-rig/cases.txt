@@ -1,41 +1,48 @@
 # Remote-persistence probes CI runs against the disposable sshd rig
 # (scripts/persist-rig). One case per line; '#' starts a comment.
 # Every listed case must PASS: a FAIL or a SKIP fails the job.
+# `name @k` puts a case in CI shard k (its own runner and rig; untagged = 0),
+# balanced on the per-case times the probe prints. A tag CI's matrix does not
+# run fails the job (run-probes.ps1 -ShardCount), so no case can be dropped.
 held_ssh
-typed_held_ssh
-nested_death_reinstate
+typed_held_ssh @2
+nested_death_reinstate @6
 # Review round 2 — the invariants, end to end.
-held_restart
-typed_restart
-held_no_checkpoint
-typed_holder_replaced
-held_kill_restart
-typed_aba
-typed_tui_detached_exit
-typed_inband_kill
-persist_trust_hostile
-inband_restart_isolated
-typed_consent_binding
+held_restart @5
+typed_restart @5
+held_no_checkpoint @3
+typed_holder_replaced @7
+held_kill_restart @2
+typed_aba @3
+typed_tui_detached_exit @3
+typed_inband_kill @1
+persist_trust_hostile @3
+inband_restart_isolated @2
+typed_consent_binding @4
 # Review round 3.
-held_cut_before_checkpoint
-typed_nockpt_history
-held_unconfirmed_retry
-held_elsewhere_retry
-lockorder_soak
-inband_ssh_death
+held_cut_before_checkpoint @6
+typed_nockpt_history @6
+held_unconfirmed_retry @6
+held_elsewhere_retry @1
+lockorder_soak @4
+inband_ssh_death @1
 # Review round 9/10: every generated script, executed (bash, zsh, sh; and typed at interactive bash/zsh prompts through a pty).
-generated_scripts
+# (`generated_scripts`, run as its four parts on four rigs: `_reader` the side lane and the reader (as a script, then typed at interactive bash/zsh), `_fish_ash` the reader typed at interactive fish and ash, `_stray` stray payload lines and the typed promotion at an interactive prompt, `_secret` the inert secret line and a refusing real holder. Together they are every check of `generated_scripts`.)
+generated_scripts_reader @7
+generated_scripts_fish_ash @5
+generated_scripts_stray @2
+generated_scripts_secret
 # Review round 13: the typed-ssh lane is off by default (PULSE_TYPED_LANE unset: v0.1.22's plain ssh), and the nested reader's "no hooks here" note releases held input at once (dash after sudo su).
 typed_lane_off
-nohook_after_sudo_su
+nohook_after_sudo_su @5
 # Review round 14: the nested reader in fish (its polyglot head): held input released by fish's own "no hooks here" (fish after sudo su).
-nohook_fish
+nohook_fish @4
 # Review round 15: plain `sudo su` into root's own busybox ash (Alpine) — the reader line fits its line editor (R14's wedged it).
-nohook_ash
+nohook_ash @7
 # Review round 16: the Pulse lane's attach-only command for a known session id, against the REAL holder (attaches; absent → its distinct exit, no shell).
-held_attach_only
+held_attach_only @3
 # Round 2 (r2-08): the bash and zsh hook bodies inside real users' rc shapes (themes, aliases, traps, extdebug, exported PROMPT_COMMAND, bind -x).
-hook_semantics
+hook_semantics @7
 # Round 2 (r2-04): the composer's Up arrow in a remote shell — each shell's own history (read-only, nothing typed), scoped to the shell in front, kept across a held reattach.
-remote_history
+remote_history @4
 # (update_keeps_sessions — a Pulse update never ends a remote session — needs a NEXT build: run it through update-probe.ps1, which builds one.)

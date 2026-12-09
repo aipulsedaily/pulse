@@ -2,19 +2,48 @@
 # up, with an ISOLATED daemon (its own TC_DATA_DIR - never the machine's).
 #
 #   run-probes.ps1 -Exe target\debug\pulse.exe [-RigEnv <WorkDir>\rig.env] [-Cases a,b] [-DataDir <dir>]
+#   run-probes.ps1 ... -Shard <k> -ShardCount <n>
+#
+# -Shard: only the cases.txt cases tagged `@k` (an untagged case is shard 0),
+# CI running each shard on its own runner and rig. Every tag must be below
+# -ShardCount, so no case can sit in a shard nobody runs. -ListOnly prints the
+# selected cases and runs nothing.
 #
 # Green only when EVERY listed case ran and PASSED: a FAIL, a SKIP (an
 # environment-gated case that could not run is not a pass) or a missing
 # case fails the run. Windows PowerShell 5.1 and pwsh 7 compatible.
 param(
-    [Parameter(Mandatory)][string]$Exe,
+    [string]$Exe = '',
     [string]$RigEnv = '',
     [string]$Cases = '',
+    [int]$Shard = -1,
+    [int]$ShardCount = 0,
     [string]$DataDir = '',
-    [int]$TimeoutMin = 45
+    [int]$TimeoutMin = 45,
+    [switch]$ListOnly
 )
 $ErrorActionPreference = 'Continue'
+if (-not $Cases) {
+    # One case per line, optionally tagged with its CI shard: `name @k`.
+    $entries = @(Get-Content (Join-Path $PSScriptRoot 'cases.txt') |
+        ForEach-Object { ($_ -replace '#.*$', '').Trim() } | Where-Object { $_ } | ForEach-Object {
+            if ($_ -notmatch '^([A-Za-z0-9_]+)(?:\s+@(\d+))?$') { throw "cases.txt: bad line '$_'" }
+            [pscustomobject]@{ Name = $Matches[1]; Shard = $(if ($Matches[2]) { [int]$Matches[2] } else { 0 }) }
+        })
+    if ($Shard -ge 0) {
+        if ($ShardCount -le $Shard) { throw "-Shard $Shard needs -ShardCount above it (got $ShardCount)" }
+        $orphans = @($entries | Where-Object { $_.Shard -ge $ShardCount })
+        if ($orphans.Count) { throw "cases.txt tags case(s) with a shard CI does not run (-ShardCount $ShardCount): $(($orphans | ForEach-Object { "$($_.Name) @$($_.Shard)" }) -join ', ')" }
+        $entries = @($entries | Where-Object { $_.Shard -eq $Shard })
+    }
+    $Cases = ($entries | ForEach-Object { $_.Name }) -join ','
+}
+$list = @($Cases -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($list.Count -eq 0) { throw 'no probe cases' }
+if ($ListOnly) { $list; return }
+
 $tmp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+if (-not $Exe) { throw '-Exe is required' }
 $Exe = (Resolve-Path $Exe).Path
 if (-not $DataDir) { $DataDir = Join-Path $tmp 'tc-persist-probe' }
 
@@ -29,12 +58,6 @@ if (-not $env:TC_PERSIST_RIG) { throw 'TC_PERSIST_RIG is not set (run rig.ps1 -A
 $env:TC_COMP_SSH_RIG = "ssh $($env:TC_PERSIST_RIG)"
 Remove-Item Env:TC_SSH_VIA_WSL -ErrorAction SilentlyContinue
 
-if (-not $Cases) {
-    $Cases = (Get-Content (Join-Path $PSScriptRoot 'cases.txt') |
-        ForEach-Object { ($_ -replace '#.*$', '').Trim() } | Where-Object { $_ }) -join ','
-}
-$list = @($Cases -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-if ($list.Count -eq 0) { throw 'no probe cases' }
 
 function Stop-Ours {
     # Only processes running THIS exact binary (the isolated daemon and any
