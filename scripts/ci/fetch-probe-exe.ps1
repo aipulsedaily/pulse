@@ -25,7 +25,9 @@ $deadline = $t0.AddMinutes($TimeoutMin)
 $name = $null
 $polls = 0
 while (-not $name) {
-    $names = @(gh api "repos/$repo/actions/runs/$run/artifacts?per_page=100" --jq '.artifacts[] | select(.expired | not) | .name')
+    # (Listed with a size: an artifact is listed while its upload is still
+    # being finalized, and cannot be downloaded until it is.)
+    $names = @(gh api "repos/$repo/actions/runs/$run/artifacts?per_page=100" --jq '.artifacts[] | select((.expired | not) and .size_in_bytes > 0) | .name')
     if ($LASTEXITCODE -ne 0) { Write-Host "(artifact list failed: $LASTEXITCODE; retrying)" }
     $name = $names | Where-Object { $_ -like "$Prefix*" } | Sort-Object | Select-Object -First 1
     if ($name) { break }
@@ -35,7 +37,7 @@ while (-not $name) {
         $jobs = @(gh api "repos/$repo/actions/runs/$run/attempts/$attempt/jobs?per_page=100" --jq ".jobs[] | select(.name | startswith(`"$BuilderJobs`")) | .status")
         if ($LASTEXITCODE -eq 0 -and $jobs.Count -gt 0 -and -not ($jobs | Where-Object { $_ -ne 'completed' })) {
             Start-Sleep -Seconds $PollSec  # (an upload that landed as the job ended)
-            $names = @(gh api "repos/$repo/actions/runs/$run/artifacts?per_page=100" --jq '.artifacts[] | .name')
+            $names = @(gh api "repos/$repo/actions/runs/$run/artifacts?per_page=100" --jq '.artifacts[] | select(.size_in_bytes > 0) | .name')
             $name = $names | Where-Object { $_ -like "$Prefix*" } | Sort-Object | Select-Object -First 1
             if (-not $name) { throw "every $BuilderJobs job finished and none uploaded $Prefix* (see their logs)" }
             break
@@ -46,7 +48,12 @@ while (-not $name) {
 }
 $waited = [int]((Get-Date) - $t0).TotalSeconds
 New-Item -ItemType Directory -Force $Dest | Out-Null
-gh run download $run -R $repo -n $name -D $Dest
-if ($LASTEXITCODE -ne 0) { throw "downloading $name failed ($LASTEXITCODE)" }
+# Retried: a just-listed artifact can still answer 404 for a few seconds.
+for ($try = 1; ; $try++) {
+    gh run download $run -R $repo -n $name -D $Dest
+    if ($LASTEXITCODE -eq 0) { break }
+    if ($try -ge 20) { throw "downloading $name failed ($LASTEXITCODE) after $try tries" }
+    Start-Sleep -Seconds 3
+}
 "$name -> $Dest (waited ${waited}s, $([int]((Get-Date) - $t0).TotalSeconds)s with the download)"
 Get-ChildItem $Dest -File | ForEach-Object { "  $($_.Name)  $([int]($_.Length / 1MB)) MB" }
