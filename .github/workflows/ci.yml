@@ -8,8 +8,9 @@
 # with its own disposable sshd target (the probes: cases.txt `@k` tags; the
 # harness: harness.py SHARD_OF). Every shard list is complete by
 # construction (an untagged case / unlisted scenario runs in shard 0, and a
-# tag outside the matrix fails the run). No job waits on another except
-# holder-arm64.
+# tag outside the matrix fails the run). No job `needs:` another except
+# holder-arm64; the probe shards take the pulse.exe that probe-build uploads
+# (polling for it while their rigs come up).
 #
 # The test job builds the `ci` cargo profile (Cargo.toml): release semantics
 # (no debug assertions, GUI subsystem) without fat LTO / one codegen unit.
@@ -364,42 +365,33 @@ jobs:
           "$b" version
           "$b" self-check "$(sha256sum "$b" | cut -c1-64)"
 
-  # The DAEMON-side remote-persistence invariants (reattach types nothing,
-  # tokens/completion survive, holder-gone fallback, deliberate exit, typed
-  # splice, ...) end to end: pulse.exe + an isolated daemon + the real ssh.exe
-  # against a REAL sshd running the real holder. The daemon and the probes are
-  # Windows-native (ConPTY), so this cannot be a Linux job; the sshd target is
-  # a disposable Alpine under WSL1 (no virtual machine to boot, and it shares
-  # the runner's loopback), so the target is 127.0.0.1:2313. The case list is
-  # scripts/persist-rig/cases.txt, sharded by its `@k` tags (shards 0..N-1,
-  # each on its own runner and rig; the `update` shard runs the USER
-  # REQUIREMENT's end-to-end pin, update_keeps_sessions). Every listed case
-  # must PASS - a FAIL or a SKIP fails the job. The build embeds both
-  # holders or fails (PULSE_REQUIRE_HOLDERS=1): a pulse.exe without them
-  # would skip nothing visibly but test nothing real.
+
+  # The pulse.exe the persist-probes shards run: the debug build the probes
+  # always used (debug assertions and overflow checks on, a console
+  # program), with line tables only for debug info and the toolchain's
+  # rust-lld as the linker (both only make the compile and link faster).
+  # INCREMENTAL, its rustc incremental state cached from the latest run (the
+  # pulse crate is one large crate: most of a PR's build is reused from the
+  # previous commit's). It embeds both holders or fails
+  # (PULSE_REQUIRE_HOLDERS=1): a pulse.exe without them would skip nothing
+  # visibly but test nothing real. Then the NEXT pulse.exe (embedding the
+  # next-protocol holder) for update_keeps_sessions.
   #
-  # The pulse.exe build runs in the background (scripts/ci/probe-build.ps1)
-  # while WSL1 is set up and the rig comes up. It is the debug build the
-  # probes always used (debug assertions on), with line tables only for
-  # debug info and the toolchain's rust-lld as the linker: both only make
-  # the compile and link faster. It is INCREMENTAL, its rustc incremental
-  # state cached from the latest run (the pulse crate is one large crate:
-  # most of a PR's build is reused from the previous commit's).
-  #
-  # The `update` shard (the shortest) saves the caches.
-  persist-probes:
+  # Two identical builders race (matrix a/b); the shards take whichever
+  # artifact lands first, so one slow runner does not hold every shard up.
+  # Builder a writes the caches.
+  probe-build:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
       CARGO_INCREMENTAL: "1"
+      PULSE_REQUIRE_HOLDERS: "1"
     strategy:
       fail-fast: false
       matrix:
-        # Numeric shards first and contiguous: the probe shard count is
-        # strategy.job-total - 1 (the `update` shard is the extra one).
-        shard: ['0', '1', '2', '3', '4', '5', '6', '7', 'update']
+        builder: [a, b]
     defaults:
       run:
         shell: pwsh
@@ -426,9 +418,9 @@ jobs:
             !target/pulse-hold
             !target/pulse-hold-next
             !target/next-exe
-          key: cargo-v2-${{ github.job }}-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
+          key: cargo-v2-persist-probes-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: |
-            cargo-v2-${{ github.job }}-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
+            cargo-v2-persist-probes-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
 
       - name: Cargo cache (mark the restore)
         run: New-Item -ItemType File -Force target/.cache-restored | Out-Null
@@ -439,9 +431,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/debug/incremental
-          key: incr-v1-${{ github.job }}-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-${{ github.sha }}
+          key: incr-v1-persist-probes-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-${{ github.sha }}
           restore-keys: |
-            incr-v1-${{ github.job }}-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
+            incr-v1-persist-probes-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
 
       - name: Holder cache
         id: holders
@@ -458,8 +450,102 @@ jobs:
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
           ./scripts/build-holder.ps1 -WithNext
 
-      - name: Start the pulse build (background; the update shard also builds the NEXT pulse)
-        run: ./scripts/ci/probe-build.ps1 -Start -Next:$('${{ matrix.shard }}' -eq 'update')
+      - name: Build pulse
+        run: |
+          cargo build --bin pulse
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\probe-exe" | Out-Null
+          Copy-Item target\debug\pulse.exe "$env:RUNNER_TEMP\probe-exe\" -Force
+
+      - name: Upload pulse
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-exe-${{ github.run_attempt }}-${{ matrix.builder }}
+          path: ${{ runner.temp }}/probe-exe/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+
+      # The incremental state of THIS build (the one every shard runs),
+      # before the next build below changes it.
+      - name: Incremental cache (save)
+        if: ${{ matrix.builder == 'a' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/incremental
+          key: ${{ steps.incr-cache.outputs.cache-primary-key }}
+
+      - name: Build the NEXT pulse (embedding the next-protocol holder)
+        # In this target dir (only the pulse crate recompiles); pulse-ctl.exe
+        # goes beside it (the update installs both).
+        run: |
+          $env:PULSE_HOLD_DIR = "$PWD\target\pulse-hold-next"
+          cargo build
+          if ($LASTEXITCODE -ne 0) { throw "cargo build (next) failed ($LASTEXITCODE)" }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\probe-next" | Out-Null
+          Copy-Item target\debug\pulse.exe, target\debug\pulse-ctl.exe "$env:RUNNER_TEMP\probe-next\" -Force
+
+      - name: Upload the NEXT pulse
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-next-${{ github.run_attempt }}-${{ matrix.builder }}
+          path: ${{ runner.temp }}/probe-next/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+
+      - name: Cargo cache (prune for the save)
+        if: ${{ !cancelled() && matrix.builder == 'a' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        run: ./scripts/ci/prune-cargo-target.ps1 -Marker target/.cache-restored
+
+      - name: Cargo cache (save)
+        if: ${{ !cancelled() && matrix.builder == 'a' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            !target/pulse-hold
+            !target/pulse-hold-next
+            !target/next-exe
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # The DAEMON-side remote-persistence invariants (reattach types nothing,
+  # tokens/completion survive, holder-gone fallback, deliberate exit, typed
+  # splice, ...) end to end: pulse.exe + an isolated daemon + the real ssh.exe
+  # against a REAL sshd running the real holder. The daemon and the probes are
+  # Windows-native (ConPTY), so this cannot be a Linux job; the sshd target is
+  # a disposable Alpine under WSL1 (no virtual machine to boot, and it shares
+  # the runner's loopback), so the target is 127.0.0.1:2313. The case list is
+  # scripts/persist-rig/cases.txt, sharded by its `@k` tags (shards 0..N-1,
+  # each on its own runner and rig; the `update` shard runs the USER
+  # REQUIREMENT's end-to-end pin, update_keeps_sessions). Every listed case
+  # must PASS - a FAIL or a SKIP fails the job.
+  #
+  # The shards do not `needs:` probe-build: each sets up WSL1 and its rig
+  # while pulse.exe builds, then takes the first builder's artifact
+  # (scripts/ci/fetch-probe-exe.ps1; it fails at once if every builder
+  # finished without one).
+  persist-probes:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read  # the run's artifact list (fetch-probe-exe.ps1)
+    strategy:
+      fail-fast: false
+      matrix:
+        # Numeric shards first and contiguous: the probe shard count is
+        # strategy.job-total - 1 (the `update` shard is the extra one).
+        shard: ['0', '1', '2', '3', '4', '5', '6', '7', 'update']
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: WSL1
         # Only to enable WSL on the runner; the rig imports its own pinned,
@@ -474,11 +560,13 @@ jobs:
         # Each script's exit code is checked here (pwsh fails a step on its
         # LAST command's code only).
         id: probes
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           ./scripts/persist-rig/rig.ps1 -Action up -Name pulse-ci-wsl1 -Port 2313 -Version 1 -WorkDir "$env:RUNNER_TEMP\persist-rig"
-          ./scripts/ci/probe-build.ps1 -Wait
-          if ($LASTEXITCODE -ne 0) { throw "the pulse build failed ($LASTEXITCODE)" }
+          ./scripts/ci/fetch-probe-exe.ps1 -Prefix "probe-exe-$env:GITHUB_RUN_ATTEMPT-" -Dest target\debug
           if ('${{ matrix.shard }}' -eq 'update') {
+            ./scripts/ci/fetch-probe-exe.ps1 -Prefix "probe-next-$env:GITHUB_RUN_ATTEMPT-" -Dest target\next-exe
             # A Pulse update never ends a remote session (not in cases.txt:
             # it installs a NEXT pulse.exe embedding a different holder build
             # and runs the real update path against a held session).
@@ -505,38 +593,8 @@ jobs:
             ${{ runner.temp }}/tc-persist-probe/probe.out
             ${{ runner.temp }}/tc-persist-probe/probe.err
             ${{ runner.temp }}/tc-persist-probe/sshd_rig.log
-            ${{ runner.temp }}/probe-build/build.log*
           if-no-files-found: warn
 
       - name: Rig teardown
         if: always()
         run: ./scripts/persist-rig/rig.ps1 -Action down -Name pulse-ci-wsl1 -WorkDir "$env:RUNNER_TEMP\persist-rig"
-
-      # One writer for the shards' shared caches: the update shard (the
-      # shortest; its LAST build is the packaged one every shard builds).
-      - name: Incremental cache (save)
-        if: ${{ !cancelled() && matrix.shard == 'update' && steps.probes.outcome == 'success' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/debug/incremental
-          key: ${{ steps.incr-cache.outputs.cache-primary-key }}
-
-      - name: Cargo cache (prune for the save)
-        if: ${{ !cancelled() && matrix.shard == 'update' && steps.cargo-cache.outputs.cache-hit != 'true' }}
-        run: |
-          ./scripts/ci/probe-build.ps1 -Wait | Select-Object -Last 3
-          ./scripts/ci/prune-cargo-target.ps1 -Marker target/.cache-restored
-
-      - name: Cargo cache (save)
-        if: ${{ !cancelled() && matrix.shard == 'update' && steps.cargo-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-            !target/pulse-hold
-            !target/pulse-hold-next
-            !target/next-exe
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
