@@ -312,8 +312,9 @@ impl Sim {
         let _ = self.b.pump_sync();
         let _ = self.b.poll_pending_prompt_end(self.now);
         // r2-03: production's `cli_session` (central.rs) is the daemon's
-        // attribution OR the stream's own evidence (`cli_live`).
-        let cli = self.cli || self.b.cli_live();
+        // attribution OR the stream's own evidence (`agent_cli_evident`:
+        // `cli_live`, the open record, the agent's input box on screen).
+        let cli = self.cli || self.b.agent_cli_evident(&self.recs);
         self.st.tick(&self.b, &self.recs, true, true, cli, self.now);
     }
 
@@ -388,7 +389,30 @@ fn grid(bytes: &[u8], cols: u16) -> TermBackend {
     b
 }
 
-const UBUNTU_PS1: &str = "\x1b[01;32mubuntu@vps-trader\x1b[00m:\x1b[01;34m~\x1b[00m$ ";
+/// Claude Code's current UI on the PRIMARY screen, mid-turn: transcript,
+/// its input box (`❯` between two full-width rules), the mode line and the
+/// agents panel whose timer line repaints every second. Cursor hidden,
+/// bracketed paste on (Ink's own editor).
+fn claude_v2_screen(cols: usize, timer: &str) -> Vec<u8> {
+    let rule = "\u{2500}".repeat(cols);
+    let mut v = b"\x1b[?2004h\x1b[?25l".to_vec();
+    v.extend_from_slice(
+        format!(
+            "\u{25cf} I'll check the config defaults next.\r\n\r\n{rule}\r\n\u{276f} \r\n{rule}\r\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle) \u{b7} \u{2193} to manage          \u{25ce} /goal active (4d)\r\n  \u{25cf} main\r\n"
+        )
+        .as_bytes(),
+    );
+    v.extend(claude_v2_timer(timer));
+    v
+}
+
+/// One repaint of claude's agents-panel timer line (Ink rewrites it in place).
+fn claude_v2_timer(t: &str) -> Vec<u8> {
+    format!("\r\x1b[2K  \u{25cb} general-purpose  Checking config.mjs defaults \u{2026}     {t} \u{b7} \u{2193} 152.3k tokens")
+        .into_bytes()
+}
+
+const UBUNTU_PS1: &str ="\x1b[01;32mubuntu@vps-trader\x1b[00m:\x1b[01;34m~\x1b[00m$ ";
 const ROOT_PS1: &str = "root@vps-trader:/home/ubuntu# ";
 const ROOT_BOT_PS1: &str = "root@vps-trader:/root/bot# ";
 
@@ -706,6 +730,83 @@ fn corpus_composer_gating() {
             "cli/claude via npx",
             shown(claude_boot),
             Dest::Program,
+            s.dest(),
+            None,
+        );
+    }
+
+    // ── a claude already running when Pulse came up (an update restarted
+    // it): the replayed image carries no exec hook, and a claude started
+    // before OSC 7501 never reports. Only the open record and the screen say
+    // what is running; claude's timer repaints, so it is never quiet. ──
+    let resume = "cd '/root/trading bot' && IS_SANDBOX=1 claude --dangerously-skip-permissions --resume 1d2c3b4a-0000-4000-8000-00000000c0de";
+    let image = claude_v2_screen(160, "5m 13s");
+    {
+        let mut s = Sim::hooked();
+        s.recs.push(open_rec(resume, 1));
+        s.b.advance(&image); // the attach replay, not live output
+        s.frame(0);
+        for t in ["5m 14s", "5m 15s", "5m 16s", "5m 17s"] {
+            s.out(&claude_v2_timer(t));
+        }
+        l.eq(
+            "cli/claude resumed before a restart (open record names it)",
+            shown(&image),
+            Dest::Program,
+            s.dest(),
+            None,
+        );
+        l.eq(
+            "cli/claude resumed before a restart: lane reason",
+            resume,
+            ComposerMode::Raw(RawReason::CliSession),
+            s.st.mode,
+            None,
+        );
+        // claude exits and a hooked prompt comes back: its box is still on
+        // screen above the prompt, but nothing is open any more.
+        s.out(b"\x1b[?25h\x1b[?2004l\r\n");
+        s.posix_prompt("/root/trading bot", "root@vps-trader:/root/trading bot# ");
+        s.idle();
+        l.eq(
+            "cli/claude resumed before a restart: back at the prompt",
+            "root@vps-trader:/root/trading bot# ",
+            Dest::Editor,
+            s.dest(),
+            None,
+        );
+    }
+    {
+        // The same, launched through an alias the record cannot name: the
+        // input box on screen is the evidence.
+        let mut s = Sim::hooked();
+        s.recs.push(open_rec("ai --resume 1d2c3b4a-0000-4000-8000-00000000c0de", 1));
+        s.b.advance(&image);
+        s.frame(0);
+        for t in ["5m 14s", "5m 15s", "5m 16s"] {
+            s.out(&claude_v2_timer(t));
+        }
+        l.eq(
+            "cli/claude via an alias, before a restart (its input box)",
+            shown(&image),
+            Dest::Program,
+            s.dest(),
+            None,
+        );
+    }
+    {
+        // Not an agent: a cold-attached bot whose log quotes a markdown note
+        // between short rules keeps the busy editor (the keys queue).
+        let log = "[12:00:01] note:\r\n────────\r\n> buy the dip\r\n────────\r\n[12:00:02] waiting for signal\r\n";
+        let mut s = Sim::hooked();
+        s.recs.push(open_rec("python3 bot.py", 1));
+        s.b.advance(log.as_bytes());
+        s.frame(0);
+        s.out(b"[12:00:03] waiting for signal\r\n");
+        l.eq(
+            "cold-attached bot quoting `> …` between short rules",
+            shown(log.as_bytes()),
+            Dest::Editor,
             s.dest(),
             None,
         );

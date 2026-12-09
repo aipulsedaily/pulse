@@ -514,7 +514,13 @@ impl App {
                 // hook's command naming one) — attribution lags a Snapshot
                 // round-trip and misses aliases / unhooked nested shells. The
                 // gate still needs an open block / exec span to act on it.
-                || self.terms.get(&id).is_some_and(|b| b.cli_live());
+                // Plus what survives a Pulse restart (`agent_cli_evident`):
+                // the open record naming an agent CLI, or its input box on
+                // screen — a claude reattached after an update has neither
+                // the exec hook nor an OSC 7501 report to show.
+                || self.terms.get(&id).is_some_and(|b| {
+                    b.agent_cli_evident(self.blocks.get(&id).map_or(&[][..], |bl| &bl.recs))
+                });
             let wake = match (
                 self.composers.get_mut(&id),
                 self.terms.get(&id),

@@ -983,13 +983,31 @@ struct ActivityState {
     /// r3-04 (S1): this pass's verdict — a running program is asking this
     /// (read by `App::asking`; feeds the NeedsYou latch).
     asking: Option<prompt_detect::Prompt>,
+    /// The CLI content clock: when a CLI session's screen last changed in
+    /// substance (`unread_should_mark`'s rule: rows scrolled into history,
+    /// or ≥ UNREAD_MIN_ROWS rows of new text) outside the attach/resize
+    /// settle window. An agent CLI repaints chrome on its own — a ticking
+    /// timer, a status line — and none of that is the agent working; the
+    /// CLI's Working pulse, its streaming episode and its done-latch run on
+    /// this clock instead of `last_output` (`activity_quiet`).
+    content_at: Instant,
+    /// The grid that clock last judged, and its `feed_gen`. None adopts the
+    /// next grid without a verdict (a fresh attach, a Reset, a terminal that
+    /// was not a CLI session last pass).
+    content_base: Option<term_backend::GridDigest>,
+    content_gen: u64,
+    /// This pass's `is_cli` (update_activity's — the stream's own evidence
+    /// included), so `activity_for` judges with the same clock.
+    cli_now: bool,
 }
 
 impl ActivityState {
     fn new() -> Self {
         Self {
-            // Backdate so a freshly-attached terminal isn't briefly "Working".
-            last_output: Instant::now() - Duration::from_secs(10),
+            // Backdate so a freshly-attached terminal isn't briefly "Working"
+            // — past AGENT_WORKING_STALE too: an agent's spinner frozen in a
+            // restored screen is not a turn in progress until it moves.
+            last_output: long_ago(),
             bursts: 0,
             needs_you: false,
             // u64::MAX ⇒ first frame always scans (feed_gen starts at 0).
@@ -1013,8 +1031,43 @@ impl ActivityState {
             asking: None,
             scanned_size: (0, 0),
             armed_at: None,
+            content_at: long_ago(),
+            content_base: None,
+            content_gen: u64::MAX,
+            cli_now: false,
         }
     }
+}
+
+/// An instant old enough that nothing keyed on recent output fires
+/// (WORKING_WINDOW, CLI_ATTENTION_QUIET, AGENT_WORKING_STALE).
+fn long_ago() -> Instant {
+    let now = Instant::now();
+    now.checked_sub(Duration::from_secs(60))
+        .or_else(|| now.checked_sub(Duration::from_secs(10)))
+        .unwrap_or(now)
+}
+
+/// One CLI content-clock step (pure, unit-tested): judge the current grid
+/// against the last one judged. Inside the settle window (`settling`: the
+/// attach/Reset/resize repaint) the grid is adopted without a verdict.
+/// Returns true when the screen changed in substance — the agent produced
+/// something — which advances `content_at` and opens a streaming episode.
+fn content_step(
+    st: &mut ActivityState,
+    cur: term_backend::GridDigest,
+    gen: u64,
+    settling: bool,
+    now: Instant,
+) -> bool {
+    let changed = !settling && unread_should_mark(st.content_base.as_ref(), &cur);
+    if changed {
+        st.content_at = now;
+        st.cli_stream = true;
+    }
+    st.content_base = Some(cur);
+    st.content_gen = gen;
+    changed
 }
 
 /// Pure unread verdict (unit-tested): does the settled grid differ from the
@@ -1119,7 +1172,7 @@ fn activity_for(meta: Option<&TerminalMeta>, sig: Option<&ActivityState>) -> Act
             asleep,
             s.needs_you || s.asking.is_some(),
             agent_quiet(s),
-            is_cli || s.agent_live || s.agent_seen,
+            is_cli || s.agent_live || s.agent_seen || s.cli_now,
             s.cli_stream && !s.agent_live,
         ),
         None if asleep => Activity::Asleep,
@@ -1159,10 +1212,22 @@ fn agent_seen_step(seen_at_pre: &mut Option<u64>, screen_working: bool, pre_seen
 
 /// r2-03 wiring: the quiet time `derive_activity` sees. An agent that
 /// REPORTS a running turn (OSC 7501 `working`) is Working however long its
-/// output pauses; everything else keeps the output clock.
+/// output pauses; a CLI session otherwise runs on its content clock (its
+/// chrome repaints are not activity); everything else keeps the output
+/// clock.
 fn agent_quiet(s: &ActivityState) -> Duration {
     if s.agent_working {
         Duration::ZERO
+    } else {
+        activity_quiet(s)
+    }
+}
+
+/// How long this terminal has been quiet, as far as activity goes: a CLI
+/// session's content clock, anything else's output clock.
+fn activity_quiet(s: &ActivityState) -> Duration {
+    if s.cli_now {
+        s.content_at.elapsed()
     } else {
         s.last_output.elapsed()
     }
@@ -3741,6 +3806,8 @@ impl App {
                         ast.unread_base_gen = gen;
                         ast.unread_pending = false;
                         ast.unread_adopt = false;
+                        // The reconstruction is not new content either.
+                        ast.content_base = None;
                         if let (Some(p), Some(t0)) = (&mut self.perf3, t0) {
                             let us = t0.elapsed().as_micros() as u64;
                             p.parse_us += us;
@@ -3810,13 +3877,15 @@ impl App {
                             st.unread_adopt = true;
                         }
                     }
-                    st.last_output = now;
-                    // task #22: live output arms a CLI streaming episode —
-                    // except inside the post-attach window, where the
-                    // attach-resize conhost repaint would arm a false
-                    // "needs you" on every boot. Viewing consumes it.
+                    // The attach/Reset/resize repaint is not the program's
+                    // output: inside the settle window it never counts as
+                    // activity (no Working pulse after a restart, an update
+                    // or a resize). A CLI streaming episode (task #22) is
+                    // opened by the content clock in update_activity, never
+                    // by bytes alone: an agent's chrome repaints are not
+                    // its output either. Viewing consumes it.
                     if now >= st.cli_suppress_until {
-                        st.cli_stream = true;
+                        st.last_output = now;
                     }
                 }
                 D2C::Reset { id, sub } => {
@@ -4248,6 +4317,7 @@ impl App {
         let ast = self.activity.entry(id).or_insert_with(ActivityState::new);
         ast.cli_suppress_until = Instant::now() + CLI_ATTACH_SUPPRESS;
         ast.cli_stream = false;
+        ast.content_base = None;
         // Unread: the daemon rewrote this terminal's world — the stale
         // baseline names dead content. Drop it; the fresh serialized Replay
         // re-seeds it, so the restore never marks unread (post-update boots
@@ -4667,10 +4737,12 @@ impl App {
             // r3-04 (Neon #20): plus the stream's own witness (an exec hook
             // that launched an agent CLI) — central's `cli_session` reads it
             // too, and the daemon's `inner_cli` lags it by a round-trip.
+            // The same evidence central's gate reads (`agent_cli_evident`:
+            // after a restart, the open record or the agent's input box).
             let attributed = matches!(t.kind, crate::state::TermKind::Claude { .. })
                 || t.inner_cli.is_some()
                 || st.agent_live
-                || backend.cli_live();
+                || backend.agent_cli_evident(self.blocks.get(&id).map_or(&[][..], |bl| &bl.recs));
             // Prompt-signature scan only when the backend consumed bytes
             // since the last scan (UX HIGH-3); the cached verdict keeps the
             // exact per-frame latch semantics of the unconditional scan.
@@ -4697,6 +4769,14 @@ impl App {
             // session until a hooked shell prompt returns (pre count moves).
             st.agent_seen = agent_seen_step(&mut st.agent_seen_at_pre, st.screen_working, pre_seen);
             let is_cli = attributed || st.agent_seen;
+            st.cli_now = is_cli;
+            if !is_cli {
+                st.content_base = None;
+            } else if st.content_gen != backend.feed_gen || st.content_base.is_none() {
+                let now = Instant::now();
+                let settling = now < st.cli_suppress_until;
+                content_step(st, backend.grid_digest(), backend.feed_gen, settling, now);
+            }
             let was = st.needs_you;
             // Drain the bell unconditionally (it must not pile up while
             // disarmed); step_attention decides whether it latches.
@@ -4760,6 +4840,10 @@ impl App {
             let at_own_prompt = !gate.pre_shell && !gate.busy && !is_cli;
             let sig = (st.prompt_sig && !at_own_prompt) || st.asking.is_some();
             let quiet = st.last_output.elapsed();
+            // The attention latch's quiet: a CLI's content clock (a timer
+            // ticking under an agent that is done must not hold its
+            // done-latch off forever), anything else's output clock.
+            let act_quiet = activity_quiet(st);
             // r3-04 (Neon #4): the user's input re-armed the latch, and its
             // echo has not arrived yet (nothing consumed since, under the
             // CLI quiet). A viewing frame in that gap acked the STALE screen
@@ -4790,7 +4874,7 @@ impl App {
                     bell,
                     sig,
                     is_cli && !st.agent_live && !st.agent_working,
-                    quiet,
+                    act_quiet,
                     viewing,
                 );
             }
@@ -11336,5 +11420,128 @@ mod tests {
         peer.deliver(D2C::Blocks { id: x, epoch: 1, full: true, recs: vec![rec(Some(9))] });
         app.drain_ipc(&ctx);
         assert_eq!(app.term_state_of(x), attention::TermState::Idle, "exited: idle");
+    }
+
+    /// After a restart or an update every terminal is attached afresh, and
+    /// each one's attach-resize repaint arrives as live Output. That is
+    /// not the program working: no Running pulse, no unread. The same for
+    /// the repaint a PTY resize causes. Real output past the window pulses.
+    #[test]
+    fn an_attach_or_resize_repaint_is_not_activity() {
+        let (mut app, peer, ctx) = reducer_app();
+        let x = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        peer.deliver(D2C::Snapshot {
+            state: SharedState { terminals: vec![live_meta(x, 0), live_meta(other, 1)], ..Default::default() },
+        });
+        peer.deliver(D2C::Replay { id: x, bytes: b"PS C:\\> \r\n".to_vec() });
+        peer.deliver(D2C::StreamPos { id: x, off: 0 });
+        for _ in 0..6 {
+            app.drain_ipc(&ctx);
+        }
+        app.select_terminal(other);
+        app.update_activity(&ctx, true);
+        // The attach repaint: conhost redraws the whole screen.
+        peer.deliver(D2C::Output { id: x, bytes: b"\x1b[H\x1b[2JPS C:\\> \r\nlast build: ok\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert_eq!(app.term_state_of(x), attention::TermState::Idle, "the attach repaint is not activity");
+        // The attach window over: a resize's repaint is not activity either.
+        app.activity.get_mut(&x).unwrap().cli_suppress_until = Instant::now();
+        app.send_resize(x, 100, 30);
+        peer.deliver(D2C::Output { id: x, bytes: b"\x1b[H\x1b[2JPS C:\\> \r\nlast build: ok\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert_eq!(app.term_state_of(x), attention::TermState::Idle, "the resize repaint is not activity");
+        assert!(!app.unread.contains(&x));
+        // Real output once the window is over pulses.
+        app.activity.get_mut(&x).unwrap().cli_suppress_until = Instant::now();
+        peer.deliver(D2C::Output { id: x, bytes: b"compiling pulse v0.1.24\r\n".to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert_eq!(app.term_state_of(x), attention::TermState::Running, "real output pulses");
+    }
+
+    /// claude idle at its input box (its record open, its agents panel's
+    /// timer ticking every second) is Busy: a steady dot, not the Running
+    /// pulse — and the ticks open no streaming episode (no false amber).
+    /// A turn that writes to the screen pulses; once it stops the done-latch
+    /// fires even though the timer keeps ticking.
+    #[test]
+    fn an_agent_repainting_its_chrome_is_busy_not_running() {
+        let (mut app, peer, ctx, x, y) = two_attached();
+        app.select_terminal(x);
+        let rec = BlockRec {
+            epoch: 1,
+            n: 0,
+            cmd: "cd '/root/trading bot' && IS_SANDBOX=1 claude --resume 1d2c3b4a-0000-4000-8000-00000000c0de".into(),
+            cwd: None,
+            exit: None,
+            started_ms: 0,
+            ended_ms: None,
+            start_off: 0,
+            end_off: None,
+            truncated: false,
+            shell: 0,
+        };
+        peer.deliver(D2C::Blocks { id: y, epoch: 1, full: true, recs: vec![rec] });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        let rule = "\u{2500}".repeat(80);
+        let screen = format!(
+            "\x1b[H\x1b[2J\u{25cf} Done: the config defaults are fixed.\r\n\r\n{rule}\r\n\u{276f} \r\n{rule}\r\n  \u{23f5}\u{23f5} auto mode on\r\n  \u{25cb} general-purpose  idle  5m 13s"
+        );
+        peer.deliver(D2C::Output { id: y, bytes: screen.into_bytes() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].cli_now, "premise: a CLI session (its open record names claude)");
+        // Some time later: the turn is long over, the user has seen it.
+        {
+            let st = app.activity.get_mut(&y).unwrap();
+            st.content_at = Instant::now() - Duration::from_secs(30);
+            st.last_output = Instant::now() - Duration::from_secs(30);
+            st.cli_stream = false;
+            st.needs_you = false;
+            st.armed = true;
+        }
+        for t in ["5m 14s", "5m 15s", "5m 16s"] {
+            let tick = format!("\r\x1b[2K  \u{25cb} general-purpose  idle  {t}");
+            peer.deliver(D2C::Output { id: y, bytes: tick.into_bytes() });
+            app.drain_ipc(&ctx);
+            app.update_activity(&ctx, true);
+            assert_eq!(app.term_state_of(y), attention::TermState::Busy, "a ticking timer is not work ({t})");
+            assert!(!app.activity[&y].cli_stream, "and opens no episode");
+            assert!(!app.activity[&y].needs_you);
+        }
+        // A real turn: the reply lands on the screen.
+        let reply = "\x1b[3A\r\x1b[J\u{25cf} Reading config.mjs\r\n  \u{23bf} 120 lines\r\n\u{25cf} The default port is 8080.\r\n\r\n";
+        peer.deliver(D2C::Output { id: y, bytes: reply.as_bytes().to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert_eq!(app.term_state_of(y), attention::TermState::Running, "the reply pulses");
+        // It stops; the timer ticks on; the done-latch still fires.
+        app.activity.get_mut(&y).unwrap().content_at = Instant::now() - CLI_ATTENTION_QUIET - Duration::from_millis(10);
+        peer.deliver(D2C::Output { id: y, bytes: "\r\x1b[2K  \u{25cb} general-purpose  idle  5m 20s".as_bytes().to_vec() });
+        app.drain_ipc(&ctx);
+        app.update_activity(&ctx, true);
+        assert!(app.activity[&y].needs_you, "the turn's end alerts under a ticking timer");
+    }
+
+    /// The content clock's step: a settling grid is adopted, one changed
+    /// row is chrome, two rows or history growth are content.
+    #[test]
+    fn content_step_judges_substance() {
+        let digest = |rows: &[u64], history: usize| term_backend::GridDigest { history, rows: rows.to_vec() };
+        let mut st = ActivityState::new();
+        let t = Instant::now();
+        assert!(!content_step(&mut st, digest(&[1, 2, 3], 0), 1, false, t), "no base: adopt");
+        assert!(!content_step(&mut st, digest(&[1, 2, 4], 0), 2, false, t), "one row: chrome");
+        assert!(!st.cli_stream);
+        assert!(!content_step(&mut st, digest(&[9, 9, 4], 0), 3, true, t), "settling: adopt");
+        assert!(content_step(&mut st, digest(&[8, 8, 4], 0), 4, false, t), "two rows: content");
+        assert!(st.cli_stream && st.content_at == t);
+        assert!(content_step(&mut st, digest(&[8, 8, 4], 1), 5, false, t), "history growth: content");
+        assert!(!content_step(&mut st, digest(&[1, 2, 3, 4], 9), 6, false, t), "a resize: adopt");
+        assert_eq!(st.content_gen, 6);
     }
 }
