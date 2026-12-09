@@ -3,6 +3,11 @@
 All notable changes to Pulse are listed here, newest first. Versions follow the
 tags on GitHub; each release is built and published by GitHub Actions from its tag.
 
+## [0.1.27] — 2026-12-09
+
+### Fixed
+- Claude sessions resting at their prompt show a grey idle dot in the sidebar instead of a steady blue "running" one. A claude tab pulses blue only while it is working, and turns amber when a turn finishes or it asks you something. Plain long-running commands (bots, servers) keep the steady blue.
+
 ## [0.1.26] — 2026-12-09
 
 ### Fixed
