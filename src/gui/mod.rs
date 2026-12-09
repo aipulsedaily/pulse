@@ -11468,7 +11468,7 @@ mod tests {
     /// A turn that writes to the screen pulses; once it stops the done-latch
     /// fires even though the timer keeps ticking.
     #[test]
-    fn an_agent_repainting_its_chrome_is_busy_not_running() {
+    fn an_agent_repainting_its_chrome_is_idle_not_running() {
         let (mut app, peer, ctx, x, y) = two_attached();
         app.select_terminal(x);
         let rec = BlockRec {
@@ -11509,7 +11509,7 @@ mod tests {
             peer.deliver(D2C::Output { id: y, bytes: tick.into_bytes() });
             app.drain_ipc(&ctx);
             app.update_activity(&ctx, true);
-            assert_eq!(app.term_state_of(y), attention::TermState::Busy, "a ticking timer is not work ({t})");
+            assert_eq!(app.term_state_of(y), attention::TermState::Idle, "a ticking timer is not work, and a resting agent is not busy ({t})");
             assert!(!app.activity[&y].cli_stream, "and opens no episode");
             assert!(!app.activity[&y].needs_you);
         }
