@@ -1947,7 +1947,7 @@ impl App {
             // The chip and the red dot share S1's Failed rule (an interrupt —
             // 130 / Ctrl+C — is not a failure).
             last_rec
-                .filter(|_| self.blocks.get(&id).is_some_and(|b| last_command_failed(&b.recs)))
+                .filter(|_| self.blocks.get(&id).is_some_and(|b| last_command_failed(&b.recs, b.epoch)))
                 .and_then(|r| failure_code(r.end_off.is_some(), r.exit))
                 .map(|code| {
                     let txt = if (-99..=999).contains(&code) {

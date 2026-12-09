@@ -110,16 +110,23 @@ pub(super) fn command_open(recs: &[BlockRec], epoch: u32) -> bool {
 }
 
 /// A user interrupt is not a failure: bash's 128+SIGINT, and Windows'
-/// STATUS_CONTROL_C_EXIT (0xC000013A) as signed and unsigned.
+/// STATUS_CONTROL_C_EXIT (0xC000013A) as signed and unsigned. Nor is
+/// Windows ending the program because its console went away — shutdown,
+/// reboot, logoff, a closed console: DBG_TERMINATE_PROCESS (0x40010004).
 fn interrupted(code: i64) -> bool {
-    matches!(code, 130 | -1_073_741_510 | 3_221_225_786)
+    matches!(code, 130 | -1_073_741_510 | 3_221_225_786 | 1_073_807_364)
 }
 
-/// Did the newest command fail? Closed, non-zero, not an interrupt. An open
-/// newest record (a command running now) is never a failure.
-pub(super) fn last_command_failed(recs: &[BlockRec]) -> bool {
+/// Did the newest command fail? Closed, non-zero, not an interrupt, and run
+/// by the CURRENT spawn (`epoch`): a command that failed in a shell that has
+/// since been restarted (Pulse restart, update, reboot) is history, not the
+/// state of the terminal now. An open newest record (a command running now)
+/// is never a failure.
+pub(super) fn last_command_failed(recs: &[BlockRec], epoch: u32) -> bool {
     recs.last().is_some_and(|r| {
-        r.end_off.is_some() && r.exit.is_some_and(|e| e != 0 && !interrupted(e))
+        r.epoch == epoch
+            && r.end_off.is_some()
+            && r.exit.is_some_and(|e| e != 0 && !interrupted(e))
     })
 }
 
@@ -243,7 +250,7 @@ impl App {
     pub(crate) fn term_state(&self, t: &TerminalMeta) -> TermState {
         let act = self.activity_from_meta(t);
         let b = self.blocks.get(&t.id);
-        let failed = b.is_some_and(|b| last_command_failed(&b.recs));
+        let failed = b.is_some_and(|b| last_command_failed(&b.recs, b.epoch));
         let open = b.is_some_and(|b| command_open(&b.recs, b.epoch));
         with_open_command(state_from(act, t.reconnecting || self.disconnected(), failed), open)
     }
@@ -290,6 +297,9 @@ mod tests {
     use super::*;
     use crate::gui::prompt_detect::classify_row;
     use std::time::Duration;
+
+    /// The spawn `rec` belongs to (the terminal's current epoch).
+    const EP: u32 = 1;
 
     fn rec(exit: Option<i64>, closed: bool) -> BlockRec {
         BlockRec {
@@ -372,22 +382,28 @@ mod tests {
     /// own act, and a running newest command is not a failure.
     #[test]
     fn failed_is_the_newest_closed_non_zero_non_interrupt() {
-        assert!(last_command_failed(&[rec(Some(101), true)]));
-        assert!(last_command_failed(&[rec(Some(-1), true)]));
-        assert!(!last_command_failed(&[rec(Some(0), true)]));
-        assert!(!last_command_failed(&[rec(None, true)]), "unknown exit");
-        assert!(!last_command_failed(&[rec(Some(1), false)]), "still running");
-        assert!(!last_command_failed(&[rec(Some(130), true)]), "bash Ctrl+C");
+        assert!(last_command_failed(&[rec(Some(101), true)], EP));
+        assert!(last_command_failed(&[rec(Some(-1), true)], EP));
+        assert!(!last_command_failed(&[rec(Some(0), true)], EP));
+        assert!(!last_command_failed(&[rec(None, true)], EP), "unknown exit");
+        assert!(!last_command_failed(&[rec(Some(1), false)], EP), "still running");
+        assert!(!last_command_failed(&[rec(Some(130), true)], EP), "bash Ctrl+C");
         assert!(
-            !last_command_failed(&[rec(Some(-1_073_741_510), true)]),
+            !last_command_failed(&[rec(Some(-1_073_741_510), true)], EP),
             "Windows Ctrl+C"
         );
-        assert!(!last_command_failed(&[rec(Some(3_221_225_786), true)]), "unsigned");
+        assert!(!last_command_failed(&[rec(Some(3_221_225_786), true)], EP), "unsigned");
         assert!(
-            !last_command_failed(&[rec(Some(2), true), rec(Some(0), true)]),
+            !last_command_failed(&[rec(Some(2), true), rec(Some(0), true)], EP),
             "the NEXT command's success clears it"
         );
-        assert!(!last_command_failed(&[]));
+        assert!(!last_command_failed(&[], EP));
+        // Windows ending a program whose console went away (shutdown,
+        // reboot): claude's `exit 1073807364` is not a failure.
+        assert!(!last_command_failed(&[rec(Some(1_073_807_364), true)], EP), "DBG_TERMINATE_PROCESS");
+        // A failure in an EARLIER spawn of the terminal is history: the
+        // restarted shell has not failed anything.
+        assert!(!last_command_failed(&[rec(Some(2), true)], EP + 1), "an older spawn's failure");
     }
 
     fn busy() -> AskGate {
