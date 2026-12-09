@@ -1911,7 +1911,7 @@ pub(super) fn row_blocks_of(recs: &[crate::state::BlockRec], epoch: u32) -> RowB
         let open = (last.epoch == epoch).then(|| (last.cmd.clone(), last.started_ms));
         return RowBlocks { open, last_failed: None };
     }
-    let last_failed = attention::last_command_failed(recs)
+    let last_failed = attention::last_command_failed(recs, epoch)
         .then(|| (last.exit.unwrap_or(1), last.cmd.clone()));
     RowBlocks { open: None, last_failed }
 }
